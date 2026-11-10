@@ -1,0 +1,18 @@
+[package]
+name = "velay_platform"
+description = "Velay platform: provider keys, BYOK/credits routing, credits ledger, plans and the splash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+image.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+velay_render.workspace = true

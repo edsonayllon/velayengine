@@ -1,0 +1,31 @@
+[package]
+name = "velay_forge"
+description = "Velay's asset forge: procedural modeling, characters, generation providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["providers"]
+# Network access to generation providers (Meshy, Tripo, World Labs, ElevenLabs). Players
+# built for the web and mobile leave it off: they only animate forged characters.
+providers = ["dep:ureq"]
+
+[dependencies]
+velay_core.workspace = true
+velay_assets.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+glam.workspace = true
+blake3.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
+base64.workspace = true
+rayon = "1.10"
+meshopt = "0.7"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras"] }
+ureq = { version = "3", features = ["json"], optional = true }
+
+[dev-dependencies]
+velay_render.workspace = true

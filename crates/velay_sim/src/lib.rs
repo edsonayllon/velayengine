@@ -1,0 +1,113 @@
+//! Velay's simulation library: physics, character movement, cameras, behaviours, events and
+//! audio, all driven by data-only components that agents attach through ops.
+//!
+//! A game opts in with two calls: [`setup`] in `Game::setup` and [`add_systems`] in
+//! `Game::schedule` (the stock `velay` binary's `standard_game` does both).
+//!
+//! | Component | Purpose |
+//! |---|---|
+//! | [`RigidBody`] | physics body: dynamic, fixed or kinematic |
+//! | [`Collider`] | collision shape and surface (auto-fits the mesh by default) |
+//! | [`Velocity`] | linear/angular velocity, written for dynamic bodies, settable |
+//! | [`PhysicsSettings`] | gravity, solver iterations, pause |
+//! | [`Trigger`] | sensor that emits enter/exit events |
+//! | [`CharacterController`] | input-driven walk/run/jump with slopes and steps |
+//! | [`CharacterState`] | grounded flag and velocity, written by the controller |
+//! | [`FollowCamera`] | third-person orbit camera with wall collision |
+//! | [`Spin`], [`Bob`], [`Waypoints`] | transform animation (spinning, floating, patrols) |
+//! | [`Follow`], [`LookAt`] | track another entity's position / face it |
+//! | [`Timer`], [`Lifetime`] | timed events / timed despawn |
+//! | [`AudioSource`], [`AudioListener`] | sound (windowed play only) |
+//!
+//! Pointers (touch, mouse, Pencil, XR aim) pick the world and drive `UiButton` and `UiScroll`;
+//! see [`pointer`] and [`pick`].
+//!
+//! Everything is deterministic: systems run on the fixed `Time::dt`, visit entities in id order,
+//! and rapier is built with `enhanced-determinism`.
+
+pub mod audio;
+pub mod behaviours;
+pub mod camera;
+pub mod character;
+pub mod debug;
+pub mod events;
+pub mod physics;
+pub mod pick;
+pub mod pointer;
+pub mod store;
+mod util;
+
+pub use audio::{AudioEnabled, AudioListener, AudioSource, enable_audio_output};
+pub use behaviours::{Bob, Follow, Lifetime, LookAt, PathMode, Spin, Timer, Waypoints};
+pub use camera::FollowCamera;
+pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};
+pub use debug::debug_report;
+pub use events::{Event, Events, drain_events, emit};
+pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity};
+pub use pick::{Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray};
+pub use pointer::{PointerTarget, Pointers, ui_layout};
+pub use rapier3d;
+
+use velay_core::{Schedule, World};
+
+/// Registers every sim component and inserts the sim's resources. Safe to call more than once.
+pub fn setup(world: &mut World) {
+    world.register::<RigidBody>();
+    world.register::<Collider>();
+    world.register::<Velocity>();
+    world.register::<PhysicsSettings>();
+    world.register::<Trigger>();
+    world.register::<CharacterController>();
+    world.register::<CharacterState>();
+    world.register::<FollowCamera>();
+    world.register::<Spin>();
+    world.register::<Bob>();
+    world.register::<Follow>();
+    world.register::<LookAt>();
+    world.register::<Lifetime>();
+    world.register::<Timer>();
+    world.register::<Waypoints>();
+    world.register::<AudioSource>();
+    world.register::<AudioListener>();
+    world.resource_or_default::<Events>();
+    if world.resource::<AudioEnabled>().is_none()
+        && let Some(a) = audio::process_audio()
+    {
+        world.insert_resource(a);
+    }
+}
+
+/// Adds the sim systems in tick order:
+///
+/// 1. `events.prune` — drop old events
+/// 2. `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
+///    (then `store.test` answers the test store's purchase requests)
+/// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
+/// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
+/// 5. `physics.sync` — create/update/remove rapier bodies from components
+/// 6. `physics.characters` — `CharacterController` movement from `Input`
+/// 7. `physics.step` — rapier step, write-back, trigger events
+/// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
+/// 9. `sim.cameras` — `FollowCamera`
+/// 10. `audio` — start and position sounds (no-op headless)
+pub fn add_systems(schedule: &mut Schedule) {
+    schedule
+        .add("events.prune", events::prune_events)
+        .add("ui.pointers", pointer::ui_pointers)
+        .add("store.test", store::test_store)
+        .add("sim.timers", behaviours::timers)
+        .add("sim.animate", behaviours::animate)
+        .add("physics.sync", physics::physics_sync)
+        .add("physics.characters", character::character_move)
+        .add("physics.step", physics::physics_step)
+        .add("sim.follow", behaviours::follow)
+        .add("sim.cameras", camera::follow_cameras)
+        .add("audio", audio::audio);
+}
+
+/// A schedule with only the sim systems, for `Game::schedule`.
+pub fn schedule() -> Schedule {
+    let mut s = Schedule::new();
+    add_systems(&mut s);
+    s
+}

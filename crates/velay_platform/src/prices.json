@@ -1,0 +1,23 @@
+{
+  "currency": "usd",
+  "note": "Velay credit prices in US cents per unit. Provider list price plus a small margin for hosting, retries and caching. Override any entry in <velay home>/prices.json.",
+  "ops": {
+    "worldlabs.world_draft":    { "cents": 15,  "unit": "world",          "description": "World Labs Marble draft world (splat + collider)" },
+    "worldlabs.world_standard": { "cents": 120, "unit": "world",          "description": "World Labs Marble standard world" },
+    "worldlabs.world_hq":       { "cents": 250, "unit": "world",          "description": "World Labs Marble high-quality world" },
+    "meshy.text_to_3d_preview": { "cents": 20,  "unit": "model",          "description": "Meshy text-to-3D preview mesh (untextured)" },
+    "meshy.text_to_3d_refine":  { "cents": 40,  "unit": "model",          "description": "Meshy text-to-3D refine (PBR textures); preview + refine is about $0.60" },
+    "meshy.image_to_3d":        { "cents": 45,  "unit": "model",          "description": "Meshy image-to-3D, textured" },
+    "meshy.retexture":          { "cents": 20,  "unit": "model",          "description": "Meshy AI retexture of an existing mesh" },
+    "meshy.rig":                { "cents": 10,  "unit": "model",          "description": "Meshy auto-rig a humanoid mesh" },
+    "tripo.text_to_3d":         { "cents": 25,  "unit": "model",          "description": "Tripo text-to-3D, textured" },
+    "tripo.image_to_3d":        { "cents": 30,  "unit": "model",          "description": "Tripo image-to-3D, textured" },
+    "rodin.image_to_3d":        { "cents": 50,  "unit": "model",          "description": "Hyper3D Rodin image-to-3D, high detail" },
+    "elevenlabs.sfx":           { "cents": 2,   "unit": "clip",           "description": "ElevenLabs sound effect, up to 10 s" },
+    "elevenlabs.tts":           { "cents": 3,   "unit": "100 characters", "description": "ElevenLabs voice line" },
+    "elevenlabs.music":         { "cents": 10,  "unit": "30 seconds",     "description": "ElevenLabs music" },
+    "openai.texture":           { "cents": 5,   "unit": "image",          "description": "OpenAI image model texture, 1024 px" },
+    "fal.texture":              { "cents": 3,   "unit": "image",          "description": "fal.ai hosted texture model, 1024 px" },
+    "stability.texture":        { "cents": 4,   "unit": "image",          "description": "Stability AI texture, 1024 px" }
+  }
+}

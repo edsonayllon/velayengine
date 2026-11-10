@@ -1,0 +1,297 @@
+//! Platform services for exported games: in-app purchases and
+//! cloud save through the platform's own store, behind one interface.
+//!
+//! The game only touches data: it appends to [`Store::requests`] and reads [`Store::owned`];
+//! it writes [`CloudSave::values`] and reads them back. Each frame, [`pump`] hands requests from a
+//! non-test `Store` to the platform's [`StoreHost`] and applies what came back as ops, the way
+//! input arrives from outside the simulation. Dev builds record those ops, so a session with a
+//! purchase replays exactly.
+//!
+//! Hosts: [`ChannelHost`] for platforms whose store lives in host code (StoreKit 2 and iCloud in
+//! the generated Swift app, which calls the `velay_embed_store_*` entry points), and the Meta
+//! Platform SDK on Quest ([`super::meta`]).
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use velay_core::{CloudSave, EntityId, Op, Store, StoreProduct, StoreRequest, World};
+
+/// What a platform store reports back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StoreResult {
+    /// The product list with localized titles and prices.
+    Products { products: Vec<StoreProduct> },
+    /// A purchase finished: `purchased`, `pending` (Ask to Buy), `cancelled` or `failed`.
+    Purchase {
+        product: String,
+        result: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Everything the player owns (after a restore, at launch, or when a transaction updates).
+    Owned { owned: Vec<String>, restored: bool },
+    /// The store's verdict on whether this player may run the app (Quest requires the check).
+    Entitlement { entitled: bool, reason: Option<String> },
+}
+
+/// A platform's store.
+pub trait StoreHost {
+    /// The game asked for something; `products` are the ids the game sells.
+    fn submit(&mut self, request: &StoreRequest, products: &[String]);
+    /// What came back since the last call.
+    fn poll(&mut self) -> Vec<StoreResult>;
+    /// Cloud save values changed in the game (push them out).
+    fn cloud_push(&mut self, _values: &BTreeMap<String, Value>) {}
+    /// Cloud save values changed elsewhere (pull them in), if any.
+    fn cloud_pull(&mut self) -> Option<BTreeMap<String, Value>> {
+        None
+    }
+}
+
+/// A store whose other end is host code (Swift on Apple). The host takes requests as JSON with
+/// [`ChannelHost::take_requests`] and pushes [`StoreResult`]s as JSON with
+/// [`ChannelHost::push_json`].
+#[derive(Default)]
+pub struct ChannelHost {
+    out: Vec<Value>,
+    results: Vec<StoreResult>,
+    cloud_out: Option<BTreeMap<String, Value>>,
+    cloud_in: Option<BTreeMap<String, Value>>,
+}
+
+impl ChannelHost {
+    /// Queues a request for the host that isn't about the store (e.g. `{type: "haptic"}`).
+    pub fn push_host(&mut self, request: Value) {
+        self.out.push(request);
+    }
+
+    /// Requests since the last call, as a JSON array of
+    /// `{type: "purchase", product} | {type: "restore"} | {type: "products", ids}` plus
+    /// `{type: "cloud", values}` when cloud save changed.
+    pub fn take_requests(&mut self) -> String {
+        let mut out = std::mem::take(&mut self.out);
+        if let Some(v) = self.cloud_out.take() {
+            out.push(json!({"type": "cloud", "values": v}));
+        }
+        Value::Array(out).to_string()
+    }
+
+    /// One result (or a JSON array of them) from the host; `{type: "cloud", values}` delivers
+    /// remote cloud save values. Malformed JSON is logged and ignored.
+    pub fn push_json(&mut self, json: &str) {
+        let v: Value = match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("store result isn't JSON ({e}): {json}");
+                return;
+            }
+        };
+        let items = match v {
+            Value::Array(a) => a,
+            other => vec![other],
+        };
+        for item in items {
+            if item["type"] == "cloud" {
+                if let Ok(values) = serde_json::from_value(item["values"].clone()) {
+                    self.cloud_in = Some(values);
+                }
+                continue;
+            }
+            match serde_json::from_value::<StoreResult>(item.clone()) {
+                Ok(r) => self.results.push(r),
+                Err(e) => log::warn!("unknown store result ({e}): {item}"),
+            }
+        }
+    }
+}
+
+impl StoreHost for ChannelHost {
+    fn submit(&mut self, request: &StoreRequest, products: &[String]) {
+        self.out.push(match request {
+            StoreRequest::Purchase(id) => json!({"type": "purchase", "product": id}),
+            StoreRequest::Restore => json!({"type": "restore", "ids": products}),
+            StoreRequest::Products => json!({"type": "products", "ids": products}),
+        });
+    }
+    fn poll(&mut self) -> Vec<StoreResult> {
+        std::mem::take(&mut self.results)
+    }
+    fn cloud_push(&mut self, values: &BTreeMap<String, Value>) {
+        self.cloud_out = Some(values.clone());
+    }
+    fn cloud_pull(&mut self) -> Option<BTreeMap<String, Value>> {
+        self.cloud_in.take()
+    }
+}
+
+/// An event to emit: kind, entity and data.
+pub type StoreEvent = (String, Option<EntityId>, Value);
+
+/// Per-session state for [`pump`]: what cloud values were last synced.
+#[derive(Default)]
+pub struct Services {
+    cloud_seen: Option<BTreeMap<String, Value>>,
+    asked_products: bool,
+}
+
+/// Hands the game's store requests to `host` and turns what came back into ops on `world`.
+/// Returns the ops it applied (dev builds record them) and the events to emit.
+pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (Vec<Op>, Vec<StoreEvent>) {
+    let mut ops = Vec::new();
+    let mut events = Vec::new();
+    let store = world.view::<Store>().iter().find(|(_, s)| !s.test).map(|(e, s)| (e, s.clone()));
+    if let Some((e, s)) = &store {
+        let ids: Vec<String> = s.products.iter().map(|p| p.id.clone()).collect();
+        // Localized prices come from the store, once at start.
+        if !st.asked_products {
+            st.asked_products = true;
+            host.submit(&StoreRequest::Products, &ids);
+        }
+        if !s.requests.is_empty() {
+            for r in &s.requests {
+                host.submit(r, &ids);
+            }
+            ops.push(Op::Patch { entity: (*e).into(), component: "Store".into(), value: json!({"requests": []}) });
+        }
+    }
+    let results = host.poll();
+    if let Some((e, s)) = store {
+        let mut owned = s.owned.clone();
+        let mut products = s.products.clone();
+        let mut status = s.status.clone();
+        for r in results {
+            match r {
+                StoreResult::Products { products: p } => {
+                    // Keep the game's product order and kinds; take titles and prices from the store.
+                    for got in p {
+                        match products.iter_mut().find(|x| x.id == got.id) {
+                            Some(x) => {
+                                x.title = got.title;
+                                x.price = got.price;
+                            }
+                            None => products.push(got),
+                        }
+                    }
+                }
+                StoreResult::Purchase { product, result, reason } => {
+                    if result == "purchased" && !owned.contains(&product) {
+                        owned.push(product.clone());
+                    }
+                    status = format!("{result} {product}");
+                    events.push((
+                        "purchase".into(),
+                        Some(e),
+                        json!({"product": product, "result": result, "reason": reason}),
+                    ));
+                }
+                StoreResult::Owned { owned: o, restored } => {
+                    owned = o;
+                    if restored {
+                        status = format!("restored {}", owned.len());
+                        events.push(("restored".into(), Some(e), json!({"owned": owned})));
+                    }
+                }
+                StoreResult::Entitlement { entitled, reason } => {
+                    status = if entitled {
+                        "entitled".into()
+                    } else {
+                        format!("not entitled: {}", reason.clone().unwrap_or_default())
+                    };
+                    events.push(("entitlement".into(), Some(e), json!({"entitled": entitled, "reason": reason})));
+                }
+            }
+        }
+        if owned != s.owned || products != s.products || status != s.status {
+            ops.push(Op::Patch {
+                entity: e.into(),
+                component: "Store".into(),
+                value: json!({"owned": owned, "products": products, "status": status}),
+            });
+        }
+    }
+    // Cloud save: remote values in, local changes out.
+    let cloud = world.view::<CloudSave>().iter().next().map(|(e, c)| (e, c.values.clone()));
+    if let Some((e, values)) = cloud {
+        if let Some(remote) = host.cloud_pull()
+            && remote != values
+        {
+            ops.push(Op::Set { entity: e.into(), component: "CloudSave".into(), value: json!({"values": remote}) });
+            st.cloud_seen = Some(remote);
+        } else if st.cloud_seen.as_ref() != Some(&values) {
+            host.cloud_push(&values);
+            st.cloud_seen = Some(values);
+        }
+    }
+    if !ops.is_empty()
+        && let Err(err) = velay_core::ops::apply_batch(world, &ops)
+    {
+        log::warn!("store results couldn't be applied: {err}");
+        return (Vec::new(), events);
+    }
+    (ops, events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world() -> (World, EntityId) {
+        let mut w = World::new();
+        let e = w.spawn();
+        w.set_json(e, "Store", json!({"products": [{"id": "unlock", "price": "$2.99", "kind": "non_consumable"}]}))
+            .unwrap();
+        w.set_json(e, "CloudSave", json!({"values": {"level": 3}})).unwrap();
+        (w, e)
+    }
+
+    #[test]
+    fn requests_go_out_and_results_land_as_ops() {
+        let (mut w, e) = world();
+        let mut host = ChannelHost::default();
+        let mut st = Services::default();
+        let mut s = w.get::<Store>(e).unwrap();
+        s.requests.push(StoreRequest::Purchase("unlock".into()));
+        w.insert(e, s);
+        let (ops, _) = pump(&mut w, &mut host, &mut st);
+        assert_eq!(ops.len(), 1, "requests cleared");
+        let out: Value = serde_json::from_str(&host.take_requests()).unwrap();
+        assert_eq!(out[0]["type"], "products");
+        assert_eq!(out[1], json!({"type": "purchase", "product": "unlock"}));
+        assert_eq!(out[2], json!({"type": "cloud", "values": {"level": 3}}), "cloud save pushed once");
+        // The host (StoreKit) answers: a localized price, then the purchase.
+        host.push_json(
+            r#"[{"type":"products","products":[{"id":"unlock","title":"Every puzzle","price":"2,99 €","kind":""}]},
+                          {"type":"purchase","product":"unlock","result":"purchased"}]"#,
+        );
+        let (ops, events) = pump(&mut w, &mut host, &mut st);
+        assert_eq!(ops.len(), 1);
+        let s = w.get::<Store>(e).unwrap();
+        assert!(s.owns("unlock"));
+        assert_eq!(s.products[0].price, "2,99 €");
+        assert_eq!(s.products[0].kind, "non_consumable", "the game's kind is kept");
+        assert_eq!(events[0].0, "purchase");
+        // Restore on a new device; and remote cloud values arrive.
+        host.push_json(r#"{"type":"owned","owned":["unlock"],"restored":true}"#);
+        host.push_json(r#"{"type":"cloud","values":{"level":9}}"#);
+        let (_, events) = pump(&mut w, &mut host, &mut st);
+        assert_eq!(events[0].0, "restored");
+        assert_eq!(w.get::<CloudSave>(e).unwrap().values["level"], 9);
+        // Nothing new: nothing pushed, no ops.
+        let (ops, _) = pump(&mut w, &mut host, &mut st);
+        assert!(ops.is_empty());
+        assert_eq!(host.take_requests(), "[]");
+    }
+
+    #[test]
+    fn test_stores_are_left_to_the_simulation() {
+        let (mut w, e) = world();
+        let mut s = w.get::<Store>(e).unwrap();
+        s.test = true;
+        s.requests.push(StoreRequest::Restore);
+        w.insert(e, s);
+        let mut host = ChannelHost::default();
+        pump(&mut w, &mut host, &mut Services::default());
+        assert_eq!(w.get::<Store>(e).unwrap().requests.len(), 1);
+    }
+}

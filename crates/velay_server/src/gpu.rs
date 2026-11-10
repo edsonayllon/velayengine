@@ -1,0 +1,147 @@
+//! The GPU thread. One thread owns the headless device and renderer; captures from every agent
+//! queue on it. Callers clone the world they want under its lock and hand the clone over, so
+//! rendering never holds an engine lock and never blocks commits, queries or sim steps.
+
+use anyhow::{Result, anyhow};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use velay_core::EntityId;
+use velay_core::World;
+use velay_render::{DebugView, FrameStats, Gpu, IdBuffer, Renderer, View};
+
+/// What one capture job produced: one image per view, with the GPU time each took.
+pub(crate) struct Rendered {
+    pub images: Vec<(image::RgbaImage, f64)>,
+    pub stats: FrameStats,
+    /// For an inspect job: the first view's ID buffer, then one solo buffer per requested set.
+    pub ids: Option<(IdBuffer, Vec<IdBuffer>)>,
+}
+
+struct Job {
+    world: World,
+    /// Each view with what to show (the lit image, or a surface channel).
+    views: Vec<(View, DebugView)>,
+    /// Mesh assets to re-check before rendering (just rewritten by the caller).
+    refresh: Vec<String>,
+    /// The subject's size for the curvature channel (`Renderer::debug_scale`).
+    scale: f32,
+    width: u32,
+    height: u32,
+    /// Also capture the first view's ID buffer, and a solo ID buffer per entity set.
+    inspect: Option<Vec<Vec<EntityId>>>,
+    reply: mpsc::Sender<Result<Rendered>>,
+}
+
+/// A handle to the GPU thread.
+pub(crate) struct GpuWorker {
+    tx: mpsc::Sender<Job>,
+    /// The adapter's name and backend, e.g. `Apple M2 (Metal)`.
+    pub adapter: String,
+    /// Missing or broken assets seen by the last render (`"<asset>: <reason>"`).
+    pub asset_errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl GpuWorker {
+    /// Starts the GPU thread and waits until the device is ready (or fails).
+    pub fn start(asset_root: Option<PathBuf>) -> Result<GpuWorker> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
+        let asset_errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let errors_out = asset_errors.clone();
+        std::thread::Builder::new().name("velay-gpu".into()).spawn(move || {
+            let gpu = match Gpu::headless() {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            let mut renderer = Renderer::new(&gpu);
+            if let Some(root) = asset_root {
+                renderer.set_asset_root(root);
+            }
+            let _ = ready_tx.send(Ok(gpu.adapter_name()));
+            for job in rx {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut images = Vec::with_capacity(job.views.len());
+                    for key in &job.refresh {
+                        renderer.refresh_asset(key);
+                    }
+                    renderer.debug_scale = job.scale;
+                    if let (Some(sets), Some((view, _))) = (&job.inspect, job.views.first()) {
+                        let t0 = std::time::Instant::now();
+                        let (img, ids) =
+                            renderer.capture_with_ids(&gpu, &job.world, view, job.width, job.height, None)?;
+                        let solos = sets
+                            .iter()
+                            .map(|set| renderer.capture_ids(&gpu, &job.world, view, job.width, job.height, Some(set)))
+                            .collect::<Result<Vec<_>>>()?;
+                        images.push((img, t0.elapsed().as_secs_f64() * 1000.0));
+                        if let Ok(mut e) = errors_out.lock() {
+                            *e = renderer.asset_errors();
+                        }
+                        return Ok(Rendered { images, stats: renderer.stats, ids: Some((ids, solos)) });
+                    }
+                    for (view, debug) in &job.views {
+                        let t0 = std::time::Instant::now();
+                        renderer.debug = *debug;
+                        let img = renderer.capture(&gpu, &job.world, view, job.width, job.height);
+                        renderer.debug = DebugView::Lit;
+                        images.push((img?, t0.elapsed().as_secs_f64() * 1000.0));
+                    }
+                    if let Ok(mut e) = errors_out.lock() {
+                        *e = renderer.asset_errors();
+                    }
+                    Ok(Rendered { images, stats: renderer.stats, ids: None })
+                }))
+                .unwrap_or_else(|p| Err(anyhow!("the renderer panicked: {}", crate::engine::panic_message(&*p))));
+                let _ = job.reply.send(result);
+            }
+        })?;
+        let adapter = ready_rx.recv().map_err(|_| anyhow!("the GPU thread exited during start-up"))??;
+        Ok(GpuWorker { tx, adapter, asset_errors })
+    }
+
+    /// Renders `world` from each view. Blocks until the GPU thread has done it.
+    pub fn render(&self, world: World, views: Vec<View>, width: u32, height: u32) -> Result<Rendered> {
+        let views = views.into_iter().map(|v| (v, DebugView::Lit)).collect();
+        self.render_channels(world, views, Vec::new(), 1.0, width, height)
+    }
+
+    /// Renders `world` from each view showing its channel, after re-checking the `refresh`
+    /// assets' files; `scale` is the subject's size in metres (the curvature channel's range).
+    /// Blocks until the GPU thread has done it.
+    pub fn render_channels(
+        &self,
+        world: World,
+        views: Vec<(View, DebugView)>,
+        refresh: Vec<String>,
+        scale: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Rendered> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Job { world, views, refresh, scale, width, height, inspect: None, reply })
+            .map_err(|_| anyhow!("the GPU thread has stopped"))?;
+        rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
+    }
+
+    /// Renders `world` from `view` with its ID buffer, plus one solo ID buffer per entity set
+    /// (each set drawn alone, so nothing hides it). Blocks until the GPU thread has done it.
+    pub fn inspect(
+        &self,
+        world: World,
+        view: View,
+        solo: Vec<Vec<EntityId>>,
+        width: u32,
+        height: u32,
+    ) -> Result<Rendered> {
+        let (reply, rx) = mpsc::channel();
+        let views = vec![(view, DebugView::Lit)];
+        self.tx
+            .send(Job { world, views, refresh: Vec::new(), scale: 1.0, width, height, inspect: Some(solo), reply })
+            .map_err(|_| anyhow!("the GPU thread has stopped"))?;
+        rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
+    }
+}

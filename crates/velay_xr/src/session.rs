@@ -1,0 +1,590 @@
+//! The OpenXR + Vulkan session (Android/Quest, Linux, Windows).
+
+use crate::controls::{self, Controllers};
+use crate::rig::{Fov, Pose, Rig};
+use crate::{XrApp, XrOptions};
+use anyhow::{Context, Result, anyhow, bail};
+use ash::vk::{self, Handle};
+use openxr as xr;
+use std::ffi::CStr;
+use velay_render::wgpu::{self, hal};
+use velay_render::{Gpu, Renderer, View};
+
+type Vulkan = hal::api::Vulkan;
+
+const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
+/// Vulkan 1.1: multiview, and what every OpenXR runtime on Quest supports.
+const VK_VERSION: u32 = vk::make_api_version(0, 1, 1, 0);
+
+fn xr_err(what: &str) -> impl FnOnce(xr::sys::Result) -> anyhow::Error + '_ {
+    move |e| anyhow!("OpenXR {what}: {e}")
+}
+
+/// The wgpu device built on the runtime's Vulkan device.
+struct XrGpu {
+    gpu: Gpu,
+    vk_instance: u64,
+    vk_physical: u64,
+    vk_device: u64,
+    queue_family: u32,
+}
+
+/// Creates the Vulkan instance and device through OpenXR (`XR_KHR_vulkan_enable2`) and wraps
+/// them in wgpu. The runtime picks the GPU and adds the extensions it needs.
+unsafe fn create_gpu(xr_instance: &xr::Instance, system: xr::SystemId, sdk_version: u32) -> Result<XrGpu> {
+    let reqs = xr_instance.graphics_requirements::<xr::Vulkan>(system).map_err(xr_err("graphics requirements"))?;
+    if xr::Version::new(1, 1, 0) < reqs.min_api_version_supported {
+        bail!("the OpenXR runtime needs Vulkan {}+, Velay targets 1.1", reqs.min_api_version_supported);
+    }
+    unsafe {
+        let entry = ash::Entry::load().context("no Vulkan loader")?;
+        let flags = wgpu::InstanceFlags::empty();
+        let extensions = <Vulkan as hal::Api>::Instance::desired_extensions(&entry, VK_VERSION, flags)
+            .map_err(|e| anyhow!("Vulkan instance extensions: {e}"))?;
+        let ext_ptrs: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
+        let app = vk::ApplicationInfo::default().api_version(VK_VERSION);
+        let info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&ext_ptrs);
+        #[allow(clippy::missing_transmute_annotations)]
+        let raw_instance = xr_instance
+            .create_vulkan_instance(
+                system,
+                std::mem::transmute(entry.static_fn().get_instance_proc_addr),
+                &info as *const _ as *const _,
+            )
+            .map_err(xr_err("create Vulkan instance"))?
+            .map_err(|r| anyhow!("Vulkan instance: {:?}", vk::Result::from_raw(r)))?;
+        let ash_instance = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(raw_instance as _));
+        let hal_instance = <Vulkan as hal::Api>::Instance::from_raw(
+            entry.clone(),
+            ash_instance.clone(),
+            VK_VERSION,
+            sdk_version,
+            None,
+            extensions,
+            flags,
+            wgpu::MemoryBudgetThresholds::default(),
+            false,
+            None,
+        )
+        .map_err(|e| anyhow!("wgpu Vulkan instance: {e}"))?;
+
+        let physical = vk::PhysicalDevice::from_raw(
+            xr_instance.vulkan_graphics_device(system, raw_instance as _).map_err(xr_err("Vulkan graphics device"))?
+                as _,
+        );
+        let exposed = hal_instance.expose_adapter(physical).context("the XR GPU is not usable by wgpu")?;
+        let queue_family = ash_instance
+            .get_physical_device_queue_family_properties(physical)
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .context("the XR GPU has no graphics queue")? as u32;
+
+        let features = wgpu::Features::empty();
+        let dev_exts: Vec<&'static CStr> = exposed.adapter.required_device_extensions(features);
+        let mut phd_features = exposed.adapter.physical_device_features(&dev_exts, features);
+        let dev_ext_ptrs: Vec<_> = dev_exts.iter().map(|e| e.as_ptr()).collect();
+        let priorities = [1.0f32];
+        let queue_info =
+            [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&priorities)];
+        let dev_info = phd_features.add_to_device_create(
+            vk::DeviceCreateInfo::default().queue_create_infos(&queue_info).enabled_extension_names(&dev_ext_ptrs),
+        );
+        #[allow(clippy::missing_transmute_annotations)]
+        let raw_device = xr_instance
+            .create_vulkan_device(
+                system,
+                std::mem::transmute(entry.static_fn().get_instance_proc_addr),
+                physical.as_raw() as _,
+                &dev_info as *const _ as *const _,
+            )
+            .map_err(xr_err("create Vulkan device"))?
+            .map_err(|r| anyhow!("Vulkan device: {:?}", vk::Result::from_raw(r)))?;
+        let ash_device = ash::Device::load(ash_instance.fp_v1_0(), vk::Device::from_raw(raw_device as _));
+        let limits = exposed.capabilities.limits.clone();
+        let open = exposed
+            .adapter
+            .device_from_raw(
+                ash_device,
+                None,
+                &dev_exts,
+                features,
+                &limits,
+                &wgpu::MemoryHints::Performance,
+                queue_family,
+                0,
+            )
+            .map_err(|e| anyhow!("wgpu Vulkan device: {e}"))?;
+
+        let instance = wgpu::Instance::from_hal::<Vulkan>(hal_instance);
+        let adapter = instance.create_adapter_from_hal(exposed);
+        let (device, queue) = adapter
+            .create_device_from_hal(
+                open,
+                &wgpu::DeviceDescriptor {
+                    label: Some("velay-xr"),
+                    required_features: features,
+                    required_limits: limits,
+                    ..Default::default()
+                },
+            )
+            .context("wgpu device on the XR GPU")?;
+        Ok(XrGpu {
+            gpu: Gpu { instance, adapter, device, queue },
+            vk_instance: raw_instance as u64,
+            vk_physical: physical.as_raw(),
+            vk_device: raw_device as u64,
+            queue_family,
+        })
+    }
+}
+
+/// The OpenXR swapchain (one image array with a layer per eye) wrapped as wgpu textures.
+struct Swapchain {
+    handle: xr::Swapchain<xr::Vulkan>,
+    /// Per swapchain image, one view per eye (array layer 0 = left, 1 = right).
+    eye_views: Vec<[wgpu::TextureView; 2]>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+/// sRGB formats the renderer can target, as (Vulkan format, wgpu format), best first.
+const FORMATS: [(vk::Format, wgpu::TextureFormat); 2] = [
+    (vk::Format::R8G8B8A8_SRGB, wgpu::TextureFormat::Rgba8UnormSrgb),
+    (vk::Format::B8G8R8A8_SRGB, wgpu::TextureFormat::Bgra8UnormSrgb),
+];
+
+fn create_swapchain(
+    session: &xr::Session<xr::Vulkan>,
+    instance: &xr::Instance,
+    system: xr::SystemId,
+    gpu: &Gpu,
+) -> Result<Swapchain> {
+    let views = instance.enumerate_view_configuration_views(system, VIEW_TYPE).map_err(xr_err("view configuration"))?;
+    anyhow::ensure!(views.len() == 2, "expected a stereo headset, got {} views", views.len());
+    let (width, height) = (views[0].recommended_image_rect_width, views[0].recommended_image_rect_height);
+    let offered = session.enumerate_swapchain_formats().map_err(xr_err("swapchain formats"))?;
+    let (vk_format, format) = FORMATS
+        .iter()
+        .copied()
+        .find(|(vf, _)| offered.contains(&(vf.as_raw() as u32)))
+        .context("the runtime offers no sRGB RGBA8/BGRA8 swapchain format")?;
+    let handle = session
+        .create_swapchain(&xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+            format: vk_format.as_raw() as u32,
+            sample_count: 1,
+            width,
+            height,
+            face_count: 1,
+            array_size: 2,
+            mip_count: 1,
+        })
+        .map_err(xr_err("create swapchain"))?;
+    let images = handle.enumerate_images().map_err(xr_err("swapchain images"))?;
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 2 };
+    let hal_device = unsafe { gpu.device.as_hal::<Vulkan>() }.context("not a Vulkan device")?;
+    let mut eye_views = Vec::with_capacity(images.len());
+    for raw in images {
+        let hal_tex = unsafe {
+            hal_device.texture_from_raw(
+                vk::Image::from_raw(raw),
+                &hal::TextureDescriptor {
+                    label: Some("xr swapchain"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUses::COLOR_TARGET,
+                    memory_flags: hal::MemoryFlags::empty(),
+                    view_formats: vec![],
+                },
+                None,
+                hal::vulkan::TextureMemory::External,
+            )
+        };
+        let tex = unsafe {
+            gpu.device.create_texture_from_hal::<Vulkan>(
+                hal_tex,
+                &wgpu::TextureDescriptor {
+                    label: Some("xr swapchain"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                },
+                wgpu::TextureUses::UNINITIALIZED,
+            )
+        };
+        let eye = |layer: u32| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        };
+        eye_views.push([eye(0), eye(1)]);
+    }
+    Ok(Swapchain { handle, eye_views, format, width, height })
+}
+
+/// Controller actions bound for the Touch profile (and whatever the runtime remaps it to).
+struct Actions {
+    set: xr::ActionSet,
+    stick: xr::Action<xr::Vector2f>,
+    jump: xr::Action<bool>,
+    interact: xr::Action<bool>,
+    run: xr::Action<bool>,
+    confirm: xr::Action<bool>,
+    /// Each hand's aim pose and select (trigger, or a pinch with hand tracking).
+    aim: xr::Action<xr::Posef>,
+    select: xr::Action<f32>,
+    hands: [xr::Path; 2],
+}
+
+/// Where the hands and head are each frame: spaces made once per session.
+struct Tracking {
+    aim: [xr::Space; 2],
+    head: xr::Space,
+}
+
+impl Actions {
+    fn new(instance: &xr::Instance) -> Result<Actions> {
+        let set = instance.create_action_set("gameplay", "Gameplay", 0).map_err(xr_err("action set"))?;
+        let hands = [
+            instance.string_to_path("/user/hand/left").map_err(xr_err("path"))?,
+            instance.string_to_path("/user/hand/right").map_err(xr_err("path"))?,
+        ];
+        let a = Actions {
+            aim: set.create_action("aim", "Aim", &hands).map_err(xr_err("action"))?,
+            select: set.create_action("select", "Select", &hands).map_err(xr_err("action"))?,
+            hands,
+            stick: set.create_action("move", "Move", &[]).map_err(xr_err("action"))?,
+            jump: set.create_action("jump", "Jump", &[]).map_err(xr_err("action"))?,
+            interact: set.create_action("interact", "Interact", &[]).map_err(xr_err("action"))?,
+            run: set.create_action("run", "Run", &[]).map_err(xr_err("action"))?,
+            confirm: set.create_action("confirm", "Confirm", &[]).map_err(xr_err("action"))?,
+            set,
+        };
+        let p = |s: &str| instance.string_to_path(s).map_err(xr_err("path"));
+        instance
+            .suggest_interaction_profile_bindings(
+                p(controls::TOUCH_PROFILE)?,
+                &[
+                    xr::Binding::new(&a.stick, p(controls::MOVE)?),
+                    xr::Binding::new(&a.jump, p(controls::JUMP)?),
+                    xr::Binding::new(&a.interact, p(controls::INTERACT)?),
+                    xr::Binding::new(&a.run, p(controls::RUN)?),
+                    xr::Binding::new(&a.confirm, p(controls::CONFIRM)?),
+                    xr::Binding::new(&a.aim, p(controls::AIM[0])?),
+                    xr::Binding::new(&a.aim, p(controls::AIM[1])?),
+                    xr::Binding::new(&a.select, p(controls::SELECT_TOUCH[0])?),
+                    xr::Binding::new(&a.select, p(controls::SELECT_TOUCH[1])?),
+                ],
+            )
+            .map_err(xr_err("bindings"))?;
+        // Hand tracking on Quest shows up as the simple profile: aim pose plus pinch-to-select.
+        instance
+            .suggest_interaction_profile_bindings(
+                p(controls::SIMPLE_PROFILE)?,
+                &[
+                    xr::Binding::new(&a.aim, p(controls::AIM[0])?),
+                    xr::Binding::new(&a.aim, p(controls::AIM[1])?),
+                    xr::Binding::new(&a.select, p(controls::SELECT_SIMPLE[0])?),
+                    xr::Binding::new(&a.select, p(controls::SELECT_SIMPLE[1])?),
+                ],
+            )
+            .map_err(xr_err("simple profile bindings"))?;
+        Ok(a)
+    }
+
+    fn tracking(&self, session: &xr::Session<xr::Vulkan>) -> Result<Tracking> {
+        let space =
+            |h: usize| self.aim.create_space(session, self.hands[h], xr::Posef::IDENTITY).map_err(xr_err("aim space"));
+        Ok(Tracking {
+            aim: [space(0)?, space(1)?],
+            head: session
+                .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+                .map_err(xr_err("head space"))?,
+        })
+    }
+
+    fn read(
+        &self,
+        session: &xr::Session<xr::Vulkan>,
+        tracking: &Tracking,
+        base: &xr::Space,
+        time: xr::Time,
+    ) -> Controllers {
+        let b = |a: &xr::Action<bool>| a.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or(false);
+        let stick = self.stick.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or_default();
+        let locate = |space: &xr::Space| -> Option<Pose> {
+            let l = space.locate(base, time).ok()?;
+            let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+            l.location_flags.contains(valid).then(|| pose(l.pose))
+        };
+        let select =
+            |h: usize| self.select.state(session, self.hands[h]).map(|s| s.current_state > 0.5).unwrap_or(false);
+        Controllers {
+            stick: glam::Vec2::new(stick.x, stick.y),
+            jump: b(&self.jump),
+            interact: b(&self.interact),
+            run: b(&self.run),
+            confirm: b(&self.confirm),
+            aim: [locate(&tracking.aim[0]), locate(&tracking.aim[1])],
+            select: [select(0), select(1)],
+            head: locate(&tracking.head),
+        }
+    }
+}
+
+fn pose(p: xr::Posef) -> Pose {
+    Pose {
+        position: glam::Vec3::new(p.position.x, p.position.y, p.position.z),
+        orientation: glam::Quat::from_xyzw(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w),
+    }
+}
+
+impl Actions {}
+
+pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
+    #[cfg(target_os = "android")]
+    let platform = unsafe { xr::AndroidPlatformInfo::new(opts.android_vm, opts.android_activity) };
+    #[cfg(not(target_os = "android"))]
+    let platform = ();
+    let entry = unsafe { xr::Entry::load(&platform) }
+        .map_err(|e| anyhow!("no OpenXR loader ({e}); on Quest it ships in the APK as libopenxr_loader.so"))?;
+    let available = entry.enumerate_extensions().map_err(xr_err("extensions"))?;
+    anyhow::ensure!(available.khr_vulkan_enable2, "the OpenXR runtime has no XR_KHR_vulkan_enable2");
+    let mut exts = xr::ExtensionSet::default();
+    exts.khr_vulkan_enable2 = true;
+    // Quest: ask for a faster display than the 72 Hz default when the runtime offers it.
+    exts.fb_display_refresh_rate = available.fb_display_refresh_rate;
+    // Mixed reality: the room behind the game when a world sets `Environment.passthrough`.
+    exts.fb_passthrough = available.fb_passthrough;
+    #[cfg(target_os = "android")]
+    {
+        exts.khr_android_create_instance = true;
+    }
+    let name: String = opts.app_name.chars().take(100).collect();
+    let instance = entry
+        .create_instance(
+            &xr::ApplicationInfo {
+                application_name: &name,
+                application_version: 0,
+                engine_name: "Velay",
+                engine_version: 0,
+                api_version: xr::Version::new(1, 0, 0),
+            },
+            &exts,
+            &[],
+            &platform,
+        )
+        .map_err(xr_err("create instance"))?;
+    let system = instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY).map_err(xr_err("no headset"))?;
+    let blend = instance
+        .enumerate_environment_blend_modes(system, VIEW_TYPE)
+        .map_err(xr_err("blend modes"))?
+        .first()
+        .copied()
+        .unwrap_or(xr::EnvironmentBlendMode::OPAQUE);
+
+    let xg = unsafe { create_gpu(&instance, system, opts.android_sdk_version)? };
+    log::info!("XR on {}", xg.gpu.adapter_name());
+    let mut renderer = Renderer::new(&xg.gpu);
+    if let Some(root) = opts.asset_root.clone() {
+        renderer.set_asset_root(root);
+    }
+    let (session, mut waiter, mut stream) = unsafe {
+        instance.create_session::<xr::Vulkan>(
+            system,
+            &xr::vulkan::SessionCreateInfo {
+                instance: xg.vk_instance as _,
+                physical_device: xg.vk_physical as _,
+                device: xg.vk_device as _,
+                queue_family_index: xg.queue_family,
+                queue_index: 0,
+            },
+        )
+    }
+    .map_err(xr_err("create session"))?;
+    let actions = Actions::new(&instance)?;
+    session.attach_action_sets(&[&actions.set]).map_err(xr_err("attach actions"))?;
+    let space = session
+        .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
+        .map_err(xr_err("reference space"))?;
+    let tracking = actions.tracking(&session)?;
+    // Passthrough is made on first use (only worlds that ask for it pay for the camera feed).
+    let mut passthrough: Option<(xr::Passthrough, xr::PassthroughLayerFB)> = None;
+    let mut passthrough_failed = false;
+    let mut was_selected = [false; 2];
+    if available.fb_display_refresh_rate {
+        match session.enumerate_display_refresh_rates() {
+            Ok(rates) => {
+                // The fastest rate up to the game's request (default 90 Hz: smooth, and cheaper than 120).
+                let want = opts.refresh_hz.unwrap_or(90.0);
+                let best = rates.iter().copied().filter(|r| *r <= want + 0.5).fold(0.0f32, f32::max);
+                if best > 0.0 {
+                    match session.request_display_refresh_rate(best) {
+                        Ok(()) => log::info!("XR display at {best} Hz (offered {rates:?})"),
+                        Err(e) => log::warn!("XR refresh rate {best} Hz refused: {e}"),
+                    }
+                }
+            }
+            Err(e) => log::warn!("XR refresh rates unavailable: {e}"),
+        }
+    }
+
+    let mut swapchain: Option<Swapchain> = None;
+    let mut events = xr::EventDataBuffer::new();
+    let mut running = false;
+    // The rig is placed once (and on recenter) from the world's camera, not every frame, so a
+    // moving game camera doesn't drag the player's head around.
+    let mut rig: Option<Rig> = None;
+    loop {
+        while let Some(event) = instance.poll_event(&mut events).map_err(xr_err("poll"))? {
+            match event {
+                xr::Event::SessionStateChanged(e) => {
+                    log::info!("XR session {:?}", e.state());
+                    match e.state() {
+                        xr::SessionState::READY => {
+                            session.begin(VIEW_TYPE).map_err(xr_err("begin"))?;
+                            running = true;
+                        }
+                        xr::SessionState::STOPPING => {
+                            session.end().map_err(xr_err("end"))?;
+                            running = false;
+                        }
+                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => return Ok(()),
+                        _ => {}
+                    }
+                }
+                xr::Event::InstanceLossPending(_) => return Ok(()),
+                xr::Event::ReferenceSpaceChangePending(_) => rig = None,
+                _ => {}
+            }
+        }
+        if !running {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+
+        let frame = waiter.wait().map_err(xr_err("wait frame"))?;
+        stream.begin().map_err(xr_err("begin frame"))?;
+        session.sync_actions(&[(&actions.set).into()]).map_err(xr_err("sync actions"))?;
+        let input_rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(app.world())));
+        let controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time);
+        app.update(controllers.input_with(&input_rig, was_selected));
+        was_selected = controllers.select;
+        if !frame.should_render {
+            stream.end(frame.predicted_display_time, blend, &[]).map_err(xr_err("end frame"))?;
+            continue;
+        }
+        if swapchain.is_none() {
+            swapchain = Some(create_swapchain(&session, &instance, system, &xg.gpu)?);
+        }
+        let sc = swapchain.as_mut().unwrap();
+        let (_, views) =
+            session.locate_views(VIEW_TYPE, frame.predicted_display_time, &space).map_err(xr_err("locate views"))?;
+        let world = app.world();
+        let rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(world)));
+        let cam = View::for_world(world);
+        let image = sc.handle.acquire_image().map_err(xr_err("acquire"))? as usize;
+        sc.handle.wait_image(xr::Duration::INFINITE).map_err(xr_err("wait image"))?;
+        let mut eyes = Vec::with_capacity(2);
+        for v in views.iter().take(2) {
+            let pose = Pose {
+                position: glam::Vec3::new(v.pose.position.x, v.pose.position.y, v.pose.position.z),
+                orientation: glam::Quat::from_xyzw(
+                    v.pose.orientation.x,
+                    v.pose.orientation.y,
+                    v.pose.orientation.z,
+                    v.pose.orientation.w,
+                ),
+            };
+            let fov =
+                Fov { left: v.fov.angle_left, right: v.fov.angle_right, up: v.fov.angle_up, down: v.fov.angle_down };
+            eyes.push(rig.eye_view(pose, fov, cam.near.max(0.01), cam.far));
+        }
+        if let [left, right] = eyes.as_slice() {
+            let targets = [&sc.eye_views[image][0], &sc.eye_views[image][1]];
+            renderer.render_stereo(&xg.gpu, world, [left, right], targets, sc.format, sc.width, sc.height);
+        }
+        sc.handle.release_image().map_err(xr_err("release"))?;
+        let rect = xr::Rect2Di {
+            offset: xr::Offset2Di { x: 0, y: 0 },
+            extent: xr::Extent2Di { width: sc.width as i32, height: sc.height as i32 },
+        };
+        let proj = |i: usize| {
+            xr::CompositionLayerProjectionView::new().pose(views[i].pose).fov(views[i].fov).sub_image(
+                xr::SwapchainSubImage::new().swapchain(&sc.handle).image_array_index(i as u32).image_rect(rect),
+            )
+        };
+        let layer_views = [proj(0), proj(1)];
+        let wants_room = world.view::<velay_core::Environment>().values().first().is_some_and(|e| e.passthrough);
+        if wants_room && passthrough.is_none() && !passthrough_failed {
+            if available.fb_passthrough {
+                let made = session.create_passthrough(xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION).and_then(|pt| {
+                    session
+                        .create_passthrough_layer(
+                            &pt,
+                            xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION,
+                            xr::PassthroughLayerPurposeFB::RECONSTRUCTION,
+                        )
+                        .map(|l| (pt, l))
+                });
+                match made {
+                    Ok(p) => {
+                        log::info!("XR passthrough on");
+                        passthrough = Some(p);
+                    }
+                    Err(e) => {
+                        log::warn!("XR passthrough unavailable: {e}");
+                        passthrough_failed = true;
+                    }
+                }
+            } else {
+                log::warn!("the world asks for passthrough, but this runtime has no XR_FB_passthrough");
+                passthrough_failed = true;
+            }
+        }
+        match (&passthrough, wants_room) {
+            (Some((_, room)), true) => {
+                // The room first; the game over it, its alpha (0 where nothing is drawn, see the
+                // renderer's passthrough mode) letting the room through.
+                // openxr 0.22 doesn't export the passthrough layer's builder, so the struct is
+                // built raw and viewed as a layer the way that builder's own Deref does it.
+                let raw = xr::sys::CompositionLayerPassthroughFB {
+                    ty: xr::sys::CompositionLayerPassthroughFB::TYPE,
+                    next: std::ptr::null(),
+                    flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
+                    space: <xr::sys::Space as xr::sys::Handle>::NULL,
+                    layer_handle: room.as_raw(),
+                };
+                // SAFETY: every OpenXR composition layer struct begins with the base header
+                // (type, next, flags, space), and `CompositionLayerBase` is a transparent wrapper
+                // of that header; `raw` outlives the `end` call below.
+                let under: &xr::CompositionLayerBase<'_, xr::Vulkan> =
+                    unsafe { &*(&raw as *const xr::sys::CompositionLayerPassthroughFB).cast() };
+                let layer = xr::CompositionLayerProjection::new()
+                    .layer_flags(
+                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                    )
+                    .space(&space)
+                    .views(&layer_views);
+                stream.end(frame.predicted_display_time, blend, &[under, &layer]).map_err(xr_err("end frame"))?;
+            }
+            _ => {
+                let layer = xr::CompositionLayerProjection::new().space(&space).views(&layer_views);
+                stream.end(frame.predicted_display_time, blend, &[&layer]).map_err(xr_err("end frame"))?;
+            }
+        }
+    }
+}

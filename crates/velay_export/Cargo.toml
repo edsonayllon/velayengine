@@ -1,0 +1,93 @@
+[package]
+name = "velay_export"
+description = "Velay export: packages a project for macOS, Windows, Linux, web, iOS, visionOS, Android, Quest and Steam, plus the portable player runtime exported games run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# The runtime an exported game runs (window or host view, game schedule, bundled world).
+# The `velay export` tool itself needs none of it.
+player = [
+    "dep:objc2",
+    "dep:objc2-metal",
+    "dep:velay_render",
+    "dep:velay_ui",
+    "dep:velay_sim",
+    "dep:velay_std",
+    "dep:velay_platform",
+    "dep:winit",
+    "dep:glam",
+    "dep:pollster",
+    "dep:web-time",
+]
+# Steamworks: init, overlay, achievements. Needs the Steam client at runtime.
+steam = ["player", "dep:steamworks"]
+# OpenXR (Quest, PC VR): the player runs an XR session instead of a window.
+xr = ["player", "dep:velay_xr"]
+# Dev builds (`velay export --dev`): the running game embeds the engine server, so agents query,
+# capture, inspect and tune it on the real device.
+dev = ["player", "dep:velay_server"]
+
+[dependencies]
+velay_core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+log.workspace = true
+
+velay_render = { workspace = true, optional = true }
+velay_sim = { workspace = true, optional = true }
+velay_std = { workspace = true, optional = true }
+velay_platform = { workspace = true, optional = true }
+velay_xr = { workspace = true, optional = true }
+velay_server = { workspace = true, optional = true }
+velay_ui = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+web-time = { version = "1", optional = true }
+steamworks = { version = "0.13", optional = true }
+
+# winit has no visionOS backend (its unix cfg would pull in Wayland); visionOS runs the player
+# through the embed API from a Swift host instead.
+[target.'cfg(not(target_os = "visionos"))'.dependencies]
+winit = { workspace = true, optional = true }
+
+# The visionOS compositor's Metal textures, wrapped for wgpu (`player::metal_eye`).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = ["std", "MTLTexture", "MTLResource", "MTLTypes"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlCanvasElement",
+    "Node",
+    "Request",
+    "RequestInit",
+    "Response",
+    "console",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, optional = true, features = ["android-native-activity"] }
+android_logger = "0.15"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "dev"
+required-features = ["dev"]
+
+[[test]]
+name = "metal_eye"
+required-features = ["player"]

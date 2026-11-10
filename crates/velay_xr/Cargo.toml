@@ -1,0 +1,19 @@
+[package]
+name = "velay_xr"
+description = "Velay XR: OpenXR sessions (Quest, PC VR) on Vulkan through wgpu, per-eye views and controller input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+velay_render.workspace = true
+anyhow.workspace = true
+glam.workspace = true
+log.workspace = true
+
+# The OpenXR runtime path exists where Vulkan does. Elsewhere (macOS, web) the crate still
+# builds — pose math and input mapping are platform-free — and `run` reports XR unavailable.
+[target.'cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))'.dependencies]
+openxr = "0.22"
+ash = "0.38"

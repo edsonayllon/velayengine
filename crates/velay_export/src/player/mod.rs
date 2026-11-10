@@ -1,0 +1,799 @@
+//! The player: the runtime every exported game runs.
+//!
+//! It is `velay play` without the dev tooling: load the bundled project, run the game's
+//! schedule on its fixed tick, feed it keyboard/touch input, and draw with the same
+//! [`Renderer`] the editor and agents use. It is written to run on every target:
+//!
+//! - **desktop and web** through a winit window ([`shell`]); on the web the GPU and the
+//!   project files are fetched asynchronously;
+//! - **iOS and visionOS** inside a native host view ([`embed`]): the generated Xcode project's
+//!   Swift code owns the `CAMetalLayer` and calls the C entry points from [`entry_points!`];
+//! - **Android** through winit's NativeActivity backend, with the project extracted from the
+//!   APK's assets; **Quest** through `velay_xr` (feature `xr`).
+//!
+//! `--smoke N` renders N frames offscreen and exits 0, so a build can be checked without
+//! opening a window.
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(feature = "dev")]
+pub mod dev;
+#[cfg(target_vendor = "apple")]
+pub mod embed;
+mod input;
+#[cfg(target_vendor = "apple")]
+pub mod metal_eye;
+#[cfg(not(target_os = "visionos"))]
+pub mod shell;
+pub mod store;
+// The Meta Platform SDK: used on Quest; compiled (and its loader tested) on every Unix.
+#[cfg(unix)]
+pub mod meta;
+#[cfg(feature = "steam")]
+pub mod steam;
+#[cfg(target_arch = "wasm32")]
+mod web;
+
+pub use input::{InputState, Key, TouchPhase};
+#[cfg(target_os = "android")]
+pub use winit::platform::android::activity::AndroidApp;
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use velay_core::{Game, Input, Schedule, Time, World, WorldSnapshot};
+use velay_render::{Gpu, Renderer, View, wgpu};
+use web_time::Instant;
+
+/// The stock game; the same one `velay play` and the dev server run.
+pub use velay_std::standard_game;
+
+/// A loaded project: what the game starts from.
+#[derive(Clone, Debug)]
+pub struct Bundle {
+    /// The project's display name (`velay.json` `name`).
+    pub name: String,
+    /// The saved trunk world.
+    pub world: WorldSnapshot,
+    /// Folder that project asset paths resolve against, where there is a file system.
+    pub root: Option<PathBuf>,
+}
+
+impl Bundle {
+    /// Parses the bundle from the contents of `velay.json` and `world.json` (an empty world
+    /// when the project has none yet).
+    pub fn from_json(velay_json: &str, world_json: Option<&str>, root: Option<PathBuf>) -> Result<Bundle> {
+        let cfg: serde_json::Value = serde_json::from_str(velay_json).context("velay.json is not JSON")?;
+        let name = cfg.get("export").and_then(|e| e.get("display_name")).or_else(|| cfg.get("name"));
+        let name = name.and_then(|n| n.as_str()).unwrap_or("Velay").to_string();
+        let world = match world_json {
+            Some(text) => serde_json::from_str(text).context("world.json is not a valid world")?,
+            None => World::new().snapshot(),
+        };
+        Ok(Bundle { name, world, root })
+    }
+
+    /// Loads a project folder (`velay.json`, `world.json`, `assets/`).
+    pub fn load_dir(dir: &Path) -> Result<Bundle> {
+        let cfg = std::fs::read_to_string(dir.join("velay.json"))
+            .with_context(|| format!("no velay.json in {}", dir.display()))?;
+        let world = std::fs::read_to_string(dir.join("world.json")).ok();
+        Self::from_json(&cfg, world.as_deref(), Some(dir.to_path_buf()))
+    }
+
+    /// Finds the project a packaged build ships with: `$VELAY_BUNDLE`, then
+    /// `<exe>/../Resources/project` (macOS `.app`), then `<exe dir>/project` (Windows, Linux,
+    /// Steam, iOS).
+    pub fn locate() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("VELAY_BUNDLE") {
+            return Some(PathBuf::from(p));
+        }
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        [dir.join("../Resources/project"), dir.join("project")].into_iter().find(|p| p.join("velay.json").exists())
+    }
+}
+
+/// A running game: the saved world, the live world and its schedule on a fixed tick.
+pub struct Session {
+    game: Game,
+    saved: World,
+    /// Where the bundled project's assets live, when there is a file system.
+    root: Option<PathBuf>,
+    /// The live world the renderer draws.
+    pub world: World,
+    schedule: Schedule,
+    t0: Instant,
+    accum: f64,
+    /// Dev builds (`velay export --dev`): the embedded engine server's link to this game.
+    #[cfg(feature = "dev")]
+    dev: Option<dev::Dev>,
+    /// The platform's store and cloud save, when the host provides one.
+    store: Option<(StoreHostKind, store::Services)>,
+}
+
+/// Where a session's store requests go.
+pub enum StoreHostKind {
+    /// Host code (the Swift app) drives the store through the `velay_embed_store_*` calls.
+    Channel(store::ChannelHost),
+    /// A store the player calls directly (the Meta Platform SDK on Quest).
+    Direct(Box<dyn store::StoreHost>),
+}
+
+impl Session {
+    /// Starts `game` from `bundle`'s world, exactly as `velay play` does.
+    pub fn new(game: Game, bundle: &Bundle) -> Result<Session> {
+        let mut saved = World::new();
+        if let Some(root) = &bundle.root {
+            saved.insert_resource(velay_core::AssetRoot(root.clone()));
+        }
+        (game.setup)(&mut saved);
+        saved.load_snapshot(&bundle.world).context("could not load the bundled world")?;
+        let root = bundle.root.clone();
+        let world = start_world(game, &saved, root.as_deref());
+        #[cfg(feature = "dev")]
+        let dev = dev::Dev::start(game, &world);
+        Ok(Session {
+            game,
+            saved,
+            world,
+            root,
+            schedule: (game.schedule)(),
+            t0: Instant::now(),
+            accum: 0.0,
+            #[cfg(feature = "dev")]
+            dev,
+            store: None,
+        })
+    }
+
+    /// Runs as many fixed ticks as wall-clock time allows (at most 8, so a stall can't spiral).
+    pub fn advance(&mut self, input: Input) {
+        self.dev_before();
+        self.world.insert_resource(input);
+        let dt = self.dt();
+        let now = self.t0.elapsed().as_secs_f64();
+        let mut steps = 0;
+        while self.accum + dt <= now && steps < 8 {
+            self.dev_record();
+            self.schedule.step(&mut self.world);
+            self.accum += dt;
+            steps += 1;
+        }
+        if steps == 8 {
+            self.accum = now;
+        }
+        self.dev_after();
+    }
+
+    /// Like [`Session::advance`], but asks `next` for each tick's input, so pointer edges
+    /// (`down`, `up`) land on exactly one tick however many ticks this frame runs.
+    pub fn advance_with(&mut self, mut next: impl FnMut() -> Input) {
+        self.dev_before();
+        let dt = self.dt();
+        let now = self.t0.elapsed().as_secs_f64();
+        let mut steps = 0;
+        while self.accum + dt <= now && steps < 8 {
+            self.world.insert_resource(next());
+            self.dev_record();
+            self.schedule.step(&mut self.world);
+            self.accum += dt;
+            steps += 1;
+        }
+        if steps == 8 {
+            self.accum = now;
+        }
+        self.dev_after();
+    }
+
+    /// Restarts the fixed-step clock without touching the world (after a splash or a pause).
+    pub fn reset_clock(&mut self) {
+        self.t0 = Instant::now();
+        self.accum = 0.0;
+    }
+
+    /// One fixed tick regardless of the clock (smoke tests, XR frame pacing).
+    pub fn step(&mut self, input: Input) {
+        self.dev_before();
+        self.world.insert_resource(input);
+        self.dev_record();
+        self.schedule.step(&mut self.world);
+        self.dev_after();
+    }
+
+    /// Dev builds: records the input the next tick runs with.
+    fn dev_record(&mut self) {
+        #[cfg(feature = "dev")]
+        if let (Some(d), Some(i)) = (&self.dev, self.world.resource::<Input>()) {
+            d.record(i);
+        }
+    }
+
+    /// Applies a change the platform's host makes to the world (a system setting such as text
+    /// size) as ops, so it is part of the session: a recording replays it. Writing to the world
+    /// directly would leave the replay a different world from the device's.
+    pub fn host_ops(&mut self, ops: &[velay_core::Op]) -> anyhow::Result<()> {
+        velay_core::ops::apply_batch(&mut self.world, ops)?;
+        #[cfg(feature = "dev")]
+        if let Some(d) = &self.dev {
+            d.record_ops(ops);
+        }
+        Ok(())
+    }
+
+    /// Dev builds: applies the op batches agents sent since the last frame. Then the store's
+    /// results land (recorded in dev builds, like live ops).
+    fn dev_before(&mut self) {
+        #[cfg(feature = "dev")]
+        if let Some(d) = &mut self.dev {
+            d.apply(&mut self.world);
+        }
+        if let Some((host, st)) = &mut self.store {
+            let host: &mut dyn store::StoreHost = match host {
+                StoreHostKind::Channel(c) => c,
+                StoreHostKind::Direct(d) => d.as_mut(),
+            };
+            let (_ops, events) = store::pump(&mut self.world, host, st);
+            #[cfg(feature = "dev")]
+            if let Some(d) = &self.dev
+                && !_ops.is_empty()
+            {
+                d.record_ops(&_ops);
+            }
+            for (kind, e, data) in events {
+                velay_sim::emit(&mut self.world, kind, e, data);
+            }
+        }
+    }
+
+    /// Connects the platform's store and cloud save.
+    pub fn set_store(&mut self, host: StoreHostKind) {
+        self.store = Some((host, store::Services::default()));
+    }
+
+    /// The host-driven store channel, when the platform's store lives in host code.
+    pub fn store_channel(&mut self) -> Option<&mut store::ChannelHost> {
+        match &mut self.store {
+            Some((StoreHostKind::Channel(c), _)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Dev builds: publishes the world to the engine (at most ten times a second).
+    fn dev_after(&mut self) {
+        #[cfg(feature = "dev")]
+        if let Some(d) = &mut self.dev {
+            d.publish(&self.world);
+        }
+    }
+
+    /// The embedded dev server's address, in dev builds.
+    pub fn dev_addr(&self) -> Option<String> {
+        #[cfg(feature = "dev")]
+        if let Some(d) = &self.dev {
+            return Some(d.addr.clone());
+        }
+        None
+    }
+
+    /// Back to the saved world with a fresh schedule.
+    pub fn restart(&mut self) {
+        self.schedule = (self.game.schedule)();
+        self.world = start_world(self.game, &self.saved, self.root.as_deref());
+        self.t0 = Instant::now();
+        self.accum = 0.0;
+    }
+
+    /// The fixed tick length in seconds.
+    pub fn dt(&self) -> f64 {
+        self.world.resource::<Time>().map(|t| t.dt as f64).unwrap_or(1.0 / 60.0)
+    }
+
+    /// Where the frame is seen from: the world's active camera, else a framing view.
+    pub fn view(&self) -> View {
+        View::for_world(&self.world)
+    }
+}
+
+/// A playable copy of a saved world (setup applied, runtime resources inserted); the same as
+/// `velay play`.
+pub fn start_world(game: Game, saved: &World, asset_root: Option<&Path>) -> World {
+    let mut w = saved.clone();
+    if let Some(root) = asset_root {
+        w.insert_resource(velay_core::AssetRoot(root.to_path_buf()));
+    }
+    (game.setup)(&mut w);
+    w.insert_resource(Time::default());
+    w.insert_resource(Input::default());
+    w
+}
+
+/// A GPU device plus a presentable surface and the renderer that draws into it.
+pub struct Screen {
+    /// The device everything is created on.
+    pub gpu: Gpu,
+    surface: Option<wgpu::Surface<'static>>,
+    config: wgpu::SurfaceConfiguration,
+    /// The renderer (the same one `velay play` and `view.capture` use).
+    pub renderer: Renderer,
+}
+
+impl Screen {
+    /// Opens a device that can present to `surface` and configures it at `width`×`height`
+    /// pixels. Async because the web can't block on the GPU; native callers use `pollster`.
+    pub async fn new(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Screen> {
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
+            })
+            .await
+            .context("no GPU adapter found (on the web this needs a browser with WebGPU)")?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("velay-player"),
+                required_features: wgpu::Features::empty(),
+                // Whatever the adapter offers: mobile GPUs and the iOS simulator fall short of
+                // the desktop defaults (e.g. 15 inter-stage variables, not 16).
+                required_limits: adapter.limits(),
+                ..Default::default()
+            })
+            .await
+            .context("could not open the GPU device")?;
+        let gpu = Gpu { instance, adapter, device, queue };
+        let mut config = surface
+            .get_default_config(&gpu.adapter, width.max(1), height.max(1))
+            .context("the window surface is not supported by this GPU")?;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        surface.configure(&gpu.device, &config);
+        let renderer = Renderer::new(&gpu);
+        log::info!("player on {}", gpu.adapter_name());
+        Ok(Screen { gpu, surface: Some(surface), config, renderer })
+    }
+
+    /// Swaps in a new surface (Android recreates its window on every resume).
+    pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>) {
+        if let Some(s) = &surface {
+            s.configure(&self.gpu.device, &self.config);
+        }
+        self.surface = surface;
+    }
+
+    /// Resizes the swapchain to `width`×`height` pixels.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.config.width = width.max(1);
+        self.config.height = height.max(1);
+        if let Some(s) = &self.surface {
+            s.configure(&self.gpu.device, &self.config);
+        }
+    }
+
+    /// Draws `world` from `view` and presents it.
+    pub fn render(&mut self, world: &World, view: &View) {
+        let Some(surface) = &self.surface else { return };
+        let frame = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                surface.configure(&self.gpu.device, &self.config);
+                return;
+            }
+            _ => return,
+        };
+        let target = frame.texture.create_view(&Default::default());
+        let c = &self.config;
+        self.renderer.render(&self.gpu, world, view, &target, c.format, c.width, c.height);
+        self.gpu.queue.present(frame);
+    }
+}
+
+/// Entry point for an exported game's `main`: find the bundled project and play it.
+///
+/// Flags (all optional; a packaged game starts with none): `--project DIR` plays another
+/// project folder; `--smoke N [--smoke-out F.png]` renders N frames offscreen and exits.
+pub fn main(game: Game) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        console_error_panic_hook::set_once();
+        web::init_logging();
+        shell::run_web(game);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        init_logging();
+        if let Err(e) = main_native(game) {
+            log::error!("{e:#}");
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main_native(game: Game) -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let dir = match flag("--project") {
+        Some(p) => PathBuf::from(p),
+        None => Bundle::locate().context(
+            "no bundled project next to this executable (expected ../Resources/project or ./project); pass --project DIR",
+        )?,
+    };
+    if let Some(n) = flag("--smoke") {
+        let frames: u32 = n.parse().context("--smoke takes a frame count")?;
+        let report = smoke(game, &dir, frames, flag("--smoke-out").map(PathBuf::from).as_deref())?;
+        println!("{report}");
+        return Ok(());
+    }
+    #[cfg(feature = "steam")]
+    let _steam = steam::Steam::init_from_bundle(&dir);
+    velay_sim::enable_audio_output(Some(dir.clone()));
+    #[cfg(not(target_os = "visionos"))]
+    return shell::run_native(game, dir);
+    #[cfg(target_os = "visionos")]
+    anyhow::bail!("visionOS games run from the Swift host (velay_embed_*), not from main")
+}
+
+/// Plays `frames` ticks of the bundled game and renders each one offscreen, with no window.
+/// Returns a one-line report; writes the last frame to `out` if given. This is how exports
+/// are checked in CI and by `velay export --smoke`.
+pub fn smoke(game: Game, dir: &Path, frames: u32, out: Option<&Path>) -> Result<String> {
+    let t0 = Instant::now();
+    let bundle = Bundle::load_dir(dir)?;
+    let mut session = Session::new(game, &bundle)?;
+    let gpu = Gpu::headless()?;
+    let mut renderer = Renderer::new(&gpu);
+    if let Some(r) = &bundle.root {
+        renderer.set_asset_root(r.clone());
+    }
+    let (w, h) = (320, 180);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("smoke"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target = tex.create_view(&Default::default());
+    for _ in 0..frames {
+        session.step(Input::default());
+        renderer.render(&gpu, &session.world, &session.view(), &target, format, w, h);
+    }
+    let img = renderer.capture(&gpu, &session.world, &session.view(), w, h)?;
+    if let Some(out) = out {
+        img.save(out).with_context(|| format!("writing {}", out.display()))?;
+    }
+    Ok(format!(
+        "smoke ok: {} — {frames} frames, {} entities, world {} — {} on {} in {:.2}s",
+        bundle.name,
+        session.world.entity_count(),
+        &session.world.hash()[..12.min(session.world.hash().len())],
+        renderer.stats.draw_calls,
+        gpu.adapter_name(),
+        t0.elapsed().as_secs_f32()
+    ))
+}
+
+#[cfg(target_os = "android")]
+fn init_logging() {
+    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info));
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn init_logging() {
+    struct Stderr(log::LevelFilter);
+    impl log::Log for Stderr {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.level() <= self.0
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    let level = match std::env::var("RUST_LOG").as_deref() {
+        Ok("debug") => log::LevelFilter::Debug,
+        Ok("info") => log::LevelFilter::Info,
+        _ => log::LevelFilter::Warn,
+    };
+    let logger: &'static Stderr = Box::leak(Box::new(Stderr(level)));
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(level);
+    }
+}
+
+/// Android entry (called from the runner's `android_main`): extract the APK's project, then
+/// play it in a NativeActivity window, or in an OpenXR session with the `xr` feature (Quest).
+#[cfg(target_os = "android")]
+pub fn android_main(game: Game, app: AndroidApp) {
+    init_logging();
+    let dir = match android::extract_project(&app) {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("could not unpack the game: {e:#}");
+            return;
+        }
+    };
+    #[cfg(feature = "xr")]
+    {
+        if let Err(e) = xr_main(game, &dir, app) {
+            log::error!("{e:#}");
+        }
+    }
+    #[cfg(not(feature = "xr"))]
+    {
+        velay_sim::enable_audio_output(Some(dir.clone()));
+        if let Err(e) = shell::run_android(game, dir, app) {
+            log::error!("{e:#}");
+        }
+    }
+}
+
+/// Runs the game in an OpenXR session: the sim ticks once per XR frame, the world is drawn per
+/// eye, and controllers drive the same `move_x`/`move_y`/`jump` input as keyboard and touch.
+#[cfg(feature = "xr")]
+pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: AndroidApp) -> Result<()> {
+    struct App(Session);
+    impl velay_xr::XrApp for App {
+        fn update(&mut self, input: Input) {
+            self.0.advance(input);
+        }
+        fn world(&self) -> &World {
+            &self.0.world
+        }
+    }
+    let bundle = Bundle::load_dir(dir)?;
+    let mut app_state = App(Session::new(game, &bundle)?);
+    // The Horizon Store: entitlement check and purchases through the Meta Platform SDK.
+    #[cfg(target_os = "android")]
+    if let Some(id) = std::fs::read_to_string(dir.join("velay.json"))
+        .ok()
+        .and_then(|c| crate::ExportConfig::from_project_json(&c).ok())
+        .and_then(|c| c.meta_app_id)
+    {
+        // SAFETY: the VM and activity pointers come from the running NativeActivity.
+        match unsafe { meta::MetaStore::init(&id, app.vm_as_ptr(), app.activity_as_ptr()) } {
+            Ok(m) => app_state.0.set_store(StoreHostKind::Direct(Box::new(m))),
+            Err(e) => log::error!("Meta Platform SDK: {e}"),
+        }
+    }
+    let mut opts = velay_xr::XrOptions::desktop(bundle.name.clone());
+    opts.asset_root = bundle.root.clone();
+    #[cfg(target_os = "android")]
+    {
+        opts.android_vm = app.vm_as_ptr();
+        opts.android_activity = app.activity_as_ptr();
+        opts.android_sdk_version = app.config().sdk_version().max(0) as u32;
+    }
+    // Keep the activity alive for the whole session.
+    #[cfg(target_os = "android")]
+    let _app = app;
+    velay_xr::run(&mut app_state, opts)
+}
+
+/// Generates the library entry points a runner crate exports, for game `$game`
+/// (an expression of type `velay_core::Game`):
+///
+/// - Apple (iOS/visionOS): `velay_embed_create/frame/resize/touch/destroy`, called from the
+///   generated Swift host view (see `embed`);
+/// - Android: `android_main`, called by NativeActivity through `android-activity`.
+#[macro_export]
+macro_rules! entry_points {
+    ($game:expr) => {
+        /// Creates the game on a `CAMetalLayer`; returns an opaque handle or null on error.
+        ///
+        /// # Safety
+        /// `bundle_dir` is a NUL-terminated path; `layer` is a live `CAMetalLayer`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_create(
+            bundle_dir: *const ::std::ffi::c_char,
+            layer: *mut ::std::ffi::c_void,
+            width: u32,
+            height: u32,
+        ) -> *mut ::std::ffi::c_void {
+            unsafe { $crate::player::embed::create_raw($game, bundle_dir, layer, width, height) }
+        }
+
+        /// Advances the game by wall-clock time and draws a frame.
+        ///
+        /// # Safety
+        /// `handle` came from `velay_embed_create` and was not destroyed.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_frame(handle: *mut ::std::ffi::c_void) {
+            unsafe { $crate::player::embed::frame_raw(handle) }
+        }
+
+        /// Resizes the drawable to `width`×`height` pixels.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_resize(handle: *mut ::std::ffi::c_void, width: u32, height: u32) {
+            unsafe { $crate::player::embed::resize_raw(handle, width, height) }
+        }
+
+        /// A touch: `phase` 0 began, 1 moved, 2 ended, 3 cancelled; `x`,`y` in pixels.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_touch(
+            handle: *mut ::std::ffi::c_void,
+            phase: u32,
+            id: u64,
+            x: f32,
+            y: f32,
+        ) {
+            unsafe { $crate::player::embed::touch_raw(handle, phase, id, x, y) }
+        }
+
+        /// A hovering pointer: `kind` 0 trackpad/mouse, 2 Pencil; `phase` 0 hover, -1 gone.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_hover(
+            handle: *mut ::std::ffi::c_void,
+            kind: u32,
+            phase: i32,
+            x: f32,
+            y: f32,
+        ) {
+            unsafe { $crate::player::embed::hover_raw(handle, kind, phase, x, y) }
+        }
+
+        /// The player's text size (Dynamic Type) as a multiple of the designed size.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_text_scale(handle: *mut ::std::ffi::c_void, scale: f32) {
+            unsafe { $crate::player::embed::set_text_scale_raw(handle, scale) }
+        }
+
+        /// The screen UI's VoiceOver tree as JSON (frames in points: pixels / `scale`); valid
+        /// until the next call.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_accessibility(
+            handle: *mut ::std::ffi::c_void,
+            scale: f32,
+        ) -> *const ::std::ffi::c_char {
+            unsafe { $crate::player::embed::accessibility_raw(handle, scale) }
+        }
+
+        /// Advances the game without drawing the window (the immersive space draws the eyes).
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_tick(handle: *mut ::std::ffi::c_void) {
+            unsafe { $crate::player::embed::tick_raw(handle) }
+        }
+
+        /// Draws one eye of the visionOS immersive space into the compositor's `MTLTexture`;
+        /// returns 0 or -1.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`; `eye` points at 16 floats; `texture` is the drawable's
+        /// live colour texture of `width`×`height`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn velay_embed_render_eye(
+            handle: *mut ::std::ffi::c_void,
+            texture: *mut ::std::ffi::c_void,
+            eye: *const f32,
+            left: f32,
+            right: f32,
+            top: f32,
+            bottom: f32,
+            width: u32,
+            height: u32,
+            pixel_format: u32,
+        ) -> i32 {
+            unsafe {
+                $crate::player::embed::render_eye_raw(
+                    handle,
+                    texture,
+                    eye,
+                    [left, right, top, bottom],
+                    width,
+                    height,
+                    pixel_format,
+                )
+            }
+        }
+
+        /// The game's store and cloud save requests (a JSON array) since the last call; valid
+        /// until the next call.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_store_take(handle: *mut ::std::ffi::c_void) -> *const ::std::ffi::c_char {
+            unsafe { $crate::player::embed::store_take_raw(handle) }
+        }
+
+        /// StoreKit and iCloud results for the game, as JSON (one result or an array).
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`; `json` is NUL-terminated.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_store_result(
+            handle: *mut ::std::ffi::c_void,
+            json: *const ::std::ffi::c_char,
+        ) {
+            unsafe { $crate::player::embed::store_result_raw(handle, json) }
+        }
+
+        /// Frees the game.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`; the handle is invalid afterwards.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_destroy(handle: *mut ::std::ffi::c_void) {
+            unsafe { $crate::player::embed::destroy_raw(handle) }
+        }
+
+        #[cfg(target_os = "android")]
+        #[unsafe(no_mangle)]
+        fn android_main(app: $crate::player::AndroidApp) {
+            $crate::player::android_main($game, app)
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_parses_without_a_world() {
+        let b = Bundle::from_json(r#"{"name":"t","export":{"display_name":"Tee"}}"#, None, None).unwrap();
+        assert_eq!(b.name, "Tee");
+        let s = Session::new(standard_game(), &b).unwrap();
+        assert_eq!(s.world.entity_count(), 0);
+    }
+
+    #[test]
+    fn session_steps_deterministically() {
+        let mut w = World::new();
+        (standard_game().setup)(&mut w);
+        let b =
+            Bundle::from_json(r#"{"name":"t"}"#, Some(&serde_json::to_string(&w.snapshot()).unwrap()), None).unwrap();
+        let mut a = Session::new(standard_game(), &b).unwrap();
+        let mut c = Session::new(standard_game(), &b).unwrap();
+        for _ in 0..10 {
+            a.step(Input::default());
+            c.step(Input::default());
+        }
+        assert_eq!(a.world.hash(), c.world.hash());
+        a.restart();
+        assert_eq!(a.world.resource::<Time>().unwrap().tick, 0);
+    }
+}

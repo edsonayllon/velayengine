@@ -1,0 +1,7 @@
+{
+  "def": "curl",
+  "doc": "A ringlet: a tapering strand bent almost all the way round a circle of `radius` in the XY plane, starting at the origin and heading up +Y. `tube` is the strand's radius at its root.",
+  "params": {"radius": 0.02, "tube": 0.004},
+  "body": {"type": "bend", "degrees_per_meter": "57.2958 / $radius", "child":
+    {"type": "capsule", "a": [0, 0, 0], "b": [0, "$radius * 5.3", 0], "radius": "$tube", "radius_b": "$tube * 0.5"}}
+}

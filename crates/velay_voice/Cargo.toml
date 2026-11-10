@@ -1,0 +1,35 @@
+[package]
+name = "velay_voice"
+description = "Speech inside Velay, both ways: on-device models that hear (Whisper) and speak (Kokoro), so nothing leaves the machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Microphone capture. Off by default: it needs the system's audio headers on Linux.
+mic = ["dep:cpal", "dep:objc2", "dep:block2"]
+# Text to speech (Kokoro). Off by default: it brings a few hundred crates with it.
+speak = ["dep:any-tts"]
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+cpal = { version = "0.18", optional = true }
+# Kokoro on candle with its own English pronunciation: all Rust, no espeak (GPL), no ONNX Runtime.
+# Pinned exactly: the crate is young.
+any-tts = { version = "=0.2.0", optional = true, default-features = false, features = ["kokoro"] }
+
+# Apple's Accelerate for the matrix maths: several times faster than the portable path.
+[target.'cfg(target_os = "macos")'.dependencies]
+# Asks macOS whether the microphone is allowed, without triggering its prompt.
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+candle-core = { version = "0.11", features = ["accelerate"] }
+candle-nn = { version = "0.11", features = ["accelerate"] }
+candle-transformers = { version = "0.11", features = ["accelerate"] }
+any-tts = { version = "=0.2.0", optional = true, default-features = false, features = ["kokoro", "accelerate"] }

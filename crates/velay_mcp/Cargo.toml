@@ -1,0 +1,11 @@
+[package]
+name = "velay_mcp"
+description = "Velay's Model Context Protocol server: the engine's interface for AI agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_server.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

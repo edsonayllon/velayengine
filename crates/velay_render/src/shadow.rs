@@ -1,0 +1,256 @@
+//! Cascaded shadow maps for the sun: split the view frustum by distance, fit each slice with a
+//! sphere (so its size doesn't change as the camera turns) and snap it to whole shadow texels
+//! (so edges don't shimmer as the camera moves).
+
+use crate::View;
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+
+pub(crate) const CASCADES: usize = 4;
+pub(crate) const SHADOW_SIZE: u32 = 2048;
+/// Shadows never reach farther than this (meters); beyond it the sun lights everything.
+const MAX_SHADOW_DISTANCE: f32 = 250.0;
+/// Blend between logarithmic (1) and uniform (0) split spacing.
+const SPLIT_LAMBDA: f32 = 0.8;
+
+/// One cascade: its light-space matrix and the data culling needs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cascade {
+    pub view_proj: Mat4,
+    /// View depth where this cascade ends.
+    pub split: f32,
+    /// World-space size of one shadow texel.
+    pub texel: f32,
+    /// Light-space center (x, y), half-size and the far depth, for caster culling.
+    pub center: Vec3,
+    pub radius: f32,
+}
+
+/// The cascades for one frame plus the light rotation they share.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cascades {
+    pub light_rot: Mat3,
+    pub list: [Cascade; CASCADES],
+    pub count: usize,
+}
+
+impl Cascades {
+    /// Whether a caster sphere (world center, radius) can throw a shadow into cascade `i`.
+    /// Casters between the light and the cascade count, so there's no near test.
+    #[inline]
+    pub fn casts_into(&self, i: usize, center: Vec3, r: f32) -> bool {
+        let c = &self.list[i];
+        let p = self.light_rot * center;
+        let reach = c.radius + r;
+        (p.x - c.center.x).abs() <= reach && (p.y - c.center.y).abs() <= reach && -p.z - r <= c.center.z + c.radius
+    }
+}
+
+/// The volume cascades must cover: a frustum around `rotation`'s axis at `eye`, padded sideways.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cover {
+    pub eye: Vec3,
+    pub rotation: Quat,
+    pub near: f32,
+    pub far: f32,
+    /// The largest tangents off the axis, each way.
+    pub tan_x: f32,
+    pub tan_y: f32,
+    /// Extra radius, for eyes either side of `eye`.
+    pub pad: f32,
+}
+
+impl Cover {
+    /// One view. A lens shift pushes one edge further off the axis, so the tangents include it.
+    pub fn of(view: &View, aspect: f32) -> Cover {
+        let tan_y = (view.fov_y_deg.to_radians() * 0.5).tan();
+        Cover {
+            eye: view.eye,
+            rotation: view.rotation,
+            near: view.near,
+            far: view.far,
+            tan_x: tan_y * aspect * (1.0 + view.shift[0].abs()),
+            tan_y: tan_y * (1.0 + view.shift[1].abs()),
+            pad: 0.0,
+        }
+    }
+
+    /// Both eyes, seen from the point between them. `None` if the eyes aren't parallel: the
+    /// shader picks a cascade by depth along each eye's own axis, which only agrees with one
+    /// shared fit when the axes match.
+    pub fn both(a: &View, b: &View, aspect: f32) -> Option<Cover> {
+        if a.rotation.dot(b.rotation).abs() < 0.99995 {
+            return None; // more than about 1 degree of cant
+        }
+        let (ca, cb) = (Cover::of(a, aspect), Cover::of(b, aspect));
+        Some(Cover {
+            eye: (a.eye + b.eye) * 0.5,
+            rotation: a.rotation,
+            near: ca.near.min(cb.near),
+            far: ca.far.max(cb.far),
+            tan_x: ca.tan_x.max(cb.tan_x),
+            tan_y: ca.tan_y.max(cb.tan_y),
+            pad: (a.eye - b.eye).length() * 0.5,
+        })
+    }
+}
+
+/// Fits cascades to `view` for a sun shining along `dir`, with the scene (casters and
+/// receivers) inside `lo..hi`.
+pub(crate) fn fit(view: &View, aspect: f32, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades {
+    fit_cover(&Cover::of(view, aspect), dir, lo, hi)
+}
+
+/// Fits cascades to `view`'s [`Cover`].
+pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades {
+    let fwd = view.rotation * Vec3::NEG_Z;
+    // Shadows only need to reach the farthest thing in the scene; quantized so a moving object
+    // doesn't resize (and so re-snap) every cascade.
+    let mut farthest: f32 = 0.0;
+    for i in 0..8 {
+        let c = Vec3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        farthest = farthest.max((c - view.eye).dot(fwd));
+    }
+    let near = view.near.max(0.01);
+    let far = farthest.min(view.far).min(MAX_SHADOW_DISTANCE).max(near * 4.0 + 1.0);
+    let far = 2f32.powf((far.log2() * 4.0).ceil() / 4.0);
+    // The nearest scene point sets where the log spacing starts, so a camera floating above a
+    // small scene doesn't spend its sharpest cascade on empty air.
+    let gap = (view.eye.clamp(lo, hi) - view.eye).length();
+    let split_near = near.max(gap.min(far * 0.25)).max(0.5);
+
+    let spread2 = view.tan_x * view.tan_x + view.tan_y * view.tan_y;
+
+    let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let light_view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, dir, up);
+    let light_rot = Mat3::from_mat4(light_view);
+    // The scene's depth extent along the light, so every caster lands inside the depth range.
+    let mut zmin = f32::INFINITY;
+    let mut zmax = f32::NEG_INFINITY;
+    for i in 0..8 {
+        let c = Vec3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let d = -(light_rot * c).z;
+        zmin = zmin.min(d);
+        zmax = zmax.max(d);
+    }
+
+    let mut out = Cascades { light_rot, count: CASCADES, ..Default::default() };
+    let mut start = near;
+    for i in 0..CASCADES {
+        let t = (i + 1) as f32 / CASCADES as f32;
+        let log = split_near * (far / split_near).powf(t);
+        let uni = split_near + (far - split_near) * t;
+        let end = if i + 1 == CASCADES { far } else { SPLIT_LAMBDA * log + (1.0 - SPLIT_LAMBDA) * uni };
+        // Bounding sphere of the frustum slice [start, end]: centered on the view axis, so its
+        // radius depends only on the slice, never on where the camera looks.
+        let mid = (start + end) * 0.5;
+        let r_at = |d: f32| ((d - mid) * (d - mid) + d * d * spread2).sqrt();
+        let radius = r_at(start).max(r_at(end)) + view.pad;
+        let radius = (radius * 16.0).ceil() / 16.0;
+        let center_ws = view.eye + fwd * mid;
+        let texel = radius * 2.0 / SHADOW_SIZE as f32;
+        let c = light_rot * center_ws;
+        let cx = (c.x / texel).floor() * texel;
+        let cy = (c.y / texel).floor() * texel;
+        let cd = -c.z;
+        // Depth: from the nearest caster in the scene to the far side of this slice.
+        let d_near = zmin.min(cd - radius) - 1.0;
+        let d_far = (cd + radius).min(zmax).max(d_near + 1.0) + 1.0;
+        let proj = glam::camera::rh::proj::directx::orthographic(
+            cx - radius,
+            cx + radius,
+            cy - radius,
+            cy + radius,
+            d_near,
+            d_far,
+        );
+        out.list[i] =
+            Cascade { view_proj: proj * light_view, split: end, texel, center: Vec3::new(cx, cy, cd), radius };
+        start = end;
+    }
+    out
+}
+
+/// Frustum planes (inward-facing, normalized) from a view-projection with 0..1 depth.
+pub(crate) fn frustum_planes(vp: Mat4) -> [Vec4; 6] {
+    let r0 = vp.row(0);
+    let r1 = vp.row(1);
+    let r2 = vp.row(2);
+    let r3 = vp.row(3);
+    let mut p = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2];
+    for q in &mut p {
+        *q /= q.truncate().length();
+    }
+    p
+}
+
+#[inline]
+pub(crate) fn sphere_in_frustum(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
+    planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
+}
+
+#[cfg(test)]
+mod stereo_tests {
+    use super::*;
+
+    const LEFT: [f32; 4] = [-1.3, 0.9, 1.0, -1.2];
+    const RIGHT: [f32; 4] = [-0.9, 1.3, 1.0, -1.2];
+    const SCENE: (Vec3, Vec3) = (Vec3::new(-30.0, 0.0, -60.0), Vec3::new(30.0, 6.0, 2.0));
+
+    fn sun() -> Vec3 {
+        Vec3::new(-0.4, -0.8, -0.3).normalize()
+    }
+
+    fn eye(x: f32, t: [f32; 4]) -> View {
+        View::from_tangents(Vec3::new(x, 1.7, 0.0), Quat::IDENTITY, t, 0.05, 200.0)
+    }
+
+    /// Every corner of `v`'s frustum, in every slice, lands inside that slice's cascade.
+    fn assert_covered(c: &Cascades, v: &View, [l, r, u, d]: [f32; 4]) {
+        let mut start = v.near;
+        for cascade in &c.list[..c.count] {
+            for depth in [start, cascade.split] {
+                for (x, y) in [(l, u), (r, u), (l, d), (r, d)] {
+                    let p = c.light_rot * (v.eye + Vec3::new(x * depth, y * depth, -depth));
+                    let reach = cascade.radius + cascade.texel;
+                    assert!(
+                        (p.x - cascade.center.x).abs() <= reach && (p.y - cascade.center.y).abs() <= reach,
+                        "corner ({x}, {y}) at depth {depth} is outside the cascade ending at {}",
+                        cascade.split
+                    );
+                }
+            }
+            start = cascade.split;
+        }
+    }
+
+    #[test]
+    fn an_asymmetric_eye_is_fully_inside_its_cascades() {
+        let v = eye(0.0, LEFT);
+        assert_covered(&fit(&v, 1.0, sun(), SCENE.0, SCENE.1), &v, LEFT);
+    }
+
+    #[test]
+    fn one_shared_fit_covers_both_eyes() {
+        let (a, b) = (eye(-0.032, LEFT), eye(0.032, RIGHT));
+        let cover = Cover::both(&a, &b, 1.0).expect("parallel eyes share");
+        let c = fit_cover(&cover, sun(), SCENE.0, SCENE.1);
+        assert_covered(&c, &a, LEFT);
+        assert_covered(&c, &b, RIGHT);
+    }
+
+    #[test]
+    fn canted_eyes_do_not_share() {
+        let a = eye(-0.032, LEFT);
+        let mut b = eye(0.032, RIGHT);
+        b.rotation = Quat::from_rotation_y(5f32.to_radians());
+        assert!(Cover::both(&a, &b, 1.0).is_none());
+    }
+}

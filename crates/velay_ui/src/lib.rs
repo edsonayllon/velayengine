@@ -1,0 +1,1015 @@
+//! Screen-space UI layout without a GPU: `UiPanel`, `UiImage`, `UiText` and `UiScroll` laid out
+//! into pixel rectangles, in draw order, with clipping and hit testing.
+//!
+//! The renderer draws from this layout, the sim hit-tests pointers against it, and `view.inspect`
+//! reports from it, so all three agree on where every element is. Layout is in UI units of
+//! 1/720 of the screen height: each element is placed in its container (the screen, or its UI
+//! parent's rectangle). Two OFL fonts are built in: EB Garamond (`serif`) and Lato (`sans`); see
+//! `fonts/*-OFL.txt`.
+
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+use std::path::PathBuf;
+use velay_core::{EntityId, Parent, UiAlign, UiAnchor, UiButton, UiImage, UiPanel, UiScroll, UiText, UiWorld, World};
+
+pub use ab_glyph;
+
+/// The built-in serif font (EB Garamond).
+pub const SERIF: &[u8] = include_bytes!("../fonts/EBGaramond.ttf");
+/// The built-in sans font (Lato).
+pub const SANS: &[u8] = include_bytes!("../fonts/Lato-Regular.ttf");
+/// Inter, the face Velay's own screens are set in: a neutral sans drawn for
+/// reading interfaces on a screen. Regular, with a light and a medium weight.
+pub const INTER: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
+/// Inter Light. Its strokes are thin, so set it at 20 units or more.
+pub const INTER_LIGHT: &[u8] = include_bytes!("../fonts/Inter-Light.ttf");
+/// Inter Medium.
+pub const INTER_MEDIUM: &[u8] = include_bytes!("../fonts/Inter-Medium.ttf");
+
+/// The built-in fonts by `UiText.font` name, in index order. `""` means the first.
+const BUILTIN: [(&str, &[u8]); 5] =
+    [("serif", SERIF), ("sans", SANS), ("inter", INTER), ("inter-light", INTER_LIGHT), ("inter-medium", INTER_MEDIUM)];
+
+/// The index of a built-in font name.
+fn builtin_index(name: &str) -> Option<usize> {
+    if name.is_empty() { Some(0) } else { BUILTIN.iter().position(|(n, _)| *n == name) }
+}
+/// UI units per screen height.
+pub const UI_HEIGHT: f32 = 720.0;
+
+/// Loaded fonts: the built-ins, then project font files on first use.
+#[derive(Clone)]
+pub struct Fonts {
+    fonts: Vec<FontArc>,
+    files: FxHashMap<String, Option<u32>>,
+    errors: Vec<String>,
+    /// The folder project font paths resolve against.
+    pub root: Option<PathBuf>,
+}
+
+impl Default for Fonts {
+    fn default() -> Self {
+        Fonts::new(None)
+    }
+}
+
+impl Fonts {
+    /// The built-in fonts, with project font paths resolved against `root`.
+    pub fn new(root: Option<PathBuf>) -> Fonts {
+        Fonts {
+            fonts: BUILTIN.iter().filter_map(|(n, _)| builtin_font(n).cloned()).collect(),
+            files: FxHashMap::default(),
+            errors: Vec::new(),
+            root,
+        }
+    }
+
+    /// The font index for a `UiText.font` name, loading a project font file on first use. A
+    /// file that fails to load falls back to `sans` and is reported in [`Fonts::errors`].
+    pub fn index(&mut self, name: &str) -> u32 {
+        if let Some(i) = builtin_index(name) {
+            return i as u32;
+        }
+        if let Some(i) = self.files.get(name) {
+            return i.unwrap_or(1);
+        }
+        let path = match &self.root {
+            Some(r) => r.join(name),
+            None => PathBuf::from(name),
+        };
+        let loaded = std::fs::read(&path)
+            .map_err(|e| format!("{e}"))
+            .and_then(|bytes| FontArc::try_from_vec(bytes).map_err(|e| format!("{e}")));
+        let idx = match loaded {
+            Ok(f) => {
+                self.fonts.push(f);
+                Some(self.fonts.len() as u32 - 1)
+            }
+            Err(e) => {
+                let msg = format!("{name}: font failed to load from {} ({e}); using \"sans\"", path.display());
+                log::warn!("{msg}");
+                self.errors.push(msg);
+                None
+            }
+        };
+        self.files.insert(name.to_string(), idx);
+        idx.unwrap_or(1)
+    }
+
+    /// A loaded font by index.
+    pub fn get(&self, i: u32) -> &FontArc {
+        &self.fonts[i as usize]
+    }
+
+    /// Fonts that failed to load, as `"<path>: <reason>"`.
+    pub fn errors(&self) -> &[String] {
+        &self.errors
+    }
+}
+
+/// A laid-out line: glyphs with pen x positions, and the line's width in pixels.
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub glyphs: Vec<(GlyphId, f32)>,
+    pub width: f32,
+}
+
+/// A text block laid out at its pixel size.
+#[derive(Clone, Debug)]
+pub struct TextBlock {
+    pub font: u32,
+    /// The em size in pixels: what "glyph size" means in layout checks.
+    pub px: f32,
+    pub lines: Vec<Line>,
+    /// Width and height of the block in pixels.
+    pub size: [f32; 2],
+    /// The font's ascent at `px`: the first baseline sits this far below the block's top.
+    pub ascent: f32,
+    /// The wrap width in pixels (0 = no wrapping). A line wider than this holds a word that
+    /// can't be broken.
+    pub max_width: f32,
+}
+
+/// One laid-out UI entity.
+#[derive(Clone, Debug)]
+pub struct Element {
+    pub entity: EntityId,
+    /// Its UI parent, if any.
+    pub parent: Option<EntityId>,
+    /// The element's box in pixels `[x, y, w, h]`: the panel or image box, or the text block for
+    /// text alone.
+    pub rect: [f32; 4],
+    /// Where its text is drawn, when it has text.
+    pub text_rect: Option<[f32; 4]>,
+    /// Where its image is drawn, when it has one.
+    pub image_rect: Option<[f32; 4]>,
+    pub text: Option<TextBlock>,
+    pub has_panel: bool,
+    pub has_image: bool,
+    /// Opacity including every ancestor's.
+    pub opacity: f32,
+    /// Visible itself and through every ancestor.
+    pub visible: bool,
+    pub z: i32,
+    /// The scrolling viewports above it, intersected, in pixels: nothing outside is drawn.
+    pub clip: Option<[f32; 4]>,
+    /// For a `UiScroll` panel: its content's extent below and right of the panel's top-left
+    /// corner, in UI units, with the scroll offset removed. The furthest the offset can go is
+    /// `content - viewport`.
+    pub scroll_content: Option<[f32; 2]>,
+}
+
+impl Element {
+    /// Whether anything of it is drawn (visible, with some opacity, not wholly clipped away).
+    pub fn drawn(&self) -> bool {
+        self.visible && self.opacity > 0.0 && self.clip.is_none_or(|c| intersect(c, self.rect).is_some())
+    }
+}
+
+/// A frame's UI, in draw order (later draws on top).
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    pub width: f32,
+    pub height: f32,
+    /// Pixels per UI unit.
+    pub unit: f32,
+    pub elements: Vec<Element>,
+    index: FxHashMap<EntityId, usize>,
+}
+
+impl Layout {
+    /// The element for an entity.
+    pub fn get(&self, e: EntityId) -> Option<&Element> {
+        self.index.get(&e).map(|&i| &self.elements[i])
+    }
+
+    /// The topmost drawn element under a pixel, respecting clipping.
+    pub fn hit(&self, x: f32, y: f32) -> Option<EntityId> {
+        self.elements
+            .iter()
+            .rev()
+            .find(|el| el.drawn() && contains(el.rect, x, y) && el.clip.is_none_or(|c| contains(c, x, y)))
+            .map(|el| el.entity)
+    }
+
+    /// The first ancestor-or-self of `e` that satisfies `f` (UI parents only).
+    pub fn up(&self, mut e: EntityId, mut f: impl FnMut(EntityId) -> bool) -> Option<EntityId> {
+        for _ in 0..64 {
+            if f(e) {
+                return Some(e);
+            }
+            e = self.get(e)?.parent?;
+        }
+        None
+    }
+}
+
+/// Whether a rect `[x, y, w, h]` contains a point.
+pub fn contains(r: [f32; 4], x: f32, y: f32) -> bool {
+    x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]
+}
+
+/// The overlap of two rects, if they overlap with positive area.
+pub fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// Places a `size` box in `container` at `anchor` plus `offset` (pixels).
+pub fn place(container: [f32; 4], anchor: UiAnchor, offset: [f32; 2], size: [f32; 2]) -> [f32; 4] {
+    let [fx, fy] = anchor.fraction();
+    let x = container[0] + container[2] * fx - size[0] * fx + offset[0];
+    let y = container[1] + container[3] * fy - size[1] * fy + offset[1];
+    [x, y, size[0], size[1]]
+}
+
+/// The scale at which a font's em square is `px` pixels tall (ab_glyph scales by ascent-descent).
+pub fn px_scale(f: &FontArc, px: f32) -> PxScale {
+    let upem = f.units_per_em().unwrap_or(1000.0);
+    PxScale::from(px * f.height_unscaled() / upem)
+}
+
+/// Lays a `UiText` out at a screen height of `h` pixels.
+pub fn text_block(fonts: &mut Fonts, t: &UiText, unit: f32) -> TextBlock {
+    text_block_scaled(fonts, t, unit, 1.0)
+}
+
+/// [`text_block`] with the player's text scale (`UiSettings.text_scale`).
+pub fn text_block_scaled(fonts: &mut Fonts, t: &UiText, unit: f32, text_scale: f32) -> TextBlock {
+    let font = fonts.index(&t.font);
+    let f = fonts.get(font);
+    let px = (t.font_size * unit * text_scale.clamp(0.5, 4.0)).max(1.0);
+    let max_width = t.max_width * unit;
+    let lines = if t.align == UiAlign::Center {
+        layout_balanced(f, px, &t.text, max_width)
+    } else {
+        layout(f, px, &t.text, max_width)
+    };
+    let sf = f.as_scaled(px_scale(f, px));
+    let advance = t.line_height * px;
+    let width = lines.iter().map(|l| l.width).fold(0.0, f32::max);
+    let height = sf.ascent() - sf.descent() + advance * (lines.len().saturating_sub(1)) as f32;
+    TextBlock { font, px, lines, size: [width, height], ascent: sf.ascent(), max_width }
+}
+
+/// Lays out every UI entity in `world` on a `w` x `h` pixel screen. `image_size` gives a texture
+/// path's pixel size (`None` when unknown, which lays the image out as 1x1).
+pub fn layout_world(
+    world: &World,
+    fonts: &mut Fonts,
+    w: f32,
+    h: f32,
+    image_size: &mut dyn FnMut(&str) -> Option<(u32, u32)>,
+) -> Layout {
+    layout_tree(world, None, fonts, w, h, image_size)
+}
+
+/// Lays out the UI of a world-space panel (`UiWorld` entity `root`) on its own pixel size.
+pub fn layout_panel(
+    world: &World,
+    root: EntityId,
+    fonts: &mut Fonts,
+    image_size: &mut dyn FnMut(&str) -> Option<(u32, u32)>,
+) -> Layout {
+    let (w, h) = world.get::<UiWorld>(root).map(|p| p.pixels()).unwrap_or((16, 16));
+    layout_tree(world, Some(root), fonts, w as f32, h as f32, image_size)
+}
+
+/// The world-space panel an entity's UI belongs to, if any (its nearest `UiWorld` ancestor).
+pub fn panel_of(world: &World, e: EntityId) -> Option<EntityId> {
+    let parents = world.view::<Parent>();
+    let panels = world.view::<UiWorld>();
+    let mut cur = e;
+    for _ in 0..64 {
+        if panels.contains(cur) {
+            return Some(cur);
+        }
+        cur = parents.get(cur).map(|p| p.entity).filter(|p| *p != cur)?;
+    }
+    None
+}
+
+/// Screen UI (`root: None`, everything not inside a world-space panel) or one panel's UI.
+fn layout_tree(
+    world: &World,
+    root: Option<EntityId>,
+    fonts: &mut Fonts,
+    w: f32,
+    h: f32,
+    image_size: &mut dyn FnMut(&str) -> Option<(u32, u32)>,
+) -> Layout {
+    let texts = world.view::<UiText>();
+    let panels = world.view::<UiPanel>();
+    let images = world.view::<UiImage>();
+    let mut out = Layout { width: w, height: h, unit: h / UI_HEIGHT, ..Default::default() };
+    if texts.is_empty() && panels.is_empty() && images.is_empty() {
+        return out;
+    }
+    let scrolls = world.view::<UiScroll>();
+    let parents = world.view::<Parent>();
+    let unit = out.unit;
+    let screen = [0.0, 0.0, w, h];
+
+    // Every entity with any UI component, in id order (deterministic draw order).
+    let mut ids: Vec<EntityId> =
+        texts.entities().iter().chain(panels.entities()).chain(images.entities()).copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    // World-space panels draw their own subtrees; the screen draws everything else.
+    if root.is_some() || !world.view::<UiWorld>().is_empty() {
+        ids.retain(|&e| panel_of(world, e) == root);
+    }
+    let is_ui = |e: EntityId| ids.binary_search(&e).is_ok();
+    let ui_parent = |e: EntityId| parents.get(e).map(|p| p.entity).filter(|p| *p != e && is_ui(*p));
+
+    // Dynamic Type: the player's text size, set by the host.
+    let text_scale = world.view::<velay_core::UiSettings>().values().first().map(|s| s.text_scale).unwrap_or(1.0);
+    let mut blocks: FxHashMap<EntityId, TextBlock> = FxHashMap::default();
+    for (e, t) in texts.iter() {
+        if !t.text.is_empty() {
+            blocks.insert(e, text_block_scaled(fonts, t, unit, text_scale));
+        }
+    }
+    let mut img_sizes: FxHashMap<EntityId, [f32; 2]> = FxHashMap::default();
+    for (e, im) in images.iter() {
+        let px = if im.texture.is_empty() { None } else { image_size(&im.texture) };
+        img_sizes.insert(e, image_box(im, px.unwrap_or((1, 1)), unit));
+    }
+
+    #[derive(Clone, Copy)]
+    struct Placed {
+        rect: [f32; 4],
+        opacity: f32,
+        visible: bool,
+        clip: Option<[f32; 4]>,
+    }
+    let own = |e: EntityId, container: [f32; 4]| -> ([f32; 4], f32, bool) {
+        let px2 = |v: [f32; 2]| [v[0] * unit, v[1] * unit];
+        if let Some(p) = panels.get(e) {
+            let size = [
+                if p.size[0] <= 0.0 { container[2] } else { p.size[0] * unit },
+                if p.size[1] <= 0.0 { container[3] } else { p.size[1] * unit },
+            ];
+            return (place(container, p.anchor, px2(p.offset), size), p.opacity, p.visible);
+        }
+        if let Some(im) = images.get(e) {
+            return (place(container, im.anchor, px2(im.offset), img_sizes[&e]), im.opacity, im.visible);
+        }
+        if let Some(t) = texts.get(e) {
+            let size = blocks.get(&e).map(|b| b.size).unwrap_or([0.0, 0.0]);
+            return (place(container, t.anchor, px2(t.offset), size), t.opacity, t.visible);
+        }
+        (container, 1.0, true)
+    };
+    // Rectangles, resolved parent first (memoized; parent chains are short). A scrolling parent
+    // shifts its children by its offset and clips them to itself.
+    let mut placed: FxHashMap<EntityId, Placed> = FxHashMap::default();
+    fn resolve(
+        e: EntityId,
+        depth: u32,
+        parent_of: &dyn Fn(EntityId) -> Option<EntityId>,
+        own: &dyn Fn(EntityId, [f32; 4]) -> ([f32; 4], f32, bool),
+        scroll: &dyn Fn(EntityId) -> Option<[f32; 2]>,
+        placed: &mut FxHashMap<EntityId, Placed>,
+        screen: [f32; 4],
+    ) -> Placed {
+        if let Some(p) = placed.get(&e) {
+            return *p;
+        }
+        let parent = if depth < 32 { parent_of(e) } else { None };
+        let (container, opacity, visible, clip) = match parent {
+            Some(p) => {
+                let c = resolve(p, depth + 1, parent_of, own, scroll, placed, screen);
+                match scroll(p) {
+                    Some([sx, sy]) => {
+                        let clip = match c.clip {
+                            Some(outer) => intersect(outer, c.rect).unwrap_or([c.rect[0], c.rect[1], 0.0, 0.0]),
+                            None => c.rect,
+                        };
+                        ([c.rect[0] - sx, c.rect[1] - sy, c.rect[2], c.rect[3]], c.opacity, c.visible, Some(clip))
+                    }
+                    None => (c.rect, c.opacity, c.visible, c.clip),
+                }
+            }
+            None => (screen, 1.0, true, None),
+        };
+        let (rect, o, v) = own(e, container);
+        let me = Placed { rect, opacity: o * opacity, visible: v && visible, clip };
+        placed.insert(e, me);
+        me
+    }
+    let scroll_px = |e: EntityId| {
+        scrolls.get(e).filter(|_| panels.contains(e)).map(|s| {
+            [if s.horizontal { s.offset[0] * unit } else { 0.0 }, if s.vertical { s.offset[1] * unit } else { 0.0 }]
+        })
+    };
+    for &e in &ids {
+        resolve(e, 0, &ui_parent, &own, &scroll_px, &mut placed, screen);
+    }
+
+    // Draw order: roots by (z, id), then each element's children by (z, id), depth first.
+    let z_of = |e: EntityId| {
+        panels
+            .get(e)
+            .map(|p| p.z)
+            .or_else(|| images.get(e).map(|i| i.z))
+            .or_else(|| texts.get(e).map(|t| t.z))
+            .unwrap_or(0)
+    };
+    let mut children: FxHashMap<EntityId, Vec<EntityId>> = FxHashMap::default();
+    let mut roots = Vec::new();
+    for &e in &ids {
+        match ui_parent(e) {
+            Some(p) => children.entry(p).or_default().push(e),
+            None => roots.push(e),
+        }
+    }
+    roots.sort_by_key(|&e| (z_of(e), e));
+    for list in children.values_mut() {
+        list.sort_by_key(|&e| (z_of(e), e));
+    }
+    let mut order = Vec::with_capacity(ids.len());
+    let mut stack: Vec<EntityId> = roots.into_iter().rev().collect();
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) {
+            continue; // a parent cycle
+        }
+        order.push(e);
+        if let Some(c) = children.get(&e) {
+            stack.extend(c.iter().rev());
+        }
+    }
+    // Members of a parent cycle have no root; draw them last, in id order.
+    for &e in &ids {
+        if !seen.contains(&e) {
+            order.push(e);
+        }
+    }
+
+    for e in order {
+        let p = placed[&e];
+        let has_panel = panels.contains(e);
+        let has_image = images.contains(e);
+        let has_box = has_panel || has_image;
+        let image_rect = images
+            .get(e)
+            .filter(|im| !im.texture.is_empty())
+            .map(|im| if has_panel { place(p.rect, im.anchor, [0.0; 2], img_sizes[&e]) } else { p.rect });
+        let text = blocks.remove(&e);
+        let text_rect = text.as_ref().zip(texts.get(e)).map(|(b, t)| {
+            if has_box { place(p.rect, t.anchor, [t.offset[0] * unit, t.offset[1] * unit], b.size) } else { p.rect }
+        });
+        out.index.insert(e, out.elements.len());
+        out.elements.push(Element {
+            entity: e,
+            parent: ui_parent(e),
+            rect: p.rect,
+            text_rect,
+            image_rect,
+            text,
+            has_panel,
+            has_image,
+            opacity: p.opacity,
+            visible: p.visible,
+            z: z_of(e),
+            clip: p.clip,
+            scroll_content: None,
+        });
+    }
+
+    // Scroll extents: every descendant's box, measured from the viewport's top-left with the
+    // offset added back, so the extent doesn't change as the content scrolls.
+    for (e, s) in scrolls.iter() {
+        let Some(&vi) = out.index.get(&e) else { continue };
+        if !panels.contains(e) {
+            continue;
+        }
+        let view = out.elements[vi].rect;
+        let shift = [if s.horizontal { s.offset[0] } else { 0.0 }, if s.vertical { s.offset[1] } else { 0.0 }];
+        let mut ext = [0.0f32, 0.0f32];
+        for el in &out.elements {
+            if el.entity == e || !el.visible || out.up(el.entity, |a| a == e).is_none() {
+                continue;
+            }
+            ext[0] = ext[0].max((el.rect[0] + el.rect[2] - view[0]) / unit + shift[0]);
+            ext[1] = ext[1].max((el.rect[1] + el.rect[3] - view[1]) / unit + shift[1]);
+        }
+        out.elements[vi].scroll_content = Some(ext);
+    }
+    out
+}
+
+/// Thresholds for [`check`].
+#[derive(Clone, Debug)]
+pub struct CheckOptions {
+    /// Text whose em size is under this many pixels is too small to read (default 9).
+    pub min_glyph_px: f32,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        CheckOptions { min_glyph_px: 9.0 }
+    }
+}
+
+/// One layout problem, stated so an agent can act on it without looking at a picture.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Issue {
+    /// `off_screen`, `clipped_by_screen`, `overflows_parent`, `overflows_width`, `small_glyphs`,
+    /// `missing_glyph`, `text_overlap` or `focus_ring_clipped`.
+    pub kind: &'static str,
+    pub entity: EntityId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The other element, for overlaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other: Option<EntityId>,
+    /// What was measured, in pixels, e.g. "text 412 px wide in a 300 px card".
+    pub detail: String,
+}
+
+/// The geometric layout checks: everything a person would otherwise find by eye that the layout
+/// already knows. Content inside scroll viewports is exempt from screen clipping (scrolling is
+/// how it gets on screen), but not from overflowing its own card.
+pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> {
+    let texts = world.view::<UiText>();
+    let panels = world.view::<UiPanel>();
+    let buttons = world.view::<UiButton>();
+    let screen = [0.0, 0.0, layout.width, layout.height];
+    let name = |e: EntityId| world.name(e).map(String::from);
+    let mut out = Vec::new();
+    let mut issue = |kind, e: EntityId, other: Option<EntityId>, detail: String| {
+        out.push(Issue { kind, entity: e, name: name(e), other, detail })
+    };
+    let r = |v: f32| v.round() as i64;
+    // Which box holds an element's text: its own panel/image, else its nearest UI ancestor panel.
+    let card = |el: &Element| -> Option<(EntityId, [f32; 4])> {
+        if el.has_panel || el.has_image {
+            return Some((el.entity, el.rect));
+        }
+        let p = layout.up(el.parent?, |a| panels.contains(a))?;
+        Some((p, layout.get(p)?.rect))
+    };
+    let inside = |a: [f32; 4], b: [f32; 4]| {
+        a[0] >= b[0] - 0.5 && a[1] >= b[1] - 0.5 && a[0] + a[2] <= b[0] + b[2] + 0.5 && a[1] + a[3] <= b[1] + b[3] + 0.5
+    };
+    let mut drawn_text: Vec<(EntityId, [f32; 4])> = Vec::new();
+    for el in &layout.elements {
+        if !el.visible || el.opacity <= 0.0 {
+            continue;
+        }
+        let e = el.entity;
+        let scrolled = el.clip.is_some();
+        let shown = el.text_rect.unwrap_or(el.rect);
+        if !scrolled && intersect(shown, screen).is_none() && shown[2] > 0.0 && shown[3] > 0.0 {
+            issue(
+                "off_screen",
+                e,
+                None,
+                format!(
+                    "at [{}, {}] size {}x{} on a {}x{} screen",
+                    r(shown[0]),
+                    r(shown[1]),
+                    r(shown[2]),
+                    r(shown[3]),
+                    r(layout.width),
+                    r(layout.height)
+                ),
+            );
+            continue;
+        }
+        if !scrolled && !inside(shown, screen) {
+            issue(
+                "clipped_by_screen",
+                e,
+                None,
+                format!(
+                    "[{}, {}, {}, {}] runs past the {}x{} screen",
+                    r(shown[0]),
+                    r(shown[1]),
+                    r(shown[2]),
+                    r(shown[3]),
+                    r(layout.width),
+                    r(layout.height)
+                ),
+            );
+        }
+        if let (Some(block), Some(tr), Some(t)) = (&el.text, el.text_rect, texts.get(e)) {
+            if !t.visible {
+                continue;
+            }
+            if block.px < opts.min_glyph_px {
+                issue("small_glyphs", e, None, format!("{:.1} px glyphs (minimum {})", block.px, opts.min_glyph_px));
+            }
+            // Glyph 0 is the font's "missing" box: a character the font doesn't have.
+            let missing: String = if block.lines.iter().any(|l| l.glyphs.iter().any(|g| g.0.0 == 0)) {
+                match builtin_font(&t.font) {
+                    Some(f) => t.text.chars().filter(|c| !c.is_whitespace() && f.glyph_id(*c).0 == 0).collect(),
+                    None => "some characters".into(),
+                }
+            } else {
+                String::new()
+            };
+            if !missing.is_empty() {
+                issue("missing_glyph", e, None, format!("the font has no glyph for {missing:?}; it draws as a box"));
+            }
+            if block.max_width > 0.0 {
+                let widest = block.lines.iter().map(|l| l.width).fold(0.0, f32::max);
+                if widest > block.max_width + 0.5 {
+                    issue(
+                        "overflows_width",
+                        e,
+                        None,
+                        format!(
+                            "a line {} px wide in a {} px wrap width (a word too long to break)",
+                            r(widest),
+                            r(block.max_width)
+                        ),
+                    );
+                }
+            }
+            if let Some((c, cr)) = card(el)
+                && !inside(tr, cr)
+            {
+                issue(
+                    "overflows_parent",
+                    e,
+                    Some(c).filter(|c| *c != e),
+                    format!(
+                        "text [{}, {}, {}x{}] in a [{}, {}, {}x{}] box",
+                        r(tr[0]),
+                        r(tr[1]),
+                        r(tr[2]),
+                        r(tr[3]),
+                        r(cr[0]),
+                        r(cr[1]),
+                        r(cr[2]),
+                        r(cr[3])
+                    ),
+                );
+            }
+            let visible = match el.clip {
+                Some(c) => intersect(tr, c),
+                None => Some(tr),
+            };
+            if let Some(v) = visible {
+                drawn_text.push((e, v));
+            }
+        }
+        if let Some(b) = buttons.get(e)
+            && b.enabled
+            && b.focusable
+        {
+            // Would the ring show whole when this button has focus? (A clipped focus ring is
+            // one of the bugs people found by eye.)
+            let g = b.focus_width * layout.unit;
+            let ring = [el.rect[0] - g, el.rect[1] - g, el.rect[2] + 2.0 * g, el.rect[3] + 2.0 * g];
+            let bound = match el.clip {
+                Some(c) => {
+                    // In a viewport the button scrolls into view, so only the sideways fit counts.
+                    [c[0], ring[1], c[2], ring[3]]
+                }
+                None => screen,
+            };
+            if g > 0.0 && b.focus_color[3] > 0.0 && !inside(ring, bound) {
+                issue(
+                    "focus_ring_clipped",
+                    e,
+                    None,
+                    format!(
+                        "ring [{}, {}, {}x{}] doesn't fit in [{}, {}, {}x{}]",
+                        r(ring[0]),
+                        r(ring[1]),
+                        r(ring[2]),
+                        r(ring[3]),
+                        r(bound[0]),
+                        r(bound[1]),
+                        r(bound[2]),
+                        r(bound[3])
+                    ),
+                );
+            }
+        }
+    }
+    for (i, (a, ra)) in drawn_text.iter().enumerate() {
+        for (b, rb) in &drawn_text[i + 1..] {
+            if let Some(o) = intersect(*ra, *rb)
+                && o[2] * o[3] > 1.0
+                && layout.up(*a, |x| x == *b).is_none()
+                && layout.up(*b, |x| x == *a).is_none()
+            {
+                issue("text_overlap", *a, Some(*b), format!("{}x{} px of text overlap", r(o[2]), r(o[3])));
+            }
+        }
+    }
+    out
+}
+
+/// A built-in font by `UiText.font` name, parsed once.
+fn builtin_font(name: &str) -> Option<&'static FontArc> {
+    static PARSED: [std::sync::OnceLock<FontArc>; BUILTIN.len()] =
+        [const { std::sync::OnceLock::new() }; BUILTIN.len()];
+    let i = builtin_index(name)?;
+    Some(PARSED[i].get_or_init(|| FontArc::try_from_slice(BUILTIN[i].1).expect("built-in font")))
+}
+
+/// One element of the accessibility tree a screen reader walks (VoiceOver on Apple).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccessibleElement {
+    pub entity: EntityId,
+    /// What it says: a button's own text (or its action), or a text element's words.
+    pub label: String,
+    /// `button` or `text`.
+    pub role: &'static str,
+    /// Where it is on screen, in pixels `[x, y, w, h]`; activating it taps the centre.
+    pub frame: [f32; 4],
+}
+
+/// The screen's accessibility tree, in reading order (top to bottom, then left to right): every
+/// drawn, enabled button (labelled by the text inside it) and every text that isn't part of one.
+pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
+    let buttons = world.view::<UiButton>();
+    let texts = world.view::<UiText>();
+    let shown = |el: &Element| el.drawn() && el.clip.is_none_or(|c| intersect(c, el.rect).is_some());
+    let mut out = Vec::new();
+    for el in layout.elements.iter().filter(|el| shown(el)) {
+        let e = el.entity;
+        if let Some(b) = buttons.get(e) {
+            if !b.enabled {
+                continue;
+            }
+            // The button's words: its own text, else the first text inside it, else its action.
+            let inner = layout
+                .elements
+                .iter()
+                .filter(|c| c.entity != e && layout.up(c.entity, |a| a == e).is_some())
+                .find_map(|c| texts.get(c.entity).filter(|t| !t.text.is_empty()).map(|t| t.text.clone()));
+            let label = texts
+                .get(e)
+                .filter(|t| !t.text.is_empty())
+                .map(|t| t.text.clone())
+                .or(inner)
+                .unwrap_or_else(|| b.action.clone());
+            out.push(AccessibleElement { entity: e, label, role: "button", frame: el.rect });
+        } else if let Some(t) = texts.get(e)
+            && !t.text.is_empty()
+            && layout.up(e, |a| a != e && buttons.contains(a)).is_none()
+        {
+            out.push(AccessibleElement {
+                entity: e,
+                label: t.text.replace('\n', " "),
+                role: "text",
+                frame: el.text_rect.unwrap_or(el.rect),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        let row = |r: [f32; 4]| (r[1] / 8.0).floor() as i64;
+        (row(a.frame), a.frame[0] as i64, a.entity).cmp(&(row(b.frame), b.frame[0] as i64, b.entity))
+    });
+    out
+}
+
+/// The furthest a scroll viewport's offset can go on each axis, in UI units.
+pub fn scroll_limit(el: &Element, unit: f32) -> [f32; 2] {
+    let c = el.scroll_content.unwrap_or([0.0, 0.0]);
+    [(c[0] - el.rect[2] / unit).max(0.0), (c[1] - el.rect[3] / unit).max(0.0)]
+}
+
+/// The focus ring around a focused button, in pixels, if it should be drawn.
+pub fn focus_ring(el: &Element, b: &UiButton, unit: f32) -> Option<[f32; 4]> {
+    if !b.focused || b.focus_color[3] <= 0.0 || b.focus_width <= 0.0 {
+        return None;
+    }
+    let g = b.focus_width * unit;
+    Some([el.rect[0] - g, el.rect[1] - g, el.rect[2] + 2.0 * g, el.rect[3] + 2.0 * g])
+}
+
+fn image_box(im: &UiImage, (tw, th): (u32, u32), unit: f32) -> [f32; 2] {
+    let aspect = tw as f32 / th.max(1) as f32;
+    let [sw, sh] = im.size;
+    let (w, h) = match (sw > 0.0, sh > 0.0) {
+        (true, true) => (sw, sh),
+        (true, false) => (sw, sw / aspect),
+        (false, true) => (sh * aspect, sh),
+        (false, false) => (tw as f32, th as f32),
+    };
+    [w * unit, h * unit]
+}
+
+/// Word wrap for centred text (subtitles, cards): the narrowest width that needs no more lines
+/// than greedy wrapping at `max_width`, so lines come out even instead of leaving one word alone.
+pub fn layout_balanced(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<Line> {
+    let greedy = layout(f, px, text, max_width);
+    if max_width <= 0.0 || greedy.len() < 2 {
+        return greedy;
+    }
+    let (mut lo, mut hi) = (max_width * 0.3, max_width);
+    let mut best = greedy;
+    for _ in 0..10 {
+        let mid = (lo + hi) * 0.5;
+        let lines = layout(f, px, text, mid);
+        if lines.len() <= best.len() {
+            hi = mid;
+            best = lines;
+        } else {
+            lo = mid;
+        }
+    }
+    best
+}
+
+/// Greedy word wrap: breaks at spaces once a line passes `max_width` pixels (0 = never), and at
+/// every `\n`. Pen positions include kerning.
+pub fn layout(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<Line> {
+    let sf = f.as_scaled(px_scale(f, px));
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut line = Line { glyphs: Vec::new(), width: 0.0 };
+        let mut pen = 0.0f32;
+        let mut prev: Option<GlyphId> = None;
+        let space = sf.h_advance(f.glyph_id(' '));
+        for (wi, word) in para.split(' ').enumerate() {
+            // Measure the word on its own.
+            let mut glyphs = Vec::new();
+            let mut wpen = 0.0f32;
+            let mut wprev: Option<GlyphId> = None;
+            for c in word.chars() {
+                let id = f.glyph_id(c);
+                if let Some(p) = wprev {
+                    wpen += sf.kern(p, id);
+                }
+                glyphs.push((id, wpen));
+                wpen += sf.h_advance(id);
+                wprev = Some(id);
+            }
+            let lead = if wi == 0 { 0.0 } else { space };
+            let kern = match (prev, glyphs.first()) {
+                (Some(p), Some(&(g, _))) if lead == 0.0 => sf.kern(p, g),
+                _ => 0.0,
+            };
+            if max_width > 0.0 && !line.glyphs.is_empty() && pen + lead + wpen > max_width {
+                lines.push(std::mem::replace(&mut line, Line { glyphs: Vec::new(), width: 0.0 }));
+                pen = 0.0;
+            } else {
+                pen += lead + kern;
+            }
+            for (id, x) in glyphs {
+                line.glyphs.push((id, pen + x));
+            }
+            pen += wpen;
+            line.width = pen;
+            prev = wprev.or(prev);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velay_core::{Op, ops::apply_batch};
+
+    #[test]
+    fn wraps_words_at_max_width() {
+        let f = FontArc::try_from_slice(SANS).unwrap();
+        let one = layout(&f, 20.0, "And the man gave names to all cattle", 0.0);
+        assert_eq!(one.len(), 1);
+        let wrapped = layout(&f, 20.0, "And the man gave names to all cattle", 120.0);
+        assert!(wrapped.len() >= 3, "{} lines", wrapped.len());
+        assert!(wrapped.iter().all(|l| l.width <= 120.0 + 1e-3 || l.glyphs.len() <= 7));
+        assert_eq!(layout(&f, 20.0, "a\nb", 0.0).len(), 2);
+        // Balanced: same line count, no lonely last word.
+        let text = "The one that follows comes close and looks at him. It speaks, as they all do.";
+        let greedy = layout(&f, 20.0, text, 600.0);
+        let even = layout_balanced(&f, 20.0, text, 600.0);
+        assert_eq!(greedy.len(), even.len());
+        let spread = |ls: &[Line]| {
+            ls.iter().map(|l| l.width).fold(0.0, f32::max) - ls.iter().map(|l| l.width).fold(f32::MAX, f32::min)
+        };
+        assert!(spread(&even) < spread(&greedy) * 0.5, "{} vs {}", spread(&even), spread(&greedy));
+    }
+
+    #[test]
+    fn anchors_place_boxes() {
+        let screen = [0.0, 0.0, 1280.0, 720.0];
+        assert_eq!(place(screen, UiAnchor::BottomRight, [0.0, 0.0], [100.0, 50.0]), [1180.0, 670.0, 100.0, 50.0]);
+        assert_eq!(place(screen, UiAnchor::Center, [10.0, -10.0], [100.0, 50.0]), [600.0, 325.0, 100.0, 50.0]);
+    }
+
+    fn world(ops: serde_json::Value) -> World {
+        let mut w = World::new();
+        let ops: Vec<Op> = serde_json::from_value(ops).unwrap();
+        apply_batch(&mut w, &ops).unwrap();
+        w
+    }
+
+    #[test]
+    fn checks_catch_the_bugs_people_found_by_eye() {
+        let w = world(serde_json::json!([
+            // A card whose label is wrapped at a width wider than the card itself.
+            {"op": "spawn", "name": "card", "components": {"UiPanel": {"anchor": "top_left", "offset": [20, 20], "size": [200, 80]}}},
+            {"op": "spawn", "name": "label", "components": {"UiText": {"text": "Restore purchases and unlock everything", "font_size": 24,
+                "max_width": 600, "anchor": "top_left"}, "Parent": {"entity": "card"}}},
+            // Tiny prompt glyphs.
+            {"op": "spawn", "name": "prompt", "components": {"UiText": {"text": "press A", "font_size": 6, "anchor": "bottom", "offset": [0, -20]}}},
+            // A button flush with the screen edge: its focus ring is cut off.
+            {"op": "spawn", "name": "back", "components": {"UiPanel": {"anchor": "top_right", "size": [100, 40]}, "UiButton": {}}},
+            // Two labels on top of each other, and one off the screen.
+            {"op": "spawn", "name": "a", "components": {"UiText": {"text": "Score", "anchor": "center"}}},
+            {"op": "spawn", "name": "b", "components": {"UiText": {"text": "Level", "anchor": "center", "offset": [10, 5]}}},
+            {"op": "spawn", "name": "gone", "components": {"UiText": {"text": "hi", "anchor": "center", "offset": [2000, 0]}}},
+            // A character the font doesn't have.
+            {"op": "spawn", "name": "erase", "components": {"UiText": {"text": "⌫", "anchor": "top_right", "offset": [-60, 300]}}},
+            // A word too long for its wrap width.
+            {"op": "spawn", "name": "long", "components": {"UiText": {"text": "Supercalifragilistic", "max_width": 50, "anchor": "top", "offset": [0, 300]}}}
+        ]));
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let issues = check(&w, &l, &CheckOptions::default());
+        let has = |kind: &str, who: &str| issues.iter().any(|i| i.kind == kind && i.name.as_deref() == Some(who));
+        assert!(has("overflows_parent", "label"), "{issues:#?}");
+        assert!(has("small_glyphs", "prompt"));
+        assert!(has("focus_ring_clipped", "back"));
+        assert!(has("text_overlap", "a"));
+        assert!(has("off_screen", "gone"));
+        assert!(has("overflows_width", "long"));
+        assert!(has("missing_glyph", "erase"), "{issues:#?}");
+        // Fixing each one clears it.
+        let fixed = world(serde_json::json!([
+            {"op": "spawn", "name": "card", "components": {"UiPanel": {"anchor": "top_left", "offset": [20, 20], "size": [200, 80]}}},
+            {"op": "spawn", "name": "label", "components": {"UiText": {"text": "Restore purchases", "font_size": 24,
+                "max_width": 190, "anchor": "top_left"}, "Parent": {"entity": "card"}}},
+            {"op": "spawn", "name": "prompt", "components": {"UiText": {"text": "press A", "font_size": 14, "anchor": "bottom", "offset": [0, -20]}}},
+            {"op": "spawn", "name": "back", "components": {"UiPanel": {"anchor": "top_right", "offset": [-10, 10], "size": [100, 40]}, "UiButton": {}}},
+            {"op": "spawn", "name": "a", "components": {"UiText": {"text": "Score", "anchor": "center"}}},
+            {"op": "spawn", "name": "b", "components": {"UiText": {"text": "Level", "anchor": "center", "offset": [0, 60]}}}
+        ]));
+        let l = layout_world(&fixed, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        assert_eq!(check(&fixed, &l, &CheckOptions::default()), vec![]);
+    }
+
+    #[test]
+    fn dynamic_type_scales_text_and_the_checks_see_it() {
+        let ops = |scale: f32| {
+            serde_json::json!([
+                {"op": "spawn", "name": "settings", "components": {"UiSettings": {"text_scale": scale}}},
+                {"op": "spawn", "name": "card", "components": {"UiPanel": {"anchor": "top_left", "offset": [20, 20], "size": [300, 60]}}},
+                {"op": "spawn", "name": "label", "components": {"UiText": {"text": "Restore", "font_size": 24, "anchor": "left", "offset": [10, 0]}, "Parent": {"entity": "card"}}},
+                {"op": "spawn", "name": "play", "components": {"UiPanel": {"anchor": "center", "size": [200, 60]}, "UiButton": {"action": "play"}, "UiText": {"text": "Play"}}}
+            ])
+        };
+        let w = world(ops(1.0));
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        assert!(check(&w, &l, &CheckOptions::default()).is_empty());
+        let id = |w: &World, n: &str| w.resolve(&velay_core::EntityRef::Name(n.into())).unwrap();
+        let px1 = l.get(id(&w, "label")).unwrap().text.as_ref().unwrap().px;
+        // At the largest accessibility size the label outgrows its card, and the checks say so.
+        let w3 = world(ops(3.1));
+        let l3 = layout_world(&w3, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        assert!((l3.get(id(&w3, "label")).unwrap().text.as_ref().unwrap().px - px1 * 3.1).abs() < 0.01);
+        let issues = check(&w3, &l3, &CheckOptions::default());
+        assert!(
+            issues.iter().any(|i| i.kind == "overflows_parent" && i.name.as_deref() == Some("label")),
+            "{issues:#?}"
+        );
+        // VoiceOver reads the label, then the button by its own words, top to bottom.
+        let tree = accessibility(&w, &l);
+        assert_eq!(
+            tree.iter().map(|a| (a.role, a.label.as_str())).collect::<Vec<_>>(),
+            [("text", "Restore"), ("button", "Play")]
+        );
+    }
+
+    #[test]
+    fn scrolled_children_shift_and_clip() {
+        let w = world(serde_json::json!([
+            {"op": "spawn", "name": "list", "components": {
+                "UiPanel": {"anchor": "top_left", "size": [200, 100]},
+                "UiScroll": {"offset": [0, 30]}}},
+            {"op": "spawn", "name": "row0", "components": {
+                "UiPanel": {"anchor": "top_left", "size": [200, 40]}, "Parent": {"entity": "list"}}},
+            {"op": "spawn", "name": "row3", "components": {
+                "UiPanel": {"anchor": "top_left", "offset": [0, 150], "size": [200, 40]}, "Parent": {"entity": "list"}}}
+        ]));
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let id = |n: &str| w.resolve(&velay_core::EntityRef::Name(n.into())).unwrap();
+        let row0 = l.get(id("row0")).unwrap();
+        assert_eq!(row0.rect[1], -30.0, "scrolled up by the offset");
+        assert_eq!(row0.clip, Some([0.0, 0.0, 200.0, 100.0]));
+        assert!(row0.drawn(), "partly inside the viewport");
+        let row3 = l.get(id("row3")).unwrap();
+        assert!(!row3.drawn(), "below the viewport: clipped away");
+        // Clicks at y=5 land on row0 (visible part); at y=95 on the list itself (row3 is clipped).
+        assert_eq!(l.hit(10.0, 5.0), Some(id("row0")));
+        assert_eq!(l.hit(10.0, 95.0), Some(id("list")));
+        let list = l.get(id("list")).unwrap();
+        assert_eq!(list.scroll_content, Some([200.0, 190.0]));
+        assert_eq!(scroll_limit(list, l.unit), [0.0, 90.0]);
+    }
+}

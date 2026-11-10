@@ -1,0 +1,442 @@
+//! Pointers and UI interaction: taps on the world and on UI, buttons, focus with pad or keyboard
+//! navigation, and scrolling viewports.
+//!
+//! The `ui.pointers` system reads [`Input::pointers`] each tick. A pointer first hits the screen
+//! UI (the topmost element that shows something or is a button or scroll viewport); if it misses
+//! the UI it picks the world through the active camera ([`crate::pick`]). XR aim rays pick the
+//! world directly.
+//!
+//! Events (see [`crate::events`]):
+//! - `pointer_down` / `pointer_up`: `{pointer, kind, pos, ui, ...hit}`;
+//! - `tap`: a press and release on the same target without dragging, with the full hit: for the
+//!   world `{point, normal, uv, triangle, face}`, so a tap on a cube face names the cell;
+//! - `ui_click` on the button: `{action, via: "pointer" | "pad"}`;
+//! - `ui_focus` on the newly focused button.
+//!
+//! Navigation actions, edge-triggered: `ui_up`, `ui_down`, `ui_left`, `ui_right` move focus to
+//! the nearest focusable button in that direction; `ui_confirm` clicks the focused one. Moving
+//! focus scrolls its viewport so the button is in view.
+
+use crate::events::emit;
+use crate::pick::{Hit, Ray, camera_ray, raycast, raycast_panels};
+use glam::Vec3;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use velay_core::{EntityId, Input, PointerKind, PointerPhase, UiButton, UiImage, UiPanel, UiScroll, UiText, World};
+use velay_ui::{Fonts, Layout};
+
+/// A drag must move this many pixels before it scrolls instead of tapping.
+const DRAG_SLOP: f32 = 8.0;
+const NAV: [(&str, [f32; 2]); 4] =
+    [("ui_up", [0.0, -1.0]), ("ui_down", [0.0, 1.0]), ("ui_left", [-1.0, 0.0]), ("ui_right", [1.0, 0.0])];
+
+/// What a pointer is over.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "on", rename_all = "snake_case")]
+pub enum PointerTarget {
+    /// A UI element (and the enabled button it belongs to, if any).
+    Ui {
+        entity: EntityId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        button: Option<EntityId>,
+        /// The world-space panel (`UiWorld`) it's on, or none for the screen.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        panel: Option<EntityId>,
+    },
+    /// A mesh in the world.
+    World(Hit),
+}
+
+impl PointerTarget {
+    /// The entity that a tap would be "on": the button for UI, the mesh for the world.
+    fn key(&self) -> EntityId {
+        match self {
+            PointerTarget::Ui { entity, button, .. } => button.unwrap_or(*entity),
+            PointerTarget::World(h) => h.entity,
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self {
+            PointerTarget::Ui { entity, button, panel } => {
+                let mut v = json!({"ui": true, "element": entity, "button": button});
+                if let Some(p) = panel {
+                    v["panel"] = json!(p);
+                }
+                v
+            }
+            PointerTarget::World(h) => {
+                let mut v = serde_json::to_value(h).unwrap_or(Value::Null);
+                v["ui"] = json!(false);
+                v
+            }
+        }
+    }
+}
+
+struct Press {
+    target: Option<PointerTarget>,
+    /// The layout space the press is measured in: the screen (`None`) or a world-space panel.
+    space: Option<EntityId>,
+    start: [f32; 2],
+    last: [f32; 2],
+    /// The scroll viewport the press started in, if any.
+    scroll: Option<EntityId>,
+    dragged: bool,
+}
+
+/// Pointer state carried between ticks, and what each pointer is over this tick. A resource: it
+/// doesn't affect `World::hash()` and isn't saved. Game code reads [`Pointers::over`].
+#[derive(Default)]
+pub struct Pointers {
+    presses: BTreeMap<u32, Press>,
+    prev_held: BTreeSet<String>,
+    /// What each active pointer is over this tick, by pointer id.
+    pub over: BTreeMap<u32, PointerTarget>,
+    fonts: Option<Fonts>,
+    image_sizes: BTreeMap<String, Option<(u32, u32)>>,
+}
+
+/// Lays out the world's UI for hit testing on a `screen`-sized view.
+pub fn ui_layout(world: &mut World, screen: [f32; 2]) -> Layout {
+    let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());
+    let st = world.resource_or_default::<Pointers>();
+    let mut fonts = st.fonts.take().unwrap_or_else(|| Fonts::new(root.clone()));
+    let mut sizes = std::mem::take(&mut st.image_sizes);
+    let layout = velay_ui::layout_world(world, &mut fonts, screen[0], screen[1], &mut |path| {
+        *sizes.entry(path.to_string()).or_insert_with(|| {
+            let p = velay_assets::resolve(root.as_deref(), path);
+            image::image_dimensions(p).ok()
+        })
+    });
+    let st = world.resource_or_default::<Pointers>();
+    st.fonts = Some(fonts);
+    st.image_sizes = sizes;
+    layout
+}
+
+/// Lays out one world-space panel's UI for hit testing.
+fn panel_layout(world: &mut World, panel: EntityId) -> Layout {
+    let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());
+    let st = world.resource_or_default::<Pointers>();
+    let mut fonts = st.fonts.take().unwrap_or_else(|| Fonts::new(root.clone()));
+    let layout = velay_ui::layout_panel(world, panel, &mut fonts, &mut |path| {
+        image::image_dimensions(velay_assets::resolve(root.as_deref(), path)).ok()
+    });
+    world.resource_or_default::<Pointers>().fonts = Some(fonts);
+    layout
+}
+
+/// What a pointer is over and where, in its layout space: the screen UI first, then the nearer
+/// of a world-space panel and a mesh along its ray (XR aim rays skip the screen).
+fn locate(
+    world: &mut World,
+    layouts: &mut BTreeMap<Option<EntityId>, Layout>,
+    p: &velay_core::Pointer,
+    screen: [f32; 2],
+) -> (Option<PointerTarget>, Option<EntityId>, [f32; 2]) {
+    let ray = match (p.kind, p.ray) {
+        (PointerKind::XrAim, Some(r)) => Ray::new(Vec3::from(r.origin), Vec3::from(r.dir)),
+        _ => {
+            if let Some(t) = ui_hit(world, &layouts[&None], p.pos[0], p.pos[1], None) {
+                return (Some(t), None, p.pos);
+            }
+            match camera_ray(world, p.pos, screen) {
+                Some(r) => r,
+                None => return (None, None, p.pos),
+            }
+        }
+    };
+    let mesh = raycast(world, ray, f32::MAX);
+    match raycast_panels(world, ray, f32::MAX) {
+        Some(ph) if mesh.as_ref().is_none_or(|m| ph.distance <= m.distance + 1e-4) => {
+            let key = Some(ph.panel);
+            let l: &Layout = layouts.entry(key).or_insert_with(|| panel_layout(world, ph.panel));
+            let pos = [ph.uv[0] * l.width, ph.uv[1] * l.height];
+            let t = ui_hit(world, l, pos[0], pos[1], key).unwrap_or(PointerTarget::Ui {
+                entity: ph.panel,
+                button: None,
+                panel: key,
+            });
+            (Some(t), key, pos)
+        }
+        _ => (mesh.map(PointerTarget::World), None, p.pos),
+    }
+}
+
+/// Whether a UI element catches pointers: buttons and scroll viewports always, other elements
+/// only where they show something (a transparent full-screen panel doesn't block the world).
+fn catches(world: &World, e: EntityId) -> bool {
+    if world.has::<UiButton>(e) || world.has::<UiScroll>(e) || world.has::<UiText>(e) || world.has::<UiImage>(e) {
+        return true;
+    }
+    world.get::<UiPanel>(e).is_some_and(|p| p.color[3] > 0.01 || (p.border_width > 0.0 && p.border_color[3] > 0.01))
+}
+
+fn ui_hit(world: &World, layout: &Layout, x: f32, y: f32, panel: Option<EntityId>) -> Option<PointerTarget> {
+    let el = layout.elements.iter().rev().find(|el| {
+        el.drawn()
+            && velay_ui::contains(el.rect, x, y)
+            && el.clip.is_none_or(|c| velay_ui::contains(c, x, y))
+            && catches(world, el.entity)
+    })?;
+    let buttons = world.view::<UiButton>();
+    let button = layout.up(el.entity, |a| buttons.get(a).is_some_and(|b| b.enabled));
+    Some(PointerTarget::Ui { entity: el.entity, button, panel })
+}
+
+fn scroll_of(world: &World, layout: &Layout, e: EntityId) -> Option<EntityId> {
+    let scrolls = world.view::<UiScroll>();
+    layout.up(e, |a| scrolls.contains(a))
+}
+
+/// Scrolls a viewport by `delta` UI units, kept within its content.
+fn scroll_by(world: &mut World, layout: &Layout, e: EntityId, delta: [f32; 2]) {
+    let Some(el) = layout.get(e) else { return };
+    let max = velay_ui::scroll_limit(el, layout.unit);
+    let mut scrolls = world.view_mut::<UiScroll>();
+    let Some(s) = scrolls.get_mut(e) else { return };
+    let mut o = s.offset;
+    if s.horizontal {
+        o[0] = (o[0] + delta[0]).clamp(0.0, max[0]);
+    }
+    if s.vertical {
+        o[1] = (o[1] + delta[1]).clamp(0.0, max[1]);
+    }
+    if o != s.offset {
+        s.offset = o;
+    }
+}
+
+/// System: pointers, buttons, focus and scrolling for this tick.
+pub fn ui_pointers(world: &mut World) {
+    let input = world.resource::<Input>().cloned().unwrap_or_default();
+    let prev_held = std::mem::take(&mut world.resource_or_default::<Pointers>().prev_held);
+    let pressed_now = |a: &str| input.held(a) && !prev_held.contains(a);
+    let nav: Option<[f32; 2]> = NAV.iter().find(|(a, _)| pressed_now(a)).map(|(_, d)| *d);
+    let confirm = pressed_now("ui_confirm");
+    let has_ui = !world.view::<UiButton>().is_empty() || !world.view::<UiScroll>().is_empty();
+    let has_presses = !world.resource_or_default::<Pointers>().presses.is_empty();
+    let stale = world.view::<UiButton>().values().iter().any(|b| b.hovered || b.pressed);
+    if input.pointers.is_empty() && nav.is_none() && !confirm && !has_presses && !stale {
+        let st = world.resource_or_default::<Pointers>();
+        st.over.clear();
+        st.prev_held = input.held.clone();
+        return;
+    }
+    let screen = input.screen_size();
+    let layout = if has_ui || !world.view::<UiPanel>().is_empty() || !world.view::<UiText>().is_empty() {
+        ui_layout(world, screen)
+    } else {
+        Layout::default()
+    };
+
+    let mut over: BTreeMap<u32, PointerTarget> = BTreeMap::new();
+    let mut hovered: BTreeSet<EntityId> = BTreeSet::new();
+    let mut presses = std::mem::take(&mut world.resource_or_default::<Pointers>().presses);
+    let mut events: Vec<(&'static str, Option<EntityId>, Value)> = Vec::new();
+    let mut scrolls: Vec<(Option<EntityId>, EntityId, [f32; 2])> = Vec::new();
+    let mut layouts: BTreeMap<Option<EntityId>, Layout> = BTreeMap::new();
+    layouts.insert(None, layout);
+    let mut active = BTreeSet::new();
+    let mut pointers = input.pointers.clone();
+    pointers.sort_by_key(|p| p.id);
+    for p in &pointers {
+        active.insert(p.id);
+        let (target, space, at) = locate(world, &mut layouts, p, screen);
+        let base = |t: &Option<PointerTarget>| {
+            let mut v = t.as_ref().map(PointerTarget::json).unwrap_or_else(|| json!({"ui": false}));
+            v["pointer"] = json!(p.id);
+            v["kind"] = json!(p.kind);
+            v["pos"] = json!(p.pos);
+            v
+        };
+        // The wheel scrolls whatever viewport is under the pointer.
+        if p.scroll != [0.0, 0.0]
+            && let Some(PointerTarget::Ui { entity, .. }) = &target
+            && let Some(s) = scroll_of(world, &layouts[&space], *entity)
+        {
+            let unit = layouts[&space].unit;
+            scrolls.push((space, s, [p.scroll[0] / unit, p.scroll[1] / unit]));
+        }
+        match p.phase {
+            PointerPhase::Hover => {}
+            PointerPhase::Down => {
+                events.push(("pointer_down", target.as_ref().map(PointerTarget::key), base(&target)));
+                let scroll = match &target {
+                    Some(PointerTarget::Ui { entity, .. }) => scroll_of(world, &layouts[&space], *entity),
+                    _ => None,
+                };
+                presses
+                    .insert(p.id, Press { target: target.clone(), space, start: at, last: at, scroll, dragged: false });
+            }
+            PointerPhase::Held => {
+                if let Some(press) = presses.get_mut(&p.id)
+                    && press.space == space
+                {
+                    let moved = ((at[0] - press.start[0]).powi(2) + (at[1] - press.start[1]).powi(2)).sqrt();
+                    if moved > DRAG_SLOP {
+                        press.dragged = true;
+                    }
+                    if press.dragged
+                        && let Some(s) = press.scroll
+                    {
+                        // Content follows the finger: dragging up scrolls further down.
+                        let unit = layouts[&space].unit;
+                        let d = [(press.last[0] - at[0]) / unit, (press.last[1] - at[1]) / unit];
+                        scrolls.push((space, s, d));
+                    }
+                    press.last = at;
+                }
+            }
+            PointerPhase::Up => {
+                events.push(("pointer_up", target.as_ref().map(PointerTarget::key), base(&target)));
+                if let Some(press) = presses.remove(&p.id)
+                    && !press.dragged
+                    && let (Some(a), Some(b)) = (&press.target, &target)
+                    && a.key() == b.key()
+                {
+                    events.push(("tap", Some(b.key()), base(&target)));
+                    if let PointerTarget::Ui { button: Some(btn), .. } = b {
+                        let action = world.get::<UiButton>(*btn).map(|x| x.action).unwrap_or_default();
+                        events.push((
+                            "ui_click",
+                            Some(*btn),
+                            json!({"action": action, "via": "pointer", "pointer": p.id}),
+                        ));
+                    }
+                }
+            }
+        }
+        if p.phase != PointerPhase::Up
+            && let Some(PointerTarget::Ui { button: Some(b), .. }) = &target
+        {
+            hovered.insert(*b);
+        }
+        if let Some(t) = target {
+            over.insert(p.id, t);
+        }
+    }
+    // A pointer that vanished without an `up` (a cancelled touch) ends its press silently.
+    presses.retain(|id, _| active.contains(id));
+    let pressed: BTreeSet<EntityId> = presses
+        .values()
+        .filter_map(|pr| match &pr.target {
+            Some(PointerTarget::Ui { button: Some(b), .. }) if !pr.dragged => Some(*b),
+            _ => None,
+        })
+        .collect();
+
+    for (space, s, d) in scrolls {
+        scroll_by(world, &layouts[&space], s, d);
+    }
+    let layout = layouts.remove(&None).unwrap_or_default();
+
+    // Pad and keyboard focus.
+    if nav.is_some() || confirm {
+        let focused = world.view::<UiButton>().iter().find(|(_, b)| b.focused).map(|(e, _)| e);
+        if confirm && let Some(f) = focused {
+            let action = world.get::<UiButton>(f).map(|b| b.action).unwrap_or_default();
+            events.push(("ui_click", Some(f), json!({"action": action, "via": "pad"})));
+        }
+        if let Some(dir) = nav {
+            let next = next_focus(world, &layout, focused, dir);
+            if let Some(n) = next
+                && Some(n) != focused
+            {
+                {
+                    let mut buttons = world.view_mut::<UiButton>();
+                    for (e, b) in buttons.iter_mut() {
+                        b.focused = e == n;
+                    }
+                }
+                events.push(("ui_focus", Some(n), json!({})));
+                scroll_into_view(world, &layout, n);
+            }
+        }
+    }
+
+    {
+        let mut buttons = world.view_mut::<UiButton>();
+        for (e, b) in buttons.iter_mut() {
+            let (h, pr) = (hovered.contains(&e), pressed.contains(&e));
+            if b.hovered != h {
+                b.hovered = h;
+            }
+            if b.pressed != pr {
+                b.pressed = pr;
+            }
+        }
+    }
+    for (kind, e, data) in events {
+        emit(world, kind, e, data);
+    }
+    let st = world.resource_or_default::<Pointers>();
+    st.presses = presses;
+    st.over = over;
+    st.prev_held = input.held.clone();
+}
+
+/// The focusable button nearest `from` in direction `dir` (or the top-left-most one when nothing
+/// has focus). Nearness weighs sideways offset double, so focus moves along rows and columns.
+fn next_focus(world: &World, layout: &Layout, from: Option<EntityId>, dir: [f32; 2]) -> Option<EntityId> {
+    let buttons = world.view::<UiButton>();
+    let center = |e: EntityId| layout.get(e).map(|el| [el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5]);
+    // Inside a scroll viewport, buttons scrolled out of view still take focus (that is how a pad
+    // reaches them); anything hidden or faded out does not.
+    let candidates: Vec<(EntityId, [f32; 2])> = layout
+        .elements
+        .iter()
+        .filter(|el| el.visible && el.opacity > 0.0)
+        .filter(|el| buttons.get(el.entity).is_some_and(|b| b.enabled && b.focusable))
+        .filter_map(|el| center(el.entity).map(|c| (el.entity, c)))
+        .collect();
+    let Some(from) = from.and_then(|f| center(f).map(|c| (f, c))) else {
+        return candidates
+            .iter()
+            .min_by(|a, b| {
+                (a.1[1], a.1[0], a.0).partial_cmp(&(b.1[1], b.1[0], b.0)).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|c| c.0);
+    };
+    let mut best: Option<(f32, EntityId)> = None;
+    for &(e, c) in &candidates {
+        if e == from.0 {
+            continue;
+        }
+        let d = [c[0] - from.1[0], c[1] - from.1[1]];
+        let along = d[0] * dir[0] + d[1] * dir[1];
+        if along <= 0.5 {
+            continue;
+        }
+        let side = (d[0] * dir[1] - d[1] * dir[0]).abs();
+        let score = along + 2.0 * side;
+        if best.is_none_or(|(s, be)| score < s - 1e-3 || (score <= s + 1e-3 && e < be)) {
+            best = Some((score, e));
+        }
+    }
+    best.map(|b| b.1).or(Some(from.0))
+}
+
+/// Scrolls every viewport above `e` just enough to show it whole.
+fn scroll_into_view(world: &mut World, layout: &Layout, e: EntityId) {
+    let Some(el) = layout.get(e) else { return };
+    let rect = el.rect;
+    let mut cur = el.parent;
+    let mut shift = [0.0f32, 0.0f32];
+    while let Some(p) = cur {
+        let Some(pel) = layout.get(p) else { break };
+        if world.has::<UiScroll>(p) {
+            let v = pel.rect;
+            let (x0, y0) = (rect[0] - shift[0], rect[1] - shift[1]);
+            let dx = if x0 < v[0] { x0 - v[0] } else { (x0 + rect[2] - (v[0] + v[2])).max(0.0) };
+            let dy = if y0 < v[1] { y0 - v[1] } else { (y0 + rect[3] - (v[1] + v[3])).max(0.0) };
+            if dx != 0.0 || dy != 0.0 {
+                scroll_by(world, layout, p, [dx / layout.unit, dy / layout.unit]);
+                shift = [shift[0] + dx, shift[1] + dy];
+            }
+        }
+        cur = pel.parent;
+    }
+}

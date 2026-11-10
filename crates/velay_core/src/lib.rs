@@ -1,0 +1,44 @@
+//! Velay's world model.
+//!
+//! A game is data plus systems. The data is a [`World`] of entities and components. Every
+//! change an agent makes goes through an [`Op`]: ops are typed, atomic, serializable and
+//! appended to an [`OpLog`], so any world can be replayed, diffed, branched and merged.
+//!
+//! Components are either registered Rust types (fast, typed, with a JSON schema) or
+//! dynamic JSON components (any name the engine hasn't seen, stored as JSON). Dynamic
+//! components let an agent attach game data without writing or compiling Rust.
+
+pub mod approve;
+pub mod builtin;
+pub mod component;
+pub mod entity;
+pub mod ext;
+pub mod game;
+pub mod history;
+pub mod mesh;
+pub mod oplog;
+pub mod ops;
+pub mod schedule;
+pub mod storage;
+pub mod time;
+pub mod world;
+
+pub use approve::{Approved, ApprovedLock, LockViolation, Override};
+pub use builtin::*;
+pub use component::{Component, ComponentInfo};
+pub use entity::{EntityId, EntityRef};
+pub use ext::{ExtContext, Extension, ToolDef};
+pub use game::{
+    AssetRoot, Game, HeadPose, Input, Pointer, PointerKind, PointerPhase, PointerQueue, PointerRay, input_runs,
+};
+pub use history::{CodeSnapshot, Step};
+pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};
+pub use ops::{Op, OpError, OpOutcome};
+pub use schedule::{Schedule, System};
+pub use time::Time;
+pub use world::{World, WorldSnapshot};
+
+pub use glam;
+pub use schemars;
+pub use serde;
+pub use serde_json;

@@ -1,0 +1,7 @@
+{
+  "def": "lock",
+  "doc": "A lock of hair: a tapering strand from its root at the origin up +Y, bent toward -X and twisted about Y as it goes. Lengths in metres, rates in degrees per metre. Mirror, polar or transform copies to make a head of hair.",
+  "params": {"length": 0.12, "root": 0.012, "tip": 0.003, "bend": 220, "twist": 900},
+  "body": {"type": "twist", "degrees_per_meter": "$twist", "child": {"type": "bend", "degrees_per_meter": "$bend", "child":
+    {"type": "capsule", "a": ["$root * 0.4", 0, 0], "b": ["$root * 0.4", "$length", 0], "radius": "$root", "radius_b": "$tip"}}}
+}

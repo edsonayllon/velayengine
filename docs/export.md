@@ -1,0 +1,201 @@
+# Exporting a Velay game
+
+`velay export <target>` packages a project for one platform. The exported game is the
+`velay play` runtime (the **player** in `velay_export::player`): it loads the bundled
+`world.json` + `assets/`, runs the game's schedule on its fixed tick, and draws with the same
+renderer agents capture with. It starts in play mode with no arguments.
+
+```sh
+velay export macos            # → <project>/dist/macos/<Name>.app
+velay export web --release    # → <project>/dist/web/index.html
+velay export ios-sim --smoke  # build, then launch in a simulator and screenshot
+velay export --help           # all targets and flags
+```
+
+Flags: `--release` (optimized), `--out DIR` (default `<project>/dist`), `--generate-only`
+(write the Xcode project / manifest / runner without compiling), `--smoke` (run the result
+briefly where the host can), `--jobs N` (cargo `-j`, default 3).
+
+## Status
+
+Verified on an M1 Pro, macOS, Xcode 27.2, Rust 1.99 (Nov 2026).
+
+| Target | Status | How it was checked |
+|---|---|---|
+| `macos` | **verified** | `.app` built, `plutil -lint`, `codesign --verify --deep --strict`; `--smoke 30` renders offscreen (PNG checked); windowed launch runs |
+| `web` | **builds** | wasm32 compiles, `wasm-bindgen` glue generated; not yet opened in a browser |
+| `ios-sim` | **verified** | `xcodebuild` succeeds; `--smoke` installs and launches in the iOS simulator; screenshot shows the scene. With `--dev`, an agent on the Mac queried and changed the running game |
+| `ios` | **builds** | device `.app` builds unsigned; needs a team to sign and a device |
+| `visionos-sim` | **verified** (windowed) | nightly `-Zbuild-std` staticlib + `xcodebuild`; runs in a shared-space window in the Vision Pro simulator (screenshot checked). With `--dev`, an agent on the Mac queried and changed the running game. The immersive space hasn't been opened yet |
+| `visionos` | **builds** | device `.app` builds unsigned; immersive mode is a spike (below) |
+| `android` | **packaging verified, not linked** | `cargo check`/clippy clean for `aarch64-linux-android`; APK packaging (aapt2, zipalign, apksigner, manifest via `aapt2 dump badging`) verified with a placeholder `.so`. Needs the NDK to link |
+| `quest` | **links and installs** | `velay export quest --dev` builds a signed 47 MB APK that installs on a Quest 3 (needs `ANDROID_HOME`, `ANDROID_NDK_HOME` and the Khronos loader, below). The first launch hasn't run yet: Horizon OS held it behind a system dialog with the headset off |
+| `windows` | **type-checks** | `cargo clippy --target x86_64-pc-windows-msvc` clean (player, Steam, XR). Linking needs a Windows host or `cargo-xwin` |
+| `linux` | **untested here** | needs a Linux host (ALSA headers); the `export` workflow builds and smoke-tests it on ubuntu with lavapipe |
+| `steam` | **verified** (macOS) | host build with Steamworks links `libsteam_api`, `--smoke` passes; SteamPipe scripts written. Overlay/achievements need the Steam client + a real App ID |
+
+## How a build is put together
+
+1. `velay export` writes a **runner crate** at `<engine>/target/velay-export/<game>/runner`:
+   `main.rs` calls `velay_export::player::main(GAME)` (desktop, web) and `lib.rs` expands
+   `velay_export::entry_points!(GAME)` (C entry points for iOS/visionOS, `android_main`).
+   `GAME` is the stock game, or the project's own game crate:
+   ```json
+   "export": { "game": { "path": "../my_game", "package": "my_game", "expr": "my_game::GAME" } }
+   ```
+   It uses the engine's `Cargo.lock` and `target/` dir, so engine dependencies are reused.
+   The engine source is found from where `velay` was built; set `VELAY_ENGINE_DIR` if it moved.
+2. The project is copied as `project/` (`velay.json`, `world.json`, `assets/`, and a
+   `manifest.json` file list); `.velay/` history and `dist/` never ship.
+3. The platform packaging runs (below).
+
+The player looks for the project at `$VELAY_BUNDLE`, `<exe>/../Resources/project` (macOS
+`.app`), then `<exe>/project`. `--project DIR` overrides it, and `--smoke N [--smoke-out f.png]`
+renders N frames offscreen and exits 0 (no window).
+
+### Settings (`velay.json` → `"export"`)
+
+| Key | Default | Used for |
+|---|---|---|
+| `app_id` | `com.velay.<name>` | bundle id / Android package |
+| `display_name` | project `name` | title, home screen |
+| `version`, `build` | `0.1.0`, `1` | marketing version, build number / versionCode |
+| `icon` | generated | square PNG, 1024² recommended; opaque |
+| `orientation` | `landscape` | `landscape`, `portrait`, `any` (iOS, Android) |
+| `game` | stock game | game crate to build in |
+| `steam_app_id` | none (480 in scripts) | Steam |
+| `min_os` | macOS 11, iOS 15, visionOS 1, Android API 29 | deployment targets |
+
+### Input
+
+The same `Input` on every device: keyboard (WASD/arrows, Space jump, E interact, Shift run,
+Enter confirm, R restart, Esc quit on desktop), touch (left half is a virtual stick, right half
+jumps), Quest Touch controllers (left stick moves, A jumps, trigger interacts, grip runs, B
+confirms).
+
+## Per target
+
+### macOS
+Prerequisites: Xcode command-line tools. Output: `dist/macos/<Name>.app` (Info.plist, `.icns`,
+`Resources/project/`), ad-hoc signed so it runs on this Mac. To distribute: sign with a
+Developer ID (`codesign --options runtime --timestamp --sign "Developer ID Application: …"`) and
+notarize (`xcrun notarytool submit … --wait`, then `xcrun stapler staple`).
+
+### Web
+Prerequisites: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` matching the
+crate version in `Cargo.lock` (the export prints the exact `cargo install` line; currently
+`cargo install wasm-bindgen-cli --version 0.2.130 --locked`). Optional: `wasm-opt` (binaryen)
+for `--release`. Output: `index.html`, `velay_game.js`, `velay_game_bg.wasm`, `project/`.
+Serve over HTTP (`python3 -m http.server -d dist/web`) and open in a WebGPU browser. Sound
+files are not loaded on the web yet (no file system; needs fetch-based loading in `velay_sim`).
+
+### iOS / iOS simulator
+Prerequisites: Xcode with the iOS SDK, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
+Output: `dist/ios*/<Product>.xcodeproj` with `Host/App.swift` (UIKit app, scene delegate, a
+`CAMetalLayer` view driven by `CADisplayLink`), `lib/libvelay_game.a`, `project/` (folder
+reference), and the built `.app` under `build/`. For a device: open the project in Xcode,
+choose a team under Signing & Capabilities, run. **App Store screenshots must not show any
+purchase UI** (store screens, prices, buy buttons); hide it with a screenshot-only switch.
+
+### visionOS
+Prerequisites: Xcode with the visionOS SDK and simulator runtime;
+`rustup toolchain install nightly --profile minimal --component rust-src` (the
+`aarch64-apple-visionos(-sim)` targets are tier 3, so std is built with `-Zbuild-std`).
+The same Xcode project as iOS (`SDKROOT=xros`, device family 7, a layered `solidimagestack`
+icon); the game runs in a **window in the shared space**. winit has no visionOS backend, so the
+player is driven from Swift through the `velay_embed_*` C API on every Apple mobile platform.
+
+**Immersive (full space) path — built, not yet run on a Vision Pro.** The generated visionOS
+host is a SwiftUI app: the game in a window, an "Enter" ornament that opens an `ImmersiveSpace`,
+and a `CompositorLayer` render loop (ARKit head pose, `velay_embed_tick`, one
+`velay_embed_render_eye` per view, then `encodePresent`). The Swift is type-checked against the
+visionOS SDK by `cargo test -p velay_export --lib`, and the Rust side (wrapping the compositor's
+`MTLTexture`, an exact off-axis eye frustum) renders identically to a capture on macOS Metal
+(`tests/metal_eye.rs`). Still to do: run it on the device or simulator, compositor depth for
+reprojection, and one stereo pass. The original design notes follow.
+
+Add an `ImmersiveSpace` with a
+`CompositorLayer` (CompositorServices) to the Swift host; on its render thread, per frame:
+`layerRenderer.queryNextFrame()` → `predictTiming` → `queryDrawable()`; for each
+`drawable.views[i]`, take `drawable.colorTextures[i]` (an `MTLTexture`) and the eye's
+`transform`/`tangents` combined with `ARKit` `WorldTrackingProvider.queryDeviceAnchor`, pass them
+to a new C entry `velay_embed_render_eye(handle, mtl_texture, eye_transform[16], tangents[4],
+w, h)`, which wraps the texture with `wgpu::hal::metal::Device::texture_from_raw` +
+`Device::create_texture_from_hal` and calls `Renderer::render` — the same pattern `velay_xr`
+uses for OpenXR swapchain images. Then `drawable.encodePresent()`. Renderer changes it needs are
+the same as XR's (off-axis projection, reverse-Z depth to match the compositor, and ideally a
+layered/multiview target), listed below.
+
+### Android
+Prerequisites: Android SDK (build-tools, a platform, `cmdline-tools`) — found via `ANDROID_HOME`
+or `~/Library/Android/sdk` — **and the NDK**:
+```sh
+~/Library/Android/sdk/cmdline-tools/latest/bin/sdkmanager "ndk;27.2.12479018"
+rustup target add aarch64-linux-android
+velay export android && adb install -r dist/android/<slug>.apk
+```
+A JDK (`keytool`) creates `~/.android/debug.keystore` if missing. Release signing:
+`VELAY_ANDROID_KEYSTORE`, `VELAY_ANDROID_KEYSTORE_PASS`, `VELAY_ANDROID_KEY_ALIAS`.
+`VELAY_ANDROID_LIB=/path/libvelay_game.so` packages a library built elsewhere (CI).
+The APK is a NativeActivity (`android:hasCode="false"`); the project ships as APK assets and is
+copied to internal storage on first launch of each build.
+
+### Meta Quest
+Everything Android needs. The Khronos OpenXR loader is fetched for you: a pinned release from
+Maven Central, checked against its hash and cached under `target/velay-export/cache`. To build
+offline, put `libopenxr_loader.so` (arm64-v8a) at `<project>/android/` or set
+`VELAY_OPENXR_LOADER`. The SDK and NDK are found in the environment, Android Studio's folder or
+Homebrew's; `velay doctor` shows what was found. Then `velay export quest` and, with the headset in developer mode,
+`adb install -r dist/quest/<slug>.apk`. The game runs in an OpenXR session (`velay_xr`): the
+runtime creates the Vulkan device (`XR_KHR_vulkan_enable2`), wgpu wraps it, each eye renders into
+its layer of the stereo swapchain. The player stands at the world's active camera (yaw only).
+To check on device: `adb logcat -s velay_export velay_xr RustStdoutStderr`. Store builds need a
+release keystore and the Horizon Store's requirements (e.g. `targetSdkVersion`, VRC checks).
+
+### Windows
+On Windows: `velay export windows` (MSVC toolchain from Visual Studio Build Tools). From macOS
+or Linux: `cargo install cargo-xwin --locked`; on first use cargo-xwin downloads the MSVC CRT and
+Windows SDK, which requires accepting Microsoft's license. Output: `dist/windows/<Name>/` with
+`<slug>.exe` and `project/` — zip it.
+
+### Linux
+On Linux (with `libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev`): `velay export
+linux`. Cross from macOS: `brew install zig && cargo install cargo-zigbuild`, plus an ALSA
+sysroot (not set up; building on Linux or in the `export` workflow is simpler).
+
+### Steam
+`velay export steam` builds the **host** desktop app with the `steam` feature (steamworks-rs):
+Steam initialises from `export.steam_app_id` (the game runs on without Steam), callbacks are
+pumped on a thread, and `player::steam::Steam` exposes `overlay_enabled`, `open_overlay` and
+`unlock(achievement)`. Output:
+```
+dist/steam/content/<Name>.app (or <Name>/)   exe, project/, libsteam_api, steam_appid.txt
+dist/steam/scripts/app_build_<app>.vdf, depot_build_<app+1>.vdf
+```
+Upload with `steamcmd +login <builder> +run_app_build dist/steam/scripts/app_build_<app>.vdf
++quit`. Build each OS depot on that OS. Hooking achievements to game events is left to game
+code (`Steam::unlock`).
+
+## CI
+
+`.github/workflows/export.yml` runs **only by hand** (`workflow_dispatch`, choose a target).
+Every job and step has a timeout; runs of the same target cancel older ones. Estimated billed
+minutes (warm cache): linux/web/android/quest ~10–12 each, windows ~30 (2×), apple ~250 (10×,
+macOS + iOS sim + visionOS sim). Prefer single targets over `all` (~325).
+
+## Renderer changes XR and visionOS want (for the renderer owner)
+
+1. ~~**Off-axis projection**~~ done: `View::from_tangents` (a symmetric frustum plus a lens
+   shift, exact when the eye texture's aspect matches its tangents); `velay_xr` and the visionOS
+   immersive path use it.
+2. **Stereo in one pass**: `Renderer::render_stereo` shares the shadow maps and world-space
+   panels between the eyes, with cascades fitted to cover both, and the OpenXR path uses it.
+   The visionOS host still renders each eye through its own call, so it doesn't share yet. True
+   multiview (both eyes in one pass over a 2-layer target) remains open: its payoff is frame time
+   on a headset, so measure there first.
+3. ~~**Reusable depth/MSAA targets**~~ already so: targets are keyed by size and both eyes share
+   one size, so alternating eyes doesn't reallocate.
+4. Optional **reverse-Z** to match visionOS's compositor depth, and a depth output for
+   OpenXR depth layers / CompositorServices depth textures.
+5. Async-friendly `Gpu` construction (`Gpu::with_instance` blocks with pollster; the player
+   builds its own `Gpu` from the public fields so the web works).

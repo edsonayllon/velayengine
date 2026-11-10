@@ -1,0 +1,8 @@
+# Shortcuts, like the "scripts" in a package.json. Run them from anywhere in this repo:
+#   cargo hub                                browse your worlds (rebuilds the engine first if it changed)
+#   cargo studio --project ~/Velay/World     open one world in the studio
+#   cargo app                                rebuild and reinstall ~/Applications/Velay.app
+[alias]
+hub = "run -p velay --features voice -- hub"
+studio = "run -p velay --features voice -- studio"
+app = "run -p velay --features voice -- app"

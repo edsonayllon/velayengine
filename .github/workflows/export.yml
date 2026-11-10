@@ -1,0 +1,195 @@
+# Export builds for every platform. Run by hand only (Actions → export → Run workflow); nothing
+# here runs on push or pull request.
+#
+# Each run exports a fresh `velay new` project, so it proves the export pipeline end to end.
+# Pick one target rather than `all` unless you need every platform.
+#
+# Estimated billed minutes per run (warm cache / cold):
+#   linux          ~10 / 20   (ubuntu, 1×)
+#   web            ~10 / 20   (ubuntu, 1×)
+#   android        ~12 / 25   (ubuntu, 1×)
+#   quest          ~12 / 25   (ubuntu, 1×)
+#   windows        ~15 / 30 wall → ~30 / 60 billed (windows, 2×)
+#   apple          ~25 / 45 wall → ~250 / 450 billed (macOS, 10×) — macos + ios-sim + visionos-sim
+#   all            ~325 / 600 billed. The apple job is most of it; run it only when needed.
+name: export
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Platform(s) to export
+        type: choice
+        default: linux
+        options: [linux, web, android, quest, windows, apple, all]
+      release:
+        description: Optimized (--release) builds
+        type: boolean
+        default: false
+
+concurrency:
+  group: export-${{ github.ref }}-${{ inputs.target }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_FLAG: ${{ inputs.release && '--release' || '' }}
+
+jobs:
+  linux:
+    if: inputs.target == 'linux' || inputs.target == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+      - name: System libraries (+ lavapipe, a CPU Vulkan driver for the smoke test)
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev mesa-vulkan-drivers
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 3
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 4
+      - name: Build velay
+        timeout-minutes: 15
+        run: cargo build -p velay
+      - name: Export
+        timeout-minutes: 15
+        run: |
+          target/debug/velay new /tmp/game --name "CI Game"
+          target/debug/velay export linux --project /tmp/game $RELEASE_FLAG
+      - name: Smoke (render 30 frames offscreen)
+        timeout-minutes: 3
+        run: '"/tmp/game/dist/linux/CI Game/ci-game" --smoke 30'
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with: { name: linux, path: /tmp/game/dist/linux, retention-days: 7 }
+
+  web:
+    if: inputs.target == 'web' || inputs.target == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+      - name: System libraries
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 3
+        with: { targets: wasm32-unknown-unknown }
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 4
+      - name: wasm-bindgen (version must match Cargo.lock)
+        timeout-minutes: 4
+        run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
+          curl -sSfL "https://github.com/rustwasm/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" | tar xz
+          echo "$PWD/wasm-bindgen-$v-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: Build velay
+        timeout-minutes: 15
+        run: cargo build -p velay
+      - name: Export
+        timeout-minutes: 15
+        run: |
+          target/debug/velay new /tmp/game --name "CI Game"
+          target/debug/velay export web --project /tmp/game $RELEASE_FLAG
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with: { name: web, path: /tmp/game/dist/web, retention-days: 7 }
+
+  android:
+    if: inputs.target == 'android' || inputs.target == 'quest' || inputs.target == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        target: ${{ fromJSON(inputs.target == 'all' && '["android","quest"]' || format('["{0}"]', inputs.target)) }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+      - name: System libraries
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 3
+        with: { targets: aarch64-linux-android }
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 4
+      - name: Build velay
+        timeout-minutes: 15
+        run: cargo build -p velay
+      - name: OpenXR loader for Android (quest only)
+        if: matrix.target == 'quest'
+        timeout-minutes: 3
+        run: |
+          curl -sSfL -o /tmp/loader.aar https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.49/openxr_loader_for_android-1.1.49.aar
+          unzip -p /tmp/loader.aar jni/arm64-v8a/libopenxr_loader.so > /tmp/libopenxr_loader.so
+          echo "VELAY_OPENXR_LOADER=/tmp/libopenxr_loader.so" >> "$GITHUB_ENV"
+      - name: Export (NDK and SDK are preinstalled on ubuntu runners)
+        timeout-minutes: 25
+        run: |
+          target/debug/velay new /tmp/game --name "CI Game"
+          target/debug/velay export ${{ matrix.target }} --project /tmp/game $RELEASE_FLAG
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with: { name: '${{ matrix.target }}', path: '/tmp/game/dist/${{ matrix.target }}/*.apk', retention-days: 7 }
+
+  windows:
+    # Windows runners bill at 2×.
+    if: inputs.target == 'windows' || inputs.target == 'all'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 4
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 6
+      - name: Build velay
+        timeout-minutes: 25
+        run: cargo build -p velay
+      - name: Export
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          target/debug/velay.exe new "$RUNNER_TEMP/game" --name "CI Game"
+          target/debug/velay.exe export windows --project "$RUNNER_TEMP/game" $RELEASE_FLAG
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with: { name: windows, path: '${{ runner.temp }}/game/dist/windows', retention-days: 7 }
+
+  apple:
+    # macOS runners bill at ~10× Linux: about 250 billed minutes warm. Run by hand only.
+    if: inputs.target == 'apple' || inputs.target == 'all'
+    runs-on: macos-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 2
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 3
+        with: { targets: 'aarch64-apple-ios,aarch64-apple-ios-sim' }
+      - name: Nightly + rust-src (visionOS is a tier-3 target, built with -Zbuild-std)
+        timeout-minutes: 5
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 4
+      - name: Build velay
+        timeout-minutes: 15
+        run: cargo build -p velay
+      - name: macOS .app (+ offscreen smoke)
+        timeout-minutes: 15
+        run: |
+          target/debug/velay new /tmp/game --name "CI Game"
+          target/debug/velay export macos --project /tmp/game --smoke $RELEASE_FLAG
+      - name: iOS simulator (xcodebuild, unsigned)
+        timeout-minutes: 20
+        run: target/debug/velay export ios-sim --project /tmp/game $RELEASE_FLAG
+      - name: visionOS simulator (xcodebuild, unsigned)
+        timeout-minutes: 30
+        run: target/debug/velay export visionos-sim --project /tmp/game $RELEASE_FLAG
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with: { name: apple, path: '/tmp/game/dist/macos', retention-days: 7 }

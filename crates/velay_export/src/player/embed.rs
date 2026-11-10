@@ -1,0 +1,458 @@
+//! The player inside a native host view (iOS, iPadOS, visionOS).
+//!
+//! The generated Xcode project's Swift code owns the app lifecycle, a `CAMetalLayer`-backed
+//! view and a `CADisplayLink`; it calls the C functions [`entry_points!`](crate::entry_points)
+//! generates, which land here. Keeping UIKit in Swift is what makes visionOS possible (winit
+//! has no visionOS backend) and is the path to CompositorServices for immersive rendering.
+//!
+//! ```c
+//! void *velay_embed_create(const char *bundle_dir, void *metal_layer, uint32_t w, uint32_t h);
+//! void  velay_embed_frame(void *h);
+//! void  velay_embed_resize(void *h, uint32_t w, uint32_t h);
+//! void  velay_embed_touch(void *h, uint32_t phase, uint64_t id, float x, float y);
+//! void  velay_embed_destroy(void *h);
+//! void  velay_embed_tick(void *h);   // advance the game without drawing the window
+//! int   velay_embed_render_eye(void *h, void *mtl_texture, const float eye[16],
+//!                              float left, float right, float top, float bottom,
+//!                              uint32_t w, uint32_t h, uint32_t mtl_pixel_format);
+//! void  velay_embed_hover(void *h, uint32_t kind, int32_t phase, float x, float y); // Pencil/trackpad
+//! void  velay_embed_set_text_scale(void *h, float scale);  // Dynamic Type
+//! const char *velay_embed_accessibility(void *h);  // the VoiceOver tree (JSON)
+//! const char *velay_embed_store_take(void *h);   // store, cloud and haptic requests (JSON)
+//! void  velay_embed_store_result(void *h, const char *json);  // StoreKit / iCloud results
+//! ```
+
+use super::input::{InputState, TouchPhase};
+use super::{Bundle, Screen, Session};
+use anyhow::{Context, Result};
+use std::ffi::{CStr, c_char, c_void};
+use std::path::Path;
+use velay_core::Game;
+use velay_render::wgpu;
+
+/// A game running in a host view.
+pub struct Embedded {
+    screen: Screen,
+    session: Session,
+    input: InputState,
+    /// The last `velay_embed_store_take` reply, kept alive until the next call.
+    store_out: std::ffi::CString,
+    /// Where the headset's tracking space sits in the game (immersive space), fixed when the
+    /// first eye is drawn, from the game's camera: its position and its heading.
+    rig: Option<(glam::Vec3, f32)>,
+    /// The last tick whose events were turned into haptics.
+    haptic_tick: u64,
+    /// The last `velay_embed_accessibility` reply, kept alive until the next call.
+    a11y_out: std::ffi::CString,
+}
+
+impl Embedded {
+    /// Starts `game` from the project in `bundle_dir`, drawing into the `CAMetalLayer` at `layer`.
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` that outlives the returned value.
+    pub unsafe fn create(
+        game: Game,
+        bundle_dir: &Path,
+        layer: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<Embedded> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::METAL;
+        let instance = wgpu::Instance::new(desc);
+        // SAFETY: the caller guarantees `layer` is a live CAMetalLayer.
+        let surface = unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)) }
+            .context("could not create a Metal surface on the host layer")?;
+        let mut screen = pollster::block_on(Screen::new(instance, surface, width, height))?;
+        let bundle = Bundle::load_dir(bundle_dir)?;
+        if let Some(root) = &bundle.root {
+            screen.renderer.set_asset_root(root.clone());
+        }
+        velay_sim::enable_audio_output(bundle.root.clone());
+        let mut session = Session::new(game, &bundle)?;
+        // StoreKit 2 and iCloud live in the Swift host, which drives them through the channel.
+        session.set_store(super::StoreHostKind::Channel(Default::default()));
+        let input = InputState::new(width as f32, height as f32);
+        Ok(Embedded {
+            screen,
+            session,
+            input,
+            store_out: Default::default(),
+            rig: None,
+            haptic_tick: 0,
+            a11y_out: Default::default(),
+        })
+    }
+
+    /// Advances by wall-clock time and draws.
+    pub fn frame(&mut self) {
+        let input = &mut self.input;
+        self.session.advance_with(|| input.next_tick());
+        self.haptics();
+        let view = self.session.view();
+        self.screen.render(&self.session.world, &view);
+    }
+
+    /// Button presses (and the game's own `haptic` events) since the last frame, as haptic
+    /// requests for the host, unless the player turned haptics off.
+    fn haptics(&mut self) {
+        let world = &self.session.world;
+        let on = world.view::<velay_core::UiSettings>().values().first().is_none_or(|s| s.haptics);
+        let Some(ev) = world.resource::<velay_sim::Events>() else { return };
+        let (taps, last) = haptic_requests(ev, self.haptic_tick);
+        self.haptic_tick = last;
+        if on && let Some(c) = self.session.store_channel() {
+            for t in taps {
+                c.push_host(t);
+            }
+        }
+    }
+
+    /// A hovering pointer (Pencil hover, a trackpad): `kind` 0 mouse, 2 pen; `phase` 0 hover,
+    /// -1 gone.
+    pub fn hover(&mut self, kind: u32, phase: i32, x: f32, y: f32) {
+        let k = if kind == 2 { velay_core::PointerKind::Pen } else { velay_core::PointerKind::Mouse };
+        // Hover pointers use ids above touches' range.
+        let id = 1_000_000 + kind;
+        if phase < 0 {
+            self.input.pointers.cancel(id);
+        } else {
+            self.input.pointers.moved(id, k, [x, y]);
+        }
+    }
+
+    /// The player's text size (Dynamic Type) as a multiple of the designed size.
+    pub fn set_text_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(0.5, 4.0);
+        let existing =
+            self.session.world.view::<velay_core::UiSettings>().iter().next().map(|(e, s)| (e, s.text_scale));
+        let op = match existing {
+            Some((_, now)) if now == scale => return,
+            Some((e, _)) => {
+                serde_json::json!({"op": "patch", "entity": e, "component": "UiSettings", "value": {"text_scale": scale}})
+            }
+            None => {
+                serde_json::json!({"op": "spawn", "name": "ui_settings", "components": {"UiSettings": {"text_scale": scale}}})
+            }
+        };
+        // Through ops, not a direct write: the setting is then in the recording and replays.
+        match serde_json::from_value::<velay_core::Op>(op) {
+            Ok(op) => {
+                if let Err(e) = self.session.host_ops(&[op]) {
+                    log::warn!("couldn't apply the text size: {e:#}");
+                }
+            }
+            Err(e) => log::warn!("couldn't build the text size op: {e}"),
+        }
+    }
+
+    /// The VoiceOver tree of the screen UI as JSON: `[{entity, label, role, frame}]` in points
+    /// (pixels divided by `scale`).
+    pub fn accessibility(&mut self, scale: f32) -> *const c_char {
+        let screen = self.input.screen;
+        let layout = velay_sim::ui_layout(&mut self.session.world, [screen.0, screen.1]);
+        let s = scale.max(1.0);
+        let tree: Vec<serde_json::Value> = velay_ui::accessibility(&self.session.world, &layout)
+            .into_iter()
+            .map(|a| {
+                serde_json::json!({"entity": a.entity, "label": a.label, "role": a.role,
+                "frame": [a.frame[0] / s, a.frame[1] / s, a.frame[2] / s, a.frame[3] / s]})
+            })
+            .collect();
+        self.a11y_out = std::ffi::CString::new(serde_json::Value::Array(tree).to_string()).unwrap_or_default();
+        self.a11y_out.as_ptr()
+    }
+
+    /// The drawable is now `width`×`height` pixels.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.input.screen = (width as f32, height as f32);
+        self.screen.resize(width, height);
+    }
+
+    /// A touch in pixels.
+    pub fn touch(&mut self, phase: TouchPhase, id: u64, x: f32, y: f32) {
+        self.input.touch(phase, id, x, y);
+    }
+
+    /// Advances the game by wall-clock time without drawing the window (the immersive space
+    /// draws the eyes itself).
+    pub fn tick(&mut self) {
+        let input = &mut self.input;
+        self.session.advance_with(|| input.next_tick());
+    }
+
+    /// Draws one eye of the immersive space into the compositor's texture. `eye` is the eye's
+    /// pose in the headset's tracking space (column-major, device anchor × view transform);
+    /// `tangents` are the frustum's left, right, top and bottom tangents as visionOS gives them
+    /// (all positive).
+    ///
+    /// # Safety
+    /// `texture` is the drawable's live `MTLTexture` of `w`×`h` in `pixel_format`.
+    pub unsafe fn render_eye(
+        &mut self,
+        texture: *mut c_void,
+        eye: [f32; 16],
+        tangents: [f32; 4],
+        size: (u32, u32),
+        pixel_format: u32,
+    ) -> Result<()> {
+        let format = super::metal_eye::format_from_mtl(pixel_format)
+            .with_context(|| format!("unsupported compositor colour format {pixel_format}"))?;
+        let world = &self.session.world;
+        let (origin, yaw) = *self.rig.get_or_insert_with(|| {
+            let cam = velay_render::View::for_world(world);
+            let fwd = cam.rotation * glam::Vec3::NEG_Z;
+            (cam.eye, (-fwd.x).atan2(-fwd.z))
+        });
+        let m = glam::Mat4::from_cols_array(&eye);
+        let (_, rot, pos) = m.to_scale_rotation_translation();
+        let r = glam::Quat::from_rotation_y(yaw);
+        let cam = velay_render::View::for_world(world);
+        let view = velay_render::View::from_tangents(
+            origin + r * pos,
+            r * rot,
+            [-tangents[0], tangents[1], tangents[2], -tangents[3]],
+            cam.near.max(0.01),
+            cam.far,
+        );
+        // SAFETY: forwarded caller guarantee.
+        unsafe {
+            super::metal_eye::render_into(
+                &self.screen.gpu,
+                &mut self.screen.renderer,
+                world,
+                &view,
+                texture,
+                size.0,
+                size.1,
+                format,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The game's store and cloud save requests since the last call, as JSON for the host.
+    pub fn store_take(&mut self) -> *const c_char {
+        let json = self.session.store_channel().map(|c| c.take_requests()).unwrap_or_else(|| "[]".into());
+        self.store_out = std::ffi::CString::new(json).unwrap_or_default();
+        self.store_out.as_ptr()
+    }
+
+    /// Results from the host's store (StoreKit) or cloud (iCloud), as JSON.
+    pub fn store_result(&mut self, json: &str) {
+        if let Some(c) = self.session.store_channel() {
+            c.push_json(json);
+        }
+    }
+}
+
+/// The haptic requests for events after `since` (a `ui_click` taps lightly; the game's own
+/// `haptic` events carry a style), and the last tick seen.
+pub fn haptic_requests(ev: &velay_sim::Events, since: u64) -> (Vec<serde_json::Value>, u64) {
+    let mut taps = Vec::new();
+    let mut last = since;
+    for e in ev.since(since + 1) {
+        last = last.max(e.tick);
+        match e.kind.as_str() {
+            "ui_click" => taps.push(serde_json::json!({"type": "haptic", "style": "light"})),
+            "haptic" => {
+                taps.push(serde_json::json!({"type": "haptic", "style": e.data["style"].as_str().unwrap_or("medium")}))
+            }
+            _ => {}
+        }
+    }
+    (taps, last)
+}
+
+/// C entry: see [`Embedded::create`]. Returns null (and logs) on failure.
+///
+/// # Safety
+/// `bundle_dir` is NUL-terminated UTF-8; `layer` is a live `CAMetalLayer`.
+pub unsafe fn create_raw(
+    game: Game,
+    bundle_dir: *const c_char,
+    layer: *mut c_void,
+    width: u32,
+    height: u32,
+) -> *mut c_void {
+    super::init_logging();
+    if bundle_dir.is_null() || layer.is_null() {
+        log::error!("velay_embed_create: null bundle_dir or layer");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: checked non-null; the caller passes a NUL-terminated string.
+    let dir = unsafe { CStr::from_ptr(bundle_dir) }.to_string_lossy().into_owned();
+    // SAFETY: forwarded caller guarantee.
+    match unsafe { Embedded::create(game, Path::new(&dir), layer, width, height) } {
+        Ok(e) => Box::into_raw(Box::new(e)).cast(),
+        Err(e) => {
+            log::error!("velay_embed_create: {e:#}");
+            eprintln!("velay: {e:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `h` is null or a live handle from [`create_raw`].
+unsafe fn with<F: FnOnce(&mut Embedded)>(h: *mut c_void, f: F) {
+    // SAFETY: caller guarantee; null is ignored.
+    if let Some(e) = unsafe { h.cast::<Embedded>().as_mut() } {
+        f(e)
+    }
+}
+
+/// C entry: [`Embedded::frame`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn frame_raw(h: *mut c_void) {
+    unsafe { with(h, |e| e.frame()) }
+}
+
+/// C entry: [`Embedded::resize`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn resize_raw(h: *mut c_void, width: u32, height: u32) {
+    unsafe { with(h, |e| e.resize(width, height)) }
+}
+
+/// C entry: [`Embedded::touch`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn touch_raw(h: *mut c_void, phase: u32, id: u64, x: f32, y: f32) {
+    unsafe { with(h, |e| e.touch(TouchPhase::from_u32(phase), id, x, y)) }
+}
+
+/// C entry: [`Embedded::hover`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn hover_raw(h: *mut c_void, kind: u32, phase: i32, x: f32, y: f32) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.hover(kind, phase, x, y)) }
+}
+
+/// C entry: [`Embedded::set_text_scale`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn set_text_scale_raw(h: *mut c_void, scale: f32) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.set_text_scale(scale)) }
+}
+
+/// C entry: [`Embedded::accessibility`]. The string stays valid until the next call.
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn accessibility_raw(h: *mut c_void, scale: f32) -> *const c_char {
+    // SAFETY: caller guarantee; null is ignored.
+    match unsafe { h.cast::<Embedded>().as_mut() } {
+        Some(e) => e.accessibility(scale),
+        None => c"[]".as_ptr(),
+    }
+}
+
+/// C entry: [`Embedded::tick`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn tick_raw(h: *mut c_void) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.tick()) }
+}
+
+/// C entry: [`Embedded::render_eye`]. Returns 0, or -1 (and logs) on failure.
+///
+/// # Safety
+/// `h` is null or a live handle; `eye` points at 16 floats; `texture` as for `render_eye`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn render_eye_raw(
+    h: *mut c_void,
+    texture: *mut c_void,
+    eye: *const f32,
+    tangents: [f32; 4],
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+) -> i32 {
+    if eye.is_null() || texture.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller passes 16 floats.
+    let m: [f32; 16] = unsafe { std::ptr::read(eye.cast::<[f32; 16]>()) };
+    let mut code = -1;
+    // SAFETY: forwarded caller guarantee.
+    unsafe {
+        with(h, |e| match e.render_eye(texture, m, tangents, (width, height), pixel_format) {
+            Ok(()) => code = 0,
+            Err(err) => log::error!("velay_embed_render_eye: {err:#}"),
+        })
+    };
+    code
+}
+
+/// C entry: [`Embedded::store_take`]. The string stays valid until the next call.
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn store_take_raw(h: *mut c_void) -> *const c_char {
+    // SAFETY: caller guarantee; null is ignored.
+    match unsafe { h.cast::<Embedded>().as_mut() } {
+        Some(e) => e.store_take(),
+        None => c"[]".as_ptr(),
+    }
+}
+
+/// C entry: [`Embedded::store_result`].
+///
+/// # Safety
+/// `h` is null or a live handle; `json` is null or NUL-terminated.
+pub unsafe fn store_result_raw(h: *mut c_void, json: *const c_char) {
+    if json.is_null() {
+        return;
+    }
+    // SAFETY: checked non-null; the caller passes a NUL-terminated string.
+    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+    // SAFETY: forwarded caller guarantee.
+    unsafe { with(h, |e| e.store_result(&text)) }
+}
+
+/// C entry: frees the game.
+///
+/// # Safety
+/// `h` is null or a live handle, not used afterwards.
+pub unsafe fn destroy_raw(h: *mut c_void) {
+    if !h.is_null() {
+        // SAFETY: caller guarantee; the box came from `create_raw`.
+        drop(unsafe { Box::from_raw(h.cast::<Embedded>()) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicks_tap_the_haptics_once() {
+        let mut ev = velay_sim::Events::default();
+        let at = |tick, kind: &str, data| velay_sim::Event { tick, kind: kind.into(), entity: None, name: None, data };
+        ev.events.push_back(at(3, "ui_click", serde_json::json!({"action": "play"})));
+        ev.events.push_back(at(4, "tap", serde_json::Value::Null));
+        ev.events.push_back(at(5, "haptic", serde_json::json!({"style": "heavy"})));
+        let (taps, last) = haptic_requests(&ev, 0);
+        assert_eq!(
+            taps,
+            vec![
+                serde_json::json!({"type": "haptic", "style": "light"}),
+                serde_json::json!({"type": "haptic", "style": "heavy"})
+            ]
+        );
+        assert_eq!(last, 5);
+        assert!(haptic_requests(&ev, last).0.is_empty(), "each event taps once");
+    }
+}

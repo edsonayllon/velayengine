@@ -1,0 +1,39 @@
+[package]
+name = "velay"
+description = "Velay: an AI-first game engine. CLI, live viewer and game runtime."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "velay"
+path = "src/main.rs"
+
+[dependencies]
+velay_core.workspace = true
+velay_render.workspace = true
+velay_server.workspace = true
+velay_mcp.workspace = true
+velay_sim.workspace = true
+velay_forge.workspace = true
+velay_std.workspace = true
+velay_platform.workspace = true
+velay_export.workspace = true
+velay_ui.workspace = true
+velay_voice = { workspace = true, optional = true, features = ["mic", "speak"] }
+ureq = { version = "3", features = ["json"] }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+winit.workspace = true
+image.workspace = true
+base64.workspace = true
+log.workspace = true
+env_logger.workspace = true
+# Paste into and copy from the studio's text bar (text only, so no image support).
+arboard = { version = "3", default-features = false }
+
+[features]
+# The studio listens through the microphone and speaks, both with on-device models.
+voice = ["dep:velay_voice"]

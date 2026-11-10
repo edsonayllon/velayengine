@@ -1,0 +1,25 @@
+[package]
+name = "velay_server"
+description = "Velay's dev server: holds worlds, branches and play sessions; serves agents and viewers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+velay_render.workspace = true
+velay_forge.workspace = true
+velay_platform.workspace = true
+velay_sim.workspace = true
+velay_ui.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+image.workspace = true
+glam.workspace = true
+log.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

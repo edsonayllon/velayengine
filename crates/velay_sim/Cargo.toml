@@ -1,0 +1,23 @@
+[package]
+name = "velay_sim"
+description = "Velay simulation: rapier physics, character controller, data-driven behaviours, events and kira audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+velay_assets.workspace = true
+velay_ui.workspace = true
+rustc-hash.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+# mint-05: kira takes positions and orientations as mint types.
+glam = { workspace = true, features = ["mint-05"] }
+log.workspace = true
+# enhanced-determinism: bit-identical results across runs and platforms (no SIMD/parallel paths
+# whose float order differs). Required by the World::hash() contract.
+rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
+kira = "0.12"

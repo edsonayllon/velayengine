@@ -1,0 +1,1281 @@
+//! The engine an agent talks to: one trunk world with its op log, any number of branches, and
+//! play sessions (running copies of a world with the game's systems). Every capability is a
+//! method taking and returning JSON, so the TCP server, the MCP adapter and tests share it.
+//!
+//! # Concurrency
+//!
+//! Many agents call one engine at once, so there is no engine-wide lock. Each world has its own:
+//! the trunk is an `RwLock` (commits write, queries read), every branch and every session has its
+//! own lock, and the branch/session tables are only locked long enough to look a name up. Work
+//! that is slow and doesn't need a lock happens outside one: captures clone the target world
+//! under its lock and render the clone on the GPU thread; `world.json` is written by a background
+//! thread; extensions run against a scratch copy of the trunk and merge their ops back.
+//!
+//! Lock order, to stay deadlock-free: branch table, a branch, session table, a session, trunk.
+//! Code never acquires a lock earlier in that list while holding a later one.
+
+use crate::feed::{self, FeedState};
+use crate::gpu::GpuWorker;
+use crate::hot::{BuildOutcome, GameCode, HotState};
+use crate::persist::Persister;
+use crate::project::Project;
+use crate::stats::{Stats, round3};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use glam::Vec3;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+use velay_core::oplog::LogEntry;
+use velay_core::{Branch, EntityRef, ExtContext, Extension, Game, Input, Op, OpLog, Schedule, Time, ToolDef, World};
+use velay_render::View;
+
+/// A play session: a running copy of a world with the game's systems.
+pub struct Session {
+    pub world: World,
+    pub(crate) schedule: Schedule,
+    /// Where the session was started from: `trunk` or a branch name.
+    pub source: String,
+    /// The code that built `schedule`; stepping goes through it.
+    pub(crate) code: Arc<GameCode>,
+    /// Wall time of the last `sim.step`, in ms, and the speed it reached.
+    pub(crate) last_step: Option<(f64, f64)>,
+    /// For a live session (a running game on a device, see [`Engine::attach_live`]): op batches
+    /// waiting for the game, and the recording of what the game did.
+    pub(crate) live: Option<Arc<Live>>,
+}
+
+/// A live session's shared state between the engine and the running game.
+#[derive(Default)]
+pub(crate) struct Live {
+    /// Op batches agents applied, waiting for the game's next frame.
+    pub queue: Mutex<Vec<Vec<Op>>>,
+    pub rec: Mutex<Recording>,
+}
+
+/// Every tick the running game took since it attached: the input, and the live ops applied
+/// just before it. Replayed as a playtest on another machine, it reaches the same world hash.
+#[derive(Default)]
+pub(crate) struct Recording {
+    /// The tick and world hash when recording started.
+    pub start: (u64, String),
+    pub ticks: Vec<(Vec<Op>, Input)>,
+    pending_ops: Vec<Op>,
+    /// How many ticks were recorded, and the game's tick and hash, at the last publish: the
+    /// point a replay can be checked against.
+    pub mark: Option<(usize, u64, String)>,
+    /// Recording stops here (an hour at 60 Hz) rather than dropping its start.
+    pub full: bool,
+}
+
+/// The most ticks a live session records.
+const MAX_RECORDED_TICKS: usize = 60 * 60 * 60;
+
+/// The link between a running game and its engine session (`velay export --dev`). The game
+/// publishes snapshots of its world, so queries, captures and inspects see it as it runs, and
+/// takes the op batches agents applied to the session, so live tuning lands in the real game.
+pub struct LiveLink {
+    engine: Arc<Engine>,
+    name: String,
+    live: Arc<Live>,
+}
+
+impl LiveLink {
+    /// The session's name (agents pass it as `session`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The engine behind the link.
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    /// Replaces the session's world with a copy of the game's current world.
+    pub fn publish(&self, world: &World) {
+        let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
+        {
+            let mut rec = lock(&self.live.rec);
+            let n = rec.ticks.len();
+            rec.mark = Some((n, tick, world.hash()));
+        }
+        if let Ok(cell) = self.engine.session_cell(&self.name) {
+            let mut s = lock(&cell.session);
+            let mut copy = world.clone();
+            // Runtime resources aren't cloned with a world; the session keeps reporting the
+            // game's clock and input.
+            if let Some(t) = world.resource::<Time>() {
+                copy.insert_resource(*t);
+            }
+            if let Some(i) = world.resource::<Input>() {
+                copy.insert_resource(i.clone());
+            }
+            s.world = copy;
+        }
+        self.engine.changes.notify();
+    }
+
+    /// The op batches agents applied since the last call, oldest first. The game applies each
+    /// with `velay_core::ops::apply_batch` before its next tick.
+    pub fn take_ops(&self) -> Vec<Vec<Op>> {
+        std::mem::take(&mut *lock(&self.live.queue))
+    }
+
+    /// Records ops the game applied (they replay before the next recorded tick).
+    pub fn record_ops(&self, ops: &[Op]) {
+        lock(&self.live.rec).pending_ops.extend_from_slice(ops);
+    }
+
+    /// Records the input of one tick, just before the game runs it.
+    pub fn record_tick(&self, input: &Input) {
+        let mut rec = lock(&self.live.rec);
+        if rec.ticks.len() >= MAX_RECORDED_TICKS {
+            if !rec.full {
+                rec.full = true;
+                drop(rec);
+                self.engine.log("live recording is full (an hour of ticks); later ticks aren't recorded");
+            }
+            return;
+        }
+        let ops = std::mem::take(&mut rec.pending_ops);
+        rec.ticks.push((ops, input.clone()));
+    }
+
+    /// Logs a line to the engine log (`logs.tail` on the device).
+    pub fn log(&self, msg: impl Into<String>) {
+        self.engine.log(msg);
+    }
+}
+
+/// A branch plus a generation number, so feeds notice when a branch is replaced.
+pub(crate) struct BranchCell {
+    pub generation: u64,
+    pub branch: RwLock<Branch>,
+}
+
+/// A session plus a generation number, so feeds notice when a session is restarted.
+pub(crate) struct SessionCell {
+    pub generation: u64,
+    pub session: Mutex<Session>,
+}
+
+/// Wakes viewer feeds when any world changes.
+#[derive(Default)]
+pub(crate) struct Notifier {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl Notifier {
+    /// Signals that something changed.
+    pub fn notify(&self) {
+        *lock(&self.seq) += 1;
+        self.cv.notify_all();
+    }
+
+    /// The current change count.
+    pub fn current(&self) -> u64 {
+        *lock(&self.seq)
+    }
+
+    /// Blocks until the change count moves past `seen` or `timeout` passes.
+    pub fn wait(&self, seen: u64, timeout: Duration) -> u64 {
+        let g = lock(&self.seq);
+        let (g, _) = self.cv.wait_timeout_while(g, timeout, |s| *s == seen).unwrap_or_else(|e| e.into_inner());
+        *g
+    }
+}
+
+/// The engine: worlds, branches, sessions, game code, GPU and stats. Shared by reference
+/// (`&Engine` / `Arc<Engine>`); every method is safe to call from many threads at once.
+pub struct Engine {
+    pub(crate) project: Option<Project>,
+    pub(crate) code: RwLock<Arc<GameCode>>,
+    pub(crate) trunk: Arc<RwLock<OpLog>>,
+    pub(crate) branches: RwLock<BTreeMap<String, Arc<BranchCell>>>,
+    pub(crate) sessions: RwLock<BTreeMap<String, Arc<SessionCell>>>,
+    extensions: Vec<(String, Mutex<Box<dyn Extension>>)>,
+    gpu: Mutex<Option<Arc<GpuWorker>>>,
+    gpu_error: Mutex<Option<String>>,
+    logs: Mutex<VecDeque<String>>,
+    pub(crate) stats: Stats,
+    pub(crate) changes: Notifier,
+    /// Bumped when every world is replaced at once (a game-code reload).
+    pub(crate) epoch: AtomicU64,
+    gens: AtomicU64,
+    persist: Option<Persister>,
+    pub(crate) hot: Mutex<HotState>,
+    pub(crate) last_capture_ms: Mutex<Option<f64>>,
+    started: Instant,
+    /// The person's side: what the agent said and asked, the sphere's state.
+    pub(crate) ui: Mutex<crate::ui::UiState>,
+    pub(crate) ui_changed: Condvar,
+}
+
+/// What a request reads or renders: the trunk, a branch, or a play session.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Target {
+    pub branch: Option<String>,
+    pub session: Option<String>,
+}
+
+impl Target {
+    pub fn label(&self) -> String {
+        match (&self.session, &self.branch) {
+            (Some(s), _) => format!("session:{s}"),
+            (None, Some(b)) => format!("branch:{b}"),
+            _ => "trunk".into(),
+        }
+    }
+
+    /// Parses a feed target string: `trunk`, `branch:<name>` or `session:<name>` (a bare name
+    /// means a session).
+    pub fn parse(s: &str) -> Target {
+        if s.is_empty() || s == "trunk" {
+            Target::default()
+        } else if let Some(b) = s.strip_prefix("branch:") {
+            Target { branch: Some(b.into()), session: None }
+        } else {
+            Target { branch: None, session: Some(s.strip_prefix("session:").unwrap_or(s).into()) }
+        }
+    }
+}
+
+/// A camera for captures: an entity's camera, or an explicit eye/target.
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum CameraSpec {
+    Entity {
+        entity: EntityRef,
+    },
+    LookAt {
+        eye: [f32; 3],
+        target: [f32; 3],
+        #[serde(default = "fov")]
+        fov: f32,
+    },
+}
+
+fn fov() -> f32 {
+    50.0
+}
+
+/// One rendered image, the GPU time it took (ms) and the view it was taken from.
+pub(crate) type Frame = (image::RgbaImage, f64, View);
+
+/// Locks a mutex, ignoring poisoning: a panic in one agent's call must not wedge the engine.
+pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Read-locks, ignoring poisoning.
+pub(crate) fn rd<T: ?Sized>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write-locks, ignoring poisoning.
+pub(crate) fn wr<T: ?Sized>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The message of a caught panic.
+pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".into()
+    }
+}
+
+/// Encodes an image as PNG, favouring speed: captures are viewed once, not archived.
+pub(crate) fn png(img: &image::RgbaImage) -> Result<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut out = Vec::new();
+    img.write_with_encoder(PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub))?;
+    Ok(out)
+}
+
+/// The `images` entry for a PNG.
+pub(crate) fn image_json(png: &[u8], extra: Value) -> Value {
+    let mut v = json!({"png_base64": base64::engine::general_purpose::STANDARD.encode(png)});
+    if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    v
+}
+
+fn list_names<V>(m: &BTreeMap<String, V>) -> String {
+    if m.is_empty() { "none".into() } else { m.keys().map(String::as_str).collect::<Vec<_>>().join(", ") }
+}
+
+impl Engine {
+    /// An engine for `game`, loading the trunk from `project` if given.
+    pub fn new(game: Game, project: Option<Project>) -> Result<Engine> {
+        let mut world = World::new();
+        if let Some(p) = &project {
+            world.insert_resource(velay_core::AssetRoot(p.root.clone()));
+        }
+        (game.setup)(&mut world);
+        let trunk = match &project {
+            Some(p) => p.load(world)?,
+            None => OpLog::new(world),
+        };
+        let trunk = Arc::new(RwLock::new(trunk));
+        let persist = match &project {
+            Some(p) => Some(Persister::start(p.clone(), trunk.clone())?),
+            None => None,
+        };
+        Ok(Engine {
+            project,
+            code: RwLock::new(Arc::new(GameCode::Static(game))),
+            trunk,
+            branches: RwLock::default(),
+            sessions: RwLock::default(),
+            extensions: vec![
+                ("forge".into(), Mutex::new(Box::new(velay_forge::Forge::default()))),
+                ("platform".into(), Mutex::new(Box::new(velay_platform::Platform::default()))),
+            ],
+            gpu: Mutex::new(None),
+            gpu_error: Mutex::new(None),
+            logs: Mutex::default(),
+            stats: Stats::default(),
+            changes: Notifier::default(),
+            epoch: AtomicU64::new(0),
+            gens: AtomicU64::new(1),
+            persist,
+            hot: Mutex::default(),
+            last_capture_ms: Mutex::new(None),
+            started: Instant::now(),
+            ui: Mutex::default(),
+            ui_changed: Condvar::new(),
+        })
+    }
+
+    /// Adds an extension (a namespace of methods). Its tools appear in `engine.tools` and MCP.
+    pub fn add_extension(&mut self, ext: Box<dyn Extension>) {
+        let ns = ext.namespace().to_string();
+        self.extensions.retain(|(n, _)| *n != ns);
+        self.extensions.push((ns, Mutex::new(ext)));
+    }
+
+    /// The project this engine serves, if any.
+    pub fn project(&self) -> Option<&Project> {
+        self.project.as_ref()
+    }
+
+    /// Read access to the trunk (its world and op log). Hold it briefly: commits wait for it.
+    pub fn trunk(&self) -> RwLockReadGuard<'_, OpLog> {
+        rd(&self.trunk)
+    }
+
+    /// Counts the times game code was swapped in (`code.reload`). A world stepped by older code
+    /// is stale once this moves.
+    pub fn code_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The name of the game whose code is running.
+    pub fn game_name(&self) -> &'static str {
+        rd(&self.code).name()
+    }
+
+    /// Writes `world.json` now instead of waiting for the background writer.
+    pub fn flush(&self) -> Result<()> {
+        match &self.persist {
+            Some(p) => p.flush(),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes `world` (a running game's, already set up) the live session `name`, and returns the
+    /// link the game uses to publish its world and take agents' ops. Also makes the world the
+    /// trunk, so a device engine's default target is the game it runs.
+    pub fn attach_live(self: &Arc<Self>, name: &str, world: &World) -> Result<LiveLink> {
+        let code = rd(&self.code).clone();
+        let live: Arc<Live> = Arc::default();
+        lock(&live.rec).start = (world.resource::<Time>().map(|t| t.tick).unwrap_or(0), world.hash());
+        let mut copy = world.clone();
+        if let Some(t) = world.resource::<Time>() {
+            copy.insert_resource(*t);
+        }
+        wr(&self.trunk).world = world.clone();
+        let session = Session {
+            world: copy,
+            schedule: code.schedule()?,
+            source: "live".into(),
+            code,
+            last_step: None,
+            live: Some(live.clone()),
+        };
+        wr(&self.sessions)
+            .insert(name.into(), Arc::new(SessionCell { generation: self.next_gen(), session: Mutex::new(session) }));
+        self.log(format!("live session {name} attached"));
+        Ok(LiveLink { engine: self.clone(), name: name.into(), live })
+    }
+
+    /// Appends a line to the engine log (`logs.tail`).
+    pub fn log(&self, msg: impl Into<String>) {
+        let line = format!("[{:>8.2}s] {}", self.started.elapsed().as_secs_f32(), msg.into());
+        let mut logs = lock(&self.logs);
+        logs.push_back(line);
+        while logs.len() > 1000 {
+            logs.pop_front();
+        }
+    }
+
+    /// Every method an agent can call, with its description and params schema. MCP tools are
+    /// generated from this list.
+    pub fn tools(&self) -> Vec<ToolDef> {
+        let mut t = crate::tools::builtin_tools();
+        for (_, ext) in &self.extensions {
+            t.extend(lock(ext).tools());
+        }
+        t
+    }
+
+    /// Calls a method by name. Safe to call from many threads; a panic inside becomes an error.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let p = if params.is_null() { json!({}) } else { params };
+        let t0 = Instant::now();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(method, p)))
+            .unwrap_or_else(|panic| Err(anyhow!("{method} panicked: {}", panic_message(&*panic))));
+        self.stats.record(method, t0.elapsed(), r.is_ok());
+        if let Err(e) = &r {
+            self.log(format!("error in {method}: {e:#}"));
+        }
+        r
+    }
+
+    fn dispatch(&self, method: &str, p: Value) -> Result<Value> {
+        match method {
+            "world.apply_ops" => self.apply_ops(p),
+            "world.query" => self.query(p),
+            "world.schema" => self.schema(p),
+            "world.undo" => self.undo(p),
+            "world.log" => self.history(p),
+            "world.branch" => self.branch(p),
+            "world.merge" => self.merge(p),
+            "world.bisect" => self.bisect(p),
+            "history.step" => self.history_step(p),
+            "history.list" => self.history_list(p),
+            "history.goto" => self.history_goto(p),
+            "world.branches" => {
+                let cells: Vec<(String, Arc<BranchCell>)> =
+                    rd(&self.branches).iter().map(|(n, c)| (n.clone(), c.clone())).collect();
+                Ok(json!(cells.iter().map(|(n, c)| {
+                    let b = rd(&c.branch);
+                    json!({"name": n, "base": b.base, "ops": b.log.entries.len(), "entities": b.log.world.entity_count()})
+                }).collect::<Vec<_>>()))
+            }
+            "world.snapshot" => {
+                let t: Target = serde_json::from_value(p)?;
+                self.with_world(&t, |w| Ok(serde_json::to_value(w.snapshot())?))
+            }
+            "sim.reset" => self.sim_reset(p),
+            "sim.step" => self.sim_step(p),
+            "view.capture" => self.capture(p),
+            "view.inspect" => self.inspect(p),
+            "device.recording" => self.recording(p),
+            "ui.say" | "ui.ask" | "ui.answer" | "ui.tell" | "ui.status" | "ui.feed" | "ui.demo" => {
+                self.ui_call(method, p)
+            }
+            "history.timelapse" => self.timelapse(p),
+            "forge.preview" => self.forge_preview(p),
+            "view.record" => self.record(p),
+            "view.compare" => self.compare(p),
+            "playtest.run" => self.playtest(p),
+            "playtest.fuzz" => self.fuzz(p),
+            "physics.debug" => self.physics_debug(p),
+            "code.build" => self.code_build(p),
+            "code.reload" => self.code_reload(p),
+            "engine.status" => Ok(self.status()),
+            "perf.stats" => Ok(self.perf()),
+            "engine.tools" => Ok(json!(
+                self.tools()
+                    .into_iter()
+                    .map(|t| json!({
+                        "name": t.name, "description": t.description, "inputSchema": t.input_schema
+                    }))
+                    .collect::<Vec<_>>()
+            )),
+            "logs.tail" => {
+                let n = p.get("n").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let filter = p.get("contains").and_then(Value::as_str);
+                let logs = lock(&self.logs);
+                let lines: Vec<&String> = logs.iter().filter(|l| filter.is_none_or(|f| l.contains(f))).collect();
+                Ok(json!(lines[lines.len().saturating_sub(n)..]))
+            }
+            _ => {
+                // Forged meshes come back with their lookdev sheet and measures by default, so
+                // every change is seen without asking (`preview: false` opts out).
+                let preview = matches!(method, "forge.model" | "forge.humanoid" | "forge.rig")
+                    && p.get("preview").and_then(Value::as_bool) != Some(false);
+                let r = self.call_extension(method, p)?;
+                Ok(if preview { self.attach_preview(r) } else { r })
+            }
+        }
+    }
+
+    fn call_extension(&self, method: &str, params: Value) -> Result<Value> {
+        let ns = method.split('.').next().unwrap_or("");
+        let Some((_, ext)) = self.extensions.iter().find(|(n, _)| n == ns) else {
+            bail!("unknown method {method:?}; engine_tools lists every method");
+        };
+        let mut ext = lock(ext);
+        // The extension works on a scratch copy of the trunk, so a slow call (meshing, a
+        // provider request) never blocks commits. Its ops merge back like a branch's.
+        let (mut scratch, base) = {
+            let t = rd(&self.trunk);
+            (OpLog::resume(t.world.clone(), t.head()), t.head())
+        };
+        let ctx = ExtContext { project_root: self.project.as_ref().map(|p| p.root.as_path()), trunk: &mut scratch };
+        let mut result = ext.call(ctx, method, params)?;
+        drop(ext);
+        if !scratch.entries.is_empty() {
+            let branch = Branch { name: method.to_string(), base, log: scratch };
+            let report = {
+                let mut t = wr(&self.trunk);
+                let first = t.entries.len();
+                let report = t.merge(&branch, ns);
+                self.persist(&t.entries[first..])?;
+                report
+            };
+            self.changes.notify();
+            if !report.conflicts.is_empty()
+                && let Some(o) = result.as_object_mut()
+            {
+                o.insert("merge_conflicts".into(), serde_json::to_value(&report.conflicts)?);
+            }
+        }
+        Ok(result)
+    }
+
+    // ----- world access -----
+
+    pub(crate) fn branch_cell(&self, name: &str) -> Result<Arc<BranchCell>> {
+        let map = rd(&self.branches);
+        map.get(name).cloned().ok_or_else(|| {
+            anyhow!("no branch {name:?} (open branches: {}; world_branch creates one)", list_names(&map))
+        })
+    }
+
+    pub(crate) fn session_cell(&self, name: &str) -> Result<Arc<SessionCell>> {
+        let map = rd(&self.sessions);
+        map.get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("no session {name:?} (running: {}; sim_reset starts one)", list_names(&map)))
+    }
+
+    /// Runs `f` on the target world under its lock.
+    pub(crate) fn with_world<R>(&self, t: &Target, f: impl FnOnce(&World) -> Result<R>) -> Result<R> {
+        if let Some(s) = &t.session {
+            let cell = self.session_cell(s)?;
+            let s = lock(&cell.session);
+            return f(&s.world);
+        }
+        if let Some(b) = &t.branch {
+            let cell = self.branch_cell(b)?;
+            let b = rd(&cell.branch);
+            return f(&b.log.world);
+        }
+        f(&rd(&self.trunk).world)
+    }
+
+    /// A copy of a play session's world (the studio shows demonstrations from it).
+    pub fn session_world(&self, name: &str) -> Result<World> {
+        let cell = self.session_cell(name)?;
+        let s = lock(&cell.session);
+        Ok(s.world.clone())
+    }
+
+    /// A copy of the target world, taken under its lock (resources are not copied).
+    pub(crate) fn clone_world(&self, t: &Target) -> Result<World> {
+        self.with_world(t, |w| Ok(w.clone()))
+    }
+
+    pub(crate) fn persist(&self, entries: &[LogEntry]) -> Result<()> {
+        match &self.persist {
+            Some(p) => p.append(entries),
+            None => Ok(()),
+        }
+    }
+
+    // ----- world methods -----
+
+    fn apply_ops(&self, p: Value) -> Result<Value> {
+        let mut ops: Vec<Op> = serde_json::from_value(p.get("ops").cloned().context("missing ops")?)
+            .context("ops must be a list of {op: spawn|despawn|set|patch|remove|rename, ...}")?;
+        let author = p.get("author").and_then(Value::as_str).unwrap_or("agent");
+        let want_hash = p.get("hash").and_then(Value::as_bool).unwrap_or(false);
+        // Approved values: locks are enforced in the commit; an override needs a reason.
+        let overriding = crate::history::override_reason(&p)?;
+        crate::history::stamp_approvals(&mut ops, author);
+        let commit = |log: &mut OpLog| -> Result<(Value, usize)> {
+            let first = log.entries.len();
+            let outcomes = log
+                .commit_with(author, &ops, overriding.as_deref())
+                .map_err(|e| anyhow!("{:#}; nothing was applied (a batch is all-or-none)", anyhow::Error::from(e)))?;
+            let spawned: Vec<Value> = outcomes
+                .iter()
+                .filter_map(|o| o.spawned)
+                .map(|e| json!({"id": e, "name": log.world.name(e)}))
+                .collect();
+            let mut r = json!({"applied": ops.len(), "spawned": spawned, "head": log.head()});
+            if want_hash {
+                r["hash"] = json!(log.world.hash());
+            }
+            crate::history::report_override(&mut r, &log.entries[first..], overriding.as_deref());
+            Ok((r, first))
+        };
+        if let Some(name) = p.get("session").and_then(Value::as_str) {
+            // A running session is a scratch copy: patch it in place for debugging ("turn off
+            // autostep and step again"). Nothing is logged or saved; sim.reset discards it.
+            // Approved locks aren't enforced here for the same reason: nothing reaches the trunk.
+            let cell = self.session_cell(name)?;
+            let r = {
+                let mut s = lock(&cell.session);
+                let outcomes = velay_core::ops::apply_batch(&mut s.world, &ops).map_err(|e| {
+                    anyhow!("{:#}; nothing was applied (a batch is all-or-none)", anyhow::Error::from(e))
+                })?;
+                if let Some(live) = &s.live {
+                    // A live game: the same batch lands in the running world on its next frame.
+                    lock(&live.queue).push(ops.clone());
+                }
+                let spawned: Vec<Value> = outcomes
+                    .iter()
+                    .filter_map(|o| o.spawned)
+                    .map(|e| json!({"id": e, "name": s.world.name(e)}))
+                    .collect();
+                let mut r = json!({"applied": ops.len(), "spawned": spawned, "session": name, "persisted": false,
+                    "note": "applied to the running session only: not in the op log or world.json; sim.reset discards it"});
+                if want_hash {
+                    r["hash"] = json!(s.world.hash());
+                }
+                r
+            };
+            self.changes.notify();
+            return Ok(r);
+        }
+        let result = match p.get("branch").and_then(Value::as_str) {
+            Some(b) => {
+                let cell = self.branch_cell(b)?;
+                let mut br = wr(&cell.branch);
+                commit(&mut br.log)?.0
+            }
+            None => {
+                let mut t = wr(&self.trunk);
+                let (r, first) = commit(&mut t)?;
+                self.persist(&t.entries[first..])?;
+                r
+            }
+        };
+        self.changes.notify();
+        Ok(result)
+    }
+
+    /// `physics.debug`: the physics world around one entity (body, colliders, nearby colliders
+    /// with distances and normals, the character controller's ground state).
+    fn physics_debug(&self, p: Value) -> Result<Value> {
+        let t: Target = serde_json::from_value(p.clone())?;
+        let entity: EntityRef =
+            serde_json::from_value(p.get("entity").cloned().context("missing entity (a name or id)")?)
+                .context("entity must be a name or an id")?;
+        let radius = p.get("radius").and_then(Value::as_f64).unwrap_or(3.0).clamp(0.0, 1000.0) as f32;
+        let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        self.with_world(&t, |w| {
+            let e = w.resolve(&entity)?;
+            let mut r = velay_sim::debug_report(w, e, radius, limit);
+            r["target"] = json!(t.label());
+            Ok(r)
+        })
+    }
+
+    fn query(&self, p: Value) -> Result<Value> {
+        let t: Target = serde_json::from_value(p.clone())?;
+        let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+        let only: Option<Vec<String>> = p.get("components").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let names_only = p.get("names_only").and_then(Value::as_bool).unwrap_or(false);
+        self.with_world(&t, |w| {
+            let mut ids: Vec<velay_core::EntityId> = if let Some(names) = p.get("entities").and_then(Value::as_array) {
+                names
+                    .iter()
+                    .map(|v| {
+                        serde_json::from_value::<EntityRef>(v.clone())
+                            .map_err(anyhow::Error::from)
+                            .and_then(|r| Ok(w.resolve(&r)?))
+                    })
+                    .collect::<Result<_>>()?
+            } else if let Some(with) = p.get("with").and_then(Value::as_array) {
+                let names: Vec<&str> = with.iter().filter_map(Value::as_str).collect();
+                w.with_components(&names)
+            } else {
+                w.entities().collect()
+            };
+            if let Some(tag) = p.get("tag").and_then(Value::as_str) {
+                let tags = w.view::<velay_core::Tags>();
+                ids.retain(|e| tags.get(*e).is_some_and(|t| t.0.iter().any(|x| x == tag)));
+            }
+            let total = ids.len();
+            let entities: Vec<Value> = ids
+                .into_iter()
+                .take(limit)
+                .map(|e| {
+                    if names_only {
+                        return json!({"id": e, "name": w.name(e)});
+                    }
+                    let mut comps = w.components_json(e);
+                    if let Some(only) = &only {
+                        comps.retain(|k, _| only.contains(k));
+                    }
+                    json!({"id": e, "name": w.name(e), "components": comps})
+                })
+                .collect();
+            let mut r = json!({"total": total, "entities": entities, "version": w.version()});
+            if total > limit {
+                r["truncated"] =
+                    json!(format!("showing {limit} of {total}; raise limit or filter with entities/with/tag"));
+            }
+            if p.get("hash").and_then(Value::as_bool).unwrap_or(false) {
+                r["hash"] = json!(w.hash());
+            }
+            Ok(r)
+        })
+    }
+
+    fn schema(&self, p: Value) -> Result<Value> {
+        let want = p.get("component").and_then(Value::as_str);
+        let t = rd(&self.trunk);
+        let w = &t.world;
+        let comps: Vec<Value> = w
+            .component_infos()
+            .iter()
+            .filter(|i| want.is_none_or(|n| n == i.name))
+            .map(|i| if want.is_some() { json!({"name": i.name, "schema": i.schema()}) } else { json!(i.name) })
+            .collect();
+        if let Some(n) = want
+            && comps.is_empty()
+        {
+            bail!(
+                "no registered component {n:?}; world_schema with no params lists them (unregistered names are free-form JSON)"
+            );
+        }
+        let mut r = json!({"components": comps, "dynamic_components": w.dynamic_component_names()});
+        if p.get("op_schema").and_then(Value::as_bool).unwrap_or(false) {
+            r["op_schema"] = serde_json::to_value(velay_core::schemars::schema_for!(Op))?;
+        }
+        Ok(r)
+    }
+
+    fn undo(&self, p: Value) -> Result<Value> {
+        let n = p.get("n").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let overriding = crate::history::override_reason(&p)?;
+        let undo = |log: &mut OpLog| -> Result<(usize, usize)> {
+            let first = log.entries.len();
+            if log.entries.is_empty() {
+                bail!("nothing to undo (only ops committed since the server started can be undone)");
+            }
+            Ok((log.undo_with("undo", n, overriding.as_deref())?, first))
+        };
+        let undone = match p.get("branch").and_then(Value::as_str) {
+            Some(b) => {
+                let cell = self.branch_cell(b)?;
+                let mut br = wr(&cell.branch);
+                undo(&mut br.log)?.0
+            }
+            None => {
+                let mut t = wr(&self.trunk);
+                let (u, first) = undo(&mut t)?;
+                self.persist(&t.entries[first..])?;
+                u
+            }
+        };
+        self.changes.notify();
+        Ok(json!({"undone": undone}))
+    }
+
+    fn history(&self, p: Value) -> Result<Value> {
+        let since = p.get("since").and_then(Value::as_u64).unwrap_or(0);
+        let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+        let render = |log: &OpLog| {
+            let entries = log.since(since);
+            let start = entries.len().saturating_sub(limit);
+            json!({"head": log.head(), "total": entries.len(), "entries": entries[start..].iter().map(|e| {
+                let mut row = json!({"seq": e.seq, "author": e.author, "op": e.op});
+                if let Some(o) = &e.overrode {
+                    row["override"] = json!(o);
+                }
+                row
+            }).collect::<Vec<_>>()})
+        };
+        match p.get("branch").and_then(Value::as_str) {
+            Some(b) => Ok(render(&rd(&self.branch_cell(b)?.branch).log)),
+            None => Ok(render(&rd(&self.trunk))),
+        }
+    }
+
+    pub(crate) fn next_gen(&self) -> u64 {
+        self.gens.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn branch(&self, p: Value) -> Result<Value> {
+        let name = p.get("name").and_then(Value::as_str).context("missing name")?.to_string();
+        if name.is_empty() || name.contains(':') {
+            bail!("branch names can't be empty or contain ':'");
+        }
+        if rd(&self.branches).contains_key(&name) {
+            bail!("branch {name:?} already exists (world_merge it, or pick another name)");
+        }
+        let b = rd(&self.trunk).fork(&name);
+        let base = b.base;
+        {
+            let mut map = wr(&self.branches);
+            if map.contains_key(&name) {
+                bail!("branch {name:?} already exists");
+            }
+            map.insert(name.clone(), Arc::new(BranchCell { generation: self.next_gen(), branch: RwLock::new(b) }));
+        }
+        self.log(format!("forked branch {name} at {base}"));
+        Ok(json!({"name": name, "base": base}))
+    }
+
+    fn merge(&self, p: Value) -> Result<Value> {
+        let name = p.get("name").and_then(Value::as_str).context("missing name")?;
+        let keep = p.get("keep").and_then(Value::as_bool).unwrap_or(false);
+        let overriding = crate::history::override_reason(&p)?;
+        let cell = self.branch_cell(name)?;
+        let (report, head, fresh) = {
+            let b = rd(&cell.branch);
+            let mut t = wr(&self.trunk);
+            let first = t.entries.len();
+            let report = t.merge_with(&b, &format!("merge:{name}"), overriding.as_deref());
+            self.persist(&t.entries[first..])?;
+            // A kept branch continues from the merged trunk, so a later merge doesn't replay
+            // what already landed.
+            let fresh = keep.then(|| t.fork(name));
+            (report, t.head(), fresh)
+        };
+        {
+            let mut map = wr(&self.branches);
+            match fresh {
+                // A new generation: feeds of this branch resend it whole.
+                Some(b) => {
+                    map.insert(
+                        name.to_string(),
+                        Arc::new(BranchCell { generation: self.next_gen(), branch: RwLock::new(b) }),
+                    );
+                }
+                None => {
+                    map.remove(name);
+                }
+            }
+        }
+        self.changes.notify();
+        self.log(format!("merged {name}: {} applied, {} conflicts", report.applied, report.conflicts.len()));
+        Ok(json!({"applied": report.applied, "conflicts": report.conflicts, "head": head, "kept": keep}))
+    }
+
+    // ----- play sessions -----
+
+    pub(crate) fn sim_reset(&self, p: Value) -> Result<Value> {
+        let name = p.get("session").and_then(Value::as_str).unwrap_or("play").to_string();
+        let from = p.get("branch").and_then(Value::as_str);
+        let mut world = match from {
+            Some(b) => rd(&self.branch_cell(b)?.branch).log.world.clone(),
+            None => rd(&self.trunk).world.clone(),
+        };
+        let code = rd(&self.code).clone();
+        if let Some(p) = &self.project {
+            world.insert_resource(velay_core::AssetRoot(p.root.clone()));
+        }
+        code.setup(&mut world)?;
+        let hz = self.project.as_ref().map(|p| p.config.tick_hz).unwrap_or(60.0);
+        world.insert_resource(Time::with_hz(hz));
+        world.insert_resource(Input::default());
+        let schedule = code.schedule()?;
+        let systems: Vec<String> = schedule.names().into_iter().map(String::from).collect();
+        let entities = world.entity_count();
+        let session =
+            Session { world, schedule, source: from.unwrap_or("trunk").to_string(), code, last_step: None, live: None };
+        wr(&self.sessions)
+            .insert(name.clone(), Arc::new(SessionCell { generation: self.next_gen(), session: Mutex::new(session) }));
+        self.changes.notify();
+        Ok(json!({"session": name, "systems": systems, "entities": entities}))
+    }
+
+    /// The named session, started from the trunk if it doesn't exist yet.
+    pub(crate) fn session_or_start(&self, name: &str) -> Result<Arc<SessionCell>> {
+        if let Ok(c) = self.session_cell(name) {
+            return Ok(c);
+        }
+        self.sim_reset(json!({"session": name}))?;
+        self.session_cell(name)
+    }
+
+    fn sim_step(&self, p: Value) -> Result<Value> {
+        let name = p.get("session").and_then(Value::as_str).unwrap_or("play").to_string();
+        let ticks = p.get("ticks").and_then(Value::as_u64).unwrap_or(1).min(10_000_000);
+        let input: Option<Input> = match p.get("input") {
+            Some(v) => Some(serde_json::from_value(v.clone()).context("input must be {held: [...], axes: {...}}")?),
+            None => None,
+        };
+        let cell = self.session_or_start(&name)?;
+        let r = {
+            let mut guard = lock(&cell.session);
+            let s = &mut *guard;
+            if let Some(input) = input {
+                s.world.insert_resource(input);
+            }
+            let t0 = Instant::now();
+            let stepped = s.code.clone().step(&mut s.schedule, &mut s.world, ticks);
+            let secs = t0.elapsed().as_secs_f64();
+            let time = s.world.resource::<Time>().copied().unwrap_or_default();
+            let realtime = ticks as f64 * time.dt as f64;
+            let speed = if secs > 0.0 { realtime / secs } else { f64::INFINITY };
+            s.last_step = Some((secs * 1000.0, speed));
+            stepped.with_context(|| format!("session {name:?} stopped at tick {}", time.tick))?;
+            let events = velay_sim::drain_events(&mut s.world);
+            let mut r = json!({
+                "session": name,
+                "tick": time.tick,
+                "events": events.iter().rev().take(50).rev().collect::<Vec<_>>(),
+                "elapsed_sim_s": round3(time.elapsed),
+                "wall_ms": round3(secs * 1000.0),
+                "speed_x_realtime": round3(speed.min(1e9)),
+            });
+            if p.get("hash").and_then(Value::as_bool).unwrap_or(false) {
+                r["hash"] = json!(s.world.hash());
+            }
+            r
+        };
+        self.changes.notify();
+        Ok(r)
+    }
+
+    /// `device.recording`: what a live game did since it attached, as `playtest.run` params that
+    /// replay it anywhere, with the hash the replay must reach.
+    fn recording(&self, p: Value) -> Result<Value> {
+        let name = p.get("session").and_then(Value::as_str).unwrap_or("device");
+        let cell = self.session_cell(name)?;
+        let live = lock(&cell.session).live.clone().with_context(|| {
+            format!("session {name:?} is not a live game (device.recording works on a dev build's \"device\" session)")
+        })?;
+        let rec = lock(&live.rec);
+        let Some((n, tick, hash)) = rec.mark.clone() else {
+            bail!("the game hasn't published yet; try again in a moment");
+        };
+        let mut steps: Vec<Value> = Vec::new();
+        let mut run: Option<(u64, &Input)> = None;
+        let flush = |run: &mut Option<(u64, &Input)>, steps: &mut Vec<Value>| {
+            if let Some((ticks, input)) = run.take() {
+                steps.push(json!({"ticks": ticks, "input": input}));
+            }
+        };
+        for (ops, input) in &rec.ticks[..n] {
+            match &mut run {
+                Some((t, i)) if ops.is_empty() && *i == input => *t += 1,
+                _ => {
+                    flush(&mut run, &mut steps);
+                    if !ops.is_empty() {
+                        steps.push(json!({"ops": ops, "ticks": 0}));
+                    }
+                    run = Some((1, input));
+                }
+            }
+        }
+        flush(&mut run, &mut steps);
+        let screen =
+            rec.ticks.iter().rev().map(|(_, i)| i.screen).find(|s| *s != [0.0, 0.0]).unwrap_or([1280.0, 720.0]);
+        Ok(json!({
+            "session": name,
+            "start": {"tick": rec.start.0, "hash": &rec.start.1},
+            "end": {"tick": tick, "hash": hash},
+            "ticks": n,
+            "full": rec.full,
+            "replay": {"method": "playtest.run", "params": {"steps": steps, "screen": screen}},
+            "note": "replay on the project's trunk (same start hash): playtest.run with these params must end at end.hash",
+        }))
+    }
+
+    // ----- rendering -----
+
+    /// The GPU thread, started on first use.
+    pub(crate) fn gpu(&self) -> Result<Arc<GpuWorker>> {
+        let mut g = lock(&self.gpu);
+        if let Some(w) = &*g {
+            return Ok(w.clone());
+        }
+        match GpuWorker::start(self.project.as_ref().map(|p| p.root.clone())) {
+            Ok(w) => {
+                self.log(format!("GPU ready: {}", w.adapter));
+                let w = Arc::new(w);
+                *g = Some(w.clone());
+                Ok(w)
+            }
+            Err(e) => {
+                *lock(&self.gpu_error) = Some(format!("{e:#}"));
+                Err(e.context("no GPU for captures"))
+            }
+        }
+    }
+
+    /// Resolves camera specs against a world: explicit eye/target, an entity's camera, or the
+    /// world's own view when `specs` is empty.
+    pub(crate) fn views(world: &World, specs: &[CameraSpec]) -> Result<Vec<View>> {
+        if specs.is_empty() {
+            return Ok(vec![View::for_world(world)]);
+        }
+        specs
+            .iter()
+            .map(|spec| {
+                Ok(match spec {
+                    CameraSpec::LookAt { eye, target, fov } => {
+                        View::look_at(Vec3::from(*eye), Vec3::from(*target), *fov)
+                    }
+                    CameraSpec::Entity { entity } => {
+                        let e = world.resolve(entity)?;
+                        let m = velay_core::global_transforms(world).get(&e).copied().unwrap_or_default();
+                        let (_, rot, pos) = m.to_scale_rotation_translation();
+                        let fov = world.get::<velay_core::Camera>(e).map(|c| c.fov_y_deg).unwrap_or(50.0);
+                        View { eye: pos, rotation: rot, fov_y_deg: fov, near: 0.05, far: 1000.0, shift: [0.0; 2] }
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Parses `cameras`, `width` and `height` capture params.
+    pub(crate) fn capture_params(p: &Value, dw: u64, dh: u64) -> Result<(Vec<CameraSpec>, u32, u32)> {
+        let width = p.get("width").and_then(Value::as_u64).unwrap_or(dw).clamp(16, 4096) as u32;
+        let height = p.get("height").and_then(Value::as_u64).unwrap_or(dh).clamp(16, 4096) as u32;
+        let specs: Vec<CameraSpec> = match p.get("cameras") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|c| serde_json::from_value(c.clone()))
+                .collect::<Result<_, _>>()
+                .context("cameras: each is {entity: name} or {eye: [x,y,z], target: [x,y,z], fov?}")?,
+            _ => Vec::new(),
+        };
+        Ok((specs, width, height))
+    }
+
+    /// Renders a world (already cloned) from each camera. Returns images and GPU stats.
+    pub(crate) fn render_world(
+        &self,
+        world: World,
+        specs: &[CameraSpec],
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<Frame>, velay_render::FrameStats)> {
+        let views = Self::views(&world, specs)?;
+        let gpu = self.gpu()?;
+        let t0 = Instant::now();
+        let r = gpu.render(world, views.clone(), width, height)?;
+        *lock(&self.last_capture_ms) = Some(t0.elapsed().as_secs_f64() * 1000.0);
+        Ok((r.images.into_iter().zip(views).map(|((img, ms), v)| (img, ms, v)).collect(), r.stats))
+    }
+
+    fn capture(&self, p: Value) -> Result<Value> {
+        let t: Target = serde_json::from_value(p.clone())?;
+        let (specs, width, height) = Self::capture_params(&p, 960, 540)?;
+        let t0 = Instant::now();
+        let world = self.clone_world(&t)?;
+        let (frames, stats) = self.render_world(world, &specs, width, height)?;
+        let t1 = Instant::now();
+        let mut images = Vec::new();
+        for (img, ms, view) in frames {
+            images.push(image_json(&png(&img)?, json!({"eye": view.eye.to_array(), "render_ms": round3(ms)})));
+        }
+        Ok(json!({
+            "images": images, "width": width, "height": height, "target": t.label(),
+            "encode_ms": round3(t1.elapsed().as_secs_f64() * 1000.0),
+            "total_ms": round3(t0.elapsed().as_secs_f64() * 1000.0), "stats": serde_json::to_value(stats)?,
+        }))
+    }
+
+    // ----- game code -----
+
+    fn code_build(&self, _p: Value) -> Result<Value> {
+        let project = self.project.as_ref().context("code.build needs a project (start the server with --project)")?;
+        let mut hot = lock(&self.hot);
+        let outcome = crate::hot::build(&project.root, &project.game_crate_dir(), &mut hot)?;
+        let report = outcome.report();
+        match outcome {
+            BuildOutcome::Built { code, .. } => {
+                self.log(format!("code.build: build {} ok", code.build().unwrap_or(0)));
+                hot.pending = Some(Arc::new(code));
+            }
+            BuildOutcome::Failed { errors, .. } => self.log(format!("code.build failed with {} errors", errors.len())),
+        }
+        Ok(report)
+    }
+
+    fn code_reload(&self, p: Value) -> Result<Value> {
+        let t0 = Instant::now();
+        let mut report = json!({});
+        if p.get("build").and_then(Value::as_bool).unwrap_or(true) {
+            report = self.code_build(json!({}))?;
+            if report["ok"] != true {
+                return Ok(report);
+            }
+        }
+        let code = lock(&self.hot)
+            .pending
+            .take()
+            .context("nothing to reload: run code_build first (it failed or never ran)")?;
+        let migrated = self.activate(code.clone())?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        lock(&self.hot).last_reload_ms = Some(ms);
+        self.log(format!("code.reload: build {} active ({ms:.0} ms)", code.build().unwrap_or(0)));
+        Ok(json!({
+            "ok": true, "build": code.build(), "game": code.name(), "reload_ms": round3(ms),
+            "build_ms": report.get("ms"), "warning_count": report.get("warning_count"), "migrated": migrated,
+        }))
+    }
+
+    /// Makes `code` the running game code: every world is migrated to it and every session gets
+    /// a new schedule. All-or-nothing: if any world can't be migrated, nothing changes.
+    fn activate(&self, code: Arc<GameCode>) -> Result<Value> {
+        let branches = wr(&self.branches);
+        let mut bguards: Vec<(&String, RwLockWriteGuard<'_, Branch>)> =
+            branches.iter().map(|(n, c)| (n, wr(&c.branch))).collect();
+        let sessions = wr(&self.sessions);
+        let mut sguards: Vec<(&String, MutexGuard<'_, Session>)> =
+            sessions.iter().map(|(n, c)| (n, lock(&c.session))).collect();
+        let mut trunk = wr(&self.trunk);
+
+        let new_trunk = code.migrate(&trunk.world).context("migrating the trunk")?;
+        let new_branches: Vec<World> = bguards
+            .iter()
+            .map(|(n, b)| code.migrate(&b.log.world).with_context(|| format!("migrating branch {n:?}")))
+            .collect::<Result<_>>()?;
+        let mut new_sessions: Vec<(World, Schedule)> = Vec::new();
+        for (n, s) in &sguards {
+            let w = code.migrate(&s.world).with_context(|| format!("migrating session {n:?}"))?;
+            new_sessions.push((w, code.schedule()?));
+        }
+
+        trunk.world = new_trunk;
+        for ((_, b), w) in bguards.iter_mut().zip(new_branches) {
+            b.log.world = w;
+        }
+        for ((_, s), (w, sched)) in sguards.iter_mut().zip(new_sessions) {
+            s.world = w;
+            s.schedule = sched;
+            s.code = code.clone();
+        }
+        *wr(&self.code) = code;
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        let counts = json!({"branches": bguards.len(), "sessions": sguards.len()});
+        drop(trunk);
+        drop(sguards);
+        drop(sessions);
+        drop(bguards);
+        drop(branches);
+        if let Some(p) = &self.persist {
+            p.mark_dirty();
+        }
+        self.changes.notify();
+        Ok(counts)
+    }
+
+    // ----- feeds -----
+
+    /// The next feed message for a subscriber, or `None` when it is up to date.
+    pub(crate) fn poll_feed(&self, target: &str, st: &mut FeedState) -> Option<Value> {
+        let t = Target::parse(target);
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        if let Some(s) = &t.session {
+            let cell = self.session_cell(s).ok()?;
+            let world = {
+                let s = lock(&cell.session);
+                if st.source == Some((epoch, cell.generation)) && st.version == s.world.version() {
+                    return None;
+                }
+                s.world.clone()
+            };
+            return Some(feed::session_update(target, (epoch, cell.generation), &world, st));
+        }
+        if let Some(b) = &t.branch {
+            let cell = self.branch_cell(b).ok()?;
+            let b = rd(&cell.branch);
+            return feed::log_update(target, (epoch, cell.generation), &b.log, st);
+        }
+        feed::log_update(target, (epoch, 0), &rd(&self.trunk), st)
+    }
+
+    // ----- status -----
+
+    fn gpu_status(&self) -> Value {
+        match &*lock(&self.gpu) {
+            Some(w) => json!(w.adapter),
+            None => match &*lock(&self.gpu_error) {
+                Some(e) => json!(format!("unavailable: {e}")),
+                None => json!("not started (starts on the first capture)"),
+            },
+        }
+    }
+
+    fn session_rows(&self) -> Vec<Value> {
+        let cells: Vec<(String, Arc<SessionCell>)> =
+            rd(&self.sessions).iter().map(|(n, c)| (n.clone(), c.clone())).collect();
+        cells
+            .iter()
+            .map(|(n, c)| {
+                // try_lock: status must answer even while a long sim.step runs.
+                match c.session.try_lock() {
+                    Ok(s) => json!({
+                        "name": n, "from": s.source, "tick": s.world.resource::<Time>().map(|t| t.tick),
+                        "entities": s.world.entity_count(),
+                        "last_step_ms": s.last_step.map(|l| round3(l.0)), "speed_x_realtime": s.last_step.map(|l| round3(l.1.min(1e9))),
+                    }),
+                    Err(_) => json!({"name": n, "busy": true}),
+                }
+            })
+            .collect()
+    }
+
+    fn status(&self) -> Value {
+        let code = rd(&self.code).clone();
+        let hot = lock(&self.hot);
+        let (entities, head, hash) = {
+            let t = rd(&self.trunk);
+            (t.world.entity_count(), t.head(), t.world.hash())
+        };
+        json!({
+            "engine": "velay",
+            "version": env!("CARGO_PKG_VERSION"),
+            "game": code.name(),
+            "code": {"build": code.build(), "last_build_ms": hot.last_build_ms.map(round3), "last_reload_ms": hot.last_reload_ms.map(round3),
+                     "pending": hot.pending.as_ref().and_then(|c| c.build())},
+            "project": self.project.as_ref().map(|p| p.root.display().to_string()),
+            "gpu": self.gpu_status(),
+            "last_capture_ms": lock(&self.last_capture_ms).map(round3),
+            // Seen by the last capture; agents check this when an asset doesn't show up.
+            "asset_errors": lock(&self.gpu).as_ref().and_then(|g| g.asset_errors.lock().ok().map(|e| e.clone())).unwrap_or_default(),
+            "trunk": {"entities": entities, "head": head, "hash": hash},
+            "branches": rd(&self.branches).keys().collect::<Vec<_>>(),
+            "sessions": self.session_rows(),
+            "uptime_s": self.started.elapsed().as_secs(),
+        })
+    }
+
+    fn perf(&self) -> Value {
+        let hot = lock(&self.hot);
+        json!({
+            "methods": self.stats.report(),
+            "gpu": self.gpu_status(),
+            "last_capture_ms": lock(&self.last_capture_ms).map(round3),
+            "last_build_ms": hot.last_build_ms.map(round3),
+            "last_reload_ms": hot.last_reload_ms.map(round3),
+            "sessions": self.session_rows(),
+            "trunk_ops_in_memory": rd(&self.trunk).entries.len(),
+            "uptime_s": self.started.elapsed().as_secs(),
+        })
+    }
+}

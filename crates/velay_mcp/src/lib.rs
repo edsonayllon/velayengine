@@ -1,0 +1,231 @@
+//! MCP over stdio. Each tool forwards to a Velay engine method, so any MCP client (Claude Code,
+//! Claude Desktop, other agents) can build and inspect games. Captures come back as images.
+
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+
+/// Where tool calls go: a running server ([`velay_server::Client`]) or an in-process engine.
+pub trait Backend {
+    /// Calls an engine method with JSON params.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value>;
+}
+
+impl Backend for velay_server::Client {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        velay_server::Client::call(self, method, params)
+    }
+}
+
+impl Backend for velay_server::Engine {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        velay_server::Engine::call(self, method, params)
+    }
+}
+
+impl Backend for std::sync::Arc<velay_server::Engine> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        velay_server::Engine::call(self, method, params)
+    }
+}
+
+/// Server instructions sent to the client at `initialize`.
+pub const INSTRUCTIONS: &str = "\
+Velay is an AI-first game engine. A game is a world of entities with components, changed only \
+through ops. Workflow: engine_status -> world_apply_ops to build -> view_capture to look at it -> \
+iterate. Every op batch is atomic and undoable (world_undo). Address entities by unique name. \
+Built-in components: Transform {translation:[x,y,z], rotation:[pitch,yaw,roll] degrees or quat, \
+scale}, MeshRenderer {mesh:{shape:cube|sphere|plane|capsule|cylinder|cone|torus,...} or \
+{asset:path}, material:{base_color:[r,g,b,a], metallic, roughness, emissive:[r,g,b], unlit, tint (on an asset, tint and emissive alone keep its own part materials and textures, multiplying by tint and adding emissive; any other field replaces them)}}, \
+Light {kind:directional|point|spot, color, intensity, range, spot_angle_deg, disc (sun disc size, 0 hides)}, \
+FigureLight {} on a character (a painter's warm key and rim that light only that figure; key, rim, fill 0..1 ambient share), Camera {fov_y_deg}, \
+Environment {sky_zenith, sky_horizon, ground, ambient_intensity, fog_color, fog_density, \
+exposure, painterly 0..1, bloom, bloom_radius 0..1, bloom_threshold, vignette, ambient_color (else ambient is the sky), \
+ambient_sky_mix, sky_band (a third sky colour), sky_band_height}, Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \
+gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/flat mesh: a mirror or still water). Screen UI, drawn over the frame (units are 1/720 of screen height, +y down, sRGB \
+colours; a UI child of a panel via Parent sits inside it): UiText {text, font:serif|sans|inter|inter-light|inter-medium|path.ttf, font_size, \
+color, align, anchor:top_left|top|..|center|..|bottom_right, offset, max_width (wraps), opacity (fade), \
+shadow, z}, UiPanel {anchor, offset, size ([0,0] fills), color, corner_radius, border_width, border_color, \
+opacity, z}, UiImage {texture, anchor, offset, size, tint, corner_radius, opacity, z}. Gameplay components (no code needed): RigidBody {kind:dynamic|fixed|kinematic}, \
+Collider {shape:auto|box|sphere|capsule|cylinder|mesh_from_renderer, sensor}, Velocity, \
+PhysicsSettings, Trigger (emits enter/exit events), CharacterController (WASD/move_x,move_y + jump), \
+FollowCamera {target, distance, height}, Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \
+AudioSource, AudioListener, Animator {clip, blend_to, blend_time}, Expression {weights:{smile|wonder|sorrow|blink|speak_a|speak_o|look_down: 0..1}, talking} (forged faces; written to MorphWeights, blend shape weights the renderer applies); sim_step returns the events they emit. Assets: forge_* tools model \
+meshes, textures, characters and animations into assets/forge/*.glb; forge_model and forge_humanoid return a lookdev \
+sheet (turntable views, silhouette, channel strips) and exact measures, and forge_preview shows any .glb the same way. \
+Fine surface form goes in sdf `detail` nodes and material `layers`/`preset`s (baked into maps); reusable parts are forge_def / \
+{use}; forge_fit fits chosen numbers to the silhouette in the user's own reference image. Any other component name is stored \
+as free-form JSON game data (world_schema lists them). Cameras and lights point along their -Z \
+axis. Y is up, meters. \
+Many agents can work at once: each takes its own branch (world_branch), applies ops there \
+(world_apply_ops {branch}), checks it (view_capture {branch}), then world_merge; conflicts come \
+back as ops to redo. Running the game: sim_reset/sim_step run it headless (deterministic, much \
+faster than real time); view_capture {session:'play'} shows it; view_record shows motion as one \
+contact sheet. Testing: playtest_run runs scripted input with assertions from a fresh session and \
+returns pass/fail with actual values; view_compare checks a capture against a golden image in \
+tests/golden/. Game logic in Rust lives in the project's game/ crate: edit it, then code_reload \
+(compiles and hot-swaps in about a second, keeping worlds and sessions; compiler errors come back \
+as file/line/message). perf_stats and logs_tail help when something is slow or failing.";
+
+/// Tool results longer than this are cut, with a note on how to narrow the request.
+const MAX_TEXT: usize = 60_000;
+
+/// MCP tool names can't contain dots: `world.apply_ops` becomes `world_apply_ops`.
+fn tool_name(method: &str) -> String {
+    method.replacen('.', "_", 1)
+}
+
+fn method_name(tool: &str) -> String {
+    tool.replacen('_', ".", 1)
+}
+
+fn tools(backend: &mut dyn Backend) -> Result<Value, Value> {
+    let defs =
+        backend.call("engine.tools", json!({})).map_err(|e| json!({"code": -32603, "message": format!("{e:#}")}))?;
+    let tools: Vec<Value> = defs
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "name": tool_name(t["name"].as_str().unwrap_or_default()),
+                "description": t["description"],
+                "inputSchema": t["inputSchema"],
+            })
+        })
+        .collect();
+    Ok(json!({"tools": tools}))
+}
+
+/// Handles one JSON-RPC message; returns the reply, or `None` for notifications.
+pub fn handle(backend: &mut dyn Backend, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    let id = id?; // notifications get no reply
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "velay", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": INSTRUCTIONS,
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => tools(backend),
+        "tools/call" => Ok(call_tool(backend, &params)),
+        _ => Err(json!({"code": -32601, "message": format!("method not found: {method}")})),
+    };
+    Some(match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+    })
+}
+
+/// Cuts text that would flood the agent's context, keeping the start.
+fn compact(mut text: String) -> String {
+    if text.len() > MAX_TEXT {
+        let mut end = MAX_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let total = text.len();
+        text.truncate(end);
+        text.push_str(&format!(
+            "… [cut: {total} chars; narrow the request, e.g. world_query with limit, components or names_only]"
+        ));
+    }
+    text
+}
+
+fn call_tool(backend: &mut dyn Backend, params: &Value) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    match backend.call(&method_name(name), args) {
+        Ok(mut v) => {
+            let mut content = Vec::new();
+            if let Some(images) = v.get_mut("images").and_then(Value::as_array_mut) {
+                for img in images.iter_mut() {
+                    if let Some(Value::String(b64)) = img.as_object_mut().and_then(|o| o.remove("png_base64")) {
+                        content.push(json!({"type": "image", "data": b64, "mimeType": "image/png"}));
+                    }
+                }
+            }
+            content.insert(0, json!({"type": "text", "text": compact(serde_json::to_string(&v).unwrap_or_default())}));
+            json!({"content": content})
+        }
+        Err(e) => {
+            let mut text = format!("{e:#}");
+            if text.contains("unknown method") {
+                text.push_str(&format!(" (tool {name:?})"));
+            }
+            json!({"isError": true, "content": [{"type": "text", "text": text}]})
+        }
+    }
+}
+
+/// Runs the MCP server on stdin/stdout until stdin closes.
+pub fn run_stdio(backend: &mut dyn Backend) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => handle(backend, &msg),
+            Err(e) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}})),
+        };
+        if let Some(r) = reply {
+            writeln!(stdout, "{}", serde_json::to_string(&r)?)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake;
+    impl Backend for Fake {
+        fn call(&mut self, method: &str, _params: Value) -> Result<Value> {
+            match method {
+                "engine.tools" => {
+                    Ok(json!([{"name": "world.apply_ops", "description": "d", "inputSchema": {"type": "object"}}]))
+                }
+                "view.capture" => Ok(json!({"images": [{"png_base64": "AAAA", "render_ms": 1.0}], "width": 4})),
+                "world.query" => Ok(json!({"big": "x".repeat(MAX_TEXT * 2)})),
+                _ => anyhow::bail!("unknown method {method:?}"),
+            }
+        }
+    }
+
+    fn call(name: &str) -> Value {
+        handle(
+            &mut Fake,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}),
+        )
+        .unwrap()["result"]
+            .clone()
+    }
+
+    #[test]
+    fn tools_list_uses_underscored_names() {
+        let r = handle(&mut Fake, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        assert_eq!(r["result"]["tools"][0]["name"], "world_apply_ops");
+    }
+
+    #[test]
+    fn images_become_image_content_and_text_stays_compact() {
+        let r = call("view_capture");
+        assert_eq!(r["content"][1]["type"], "image");
+        assert!(!r["content"][0]["text"].as_str().unwrap().contains("AAAA"));
+        let big = call("world_query");
+        assert!(big["content"][0]["text"].as_str().unwrap().len() < MAX_TEXT + 200);
+        let err = call("nope_tool");
+        assert_eq!(err["isError"], true);
+    }
+}

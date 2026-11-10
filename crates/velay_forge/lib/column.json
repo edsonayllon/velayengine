@@ -1,0 +1,17 @@
+{
+  "def": "column",
+  "doc": "A classical column centred on the origin: a tapered, fluted shaft between a square base and capital, from y = -height/2 to +height/2 (base and capital stand a little beyond). flutes >= 1; taper is the top radius over the bottom.",
+  "params": {"height": 2.4, "radius": 0.22, "taper": 0.88, "flutes": 16, "flute_depth": 0.02, "base": 0.62, "capital": 0.58},
+  "body": {"type": "union", "k": 0.02, "children": [
+    {"type": "subtract", "k": 0.006, "children": [
+      {"type": "intersect", "children": [
+        {"type": "capsule", "a": [0, "-$height / 2", 0], "b": [0, "$height / 2", 0], "radius": "$radius", "radius_b": "$radius * $taper"},
+        {"type": "box", "size": ["$radius * 4", "$height", "$radius * 4"]}
+      ]},
+      {"type": "polar", "count": "$flutes", "child": {"type": "transform", "translate": [0, 0, "$radius * 1.02"], "child":
+        {"type": "capsule", "a": [0, "-$height / 2 + $height * 0.07", 0], "b": [0, "$height / 2 - $height * 0.07", 0], "radius": "$flute_depth * 1.6"}}}
+    ]},
+    {"type": "transform", "translate": [0, "$height / 2", 0], "child": {"type": "round_box", "size": ["$capital", "$height * 0.05", "$capital"], "radius": 0.02}},
+    {"type": "transform", "translate": [0, "-$height / 2", 0], "child": {"type": "round_box", "size": ["$base", "$height * 0.06", "$base"], "radius": 0.02}}
+  ]}
+}

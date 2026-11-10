@@ -1,0 +1,78 @@
+//! Velay XR: runs a game in an OpenXR session (Meta Quest, PC VR) on Vulkan.
+//!
+//! The session is set up the way OpenXR's Vulkan path requires — the runtime creates the
+//! Vulkan instance and device (`XR_KHR_vulkan_enable2`) — and those raw handles are wrapped
+//! into a wgpu device through wgpu-hal, so the ordinary [`velay_render::Renderer`] draws
+//! each eye into the OpenXR swapchain with `Renderer::render`. Nothing XR-specific leaks into
+//! the renderer or the game.
+//!
+//! Per frame: wait → begin → sync actions → [`XrApp::update`] (the game ticks with controller
+//! [`Input`]) → locate views → render left and right eye into array layers 0 and 1 →
+//! release → end with a projection layer.
+//!
+//! The rig: the player stands where the world's active camera is (yaw only, so the horizon
+//! stays level), in the `LOCAL` reference space, so head tracking moves the view from there.
+//!
+//! visionOS immersive rendering is a different path (CompositorServices from Swift); see
+//! `docs/export.md`.
+
+pub mod controls;
+pub mod rig;
+
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+mod session;
+
+use velay_core::{Input, World};
+
+/// What the XR loop needs from the game.
+pub trait XrApp {
+    /// Advance the game with this frame's controller input (called once per XR frame).
+    fn update(&mut self, input: Input);
+    /// The world to draw.
+    fn world(&self) -> &World;
+}
+
+/// Session settings.
+pub struct XrOptions {
+    /// Shown by the runtime (≤ 127 bytes).
+    pub app_name: String,
+    /// Folder project asset paths resolve against.
+    pub asset_root: Option<std::path::PathBuf>,
+    /// Android only: the `JavaVM*` (from `AndroidApp::vm_as_ptr`); null elsewhere.
+    pub android_vm: *mut std::ffi::c_void,
+    /// Android only: the activity `jobject` (from `AndroidApp::activity_as_ptr`); null elsewhere.
+    pub android_activity: *mut std::ffi::c_void,
+    /// Android API level (wgpu applies driver workarounds by it); 0 elsewhere.
+    pub android_sdk_version: u32,
+    /// The display refresh rate to ask for, in Hz (Quest offers 72, 80, 90 and 120); the
+    /// fastest offered rate up to it is used. Default 90.
+    pub refresh_hz: Option<f32>,
+}
+
+impl XrOptions {
+    /// Options for a desktop OpenXR runtime (SteamVR, Monado, Oculus PC).
+    pub fn desktop(app_name: impl Into<String>) -> XrOptions {
+        XrOptions {
+            app_name: app_name.into(),
+            asset_root: None,
+            android_vm: std::ptr::null_mut(),
+            android_activity: std::ptr::null_mut(),
+            android_sdk_version: 0,
+            refresh_hz: None,
+        }
+    }
+}
+
+/// Runs `app` in an OpenXR session until the runtime ends it (the user quits from the
+/// system menu) or an error occurs.
+pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+    {
+        session::run(app, opts)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (app, opts);
+        anyhow::bail!("OpenXR needs Vulkan (Android/Quest, Linux or Windows); this platform has neither")
+    }
+}

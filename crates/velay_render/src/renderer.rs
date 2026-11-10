@@ -1,0 +1,1974 @@
+use crate::post::{PostFx, PostParams};
+use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
+use crate::shadow::{self, CASCADES, Cascades, SHADOW_SIZE};
+use crate::splat::Splats;
+use crate::ui::UiPass;
+use crate::{Gpu, View};
+use anyhow::Result;
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3, Vec4};
+use rustc_hash::FxHashMap;
+use velay_core::mesh::MeshData;
+use velay_core::{
+    EntityId, Environment, FigureLight, Light, LightKind, MeshRenderer, MeshSource, MorphWeights, Parent, Pose,
+    Reflection, Splat, Time, Transform, World, global_transforms, storage::SparseSet,
+};
+
+mod ids;
+pub use ids::{IdBuffer, PixelStats};
+
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MSAA: u32 = 4;
+const MAX_LIGHTS: usize = 16;
+/// Figures lit by their own [`FigureLight`] in one frame; more are drawn without it.
+const MAX_FIGURES: usize = 8;
+/// Draw lists: the camera, one per shadow cascade, the mirrored view, the mirror surface, and
+/// the shadow catchers.
+const PASSES: usize = 1 + CASCADES + 3;
+/// The draw list of the mirrored (planar reflection) view.
+const REFLECT_PASS: usize = 1 + CASCADES;
+/// The draw list of the reflecting surface itself, drawn again over the main pass.
+const WATER_PASS: usize = 2 + CASCADES;
+/// The draw list of shadow-catcher surfaces (`Material::shadow_catcher`), drawn after splats.
+const CATCHER_PASS: usize = 3 + CASCADES;
+/// Uniform buffer offsets must be 256-byte aligned for dynamic offsets.
+const CASCADE_STRIDE: u64 = 256;
+/// Below this many instances, culling on one thread beats spawning workers.
+const PARALLEL_CULL: usize = 16_384;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct GpuLight {
+    pos_range: [f32; 4],
+    color_intensity: [f32; 4],
+    dir_cos: [f32; 4],
+    kind: [f32; 4],
+}
+
+/// One figure's key and rim, already turned to face this view.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct GpuFigure {
+    /// xyz direction toward the key, w intensity
+    key_dir: [f32; 4],
+    /// rgb key colour, w how much ambient reaches the figure
+    key_color: [f32; 4],
+    /// xyz direction toward the rim, w intensity
+    rim_dir: [f32; 4],
+    rim_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameUniform {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    cascade_vp: [[[f32; 4]; 4]; CASCADES],
+    cascade_splits: [f32; 4],
+    cascade_texel: [f32; 4],
+    camera_pos: [f32; 4],
+    camera_fwd: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_color: [f32; 4],
+    sky_zenith: [f32; 4],
+    sky_horizon: [f32; 4],
+    ground: [f32; 4],
+    fog_color: [f32; 4],
+    /// rgb ambient colour, w how much the sky still contributes (1 = ambient is the sky)
+    ambient: [f32; 4],
+    /// rgb mid-sky band colour, w the band's elevation
+    sky_band: [f32; 4],
+    /// x 1 if there is a band, y sun disc size
+    sky_params: [f32; 4],
+    /// Fragments on the negative side of this plane (xyz normal, w offset) are discarded: the
+    /// mirrored view keeps only what is above the mirror. Zero = no clipping.
+    clip_plane: [f32; 4],
+    /// x reflection strength, y ripple, z seconds (for the ripple), w 1 if this is the mirrored view
+    water: [f32; 4],
+    /// xy target size in pixels
+    viewport: [f32; 4],
+    counts: [u32; 4],
+    lights: [GpuLight; MAX_LIGHTS],
+    figures: [GpuFigure; MAX_FIGURES],
+}
+
+/// One drawn instance of one model part. 112 bytes: the normal matrix is derived in the shader.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InstanceData {
+    rows: [[f32; 4]; 3],
+    base_color: [f32; 4],
+    emissive_metallic: [f32; 4],
+    /// roughness, unlit, first joint matrix, alpha cutoff
+    params: [f32; 4],
+    /// x subsurface (0..1), y figure light slot + 1 (0 = none), z normal-map strength, w the
+    /// entity id's low 32 bits as raw bits (read only by the ID pass; see `ids::entity_bits`)
+    figure: [f32; 4],
+}
+
+/// What the last frame drew.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct FrameStats {
+    /// Draw calls in the camera pass.
+    pub draw_calls: u32,
+    /// Instances drawn by the camera pass (after culling).
+    pub instances: u32,
+    pub triangles: u64,
+    /// Renderers whose mesh asset is missing or failed to load (see [`Renderer::asset_errors`]).
+    pub missing_meshes: u32,
+    /// Instances skipped by frustum culling in the camera pass.
+    pub culled: u32,
+    /// Draw calls across all shadow cascades.
+    pub shadow_draw_calls: u32,
+    /// Shadow map layers drawn (a stereo frame draws them once, for the first eye).
+    pub shadow_passes: u32,
+    /// Draw calls in the mirrored (planar reflection) view.
+    pub mirror_draw_calls: u32,
+    /// Gaussian splats drawn (in front of the camera, across all clouds).
+    pub splats: u32,
+    /// CPU time spent in [`Renderer::render`] (gather, cull, upload, encode), in milliseconds.
+    pub cpu_ms: f32,
+}
+
+/// What the eyes of one stereo frame share.
+struct StereoFrame {
+    cover: shadow::Cover,
+    /// Fitted by the first eye that finds a sun.
+    cascades: Option<Cascades>,
+    /// The first eye has drawn the shadow maps and world-space panels.
+    drawn: bool,
+}
+
+/// All draws of one model part with one set of material maps: the unit of batching.
+struct Bucket {
+    model: u32,
+    part: u16,
+    /// Material set id ([`Resources::material_set`]).
+    set: u32,
+    skinned: bool,
+    /// Indices into the frame's instance list.
+    items: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct Draw {
+    bucket: u32,
+    first: u32,
+    count: u32,
+}
+
+/// Per-frame working memory, kept between frames so steady-state rendering doesn't allocate.
+#[derive(Default)]
+struct Scratch {
+    buckets: Vec<Bucket>,
+    bucket_of: FxHashMap<(u32, u16, u32), u32>,
+    order: Vec<u32>,
+    instances: Vec<InstanceData>,
+    /// World bounding sphere per instance (xyz center, w radius) and whether it casts shadows.
+    spheres: Vec<Vec4>,
+    casts: Vec<bool>,
+    joints: Vec<[f32; 16]>,
+    pass_indices: [Vec<u32>; PASSES],
+    pass_draws: [Vec<Draw>; PASSES],
+    parent_cache: FxHashMap<EntityId, Mat4>,
+    /// This frame's figure lights, by slot (see [`MAX_FIGURES`]).
+    figures: Vec<FigureLight>,
+    /// The reflecting entity's world matrix and settings, and its static parts' (model, part,
+    /// instance). Not bucket ids: buckets are compacted at the end of `gather`.
+    mirror: Option<(Mat4, Reflection)>,
+    mirror_parts: Vec<(u32, u16, u32)>,
+    /// Shadow-catcher parts as (model, part, instance), drawn only by the catcher pipeline.
+    catcher_parts: Vec<(u32, u16, u32)>,
+    /// The current renderer's material set per part when its material replaces the asset's.
+    part_sets: Vec<u32>,
+}
+
+/// Offscreen targets for the mirrored view (a fraction of the screen size).
+struct MirrorTargets {
+    size: (u32, u32),
+    hdr_msaa: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    /// The resolved mirrored image, bound as the water pass's texture.
+    bind_group: wgpu::BindGroup,
+    hdr_resolve: wgpu::TextureView,
+}
+
+struct Targets {
+    size: (u32, u32),
+    hdr_msaa: wgpu::TextureView,
+    hdr_resolve: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+/// A growable GPU storage buffer; bind groups that use it are rebuilt when it grows.
+struct Storage {
+    buf: wgpu::Buffer,
+    capacity: u64,
+    label: &'static str,
+}
+
+impl Storage {
+    fn new(device: &wgpu::Device, label: &'static str, capacity: u64) -> Storage {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Storage { buf, capacity, label }
+    }
+
+    /// Makes room for `bytes`; returns true if the buffer was replaced.
+    fn reserve(&mut self, device: &wgpu::Device, bytes: u64) -> bool {
+        if bytes <= self.capacity {
+            return false;
+        }
+        *self = Storage::new(device, self.label, bytes.next_power_of_two());
+        true
+    }
+}
+
+/// What the scene pass writes. Everything but `Lit` is a surface channel for lookdev contact
+/// sheets: written as display values, on a plain backdrop, with no post look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugView {
+    /// The finished, lit image.
+    #[default]
+    Lit,
+    /// Base colour (albedo times texture), unlit.
+    BaseColor,
+    /// The shading normal (normal map included) in view space, as a tangent-space map reads.
+    Normal,
+    /// Per-pixel roughness, black smooth to white rough.
+    Roughness,
+    /// Baked occlusion (the ORM map's R), white unoccluded.
+    Occlusion,
+    /// How fast the shading normal turns per metre on screen: mid grey flat, lighter sharper.
+    Curvature,
+    /// The shape in black on white.
+    Silhouette,
+    /// Per-pixel metallic, black dielectric to white metal.
+    Metallic,
+}
+
+/// Velay's renderer: forward PBR with cascaded sun shadows, skinning, textures and post.
+pub struct Renderer {
+    res: Resources,
+    frame_layout: wgpu::BindGroupLayout,
+    shadow_layout: wgpu::BindGroupLayout,
+    scene_pipeline: wgpu::RenderPipeline,
+    skinned_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_skinned_pipeline: wgpu::RenderPipeline,
+    post: PostFx,
+    frame_buf: wgpu::Buffer,
+    cascade_buf: wgpu::Buffer,
+    instance_buf: Storage,
+    index_buf: Storage,
+    joint_buf: Storage,
+    /// `Resources::morph_generation` the bind groups were built with.
+    morph_generation: u64,
+    frame_bg: Option<wgpu::BindGroup>,
+    mirror_frame_buf: wgpu::Buffer,
+    mirror_frame_bg: Option<wgpu::BindGroup>,
+    mirror_targets: Option<MirrorTargets>,
+    mirror_sampler: wgpu::Sampler,
+    water_pipeline: wgpu::RenderPipeline,
+    /// Shadow catchers: multiplies the frame down where the sun's shadow falls.
+    catcher_pipeline: wgpu::RenderPipeline,
+    shadow_bg: Option<wgpu::BindGroup>,
+    shadow_layers: Vec<wgpu::TextureView>,
+    shadow_array: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    targets: Option<Targets>,
+    scratch: Scratch,
+    belt: wgpu::util::StagingBelt,
+    splats: Splats,
+    ui: UiPass,
+    /// The sky prefiltered for specular reflections (rebaked when the sky changes).
+    env_cube: crate::ibl::EnvCube,
+    ssao: crate::ssao::Ssao,
+    /// The ID pass, made on the first [`Renderer::capture_ids`].
+    ids: Option<ids::IdPass>,
+    pub stats: FrameStats,
+    /// Set for the length of [`Renderer::render_stereo`].
+    stereo: Option<StereoFrame>,
+    /// What the next renders show (default: the lit image).
+    pub debug: DebugView,
+    /// The subject's size in metres, which sets the range of [`DebugView::Curvature`]: a bend
+    /// whose radius is this size over 40 reads mid-light, at any scale (default 1).
+    pub debug_scale: f32,
+}
+
+fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+impl Renderer {
+    pub fn new(gpu: &Gpu) -> Renderer {
+        let device = &gpu.device;
+        let common = include_str!("shaders/common.wgsl");
+        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene"),
+            source: wgpu::ShaderSource::Wgsl(format!("{common}\n{}", include_str!("shaders/scene.wgsl")).into()),
+        });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow"),
+            source: wgpu::ShaderSource::Wgsl(format!("{common}\n{}", include_str!("shaders/shadow.wgsl")).into()),
+        });
+        let res = Resources::new(device, &gpu.queue);
+
+        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let v = wgpu::ShaderStages::VERTEX;
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame"),
+            entries: &[
+                uniform_entry(0, vf, false),
+                storage_entry(1, vf),
+                storage_entry(2, v),
+                storage_entry(3, v),
+                storage_entry(6, v),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow"),
+            entries: &[
+                uniform_entry(0, v, true),
+                storage_entry(1, v),
+                storage_entry(2, v),
+                storage_entry(3, v),
+                storage_entry(6, v),
+            ],
+        });
+
+        let pipeline_layout = |layouts: &[Option<&wgpu::BindGroupLayout>], label| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: layouts,
+                immediate_size: 0,
+            })
+        };
+        let scene_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout)], "scene");
+        // The water pass binds the mirrored view alone; sky and shadow catchers read no maps.
+        let water_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.texture_layout)], "water");
+        let frame_pl = pipeline_layout(&[Some(&frame_layout)], "frame only");
+        let shadow_pl = pipeline_layout(&[Some(&shadow_layout)], "shadow");
+
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        };
+        let skin_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
+        };
+        let msaa = wgpu::MultisampleState { count: MSAA, mask: !0, alpha_to_coverage_enabled: false };
+        let depth = |write: bool, compare| {
+            Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(compare),
+                stencil: Default::default(),
+                bias: Default::default(),
+            })
+        };
+
+        let scene = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&scene_pl),
+                vertex: wgpu::VertexState {
+                    module: &scene_shader,
+                    entry_point: Some(entry),
+                    buffers,
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+                depth_stencil: depth(true, wgpu::CompareFunction::Less),
+                multisample: msaa,
+                fragment: Some(wgpu::FragmentState {
+                    module: &scene_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(HDR_FORMAT.into())],
+                    compilation_options: Default::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let scene_pipeline = scene("vs_main", &[Some(vertex_layout.clone())]);
+        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("water"),
+            layout: Some(&water_pl),
+            vertex: wgpu::VertexState {
+                module: &scene_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(vertex_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_water"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let catcher_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow catcher"),
+            layout: Some(&frame_pl),
+            vertex: wgpu::VertexState {
+                module: &scene_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(vertex_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            // Colliders come in either winding; the shader faces the normal to the camera.
+            primitive: Default::default(),
+            depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_catcher"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    // dst * (1 - alpha): only darkens, never adds colour.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let skinned_pipeline = scene("vs_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())]);
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky"),
+            layout: Some(&frame_pl),
+            vertex: wgpu::VertexState {
+                module: &scene_shader,
+                entry_point: Some("vs_sky"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_sky"),
+                targets: &[Some(HDR_FORMAT.into())],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&shadow_pl),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some(entry),
+                    buffers,
+                    compilation_options: Default::default(),
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let shadow_pipeline = shadow("vs_shadow", &[Some(vertex_layout.clone())]);
+        let shadow_skinned_pipeline = shadow("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)]);
+
+        let uniform = |label, size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let frame_buf = uniform("frame", std::mem::size_of::<FrameUniform>() as u64);
+        let mirror_frame_buf = uniform("mirror frame", std::mem::size_of::<FrameUniform>() as u64);
+        let mirror_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mirror"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let cascade_buf = uniform("cascades", CASCADE_STRIDE * CASCADES as u64);
+
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow cascades"),
+            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: CASCADES as u32 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_layers = (0..CASCADES as u32)
+            .map(|i| {
+                shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("shadow cascade"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: i,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let shadow_array = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("shadow cascades"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let ui = UiPass::new(device, &res);
+        Renderer {
+            ui,
+            res,
+            frame_layout,
+            shadow_layout,
+            scene_pipeline,
+            skinned_pipeline,
+            sky_pipeline,
+            shadow_pipeline,
+            shadow_skinned_pipeline,
+            post: PostFx::new(device),
+            frame_buf,
+            cascade_buf,
+            instance_buf: Storage::new(device, "instances", 64 * 1024),
+            index_buf: Storage::new(device, "draw indices", 16 * 1024),
+            joint_buf: Storage::new(device, "joints", 16 * 1024),
+            morph_generation: 0,
+            frame_bg: None,
+            mirror_frame_buf,
+            mirror_frame_bg: None,
+            mirror_targets: None,
+            mirror_sampler,
+            water_pipeline,
+            catcher_pipeline,
+            shadow_bg: None,
+            shadow_layers,
+            shadow_array,
+            shadow_sampler,
+            targets: None,
+            scratch: Scratch::default(),
+            belt: wgpu::util::StagingBelt::new(device.clone(), 1 << 20),
+            splats: Splats::new(device, HDR_FORMAT, DEPTH_FORMAT, MSAA),
+            stats: FrameStats::default(),
+            stereo: None,
+            debug: DebugView::Lit,
+            debug_scale: 1.0,
+            env_cube: crate::ibl::EnvCube::new(device),
+            ssao: crate::ssao::Ssao::new(device, HDR_FORMAT),
+            ids: None,
+        }
+    }
+
+    /// Uploads a mesh under an asset key, so `MeshSource::Asset { asset: key }` can draw it.
+    /// Skinned meshes (with a skeleton) are drawn skinned.
+    pub fn register_mesh(&mut self, gpu: &Gpu, key: &str, mesh: &MeshData) {
+        self.res.register(&gpu.device, &gpu.queue, key, mesh);
+    }
+
+    /// The folder that relative asset paths (`assets/tree.glb`) resolve against.
+    /// Re-reads a mesh asset's file on its next use if it changed, skipping the quarter-second
+    /// poll (for tools that rewrite an asset and capture it straight away).
+    pub fn refresh_asset(&mut self, key: &str) {
+        self.res.refresh_asset(key);
+    }
+
+    pub fn set_asset_root(&mut self, root: std::path::PathBuf) {
+        self.res.asset_root = Some(root);
+    }
+
+    pub fn asset_root(&self) -> Option<&std::path::Path> {
+        self.res.asset_root.as_deref()
+    }
+
+    /// Whether `key` has a loaded (or registered) mesh.
+    pub fn has_mesh(&self, key: &str) -> bool {
+        self.res.has_asset(key)
+    }
+
+    /// Mesh and texture assets that are missing or failed to load, newest last, each as
+    /// `"<asset>: <reason>"`. An asset that fails after loading once keeps drawing its last good
+    /// version and stays listed here until it loads again.
+    pub fn asset_errors(&self) -> Vec<String> {
+        let mut e = self.res.errors();
+        e.extend(self.splats.errors());
+        e.extend(self.ui.errors().iter().cloned());
+        e
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+        if self.targets.as_ref().is_some_and(|t| t.size == (w, h)) {
+            return;
+        }
+        let tex = |label, format, samples, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let hdr_resolve = tex("hdr", HDR_FORMAT, 1, ra | wgpu::TextureUsages::TEXTURE_BINDING);
+        self.post.resize(device, &hdr_resolve, w, h);
+        // Sampleable for SSAO; it is only stored when SSAO is on.
+        let depth = tex("depth", DEPTH_FORMAT, MSAA, ra | wgpu::TextureUsages::TEXTURE_BINDING);
+        self.ssao.resize(device, &depth, w, h);
+        self.targets =
+            Some(Targets { size: (w, h), hdr_msaa: tex("hdr msaa", HDR_FORMAT, MSAA, ra), hdr_resolve, depth });
+    }
+
+    /// Gathers every visible `MeshRenderer` into instances grouped by (model, part, texture).
+    /// Returns the scene bounds and how many renderers had no mesh.
+    fn gather(&mut self, gpu: &Gpu, world: &World) -> (Vec3, Vec3, u32) {
+        let Renderer { res, scratch: s, .. } = self;
+        for b in &mut s.buckets {
+            b.items.clear();
+        }
+        s.instances.clear();
+        s.spheres.clear();
+        s.casts.clear();
+        s.joints.clear();
+        s.parent_cache.clear();
+        s.figures.clear();
+        s.mirror = None;
+        s.mirror_parts.clear();
+        s.catcher_parts.clear();
+        let mirror_entity = world.view::<Reflection>().iter().find(|(_, m)| m.visible).map(|(e, m)| (e, m.clone()));
+        // Joint 0 is the identity, so a stray zero offset never reads garbage.
+        s.joints.push(Mat4::IDENTITY.to_cols_array());
+
+        let transforms = world.view::<Transform>();
+        let parents = world.view::<Parent>();
+        let poses = world.view::<Pose>();
+        let morphs = world.view::<MorphWeights>();
+        let renderers = world.view::<MeshRenderer>();
+        let figure_lights = world.view::<FigureLight>();
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut missing = 0;
+        // Consecutive renderers usually share a mesh and texture; skip the lookups when they do.
+        let mut last_mesh: Option<(&MeshSource, Option<u32>)> = None;
+        let mut last_tex: Option<(&str, u32)> = None;
+        let mut last_set: Option<(Maps, u32)> = None;
+        let mut last_bucket: ((u32, u16, u32), u32) = ((u32::MAX, 0, 0), 0);
+        // Renderers and transforms are usually stored in the same entity order (spawned
+        // together), so the transform is found by walking a cursor instead of hashing.
+        let t_ents = transforms.entities();
+        let t_vals = transforms.values();
+        let mut delta: isize = 0;
+        let parented = !parents.is_empty();
+
+        for (i, (e, r)) in renderers.iter().enumerate() {
+            if !r.visible {
+                continue;
+            }
+            let model_id = match last_mesh {
+                Some((src, id)) if *src == r.mesh => id,
+                _ => {
+                    let id = res.model_for(&gpu.device, &gpu.queue, &r.mesh);
+                    last_mesh = Some((&r.mesh, id));
+                    id
+                }
+            };
+            let Some(model_id) = model_id else {
+                missing += 1;
+                continue;
+            };
+            let tex_override = r.material.texture.as_deref().map(|path| match last_tex {
+                Some((p, id)) if p == path => id,
+                _ => {
+                    let id = res.texture_for(&gpu.device, &gpu.queue, path);
+                    last_tex = Some((path, id));
+                    id
+                }
+            });
+            let world_m = if parented && parents.contains(e) {
+                global_matrix(e, &transforms, &parents, &mut s.parent_cache)
+            } else {
+                let at = |j: isize| (j >= 0 && (j as usize) < t_ents.len() && t_ents[j as usize] == e).then_some(j);
+                let guess = i as isize + delta;
+                match at(guess).or_else(|| at(guess + 1)).or_else(|| at(guess - 1)) {
+                    Some(j) => {
+                        delta = j - i as isize;
+                        t_vals[j as usize].matrix()
+                    }
+                    None => transforms.get(e).map(|t| t.matrix()).unwrap_or(Mat4::IDENTITY),
+                }
+            };
+            // A replacing material resolves its map sets before the model is borrowed for the
+            // part loop (creating a set needs the resources mutably).
+            s.part_sets.clear();
+            let from_asset = res.model(model_id).from_asset;
+            if !(from_asset && r.material.keeps_asset_materials()) {
+                for pi in 0..res.model(model_id).parts.len() {
+                    let pm = &res.model(model_id).parts[pi].material;
+                    // An explicit texture wins; otherwise the asset's own texture (tinted by the
+                    // color). The part keeps its normal map (shape, not stuff) but not its ORM or
+                    // emissive maps, which would fight the replacing material's own factors.
+                    let maps = [tex_override.unwrap_or(pm.texture), pm.normal, WHITE, WHITE];
+                    let id = match last_set {
+                        Some((m, id)) if m == maps => id,
+                        _ => {
+                            let id = res.material_set(&gpu.device, maps);
+                            last_set = Some((maps, id));
+                            id
+                        }
+                    };
+                    s.part_sets.push(id);
+                }
+            }
+            let model: &GpuModel = res.model(model_id);
+
+            // Skinning: this entity's pose (or the rest pose) appended to the frame's joints.
+            let mut joint_base = 0u32;
+            let (llo, lhi) = match &model.skin {
+                None => model.bounds,
+                Some(skin) => {
+                    joint_base = s.joints.len() as u32;
+                    let pose = poses.get(e);
+                    let mut blo = Vec3::splat(f32::INFINITY);
+                    let mut bhi = Vec3::splat(f32::NEG_INFINITY);
+                    for (j, rest) in skin.rest_skin.iter().enumerate() {
+                        let m = match pose.and_then(|p| p.joints.get(j)) {
+                            Some(cols) => Mat4::from_cols_array(cols),
+                            None => *rest,
+                        };
+                        s.joints.push(m.to_cols_array());
+                        let (c, rad) = skin.spheres[j];
+                        if rad >= 0.0 {
+                            let pc = m.transform_point3(c);
+                            let scale = m
+                                .x_axis
+                                .truncate()
+                                .length()
+                                .max(m.y_axis.truncate().length())
+                                .max(m.z_axis.truncate().length());
+                            blo = blo.min(pc - rad * scale);
+                            bhi = bhi.max(pc + rad * scale);
+                        }
+                    }
+                    if blo.x.is_finite() { (blo, bhi) } else { model.bounds }
+                }
+            };
+            // Blend shapes: only entities with a non-zero weight pay for them (a header and their
+            // weights in the joint buffer; the shader adds the deltas). Everyone else draws the
+            // plain mesh through the same path.
+            let mut morph_header = 0u32;
+            let weights = if model.morph.is_some() { morphs.get(e) } else { None };
+            let (llo, lhi) = match (&model.morph, weights) {
+                (Some(info), Some(mw)) if mw.weights.iter().take(info.targets as usize).any(|w| *w != 0.0) => {
+                    morph_header = s.joints.len() as u32;
+                    let mut head = [0.0f32; 16];
+                    head[..6].copy_from_slice(&[
+                        joint_base as f32,
+                        info.base as f32,
+                        info.first_vertex as f32,
+                        info.vertex_count as f32,
+                        info.targets as f32,
+                        info.stride as f32,
+                    ]);
+                    s.joints.push(head);
+                    let targets = info.targets as usize;
+                    for c in 0..targets.div_ceil(16) {
+                        s.joints.push(std::array::from_fn(|k| {
+                            let t = c * 16 + k;
+                            if t < targets { mw.weights.get(t).copied().unwrap_or(0.0) } else { 0.0 }
+                        }));
+                    }
+                    // A morph moves vertices up to `reach` (scaled by the weight) past the rest bounds.
+                    let wmax = mw.weights.iter().fold(0.0f32, |a, w| a.max(w.abs()));
+                    let pad = Vec3::splat(info.reach * wmax);
+                    (llo - pad, lhi + pad)
+                }
+                _ => (llo, lhi),
+            };
+            let center = world_m.transform_point3((llo + lhi) * 0.5);
+            let max_scale = world_m
+                .x_axis
+                .truncate()
+                .length()
+                .max(world_m.y_axis.truncate().length())
+                .max(world_m.z_axis.truncate().length());
+            let radius = (lhi - llo).length() * 0.5 * max_scale;
+            let catcher = r.material.shadow_catcher > 0.0;
+            // A catcher only receives shadows, so it doesn't widen the shadow maps' reach.
+            if !catcher {
+                lo = lo.min(center - radius);
+                hi = hi.max(center + radius);
+            }
+            let sphere = center.extend(radius);
+            let rows = [world_m.row(0).to_array(), world_m.row(1).to_array(), world_m.row(2).to_array()];
+            // Override vs tint: on an asset, a material that differs from the default only in
+            // `tint` and `emissive` keeps every part's own material, multiplies its colour and
+            // adds the glow; any other field replaces all parts' materials with this one.
+            let is_mirror = mirror_entity.as_ref().is_some_and(|(me, _)| *me == e);
+            if is_mirror {
+                // The mirror lies on the mesh's top surface (its highest local Y): y = 0 for a
+                // plane, the top face of a cylinder or box.
+                let top = world_m * Mat4::from_translation(Vec3::new(0.0, model.bounds.1.y, 0.0));
+                s.mirror = mirror_entity.as_ref().map(|(_, m)| (top, m.clone()));
+            }
+            let use_asset = model.from_asset && r.material.keeps_asset_materials();
+            let tint = r.material.tint;
+            let figure_slot = match figure_lights.get(e) {
+                Some(f) if s.figures.len() < MAX_FIGURES => {
+                    s.figures.push(f.clone());
+                    s.figures.len() as f32
+                }
+                _ => 0.0,
+            };
+
+            for (pi, part) in model.parts.iter().enumerate() {
+                if catcher {
+                    if !part.skinned {
+                        let idx = s.instances.len() as u32;
+                        s.instances.push(InstanceData {
+                            rows,
+                            base_color: [0.0, 0.0, 0.0, r.material.shadow_catcher.min(1.0)],
+                            emissive_metallic: [0.0; 4],
+                            params: [1.0, 0.0, 0.0, 0.0],
+                            figure: [0.0; 4],
+                        });
+                        s.spheres.push(sphere);
+                        s.casts.push(false);
+                        s.catcher_parts.push((model_id, pi as u16, idx));
+                    }
+                    continue;
+                }
+                let (base_color, metallic, roughness, emissive, unlit, cutoff, subsurface) = if use_asset {
+                    let m = &part.material;
+                    // The entity's emissive glows on top of each part's own.
+                    let e = std::array::from_fn(|c| m.emissive[c] + r.material.emissive[c]);
+                    (m.base_color, m.metallic, m.roughness, e, m.unlit, m.alpha_cutoff, m.subsurface)
+                } else {
+                    let m = &r.material;
+                    (m.base_color, m.metallic, m.roughness, m.emissive, m.unlit, part.material.alpha_cutoff, 0.0)
+                };
+                let base_color = std::array::from_fn(|c| base_color[c] * tint[c]);
+                let pm = &part.material;
+                let set = if use_asset { pm.set } else { s.part_sets[pi] };
+                let normal_scale = if pm.normal == FLAT_NORMAL { 0.0 } else { pm.normal_scale };
+                let key = (model_id, pi as u16, set);
+                let b = if last_bucket.0 == key {
+                    last_bucket.1
+                } else if let Some(&b) = s.bucket_of.get(&key) {
+                    b
+                } else {
+                    s.buckets.push(Bucket {
+                        model: model_id,
+                        part: pi as u16,
+                        set,
+                        skinned: part.skinned,
+                        items: Vec::new(),
+                    });
+                    let b = (s.buckets.len() - 1) as u32;
+                    s.bucket_of.insert(key, b);
+                    b
+                };
+                last_bucket = (key, b);
+                let idx = s.instances.len() as u32;
+                s.instances.push(InstanceData {
+                    rows,
+                    base_color,
+                    emissive_metallic: [emissive[0], emissive[1], emissive[2], metallic],
+                    // A morphed part points at its morph header instead (negative: see common.wgsl).
+                    params: [
+                        roughness,
+                        if unlit { 1.0 } else { 0.0 },
+                        if morph_header > 0 && part.morphed { -(morph_header as f32) } else { joint_base as f32 },
+                        cutoff,
+                    ],
+                    figure: [subsurface, figure_slot, normal_scale, ids::entity_bits(e)],
+                });
+                s.spheres.push(sphere);
+                s.casts.push(r.cast_shadows);
+                s.buckets[b as usize].items.push(idx);
+                if is_mirror && !part.skinned {
+                    s.mirror_parts.push((model_id, pi as u16, idx));
+                }
+            }
+        }
+
+        // World-space UI panels: a quad facing the entity's +Z, textured with the panel's UI (drawn
+        // by `draw_panels` before the frame). Unlit, cut out where the UI is transparent.
+        let panel_list: Vec<(EntityId, velay_core::UiWorld)> = world
+            .view::<velay_core::UiWorld>()
+            .iter()
+            .filter(|(_, p)| p.visible)
+            .map(|(e, p)| (e, p.clone()))
+            .collect();
+        for (e, p) in panel_list {
+            let (pw, ph) = p.pixels();
+            let tex = res.render_target(&gpu.device, e.0, pw, ph);
+            let quad = MeshSource::Primitive(velay_core::Primitive::Plane { size: [1.0, 1.0] });
+            let Some(model_id) = res.model_for(&gpu.device, &gpu.queue, &quad) else { continue };
+            let set = res.material_set(&gpu.device, [tex, FLAT_NORMAL, WHITE, WHITE]);
+            let m = global_matrix(e, &transforms, &parents, &mut s.parent_cache)
+                * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
+                * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            let center = m.transform_point3(Vec3::ZERO);
+            let radius = 0.5 * (m.x_axis.truncate().length().powi(2) + m.z_axis.truncate().length().powi(2)).sqrt();
+            lo = lo.min(center - radius);
+            hi = hi.max(center + radius);
+            let key = (model_id, 0u16, set);
+            let b = match s.bucket_of.get(&key) {
+                Some(&b) => b,
+                None => {
+                    s.buckets.push(Bucket { model: model_id, part: 0, set, skinned: false, items: Vec::new() });
+                    let b = (s.buckets.len() - 1) as u32;
+                    s.bucket_of.insert(key, b);
+                    b
+                }
+            };
+            let idx = s.instances.len() as u32;
+            s.instances.push(InstanceData {
+                rows: [m.row(0).to_array(), m.row(1).to_array(), m.row(2).to_array()],
+                base_color: [1.0; 4],
+                emissive_metallic: [0.0; 4],
+                params: [1.0, 1.0, 0.0, 0.5],
+                figure: [0.0, 0.0, 0.0, ids::entity_bits(e)],
+            });
+            s.spheres.push(center.extend(radius));
+            s.casts.push(false);
+            s.buckets[b as usize].items.push(idx);
+        }
+
+        // Draw order: static before skinned (one pipeline switch), then by model and material maps.
+        s.order.clear();
+        s.order.extend((0..s.buckets.len() as u32).filter(|&b| !s.buckets[b as usize].items.is_empty()));
+        let buckets = &s.buckets;
+        s.order.sort_unstable_by_key(|&b| {
+            let k = &buckets[b as usize];
+            (k.skinned, k.model, k.part, k.set)
+        });
+        // Buckets for models or textures that went away stay empty; drop them now and then.
+        if s.buckets.len() > 64 && s.order.len() * 4 < s.buckets.len() {
+            let keep: Vec<Bucket> =
+                s.order.iter().map(|&b| std::mem::replace(&mut s.buckets[b as usize], empty_bucket())).collect();
+            s.buckets = keep;
+            s.bucket_of.clear();
+            for (i, b) in s.buckets.iter().enumerate() {
+                s.bucket_of.insert((b.model, b.part, b.set), i as u32);
+            }
+            s.order = (0..s.buckets.len() as u32).collect();
+        }
+        (lo, hi, missing)
+    }
+
+    /// Builds each pass's culled draw list: the camera frustum for pass 0, cascade `i` for
+    /// pass `i + 1` (shadow casters only).
+    fn cull(&mut self, planes: &[Vec4; 6], cascades: Option<&Cascades>, mirror_planes: Option<&[Vec4; 6]>) {
+        let s = &mut self.scratch;
+        let (buckets, order, spheres, casts) = (&s.buckets, &s.order, &s.spheres, &s.casts);
+        let run = |pass: usize, indices: &mut Vec<u32>, draws: &mut Vec<Draw>| {
+            indices.clear();
+            draws.clear();
+            match pass {
+                WATER_PASS | CATCHER_PASS => return,
+                REFLECT_PASS if mirror_planes.is_none() => return,
+                REFLECT_PASS | 0 => {}
+                _ if cascades.is_none_or(|c| pass > c.count) => return,
+                _ => {}
+            }
+            for &b in order {
+                let first = indices.len() as u32;
+                for &i in &buckets[b as usize].items {
+                    let sp = spheres[i as usize];
+                    let c = sp.truncate();
+                    let visible = if pass == 0 {
+                        shadow::sphere_in_frustum(planes, c, sp.w)
+                    } else if pass == REFLECT_PASS {
+                        shadow::sphere_in_frustum(mirror_planes.unwrap(), c, sp.w)
+                    } else {
+                        casts[i as usize] && cascades.unwrap().casts_into(pass - 1, c, sp.w)
+                    };
+                    if visible {
+                        indices.push(i);
+                    }
+                }
+                let count = indices.len() as u32 - first;
+                if count > 0 {
+                    draws.push(Draw { bucket: b, first, count });
+                }
+            }
+        };
+        let (pi, pd) = (&mut s.pass_indices, &mut s.pass_draws);
+        if s.instances.len() >= PARALLEL_CULL {
+            std::thread::scope(|scope| {
+                for (p, (idx, dr)) in pi.iter_mut().zip(pd.iter_mut()).enumerate() {
+                    let run = &run;
+                    scope.spawn(move || run(p, idx, dr));
+                }
+            });
+        } else {
+            for (p, (idx, dr)) in pi.iter_mut().zip(pd.iter_mut()).enumerate() {
+                run(p, idx, dr);
+            }
+        }
+    }
+
+    /// Draws `world` from `view` into `target` (a window surface or offscreen texture).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        view: &View,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let device = &gpu.device;
+        let width = width.max(1);
+        let height = height.max(1);
+        self.ensure_targets(device, width, height);
+        // Non-blocking: lets finished staging chunks come back for reuse.
+        let _ = device.poll(wgpu::PollType::Poll);
+
+        let started = std::time::Instant::now();
+        let second_eye = self.stereo.as_ref().is_some_and(|s| s.drawn);
+        if !second_eye {
+            self.draw_panels(gpu, world);
+        }
+        let (scene_lo, scene_hi, missing) = self.gather(gpu, world);
+
+        // ----- camera, sun and cascades -----
+        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
+        let aspect = width as f32 / height as f32;
+        let view_proj = view.proj_matrix(aspect) * view.view_matrix();
+        let fwd = view.rotation * Vec3::NEG_Z;
+        let mut frame = FrameUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+            cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
+            cascade_splits: [0.0; 4],
+            cascade_texel: [0.0; 4],
+            camera_pos: view.eye.extend(1.0).into(),
+            camera_fwd: fwd.extend(0.0).into(),
+            sun_dir: [0.0; 4],
+            sun_color: [0.0; 4],
+            sky_zenith: [env.sky_zenith[0], env.sky_zenith[1], env.sky_zenith[2], env.ambient_intensity],
+            sky_horizon: [env.sky_horizon[0], env.sky_horizon[1], env.sky_horizon[2], env.exposure],
+            ground: [env.ground[0], env.ground[1], env.ground[2], env.fog_density],
+            fog_color: [env.fog_color[0], env.fog_color[1], env.fog_color[2], env.painterly],
+            ambient: match env.ambient_color {
+                Some(c) => [c[0], c[1], c[2], env.ambient_sky_mix.clamp(0.0, 1.0)],
+                None => [0.0, 0.0, 0.0, 1.0],
+            },
+            sky_band: {
+                let b = env.sky_band.unwrap_or([0.0; 3]);
+                [b[0], b[1], b[2], env.sky_band_height.clamp(0.02, 0.98)]
+            },
+            sky_params: [
+                if env.sky_band.is_some() { 1.0 } else { 0.0 },
+                1.0,
+                debug_code(self.debug),
+                self.debug_scale.max(1e-3),
+            ],
+            clip_plane: [0.0; 4],
+            water: [0.0; 4],
+            viewport: [width as f32, height as f32, 0.0, 0.0],
+            counts: [0, SHADOW_SIZE, 0, 0],
+            lights: [GpuLight::default(); MAX_LIGHTS],
+            figures: [GpuFigure::default(); MAX_FIGURES],
+        };
+        self.env_cube.update(
+            &gpu.queue,
+            &crate::ibl::SkyColors {
+                zenith: Vec3::from_array(env.sky_zenith),
+                horizon: Vec3::from_array(env.sky_horizon),
+                ground: Vec3::from_array(env.ground),
+                band: env.sky_band.map(Vec3::from_array),
+                band_height: frame.sky_band[3],
+            },
+        );
+        let mut cascades: Option<Cascades> = None;
+        {
+            let transforms = world.view::<Transform>();
+            let parents = world.view::<Parent>();
+            let lights = world.view::<Light>();
+            let mut n = 0usize;
+            let mut have_sun = false;
+            for (e, l) in lights.iter() {
+                let m = global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache);
+                let (_, rot, pos) = m.to_scale_rotation_translation();
+                let dir = (rot * Vec3::NEG_Z).normalize();
+                let color = Vec3::from_array(l.color);
+                match l.kind {
+                    LightKind::Directional if !have_sun => {
+                        have_sun = true;
+                        let shadows = l.cast_shadows && scene_lo.x.is_finite();
+                        frame.sun_dir = dir.extend(1.0).into();
+                        frame.sun_color = (color * l.intensity).extend(if shadows { 1.0 } else { 0.0 }).into();
+                        frame.sky_params[1] = l.disc.max(0.0);
+                        if shadows {
+                            let c = match &mut self.stereo {
+                                Some(s) => {
+                                    let cover = s.cover;
+                                    *s.cascades
+                                        .get_or_insert_with(|| shadow::fit_cover(&cover, dir, scene_lo, scene_hi))
+                                }
+                                None => shadow::fit(view, aspect, dir, scene_lo, scene_hi),
+                            };
+                            for (i, cc) in c.list.iter().enumerate() {
+                                frame.cascade_vp[i] = cc.view_proj.to_cols_array_2d();
+                                frame.cascade_splits[i] = cc.split;
+                                frame.cascade_texel[i] = cc.texel;
+                            }
+                            frame.camera_fwd[3] = c.count as f32;
+                            cascades = Some(c);
+                        }
+                    }
+                    LightKind::Point | LightKind::Spot if n < MAX_LIGHTS => {
+                        frame.lights[n] = GpuLight {
+                            pos_range: pos.extend(l.range).into(),
+                            color_intensity: color.extend(l.intensity).into(),
+                            dir_cos: dir.extend(l.spot_angle_deg.to_radians().cos()).into(),
+                            kind: [if l.kind == LightKind::Point { 1.0 } else { 2.0 }, 0.0, 0.0, 0.0],
+                        };
+                        n += 1;
+                    }
+                    _ => {}
+                }
+            }
+            frame.counts[0] = n as u32;
+        }
+        let sun = (frame.sun_dir[3] > 0.5).then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]));
+        for (slot, f) in self.scratch.figures.iter().enumerate() {
+            frame.figures[slot] = figure_uniform(f, fwd, sun);
+        }
+
+        // ----- splat clouds: load, sort when the view changed -----
+        let splat_count = {
+            let transforms = world.view::<Transform>();
+            let parents = world.view::<Parent>();
+            let clouds: Vec<(EntityId, Mat4, String, f32, f32)> = world
+                .view::<Splat>()
+                .iter()
+                .filter(|(_, s)| s.visible && !s.asset.is_empty())
+                .map(|(e, s)| {
+                    (
+                        e,
+                        global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache),
+                        s.asset.clone(),
+                        s.opacity,
+                        // The exposure the post pass will apply, for true_color to undo (0: off).
+                        if s.true_color { env.exposure.max(1e-3) } else { 0.0 },
+                    )
+                })
+                .collect();
+            let root = self.res.asset_root.clone();
+            self.splats.prepare(
+                device,
+                &gpu.queue,
+                root.as_deref(),
+                &clouds,
+                view.view_matrix(),
+                view.proj_matrix(aspect),
+                width,
+                height,
+            )
+        };
+
+        // ----- planar reflection: the scene mirrored across the reflecting surface -----
+        // The mirrored view is the main view of the reflected world (`view_proj * R`), so the
+        // reflection of a point lands exactly where the main camera sees it; a horizontal flip
+        // undoes the winding change from the reflection, and the water samples at (1 - u, v).
+        let mut mirror_frame: Option<(FrameUniform, (u32, u32))> = None;
+        if let Some((m, refl)) = self.scratch.mirror.clone() {
+            let p0 = m.transform_point3(Vec3::ZERO);
+            let n = m.transform_vector3(Vec3::Y).normalize_or_zero();
+            let d = n.dot(p0);
+            if n != Vec3::ZERO && n.dot(view.eye) > d + 1e-3 {
+                let reflect = Mat4::from_cols(
+                    (Vec3::X - 2.0 * n.x * n).extend(0.0),
+                    (Vec3::Y - 2.0 * n.y * n).extend(0.0),
+                    (Vec3::Z - 2.0 * n.z * n).extend(0.0),
+                    (2.0 * d * n).extend(1.0),
+                );
+                let vp = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * view_proj * reflect;
+                let scale = refl.resolution.clamp(0.25, 1.0);
+                let size = (((width as f32 * scale) as u32).max(1), ((height as f32 * scale) as u32).max(1));
+                let time = world.resource::<Time>().map(|t| t.elapsed as f32).unwrap_or(0.0);
+                frame.water = [refl.strength.clamp(0.0, 1.0), refl.ripple.max(0.0), time, 0.0];
+                let mut mf = frame;
+                mf.view_proj = vp.to_cols_array_2d();
+                mf.inv_view_proj = vp.inverse().to_cols_array_2d();
+                mf.camera_pos = reflect.transform_point3(view.eye).extend(1.0).into();
+                mf.camera_fwd = reflect.transform_vector3(fwd).extend(frame.camera_fwd[3]).into();
+                // A little above the surface, so the surface itself (and z-fighting ground at
+                // its edge) never shows in its own reflection.
+                mf.clip_plane = n.extend(-d - 0.02).into();
+                mf.water[3] = 1.0;
+                mf.viewport = [size.0 as f32, size.1 as f32, 0.0, 0.0];
+                mirror_frame = Some((mf, size));
+            }
+        }
+
+        // ----- culling -----
+        let planes = shadow::frustum_planes(view_proj);
+        let mirror_planes =
+            mirror_frame.as_ref().map(|(mf, _)| shadow::frustum_planes(Mat4::from_cols_array_2d(&mf.view_proj)));
+        self.cull(&planes, cascades.as_ref(), mirror_planes.as_ref());
+        {
+            let s = &mut self.scratch;
+            s.pass_indices[WATER_PASS].clear();
+            if mirror_frame.is_some() {
+                s.pass_indices[WATER_PASS].extend(s.mirror_parts.iter().map(|p| p.2));
+            }
+            s.pass_indices[CATCHER_PASS].clear();
+            s.pass_indices[CATCHER_PASS].extend(s.catcher_parts.iter().map(|p| p.2));
+        }
+        if let Some((_, size)) = &mirror_frame {
+            self.ensure_mirror_targets(device, size.0, size.1);
+        }
+
+        // ----- uploads -----
+        let index_total: usize = self.scratch.pass_indices.iter().map(Vec::len).sum();
+        self.reserve_buffers(device, index_total);
+        // Bulk per-frame data goes through reused staging chunks: `Queue::write_buffer` would
+        // allocate a fresh staging buffer per call, which at 100k instances is most of the cost.
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let s = &self.scratch;
+        let belt = &mut self.belt;
+        let mut upload = |enc: &mut wgpu::CommandEncoder, buf: &wgpu::Buffer, offset: u64, bytes: &[u8]| {
+            if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+                belt.write_buffer(enc, buf, offset, size).copy_from_slice(bytes);
+            }
+        };
+        upload(&mut enc, &self.instance_buf.buf, 0, bytemuck::cast_slice(&s.instances));
+        let mut pass_base = [0u32; PASSES];
+        let mut offset = 0u64;
+        for (p, list) in s.pass_indices.iter().enumerate() {
+            pass_base[p] = (offset / 4) as u32;
+            upload(&mut enc, &self.index_buf.buf, offset, bytemuck::cast_slice(list));
+            offset += (list.len() * 4) as u64;
+        }
+        upload(&mut enc, &self.joint_buf.buf, 0, bytemuck::cast_slice(&s.joints));
+        self.belt.finish();
+        gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame));
+        if let Some((mf, _)) = &mirror_frame {
+            gpu.queue.write_buffer(&self.mirror_frame_buf, 0, bytemuck::bytes_of(mf));
+        }
+        if let Some(c) = &cascades {
+            for (i, cc) in c.list.iter().enumerate() {
+                gpu.queue.write_buffer(
+                    &self.cascade_buf,
+                    i as u64 * CASCADE_STRIDE,
+                    bytemuck::bytes_of(&cc.view_proj.to_cols_array_2d()),
+                );
+            }
+        }
+
+        let mut stats = FrameStats { missing_meshes: missing, splats: splat_count, ..Default::default() };
+        let res = &self.res;
+        let frame_bg = self.frame_bg.as_ref().unwrap();
+        let shadow_bg = self.shadow_bg.as_ref().unwrap();
+
+        // ----- shadow cascades -----
+        for c in 0..if second_eye { 0 } else { CASCADES } {
+            stats.shadow_passes += 1;
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_layers[c],
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if cascades.is_none() {
+                continue;
+            }
+            pass.set_bind_group(0, shadow_bg, &[(c as u64 * CASCADE_STRIDE) as u32]);
+            let mut skinned_bound: Option<bool> = None;
+            for d in &s.pass_draws[c + 1] {
+                let b = &s.buckets[d.bucket as usize];
+                if skinned_bound != Some(b.skinned) {
+                    pass.set_pipeline(if b.skinned { &self.shadow_skinned_pipeline } else { &self.shadow_pipeline });
+                    skinned_bound = Some(b.skinned);
+                }
+                draw_bucket(&mut pass, res.model(b.model), b, pass_base[c + 1] + d.first, d.count);
+                stats.shadow_draw_calls += 1;
+            }
+        }
+
+        // ----- mirrored view -----
+        if mirror_frame.is_some()
+            && let Some(mt) = &self.mirror_targets
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mirror"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &mt.hdr_msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&mt.hdr_resolve),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &mt.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, self.mirror_frame_bg.as_ref().unwrap(), &[]);
+            let mut skinned_bound: Option<bool> = None;
+            let mut tex_bound = u32::MAX;
+            for d in &s.pass_draws[REFLECT_PASS] {
+                let b = &s.buckets[d.bucket as usize];
+                if skinned_bound != Some(b.skinned) {
+                    pass.set_pipeline(if b.skinned { &self.skinned_pipeline } else { &self.scene_pipeline });
+                    skinned_bound = Some(b.skinned);
+                }
+                if tex_bound != b.set {
+                    pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
+                    tex_bound = b.set;
+                }
+                draw_bucket(&mut pass, res.model(b.model), b, pass_base[REFLECT_PASS] + d.first, d.count);
+                stats.mirror_draw_calls += 1;
+            }
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
+        }
+
+        // ----- main pass -----
+        let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit;
+        let passthrough = env.passthrough && self.debug == DebugView::Lit;
+        let targets = self.targets.as_ref().unwrap();
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.hdr_msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&targets.hdr_resolve),
+                    ops: wgpu::Operations {
+                        // Passthrough: alpha 0 wherever nothing draws, so the room shows there.
+                        load: wgpu::LoadOp::Clear(if passthrough {
+                            wgpu::Color::TRANSPARENT
+                        } else {
+                            wgpu::Color::BLACK
+                        }),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    // Kept only when SSAO reads it (on tile GPUs, storing MSAA depth isn't free).
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: if ssao_on { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, frame_bg, &[]);
+            let mut skinned_bound: Option<bool> = None;
+            let mut tex_bound = u32::MAX;
+            for d in &s.pass_draws[0] {
+                let b = &s.buckets[d.bucket as usize];
+                if skinned_bound != Some(b.skinned) {
+                    pass.set_pipeline(if b.skinned { &self.skinned_pipeline } else { &self.scene_pipeline });
+                    skinned_bound = Some(b.skinned);
+                }
+                if tex_bound != b.set {
+                    pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
+                    tex_bound = b.set;
+                }
+                let model = res.model(b.model);
+                draw_bucket(&mut pass, model, b, pass_base[0] + d.first, d.count);
+                stats.draw_calls += 1;
+                stats.instances += d.count;
+                stats.triangles += (model.parts[b.part as usize].index_count / 3) as u64 * d.count as u64;
+            }
+            stats.culled = s.instances.len() as u32 - stats.instances;
+            // Sky last: it sits at the far plane, so it only shades pixels nothing covered.
+            if !passthrough {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            // The reflecting surface again, with the mirrored image blended over its own colour.
+            if mirror_frame.is_some()
+                && let Some(mt) = &self.mirror_targets
+            {
+                pass.set_pipeline(&self.water_pipeline);
+                pass.set_bind_group(1, &mt.bind_group, &[]);
+                for (k, &(model, part, _)) in s.mirror_parts.iter().enumerate() {
+                    let model = res.model(model);
+                    let part = &model.parts[part as usize];
+                    let first = pass_base[WATER_PASS] + k as u32;
+                    pass.set_vertex_buffer(0, model.vertices.slice(..));
+                    pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        part.first_index..part.first_index + part.index_count,
+                        part.base_vertex,
+                        first..first + 1,
+                    );
+                    stats.draw_calls += 1;
+                }
+            }
+            // Splats blend over everything opaque (and the sky), hidden where meshes are nearer.
+            self.splats.draw(&mut pass);
+            // Shadow catchers last: they darken whatever is drawn where the sun is blocked,
+            // splats included (splats can't receive light themselves).
+            if !s.catcher_parts.is_empty() {
+                pass.set_pipeline(&self.catcher_pipeline);
+                // The splat draw bound its own group 0.
+                pass.set_bind_group(0, frame_bg, &[]);
+                for (k, &(model, part, _)) in s.catcher_parts.iter().enumerate() {
+                    let model = res.model(model);
+                    let part = &model.parts[part as usize];
+                    let first = pass_base[CATCHER_PASS] + k as u32;
+                    pass.set_vertex_buffer(0, model.vertices.slice(..));
+                    pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        part.first_index..part.first_index + part.index_count,
+                        part.base_vertex,
+                        first..first + 1,
+                    );
+                    stats.draw_calls += 1;
+                }
+            }
+        }
+
+        // ----- contact shadows between assets -----
+        if ssao_on {
+            let proj = view.proj_matrix(aspect);
+            self.ssao.run(
+                &gpu.queue,
+                &mut enc,
+                &targets.hdr_resolve,
+                &crate::ssao::SsaoParams {
+                    p00: proj.x_axis.x,
+                    p11: proj.y_axis.y,
+                    near: view.near,
+                    far: view.far,
+                    radius: env.ssao_radius,
+                    strength: env.ssao,
+                },
+            );
+        }
+
+        // ----- bloom, tone map, painterly -> target -----
+        let raw = self.debug != DebugView::Lit;
+        let params = PostParams {
+            exposure: env.exposure,
+            painterly: if raw || passthrough { 0.0 } else { env.painterly },
+            bloom: if raw { 0.0 } else { env.bloom },
+            vignette: if raw { 0.0 } else { env.vignette },
+            bloom_radius: env.bloom_radius,
+            bloom_threshold: env.bloom_threshold,
+            raw,
+            grade: env.grade.clone(),
+            passthrough,
+        };
+        self.post.run(device, &gpu.queue, &mut enc, target, format, &params);
+        // ----- screen-space UI over the finished image -----
+        self.ui.draw(gpu, &mut self.res, world, &mut enc, target, format, width, height);
+        gpu.queue.submit([enc.finish()]);
+        self.belt.recall();
+        stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
+        self.stats = stats;
+        if let Some(s) = &mut self.stereo {
+            s.drawn = true;
+        }
+    }
+
+    /// Grows the instance, index (to `index_total` entries) and joint buffers to fit this
+    /// gather, and rebuilds the bind groups that point at them when any were replaced.
+    fn reserve_buffers(&mut self, device: &wgpu::Device, index_total: usize) {
+        let instance_bytes = (self.scratch.instances.len() * std::mem::size_of::<InstanceData>()) as u64;
+        let mut rebind = self.instance_buf.reserve(device, instance_bytes);
+        rebind |= self.index_buf.reserve(device, (index_total * 4) as u64);
+        rebind |= self.joint_buf.reserve(device, (self.scratch.joints.len() * 64) as u64);
+        rebind |= self.morph_generation != self.res.morph_generation;
+        if rebind || self.frame_bg.is_none() {
+            self.morph_generation = self.res.morph_generation;
+            self.rebuild_bind_groups(device);
+        }
+    }
+
+    /// Draws every visible world-space UI panel's UI into its texture (before the frame that
+    /// shows them).
+    fn draw_panels(&mut self, gpu: &Gpu, world: &World) {
+        let panels: Vec<(EntityId, (u32, u32))> = world
+            .view::<velay_core::UiWorld>()
+            .iter()
+            .filter(|(_, p)| p.visible)
+            .map(|(e, p)| (e, p.pixels()))
+            .collect();
+        for (e, (w, h)) in panels {
+            let id = self.res.render_target(&gpu.device, e.0, w, h);
+            let view = self.res.texture(id).view.clone();
+            self.ui.draw_panel(gpu, &mut self.res, world, e, &view, wgpu::TextureFormat::Rgba8UnormSrgb, w, h);
+        }
+    }
+
+    /// Creates (or resizes) the mirrored view's targets.
+    fn ensure_mirror_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+        if self.mirror_targets.as_ref().is_some_and(|t| t.size == (w, h)) {
+            return;
+        }
+        let tex = |label, format, samples, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let hdr_resolve = tex("mirror", HDR_FORMAT, 1, ra | wgpu::TextureUsages::TEXTURE_BINDING);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mirror"),
+            layout: &self.res.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_resolve) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mirror_sampler) },
+            ],
+        });
+        self.mirror_targets = Some(MirrorTargets {
+            size: (w, h),
+            hdr_msaa: tex("mirror msaa", HDR_FORMAT, MSAA, ra),
+            depth: tex("mirror depth", DEPTH_FORMAT, MSAA, ra),
+            bind_group,
+            hdr_resolve,
+        });
+    }
+
+    fn rebuild_bind_groups(&mut self, device: &wgpu::Device) {
+        let frame_bg = |buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("frame"),
+                layout: &self.frame_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.instance_buf.buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.index_buf.buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.joint_buf.buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: self.res.morph_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&self.shadow_array),
+                    },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&self.env_cube.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.env_cube.sampler),
+                    },
+                ],
+            })
+        };
+        let (main, mirror) = (frame_bg(&self.frame_buf), frame_bg(&self.mirror_frame_buf));
+        self.frame_bg = Some(main);
+        self.mirror_frame_bg = Some(mirror);
+        self.shadow_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow"),
+            layout: &self.shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.cascade_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(64),
+                    }),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: self.instance_buf.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.index_buf.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.joint_buf.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.res.morph_buf.as_entire_binding() },
+            ],
+        }));
+    }
+
+    /// Renders offscreen and reads the pixels back: how agents see the world.
+    pub fn capture(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        view: &View,
+        width: u32,
+        height: u32,
+    ) -> Result<image::RgbaImage> {
+        let device = &gpu.device;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view_tex = tex.create_view(&Default::default());
+        self.render(gpu, world, view, &view_tex, format, width, height);
+        readback(gpu, &tex, width, height)
+    }
+
+    /// Draws both eyes of a headset frame. The shadow maps and world-space panels are drawn once
+    /// and shared: the cascades are fitted to cover both eyes, so the eyes also agree on where
+    /// shadow edges fall. Eyes that aren't parallel fall back to two independent renders.
+    /// `stats` afterwards adds up both eyes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_stereo(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        views: [&View; 2],
+        targets: [&wgpu::TextureView; 2],
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        self.stereo = shadow::Cover::both(views[0], views[1], aspect).map(|cover| StereoFrame {
+            cover,
+            cascades: None,
+            drawn: false,
+        });
+        self.render(gpu, world, views[0], targets[0], format, width, height);
+        let first = self.stats;
+        self.render(gpu, world, views[1], targets[1], format, width, height);
+        self.stereo = None;
+        let s = &mut self.stats;
+        s.draw_calls += first.draw_calls;
+        s.instances += first.instances;
+        s.triangles += first.triangles;
+        s.culled += first.culled;
+        s.shadow_draw_calls += first.shadow_draw_calls;
+        s.shadow_passes += first.shadow_passes;
+        s.mirror_draw_calls += first.mirror_draw_calls;
+        s.cpu_ms += first.cpu_ms;
+    }
+
+    /// [`Renderer::render_stereo`] into images: both eyes, left first.
+    pub fn capture_stereo(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        views: [&View; 2],
+        width: u32,
+        height: u32,
+    ) -> Result<[image::RgbaImage; 2]> {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let eye = || {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("capture eye"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let (left, right) = (eye(), eye());
+        let (l, r) = (left.create_view(&Default::default()), right.create_view(&Default::default()));
+        self.render_stereo(gpu, world, views, [&l, &r], format, width, height);
+        Ok([readback(gpu, &left, width, height)?, readback(gpu, &right, width, height)?])
+    }
+}
+
+/// Copies an RGBA8 texture to an image, blocking until the GPU is done.
+fn readback(gpu: &Gpu, tex: &wgpu::Texture, width: u32, height: u32) -> Result<image::RgbaImage> {
+    let device = &gpu.device;
+    let row = width * 4;
+    let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("capture readback"),
+        size: (padded * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([enc.finish()]);
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
+    rx.recv()??;
+    let data = slice.get_mapped_range()?;
+    let mut pixels = Vec::with_capacity((row * height) as usize);
+    for y in 0..height as usize {
+        let start = y * padded as usize;
+        pixels.extend_from_slice(&data[start..start + row as usize]);
+    }
+    drop(data);
+    buf.unmap();
+    Ok(image::RgbaImage::from_raw(width, height, pixels).expect("pixel buffer size"))
+}
+
+fn empty_bucket() -> Bucket {
+    Bucket { model: 0, part: 0, set: 0, skinned: false, items: Vec::new() }
+}
+
+/// The shader's code for a debug view (`frame.sky_params.z`; see `debug_channel` in scene.wgsl).
+fn debug_code(d: DebugView) -> f32 {
+    match d {
+        DebugView::Lit => 0.0,
+        DebugView::BaseColor => 1.0,
+        DebugView::Normal => 2.0,
+        DebugView::Roughness => 3.0,
+        DebugView::Occlusion => 4.0,
+        DebugView::Curvature => 5.0,
+        DebugView::Silhouette => 6.0,
+        DebugView::Metallic => 7.0,
+    }
+}
+
+fn draw_bucket(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket, first: u32, count: u32) {
+    let part = &model.parts[b.part as usize];
+    pass.set_vertex_buffer(0, model.vertices.slice(..));
+    if b.skinned
+        && let Some(skin) = &model.skin_vertices
+    {
+        pass.set_vertex_buffer(1, skin.slice(..));
+    }
+    pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(part.first_index..part.first_index + part.index_count, part.base_vertex, first..first + count);
+}
+
+/// An entity's world matrix. Unparented entities (the common case) cost one lookup; parent
+/// chains are memoized per frame.
+fn global_matrix(
+    e: EntityId,
+    transforms: &SparseSet<Transform>,
+    parents: &SparseSet<Parent>,
+    cache: &mut FxHashMap<EntityId, Mat4>,
+) -> Mat4 {
+    fn resolve(
+        e: EntityId,
+        depth: u32,
+        transforms: &SparseSet<Transform>,
+        parents: &SparseSet<Parent>,
+        cache: &mut FxHashMap<EntityId, Mat4>,
+    ) -> Mat4 {
+        let local = transforms.get(e).map(|t| t.matrix()).unwrap_or(Mat4::IDENTITY);
+        let Some(p) = parents.get(e) else { return local };
+        if depth >= 64 || p.entity == e {
+            return local;
+        }
+        if let Some(m) = cache.get(&e) {
+            return *m;
+        }
+        let m = resolve(p.entity, depth + 1, transforms, parents, cache) * local;
+        cache.insert(e, m);
+        m
+    }
+    resolve(e, 0, transforms, parents, cache)
+}
+
+fn transform_aabb(m: Mat4, lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
+    let mut a = Vec3::splat(f32::INFINITY);
+    let mut b = Vec3::splat(f32::NEG_INFINITY);
+    for i in 0..8 {
+        let c = Vec3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let p = m.transform_point3(c);
+        a = a.min(p);
+        b = b.max(p);
+    }
+    (a, b)
+}
+
+/// Approximate world bounds of everything drawable (primitives measured, assets as a unit cube).
+pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
+    let globals = global_transforms(world);
+    let renderers = world.view::<MeshRenderer>();
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for (e, r) in renderers.iter() {
+        let (mlo, mhi) = match &r.mesh {
+            MeshSource::Primitive(p) => MeshData::from_primitive(p).bounds(),
+            MeshSource::Asset { .. } => (Vec3::splat(-0.5), Vec3::splat(0.5)),
+        };
+        let (a, b) = transform_aabb(globals.get(&e).copied().unwrap_or(Mat4::IDENTITY), mlo, mhi);
+        lo = lo.min(a);
+        hi = hi.max(b);
+    }
+    if !lo.x.is_finite() {
+        return (Vec3::splat(-1.0), Vec3::splat(1.0));
+    }
+    // Large ground planes shouldn't push the auto camera miles away.
+    let clamp = Vec3::splat(30.0);
+    (lo.max(-clamp), hi.min(clamp))
+}
+
+/// A figure's key and rim for a view looking along `fwd`, with the sun (toward it) if any.
+/// The key swings off the line back to the camera toward the sun's side, so the lit side of the
+/// figure is the side the scene's light comes from; the rim sits behind, on the other side.
+fn figure_uniform(f: &FigureLight, fwd: Vec3, sun: Option<Vec3>) -> GpuFigure {
+    let back = Vec3::new(-fwd.x, 0.0, -fwd.z).normalize_or(Vec3::Z);
+    let right = Vec3::Y.cross(back).normalize_or(Vec3::X);
+    let side = match sun {
+        Some(l) if l.dot(right) < 0.0 => -1.0,
+        _ => 1.0,
+    };
+    let toward = |swing_deg: f32, height_deg: f32| {
+        let (a, h) = (swing_deg.to_radians(), height_deg.to_radians());
+        let flat = back * a.cos() + right * side * a.sin();
+        (flat * h.cos() + Vec3::Y * h.sin()).normalize()
+    };
+    let key = toward(f.key_side_deg, f.key_height_deg);
+    // Behind the figure, opposite the key's side: 150 degrees round from the camera.
+    let rim = toward(-150.0, f.rim_height_deg);
+    GpuFigure {
+        key_dir: key.extend(f.key.max(0.0)).into(),
+        key_color: [f.key_color[0], f.key_color[1], f.key_color[2], f.fill.clamp(0.0, 1.0)],
+        rim_dir: rim.extend(f.rim.max(0.0)).into(),
+        rim_color: [f.rim_color[0], f.rim_color[1], f.rim_color[2], 0.0],
+    }
+}

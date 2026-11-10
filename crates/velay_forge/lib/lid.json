@@ -1,0 +1,9 @@
+{
+  "def": "lid",
+  "doc": "An upper eyelid: the top half of a thin elliptical shell around an eye centred on the origin, facing +Z. width and height are the eye opening, depth how far the lid wraps back, thickness its wall.",
+  "params": {"width": 0.032, "height": 0.012, "depth": 0.012, "thickness": 0.002},
+  "body": {"type": "intersect", "k": 0.001, "children": [
+    {"type": "shell", "thickness": "$thickness", "child": {"type": "ellipsoid", "radii": ["$width / 2", "$height", "$depth"]}},
+    {"type": "transform", "translate": [0, "$height / 2", "$depth / 2"], "child": {"type": "box", "size": ["$width * 1.2", "$height", "$depth * 1.2"]}}
+  ]}
+}

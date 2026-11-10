@@ -1,0 +1,186 @@
+//! The `export` section of `velay.json`, with defaults for every field so a fresh project
+//! exports without any configuration.
+//!
+//! ```json
+//! {
+//!   "name": "Lanterns",
+//!   "export": {
+//!     "app_id": "com.example.lanterns",
+//!     "display_name": "Lanterns",
+//!     "version": "1.2.0",
+//!     "build": 7,
+//!     "icon": "assets/icon.png",
+//!     "orientation": "landscape",
+//!     "game": { "path": "../lanterns_game", "package": "lanterns_game", "expr": "lanterns_game::GAME" },
+//!     "steam_app_id": 480
+//!   }
+//! }
+//! ```
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Screen orientation an exported mobile/handheld build allows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Orientation {
+    /// Landscape left and right (the default: games are usually wide).
+    #[default]
+    Landscape,
+    /// Portrait only.
+    Portrait,
+    /// Any orientation the device supports.
+    Any,
+}
+
+/// A game crate with its own Rust systems, built into the export instead of the stock game.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameCrate {
+    /// Path to the game crate, relative to the project folder.
+    pub path: String,
+    /// Package name in that crate's `Cargo.toml`.
+    pub package: String,
+    /// Rust expression of type `velay_core::Game`, e.g. `my_game::GAME`.
+    pub expr: String,
+}
+
+/// Export settings read from `velay.json` (`"export": {...}`). Every field has a default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportConfig {
+    /// Reverse-DNS bundle / application id (`CFBundleIdentifier`, Android `package`).
+    pub app_id: String,
+    /// The name people see under the icon and in the title bar.
+    pub display_name: String,
+    /// Marketing version, `MAJOR.MINOR.PATCH`.
+    pub version: String,
+    /// Monotonic build number (`CFBundleVersion`, Android `versionCode`).
+    pub build: u32,
+    /// Square PNG (1024×1024 is best), relative to the project. A generated icon is used if unset.
+    pub icon: Option<String>,
+    /// Allowed orientation on phones and tablets.
+    pub orientation: Orientation,
+    /// A game crate to build in place of the stock game (`velay::standard_game`).
+    pub game: Option<GameCrate>,
+    /// Steam App ID for the `steam` target (480 is Valve's public test app, Spacewar).
+    pub steam_app_id: Option<u32>,
+    /// Meta Horizon Store app id for the `quest` target: turns on the Meta Platform SDK
+    /// (entitlement check and in-app purchases).
+    pub meta_app_id: Option<String>,
+    /// Minimum OS versions: iOS (`ios`), visionOS (`visionos`), macOS (`macos`), Android API (`android_api`).
+    pub min_os: MinOs,
+}
+
+/// Minimum OS versions each export targets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MinOs {
+    /// Minimum macOS version.
+    pub macos: String,
+    /// Minimum iOS version.
+    pub ios: String,
+    /// Minimum visionOS version.
+    pub visionos: String,
+    /// Minimum Android API level (Quest needs 29+ for its OpenXR loader; 26 covers AAudio).
+    pub android_api: u32,
+}
+
+impl Default for MinOs {
+    fn default() -> Self {
+        MinOs { macos: "11.0".into(), ios: "15.0".into(), visionos: "1.0".into(), android_api: 29 }
+    }
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        ExportConfig {
+            app_id: "com.velay.game".into(),
+            display_name: "Velay Game".into(),
+            version: "0.1.0".into(),
+            build: 1,
+            icon: None,
+            orientation: Orientation::default(),
+            game: None,
+            steam_app_id: None,
+            meta_app_id: None,
+            min_os: MinOs::default(),
+        }
+    }
+}
+
+impl ExportConfig {
+    /// Reads `velay.json` in `root`, filling unset fields from the project name.
+    pub fn load(root: &Path) -> Result<ExportConfig> {
+        let path = root.join("velay.json");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("{} is not a Velay project (no velay.json)", root.display()))?;
+        Self::from_project_json(&text).with_context(|| format!("bad \"export\" section in {}", path.display()))
+    }
+
+    /// Parses the export settings out of a `velay.json` document.
+    pub fn from_project_json(text: &str) -> Result<ExportConfig> {
+        let v: serde_json::Value = serde_json::from_str(text).context("velay.json is not JSON")?;
+        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("Velay Game").to_string();
+        let explicit = v.get("export").cloned().unwrap_or(serde_json::json!({}));
+        let mut cfg: ExportConfig = serde_json::from_value(explicit.clone())?;
+        if explicit.get("display_name").is_none() {
+            cfg.display_name = name.clone();
+        }
+        if explicit.get("app_id").is_none() {
+            cfg.app_id = format!("com.velay.{}", slug(&name).replace('-', ""));
+        }
+        Ok(cfg)
+    }
+
+    /// File-system and package friendly name: `My Game!` → `my-game`.
+    pub fn slug(&self) -> String {
+        slug(&self.display_name)
+    }
+
+    /// The last component of the app id, as a Rust/Java identifier (`com.a.my_game` → `my_game`).
+    pub fn short_id(&self) -> String {
+        self.app_id.rsplit('.').next().unwrap_or("game").replace('-', "_")
+    }
+}
+
+/// Lowercase ASCII words joined by `-`; `game` when nothing is left.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { "game".into() } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_come_from_the_project_name() {
+        let c = ExportConfig::from_project_json(r#"{"name":"Lantern Garden!","tick_hz":60}"#).unwrap();
+        assert_eq!(c.display_name, "Lantern Garden!");
+        assert_eq!(c.app_id, "com.velay.lanterngarden");
+        assert_eq!(c.slug(), "lantern-garden");
+        assert_eq!(c.orientation, Orientation::Landscape);
+        assert_eq!(c.version, "0.1.0");
+    }
+
+    #[test]
+    fn explicit_values_win() {
+        let c = ExportConfig::from_project_json(
+            r#"{"name":"x","export":{"app_id":"com.a.b","display_name":"B","orientation":"portrait","build":4}}"#,
+        )
+        .unwrap();
+        assert_eq!((c.app_id.as_str(), c.display_name.as_str(), c.build), ("com.a.b", "B", 4));
+        assert_eq!(c.orientation, Orientation::Portrait);
+        assert_eq!(c.short_id(), "b");
+    }
+}

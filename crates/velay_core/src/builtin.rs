@@ -1,0 +1,1115 @@
+//! Components every Velay world understands. Every field has a default, so an agent can write
+//! `{"Transform": {"translation": [0, 1, 0]}}` and leave out the rest.
+
+use crate::component::Component;
+use crate::entity::EntityId;
+use crate::world::World;
+use glam::{EulerRot, Mat4, Quat, Vec3};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+pub(crate) fn register_builtins(w: &mut World) {
+    w.register::<Transform>();
+    w.register::<Parent>();
+    w.register::<MeshRenderer>();
+    w.register::<Light>();
+    w.register::<FigureLight>();
+    w.register::<Camera>();
+    w.register::<Environment>();
+    w.register::<Tags>();
+    w.register::<Pose>();
+    w.register::<MorphWeights>();
+    w.register::<Splat>();
+    w.register::<UiText>();
+    w.register::<UiPanel>();
+    w.register::<UiImage>();
+    w.register::<UiButton>();
+    w.register::<UiScroll>();
+    w.register::<UiWorld>();
+    w.register::<Store>();
+    w.register::<CloudSave>();
+    w.register::<UiSettings>();
+    w.register::<Reflection>();
+    w.register::<crate::approve::Approved>();
+}
+
+macro_rules! component {
+    ($t:ty, $name:literal) => {
+        impl Component for $t {
+            const NAME: &'static str = $name;
+        }
+    };
+}
+
+// ----- Transform -----
+
+/// Position, rotation and scale relative to the parent (or the world if there is none).
+///
+/// `rotation` accepts a quaternion `[x, y, z, w]` or Euler angles in degrees `[pitch, yaw, roll]`
+/// (applied yaw, then pitch, then roll). It is always written back as a quaternion.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Transform {
+    #[schemars(with = "[f32; 3]")]
+    pub translation: Vec3,
+    #[serde(with = "rotation_serde")]
+    #[schemars(with = "Vec<f32>", description = "quaternion [x,y,z,w] or Euler degrees [pitch,yaw,roll]")]
+    pub rotation: Quat,
+    #[serde(with = "scale_serde")]
+    #[schemars(with = "Vec<f32>", description = "[x,y,z] or a single uniform number")]
+    pub scale: Vec3,
+}
+component!(Transform, "Transform");
+
+impl Default for Transform {
+    fn default() -> Self {
+        Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE }
+    }
+}
+
+impl Transform {
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> Self {
+        Transform { translation: Vec3::new(x, y, z), ..Default::default() }
+    }
+
+    pub fn with_scale(mut self, s: Vec3) -> Self {
+        self.scale = s;
+        self
+    }
+
+    pub fn with_rotation(mut self, r: Quat) -> Self {
+        self.rotation = r;
+        self
+    }
+
+    /// Rotates so that -Z points at `target`, the camera and light convention.
+    pub fn looking_at(mut self, target: Vec3, up: Vec3) -> Self {
+        self.rotation = look_rotation(target - self.translation, up);
+        self
+    }
+
+    pub fn matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        self.rotation * Vec3::NEG_Z
+    }
+}
+
+/// The rotation that turns -Z toward `dir`.
+pub fn look_rotation(dir: Vec3, up: Vec3) -> Quat {
+    let f = dir.normalize_or(Vec3::NEG_Z);
+    let up = if f.cross(up).length_squared() < 1e-6 { Vec3::Z } else { up };
+    let r = f.cross(up).normalize();
+    let u = r.cross(f);
+    Quat::from_mat3(&glam::Mat3::from_cols(r, u, -f)).normalize()
+}
+
+mod rotation_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(q: &Quat, s: S) -> Result<S::Ok, S::Error> {
+        q.to_array().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Quat, D::Error> {
+        let v: Vec<f32> = Vec::deserialize(d)?;
+        match v.as_slice() {
+            [x, y, z, w] => Ok(Quat::from_xyzw(*x, *y, *z, *w).normalize()),
+            [pitch, yaw, roll] => {
+                Ok(Quat::from_euler(EulerRot::YXZ, yaw.to_radians(), pitch.to_radians(), roll.to_radians()))
+            }
+            _ => Err(D::Error::custom("rotation must be [x,y,z,w] or [pitch,yaw,roll] degrees")),
+        }
+    }
+}
+
+mod scale_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(v: &Vec3, s: S) -> Result<S::Ok, S::Error> {
+        v.to_array().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec3, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum S {
+            One(f32),
+            Three([f32; 3]),
+        }
+        match S::deserialize(d) {
+            Ok(S::One(f)) => Ok(Vec3::splat(f)),
+            Ok(S::Three(a)) => Ok(Vec3::from_array(a)),
+            Err(_) => Err(D::Error::custom("scale must be a number or [x,y,z]")),
+        }
+    }
+}
+
+// ----- Hierarchy -----
+
+/// Makes this entity's transform relative to another entity.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Parent {
+    pub entity: EntityId,
+}
+component!(Parent, "Parent");
+
+/// World-space matrices for every entity with a [`Transform`], following [`Parent`] links.
+/// Cycles and missing parents fall back to the entity's local transform.
+pub fn global_transforms(world: &World) -> FxHashMap<EntityId, Mat4> {
+    let transforms = world.view::<Transform>();
+    let parents = world.view::<Parent>();
+    let mut out: FxHashMap<EntityId, Mat4> = FxHashMap::default();
+    out.reserve(transforms.len());
+    fn resolve(
+        e: EntityId,
+        depth: u32,
+        transforms: &crate::storage::SparseSet<Transform>,
+        parents: &crate::storage::SparseSet<Parent>,
+        out: &mut FxHashMap<EntityId, Mat4>,
+    ) -> Mat4 {
+        if let Some(m) = out.get(&e) {
+            return *m;
+        }
+        let local = transforms.get(e).map(|t| t.matrix()).unwrap_or(Mat4::IDENTITY);
+        let m = match parents.get(e) {
+            Some(p) if depth < 64 && p.entity != e => resolve(p.entity, depth + 1, transforms, parents, out) * local,
+            _ => local,
+        };
+        out.insert(e, m);
+        m
+    }
+    for &e in transforms.entities() {
+        resolve(e, 0, &transforms, &parents, &mut out);
+    }
+    out
+}
+
+// ----- Rendering -----
+
+/// Built-in shapes. Dimensions are in meters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum Primitive {
+    Cube {
+        #[serde(default = "one3")]
+        size: [f32; 3],
+    },
+    Sphere {
+        #[serde(default = "half")]
+        radius: f32,
+    },
+    Plane {
+        #[serde(default = "ten2")]
+        size: [f32; 2],
+    },
+    Capsule {
+        #[serde(default = "quarter")]
+        radius: f32,
+        #[serde(default = "one")]
+        height: f32,
+    },
+    Cylinder {
+        #[serde(default = "half")]
+        radius: f32,
+        #[serde(default = "one")]
+        height: f32,
+    },
+    Cone {
+        #[serde(default = "half")]
+        radius: f32,
+        #[serde(default = "one")]
+        height: f32,
+    },
+    Torus {
+        #[serde(default = "half")]
+        radius: f32,
+        #[serde(default = "tube")]
+        tube: f32,
+    },
+}
+
+fn one() -> f32 {
+    1.0
+}
+fn half() -> f32 {
+    0.5
+}
+fn quarter() -> f32 {
+    0.25
+}
+fn tube() -> f32 {
+    0.15
+}
+fn one3() -> [f32; 3] {
+    [1.0; 3]
+}
+fn ten2() -> [f32; 2] {
+    [10.0; 2]
+}
+
+/// Where a mesh comes from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum MeshSource {
+    Primitive(Primitive),
+    /// A mesh asset: a path in the project (`assets/hero.glb`) or a forge content hash (`forge:ab12…`).
+    Asset {
+        asset: String,
+    },
+}
+
+impl Default for MeshSource {
+    fn default() -> Self {
+        MeshSource::Primitive(Primitive::Cube { size: one3() })
+    }
+}
+
+/// A physically based material. Colors are linear RGB(A) in 0..1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Material {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    /// Ignore lighting; draw `base_color` (plus `emissive`) as is. Unlit colours above 1 clip
+    /// to white after tone mapping; for a glow that keeps its hue, use a lit material with a
+    /// modest `emissive`.
+    pub unlit: bool,
+    /// Optional base-color texture (project path or forge hash).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<String>,
+    /// Multiplies the base color (linear RGBA). On a mesh asset, a material whose fields are all
+    /// default except `tint` and `emissive` keeps the asset's own per-part materials (textures
+    /// included), multiplies their colours by `tint` and adds `emissive` as a glow (so eyes, lips,
+    /// hair and a painted face stay distinct); setting any other field replaces every part's
+    /// material with this one (the override rule).
+    #[serde(skip_serializing_if = "is_white")]
+    pub tint: [f32; 4],
+    /// Above 0, this mesh is a shadow catcher: it is not drawn itself, only the sun's shadows
+    /// that fall on it, darkening whatever was drawn there at this strength (0..1; about 0.5
+    /// reads well). Put it on the collider of a Gaussian-splat world, which can't receive light,
+    /// so figures cast shadows on the painted ground. It casts no shadow of its own.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_catcher: f32,
+}
+
+fn is_white(c: &[f32; 4]) -> bool {
+    *c == [1.0; 4]
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Material {
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            metallic: 0.0,
+            roughness: 0.6,
+            emissive: [0.0; 3],
+            unlit: false,
+            shadow_catcher: 0.0,
+            texture: None,
+            tint: [1.0; 4],
+        }
+    }
+}
+
+impl Material {
+    pub fn color(r: f32, g: f32, b: f32) -> Self {
+        Material { base_color: [r, g, b, 1.0], ..Default::default() }
+    }
+
+    /// True when only `tint` differs from the default: on an asset, the asset's own materials
+    /// are kept and tinted instead of replaced.
+    pub fn is_tint_only(&self) -> bool {
+        Material { tint: [1.0; 4], ..self.clone() } == Material::default()
+    }
+
+    /// True when only `tint` and `emissive` differ from the default: on an asset, the asset's
+    /// own materials are kept, tinted, and given this emissive on top (see `tint`).
+    pub fn keeps_asset_materials(&self) -> bool {
+        Material { tint: [1.0; 4], emissive: [0.0; 3], ..self.clone() } == Material::default()
+    }
+}
+
+/// Draws a mesh at this entity's transform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct MeshRenderer {
+    pub mesh: MeshSource,
+    pub material: Material,
+    pub cast_shadows: bool,
+    pub visible: bool,
+}
+component!(MeshRenderer, "MeshRenderer");
+
+impl Default for MeshRenderer {
+    fn default() -> Self {
+        MeshRenderer { mesh: MeshSource::default(), material: Material::default(), cast_shadows: true, visible: true }
+    }
+}
+
+impl MeshRenderer {
+    pub fn new(shape: Primitive, material: Material) -> Self {
+        MeshRenderer { mesh: MeshSource::Primitive(shape), material, ..Default::default() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LightKind {
+    /// Like the sun: parallel rays along the entity's -Z.
+    #[default]
+    Directional,
+    Point,
+    /// A cone along the entity's -Z.
+    Spot,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Light {
+    pub kind: LightKind,
+    /// Linear RGB.
+    pub color: [f32; 3],
+    /// Directional: lux-like scale (3 is a bright sun). Point/spot: candela-like scale.
+    pub intensity: f32,
+    /// Point/spot falloff distance in meters.
+    pub range: f32,
+    /// Spot cone half-angle in degrees.
+    pub spot_angle_deg: f32,
+    pub cast_shadows: bool,
+    /// Directional only: size of the sun disc drawn in the sky (1 = the default, about 2
+    /// degrees across; 0 hides the disc and its halo).
+    #[serde(skip_serializing_if = "is_one")]
+    pub disc: f32,
+}
+component!(Light, "Light");
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+impl Default for Light {
+    fn default() -> Self {
+        Light {
+            kind: LightKind::Directional,
+            color: [1.0, 0.96, 0.9],
+            intensity: 3.0,
+            range: 10.0,
+            spot_angle_deg: 30.0,
+            cast_shadows: true,
+            disc: 1.0,
+        }
+    }
+}
+
+/// Painter's light on one figure: a warm key and a rim that light only this entity's mesh, the
+/// way a Baroque painter models a body out of a dark ground whatever the room is doing.
+///
+/// **Renderer contract:** both lights are directional and unshadowed, placed per view relative to
+/// the camera. The key comes from `key_side_deg` off the camera's line (on the side the sun is
+/// on, so it stays motivated; right when there is no sun), raised `key_height_deg`. The rim comes
+/// from behind on the other side, raised `rim_height_deg`. They add to the sun and lights, the
+/// figure's ambient is scaled by `fill`, and nothing else in the world receives any of it. Render-only: the simulation never reads it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct FigureLight {
+    /// Key intensity (linear, like `Light.intensity`). 0 turns the key off.
+    pub key: f32,
+    /// Key colour, linear RGB.
+    pub key_color: [f32; 3],
+    /// Degrees the key swings off the camera's line toward the sun's side.
+    pub key_side_deg: f32,
+    /// Degrees the key is raised above the horizon.
+    pub key_height_deg: f32,
+    /// Rim intensity. 0 turns the rim off.
+    pub rim: f32,
+    /// Rim colour, linear RGB.
+    pub rim_color: [f32; 3],
+    /// Degrees the rim is raised above the horizon.
+    pub rim_height_deg: f32,
+    /// How much of the world's ambient light reaches the figure (0..1). Below 1 the shadow side
+    /// falls toward the dark ground, so the body is modeled by the key instead of filled flat.
+    pub fill: f32,
+}
+component!(FigureLight, "FigureLight");
+
+impl Default for FigureLight {
+    fn default() -> Self {
+        // A high, warm side key (Caravaggio's window) and a softer warm rim to part the figure
+        // from the ground. Never cold: the art direction keeps shadows and light warm.
+        FigureLight {
+            key: 2.2,
+            key_color: [1.0, 0.84, 0.66],
+            key_side_deg: 72.0,
+            key_height_deg: 40.0,
+            rim: 2.0,
+            rim_color: [1.0, 0.84, 0.62],
+            rim_height_deg: 20.0,
+            fill: 0.5,
+        }
+    }
+}
+
+/// A camera looking along its entity's -Z. The renderer uses the first active camera.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Camera {
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+    pub active: bool,
+}
+component!(Camera, "Camera");
+
+impl Default for Camera {
+    fn default() -> Self {
+        Camera { fov_y_deg: 55.0, near: 0.05, far: 500.0, active: true }
+    }
+}
+
+/// Sky, ambient light, fog and post-processing for the whole world. Put it on one entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Environment {
+    pub sky_zenith: [f32; 3],
+    pub sky_horizon: [f32; 3],
+    pub ground: [f32; 3],
+    pub ambient_intensity: f32,
+    pub fog_color: [f32; 3],
+    /// Exponential fog density per meter (0 disables fog).
+    pub fog_density: f32,
+    pub exposure: f32,
+    /// 0 = photographic; 1 = full painterly (the NPR look).
+    pub painterly: f32,
+    /// How much light scatters into a glow around bright areas (energy-conserving mix, 0..1).
+    pub bloom: f32,
+    /// Darkening toward the frame corners, 0 (none) to 1 (strong).
+    pub vignette: f32,
+    /// Ambient (fill) light colour, linear RGB. When unset, ambient comes from the sky colours
+    /// (zenith above, ground below); when set, it comes from this colour instead, so a turquoise
+    /// sky no longer turns shadows turquoise. Scaled by `ambient_intensity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambient_color: Option<[f32; 3]>,
+    /// With `ambient_color` set: how much of the sky still mixes into the ambient (0 = none,
+    /// 1 = all sky, as if `ambient_color` were unset).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ambient_sky_mix: f32,
+    /// An optional third sky colour between `sky_horizon` and `sky_zenith`, purest at
+    /// `sky_band_height`. Lets a warm band sit low under a cool ceiling without the two mixing
+    /// to grey.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sky_band: Option<[f32; 3]>,
+    /// Elevation (0 = horizon, 1 = straight up, as the sine of the angle) where the sky is
+    /// halfway from horizon to zenith, or where `sky_band` is purest. Lower values keep the
+    /// horizon colour in a thinner band. Default 0.315 (the original gradient).
+    #[serde(skip_serializing_if = "is_default_band")]
+    pub sky_band_height: f32,
+    /// How far bloom spreads, 0..1: 1 uses every blur level (wide glow), small values keep only
+    /// the tight levels so small bright things glow without becoming large discs.
+    #[serde(skip_serializing_if = "is_one")]
+    pub bloom_radius: f32,
+    /// Scene brightness (linear, before exposure) below which nothing blooms. 0 (default) blooms
+    /// the whole image as a soft, energy-conserving mix; above 0, only light brighter than this
+    /// (with a soft knee) glows and is added on top.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub bloom_threshold: f32,
+    /// A colour grade on the finished image: white balance, lift/gamma/gain, saturation and the
+    /// painter's warm darks.
+    #[serde(skip_serializing_if = "Grade::is_neutral")]
+    pub grade: Grade,
+    /// Screen-space ambient occlusion strength, 0 (off) to 1: contact shadows where separate
+    /// objects meet (a figure's feet on the ground, a pot against a wall). Each asset's own
+    /// creases come from its baked AO; this adds the ones between assets.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ssao: f32,
+    /// How far (metres) SSAO looks for occluders: the size of the contact shadows.
+    #[serde(skip_serializing_if = "is_default_ssao_radius")]
+    pub ssao_radius: f32,
+    /// Mixed reality: no sky, and the frame's alpha shows where nothing was drawn, so the real
+    /// room (an XR headset's passthrough camera) shows behind the game. Painterly is off in this
+    /// mode. Captures come back with transparent backgrounds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub passthrough: bool,
+}
+
+fn is_default_ssao_radius(v: &f32) -> bool {
+    *v == 0.5
+}
+component!(Environment, "Environment");
+
+/// A colour grade, applied after tone mapping (in display values, 0..1). The default changes
+/// nothing except the warm darks, which follow `painterly` as they always have.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Grade {
+    /// White balance, -1..1: positive warms (redder, less blue), negative cools.
+    pub temperature: f32,
+    /// -1..1: positive toward magenta, negative toward green.
+    pub tint: f32,
+    /// Raises (or with negatives, crushes) the darks per channel, about -0.1..0.1.
+    pub lift: [f32; 3],
+    /// Midtones per channel: above 1 brightens them, below 1 darkens (1 = none).
+    pub gamma: [f32; 3],
+    /// Multiplies the highlights per channel (1 = none).
+    pub gain: [f32; 3],
+    /// 1 unchanged, 0 grey, above 1 richer colour.
+    pub saturation: f32,
+    /// How far the darks shift toward warm umber, 0..1 (an umber ground showing through the
+    /// paint). Unset: 0.7 × `painterly`, the painterly pass's own shift.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warm_darks: Option<f32>,
+}
+
+impl Default for Grade {
+    fn default() -> Self {
+        Grade {
+            temperature: 0.0,
+            tint: 0.0,
+            lift: [0.0; 3],
+            gamma: [1.0; 3],
+            gain: [1.0; 3],
+            saturation: 1.0,
+            warm_darks: None,
+        }
+    }
+}
+
+impl Grade {
+    /// True for the default grade (so saved worlds don't grow a block that changes nothing).
+    pub fn is_neutral(&self) -> bool {
+        *self == Grade::default()
+    }
+}
+
+fn is_default_band(v: &f32) -> bool {
+    *v == DEFAULT_SKY_BAND_HEIGHT
+}
+
+/// The sky elevation where the default gradient is halfway from horizon to zenith.
+pub const DEFAULT_SKY_BAND_HEIGHT: f32 = 0.315;
+
+impl Default for Environment {
+    fn default() -> Self {
+        Environment {
+            sky_zenith: [0.22, 0.42, 0.78],
+            sky_horizon: [0.72, 0.80, 0.90],
+            ground: [0.28, 0.25, 0.22],
+            ambient_intensity: 0.6,
+            fog_color: [0.72, 0.80, 0.90],
+            fog_density: 0.0,
+            exposure: 1.0,
+            painterly: 0.0,
+            bloom: 0.04,
+            vignette: 0.0,
+            ambient_color: None,
+            ambient_sky_mix: 0.0,
+            sky_band: None,
+            sky_band_height: DEFAULT_SKY_BAND_HEIGHT,
+            bloom_radius: 1.0,
+            bloom_threshold: 0.0,
+            grade: Grade::default(),
+            ssao: 0.0,
+            ssao_radius: 0.5,
+            passthrough: false,
+        }
+    }
+}
+
+/// Free-form labels, for queries like "every entity tagged `enemy`".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(transparent)]
+pub struct Tags(pub Vec<String>);
+component!(Tags, "Tags");
+
+/// Skinning matrices for a skinned mesh on this entity, one per skeleton bone, column-major:
+/// `bone_model_space_pose * inverse_bind`. Animation systems write it each tick; the renderer
+/// reads it. With no `Pose`, skinned meshes draw in their rest pose.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Pose {
+    pub joints: Vec<[f32; 16]>,
+}
+component!(Pose, "Pose");
+
+/// Blend shape (morph target) weights for the entity's mesh. The forge's animation system writes
+/// it from the entity's `Expression`, the way it writes [`Pose`] for skinning.
+///
+/// **Renderer contract:** `weights[i]` is the weight of the mesh's morph target `i`, in the
+/// order of the glTF mesh's `extras.targetNames` (`names` repeats them). Before skinning, each
+/// vertex is displaced by `Σ weights[i] × POSITION delta of target i` (and NORMAL deltas when the
+/// file has them; deltas are in the bind pose's mesh space, as glTF specifies). Missing or extra
+/// entries count as 0, and with no `MorphWeights` the mesh draws with all weights 0 (the glTF
+/// default `mesh.weights`). Like `Pose`, it is derived state: the renderer reads it and never
+/// writes it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct MorphWeights {
+    /// Weight per morph target, in the mesh's target order.
+    pub weights: Vec<f32>,
+    /// Target names, in the same order (informational; the renderer goes by index).
+    pub names: Vec<String>,
+    /// The eased expression before blinks and speech are layered on (animation state).
+    pub base: Vec<f32>,
+}
+component!(MorphWeights, "MorphWeights");
+
+/// A 3D Gaussian splat cloud placed by this entity's transform: a standard 3DGS `.ply` or a
+/// Niantic `.spz` (a project path, like mesh assets). Splats carry their own baked lighting, are
+/// sorted by depth every frame the view changes, and are hidden behind meshes in front of them.
+///
+/// Files keep their own axes: 3DGS training output is usually y-down, so a rotation of
+/// `[180, 0, 0]` (or `[0, 0, 180]`) on the entity stands it upright.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Splat {
+    pub asset: String,
+    /// Multiplies every splat's opacity (0..1).
+    pub opacity: f32,
+    pub visible: bool,
+    /// Show the splats' own colours (default). A captured or generated splat world is a finished
+    /// picture, so its colours are undone through the frame's exposure and tone curve and come
+    /// out as they were painted; bloom, vignette and the painterly pass still apply. Off: the
+    /// colours are scene light like a mesh's, and exposure and tone mapping change them.
+    pub true_color: bool,
+}
+component!(Splat, "Splat");
+
+impl Default for Splat {
+    fn default() -> Self {
+        Splat { asset: String::new(), opacity: 1.0, visible: true, true_color: true }
+    }
+}
+
+/// Turns this entity's mesh (usually a `plane` primitive: a pool, a lake, a polished floor) into a
+/// planar mirror. The renderer draws the scene mirrored across the mesh's top surface (the
+/// entity's local XZ plane at the mesh's highest local Y; +Y is the normal) into a smaller texture and lays it over the surface with a Fresnel
+/// falloff and a gentle ripple. The `MeshRenderer` material is what shows where the reflection
+/// is faint (looking straight down). One reflecting surface per frame: the first one found.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Reflection {
+    /// How much of the reflection shows, 0..1 (at grazing angles; less looking straight down).
+    pub strength: f32,
+    /// Ripple distortion, 0 (a still mirror) to about 1 (wind on water).
+    pub ripple: f32,
+    /// Size of the mirrored image as a fraction of the screen (0.25..1; 0.5 = half resolution).
+    pub resolution: f32,
+    pub visible: bool,
+}
+component!(Reflection, "Reflection");
+
+impl Default for Reflection {
+    fn default() -> Self {
+        Reflection { strength: 0.85, ripple: 0.3, resolution: 0.5, visible: true }
+    }
+}
+
+// ----- Screen-space UI -----
+//
+// UI is drawn by the renderer over the finished frame (after tone mapping), in the window and in
+// captures alike. Layout is in UI units: 1 unit is 1/720 of the screen height, so a layout reads
+// the same at 540p, 720p, 4K or on a high-DPI window, while text is rasterized at the real pixel
+// size and stays crisp. +x is right, +y is down. Colours are display (sRGB) values, as in CSS.
+//
+// An element with a `Parent` that is itself a UI element is placed inside the parent's rectangle
+// instead of the screen, inherits its opacity and visibility, and draws on top of it.
+
+/// Where an element sits in its container (the screen, or its UI parent). The same point of the
+/// element is pinned there: `bottom` centres the element's bottom edge on the container's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAnchor {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    #[default]
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl UiAnchor {
+    /// The anchor as a fraction of the container: (0, 0) top-left to (1, 1) bottom-right.
+    pub fn fraction(self) -> [f32; 2] {
+        match self {
+            UiAnchor::TopLeft => [0.0, 0.0],
+            UiAnchor::Top => [0.5, 0.0],
+            UiAnchor::TopRight => [1.0, 0.0],
+            UiAnchor::Left => [0.0, 0.5],
+            UiAnchor::Center => [0.5, 0.5],
+            UiAnchor::Right => [1.0, 0.5],
+            UiAnchor::BottomLeft => [0.0, 1.0],
+            UiAnchor::Bottom => [0.5, 1.0],
+            UiAnchor::BottomRight => [1.0, 1.0],
+        }
+    }
+}
+
+/// Horizontal alignment of each line inside a text block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// A line or block of text on screen: subtitles, prompts, title cards, the date.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiText {
+    /// The text; `\n` breaks lines.
+    pub text: String,
+    /// `"serif"` (EB Garamond), `"sans"` (Lato), `"inter"` (with `"inter-light"` and
+    /// `"inter-medium"`; a neutral sans drawn for interfaces), or a project path to a
+    /// `.ttf`/`.otf`.
+    pub font: String,
+    /// Font size (em height) in UI units (1/720 of the screen height).
+    pub font_size: f32,
+    /// Display RGBA (sRGB, 0..1).
+    pub color: [f32; 4],
+    pub align: UiAlign,
+    pub anchor: UiAnchor,
+    /// Moves the element from its anchor, in UI units (+y down).
+    pub offset: [f32; 2],
+    /// Wraps words onto new lines past this width in UI units (0 = no wrapping). Centred text
+    /// wraps into even lines (no lone last word).
+    pub max_width: f32,
+    /// Line spacing as a multiple of `font_size`.
+    pub line_height: f32,
+    /// Multiplies the colour's alpha, 0..1: animate it to fade a card in and out.
+    pub opacity: f32,
+    /// Strength of a soft dark drop shadow behind the glyphs, 0..1 (0 = none). Keeps text
+    /// readable over a bright frame.
+    pub shadow: f32,
+    /// Draw order: higher draws on top. Children draw above their parent.
+    pub z: i32,
+    pub visible: bool,
+}
+component!(UiText, "UiText");
+
+impl Default for UiText {
+    fn default() -> Self {
+        UiText {
+            text: String::new(),
+            font: "sans".into(),
+            font_size: 28.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            align: UiAlign::Center,
+            anchor: UiAnchor::Center,
+            offset: [0.0; 2],
+            max_width: 0.0,
+            line_height: 1.25,
+            opacity: 1.0,
+            shadow: 0.0,
+            z: 0,
+            visible: true,
+        }
+    }
+}
+
+/// A filled (optionally rounded and bordered) rectangle: a dialogue box, a letterbox bar, a
+/// full-screen fade. UI children are laid out inside it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiPanel {
+    pub anchor: UiAnchor,
+    pub offset: [f32; 2],
+    /// Width and height in UI units. 0 on an axis fills the container on that axis (`[0, 0]`
+    /// covers the whole screen).
+    pub size: [f32; 2],
+    /// Display RGBA (sRGB, 0..1).
+    pub color: [f32; 4],
+    /// Corner radius in UI units.
+    pub corner_radius: f32,
+    /// Border width in UI units (0 = none), drawn inside the edge.
+    pub border_width: f32,
+    pub border_color: [f32; 4],
+    /// Multiplies alpha for the panel and everything inside it.
+    pub opacity: f32,
+    pub z: i32,
+    pub visible: bool,
+    /// A watercolor wash over the fill, 0..1 (0 = flat): pigment pooling at the edge, soft
+    /// blotches, paper grain and a brushed outline, drawn on the GPU.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub wash: f32,
+    /// Draws the panel as a luminous orb instead of a box, 0..1 (0 = off; higher is livelier):
+    /// two wavering rings in a soft halo, tinted by `color` with rings in `border_color`. The
+    /// rings fill the middle of the panel; the rest of the panel is room for the halo. Drawn on
+    /// the GPU.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub orb: f32,
+    /// The orb's animation time in seconds. Whoever animates it advances this; the renderer
+    /// reads no clock, so a frame is the same wherever it is drawn.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub orb_time: f32,
+    /// How much the orb's rings turn, 0..1 (0 = they only waver).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub orb_swirl: f32,
+    /// How far the orb's two rings are turned in 3D, in radians, each about its own axis in the
+    /// screen's plane (the axes cross at right angles): a wheel within a wheel. 0 and every
+    /// multiple of π show them flat. Whoever animates it advances this smoothly; the rings follow
+    /// it directly.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub orb_turn: f32,
+}
+component!(UiPanel, "UiPanel");
+
+impl Default for UiPanel {
+    fn default() -> Self {
+        UiPanel {
+            anchor: UiAnchor::Center,
+            offset: [0.0; 2],
+            size: [200.0, 100.0],
+            color: [0.0, 0.0, 0.0, 0.6],
+            corner_radius: 0.0,
+            border_width: 0.0,
+            border_color: [1.0, 1.0, 1.0, 1.0],
+            opacity: 1.0,
+            z: 0,
+            visible: true,
+            wash: 0.0,
+            orb: 0.0,
+            orb_time: 0.0,
+            orb_swirl: 0.0,
+            orb_turn: 0.0,
+        }
+    }
+}
+
+/// A picture on screen (a project image path or forge hash), stretched to `size`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiImage {
+    pub texture: String,
+    pub anchor: UiAnchor,
+    pub offset: [f32; 2],
+    /// Width and height in UI units. 0 on an axis keeps the image's aspect from the other axis
+    /// (both 0: the image's own pixel size, in UI units).
+    pub size: [f32; 2],
+    /// Multiplies the image (display RGBA).
+    pub tint: [f32; 4],
+    /// Rounds the image's corners, in UI units (0 = square).
+    pub corner_radius: f32,
+    pub opacity: f32,
+    pub z: i32,
+    pub visible: bool,
+}
+component!(UiImage, "UiImage");
+
+impl Default for UiImage {
+    fn default() -> Self {
+        UiImage {
+            texture: String::new(),
+            anchor: UiAnchor::Center,
+            offset: [0.0; 2],
+            size: [0.0; 2],
+            tint: [1.0; 4],
+            corner_radius: 0.0,
+            opacity: 1.0,
+            z: 0,
+            visible: true,
+        }
+    }
+}
+
+/// Makes a UI element (usually a `UiPanel`) clickable and focusable. A tap or click on it, or
+/// `ui_confirm` while it has focus, emits a `ui_click` event carrying `action`. `hovered`,
+/// `pressed` and `focused` are written by the sim each tick, so game code and agents can read
+/// them (and style the button); setting them by hand has no lasting effect.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiButton {
+    /// What the click means to the game, e.g. `"play"` or `"level:12"`; sent in `ui_click`.
+    pub action: String,
+    /// Disabled buttons don't click or take focus.
+    pub enabled: bool,
+    /// Pad and keyboard navigation (`ui_up/down/left/right`) can move focus here.
+    pub focusable: bool,
+    /// A ring drawn around the button while it has focus (display RGBA). Alpha 0 hides it.
+    pub focus_color: [f32; 4],
+    /// The ring's width in UI units, drawn outside the button's edge.
+    pub focus_width: f32,
+    /// A pointer is over it (written by the sim).
+    pub hovered: bool,
+    /// A pointer is pressing it (written by the sim).
+    pub pressed: bool,
+    /// It has pad/keyboard focus (written by the sim; at most one button at a time).
+    pub focused: bool,
+}
+component!(UiButton, "UiButton");
+
+impl Default for UiButton {
+    fn default() -> Self {
+        UiButton {
+            action: String::new(),
+            enabled: true,
+            focusable: true,
+            focus_color: [1.0, 0.85, 0.35, 1.0],
+            focus_width: 3.0,
+            hovered: false,
+            pressed: false,
+            focused: false,
+        }
+    }
+}
+
+/// Makes a `UiPanel` a scrolling viewport: its UI children are shifted by `offset` and clipped
+/// to the panel. Dragging inside it, the wheel, or moving focus to a child out of view scrolls
+/// it; the sim keeps `offset` within the children's extent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiScroll {
+    /// How far the content is scrolled, in UI units (+y shows content further down).
+    pub offset: [f32; 2],
+    pub horizontal: bool,
+    pub vertical: bool,
+}
+component!(UiScroll, "UiScroll");
+
+impl Default for UiScroll {
+    fn default() -> Self {
+        UiScroll { offset: [0.0; 2], horizontal: false, vertical: true }
+    }
+}
+
+/// A UI panel standing in the world (XR menus, signs, in-world screens). Its UI children
+/// (`UiPanel`, `UiText`, `UiImage`, `UiButton`, `UiScroll` entities whose `Parent` is this
+/// entity) are laid out like a small screen of their own, 720 UI units tall, and drawn onto a
+/// rectangle at this entity's `Transform`, facing its +Z. Pointers (XR aim rays and screen taps)
+/// press its buttons where the ray meets it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiWorld {
+    /// Width and height in metres.
+    pub size: [f32; 2],
+    /// Texture pixels per metre (sharpness; default 1024).
+    pub pixels_per_metre: f32,
+    pub visible: bool,
+}
+component!(UiWorld, "UiWorld");
+
+impl Default for UiWorld {
+    fn default() -> Self {
+        UiWorld { size: [1.0, 0.5625], pixels_per_metre: 1024.0, visible: true }
+    }
+}
+
+impl UiWorld {
+    /// The panel's texture size in pixels (each side 16..=4096).
+    pub fn pixels(&self) -> (u32, u32) {
+        let px = |m: f32| ((m.max(0.01) * self.pixels_per_metre.max(1.0)).round() as u32).clamp(16, 4096);
+        (px(self.size[0]), px(self.size[1]))
+    }
+}
+
+/// A product the store sells.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct StoreProduct {
+    /// The store's product id, e.g. `"com.example.game.unlock"`.
+    pub id: String,
+    pub title: String,
+    /// The price as the store shows it (localized by the real store), e.g. `"$2.99"`.
+    pub price: String,
+    /// `non_consumable` (an unlock), `consumable`, or `subscription`.
+    pub kind: String,
+}
+
+/// A request from the game to the store.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreRequest {
+    /// Buy a product (by id).
+    Purchase(String),
+    /// Restore what the player already owns (the "Restore purchases" button).
+    Restore,
+    /// Refresh the product list (titles and localized prices).
+    Products,
+}
+
+/// In-app purchases, as data. Put it on one entity (named `store` by convention). The game
+/// appends to `requests`; the platform's store (StoreKit 2 on Apple, the Meta Platform SDK on
+/// Quest, Steam) answers them, fills `products` and `owned`, and emits `purchase` and
+/// `restored` events. With `test: true` a deterministic store answers inside the simulation,
+/// so playtests cover buying and restoring exactly as players do.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Store {
+    pub products: Vec<StoreProduct>,
+    /// Product ids the player owns (written by the store).
+    pub owned: Vec<String>,
+    /// Waiting for the store (the game appends; the store clears).
+    pub requests: Vec<StoreRequest>,
+    /// The last result, e.g. `"purchased com.x.unlock"` or `"cancelled com.x.unlock"`.
+    pub status: String,
+    /// Answer requests with the built-in test store (no real money; deterministic).
+    pub test: bool,
+    /// Test store: purchases of these product ids are cancelled, as if the player backed out.
+    pub test_cancel: Vec<String>,
+}
+component!(Store, "Store");
+
+impl Store {
+    /// Whether the player owns a product.
+    pub fn owns(&self, id: &str) -> bool {
+        self.owned.iter().any(|o| o == id)
+    }
+}
+
+/// Small save data synced across the player's devices (iCloud key-value storage on Apple). The
+/// host writes remote changes in and pushes local ones out; without a cloud it simply stays in
+/// the save. Keep it small (iCloud allows 1 MB in total).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct CloudSave {
+    pub values: std::collections::BTreeMap<String, serde_json::Value>,
+}
+component!(CloudSave, "CloudSave");
+
+/// Player-facing UI settings, on one entity. The host fills `text_scale` from the system's text
+/// size (Dynamic Type on Apple), so layouts are laid out, drawn and checked at the size the player
+/// reads; `haptics` turns button feedback on or off.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiSettings {
+    /// Multiplies every `UiText.font_size` (1 = the designed size; iOS's largest accessibility
+    /// size is about 3.1).
+    pub text_scale: f32,
+    /// Buttons tap the device's haptics when pressed (where there are any).
+    pub haptics: bool,
+}
+component!(UiSettings, "UiSettings");
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        UiSettings { text_scale: 1.0, haptics: true }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tint_and_emissive_keep_asset_materials() {
+        let glow = Material { tint: [1.0, 0.8, 0.5, 1.0], emissive: [0.1, 0.05, 0.0], ..Default::default() };
+        assert!(glow.keeps_asset_materials() && !glow.is_tint_only());
+        let replaced = Material { base_color: [1.0, 0.6, 0.2, 1.0], ..glow.clone() };
+        assert!(!replaced.keeps_asset_materials(), "any other field is the override rule");
+        assert!(Material::default().keeps_asset_materials());
+    }
+}

@@ -1,0 +1,66 @@
+# Shortcuts (like the "scripts" in a package.json). Cargo only reads aliases from
+# .cargo/config.toml, so they are defined there; this is the list:
+#
+#   cargo hub                                browse your worlds
+#   cargo studio --project ~/Velay/World     open one world in the studio
+#   cargo app                                rebuild and reinstall ~/Applications/Velay.app
+#
+# Each rebuilds the engine first if it changed.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/edsonayllon/velayengine"
+
+[workspace.dependencies]
+velay_core = { path = "crates/velay_core" }
+velay_render = { path = "crates/velay_render" }
+velay_sim = { path = "crates/velay_sim" }
+velay_server = { path = "crates/velay_server" }
+velay_mcp = { path = "crates/velay_mcp" }
+velay_forge = { path = "crates/velay_forge" }
+velay_xr = { path = "crates/velay_xr" }
+velay_export = { path = "crates/velay_export" }
+velay_platform = { path = "crates/velay_platform" }
+velay = { path = "crates/velay" }
+velay_std = { path = "crates/velay_std" }
+velay_assets = { path = "crates/velay_assets" }
+velay_ui = { path = "crates/velay_ui" }
+velay_voice = { path = "crates/velay_voice" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = { version = "1", features = ["preserve_order"] }
+glam = { version = "0.34", features = ["serde", "bytemuck"] }
+blake3 = "1"
+rustc-hash = "2"
+atomic_refcell = "0.1"
+bytemuck = { version = "1", features = ["derive"] }
+wgpu = "30"
+winit = "0.30"
+pollster = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
+log = "0.4"
+env_logger = "0.11"
+
+# Fast iteration: our own crates build quickly with debug info trimmed,
+# dependencies are optimized once so the engine runs at usable speed in dev.
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 16

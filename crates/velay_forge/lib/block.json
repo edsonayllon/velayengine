@@ -1,0 +1,8 @@
+{
+  "def": "block",
+  "doc": "A dressed stone block (ashlar) centred on the origin: chamfered edges, worn faces baked as detail, and the stone preset. size is [x, y, z] in metres; wear is how deep the weathering cuts.",
+  "params": {"size": [0.6, 0.3, 0.4], "chamfer": 0.025, "wear": 0.004, "seed": 0},
+  "body": {"type": "detail", "pattern": "fbm", "amplitude": "$wear", "frequency": 14, "octaves": 5, "seed": "$seed",
+    "material": {"preset": "stone"},
+    "child": {"type": "round_box", "size": "$size", "radius": "$chamfer"}}
+}

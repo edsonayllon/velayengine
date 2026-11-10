@@ -1,0 +1,475 @@
+// Forward PBR: GGX specular, Lambert diffuse, one sun with cascaded shadows, up to 16 point/spot
+// lights, a sky-gradient ambient, and exponential fog. Output is linear HDR.
+// (Prefixed with common.wgsl at build time.)
+
+const PI: f32 = 3.14159265;
+const MAX_LIGHTS: u32 = 16u;
+
+struct Light {
+    pos_range: vec4f,       // xyz position, w range
+    color_intensity: vec4f, // rgb color, w intensity
+    dir_cos: vec4f,         // xyz direction the spot points, w cos(cone half-angle)
+    kind: vec4f,            // x: 1 point, 2 spot
+}
+
+// A figure's own key and rim (FigureLight), already placed for this view. They light only the
+// instances that point at them.
+struct Figure {
+    key_dir: vec4f,   // xyz toward the key, w intensity
+    key_color: vec4f, // w share of the ambient the figure receives
+    rim_dir: vec4f,   // xyz toward the rim, w intensity
+    rim_color: vec4f,
+}
+
+const MAX_FIGURES: u32 = 8u;
+
+struct Frame {
+    view_proj: mat4x4f,
+    inv_view_proj: mat4x4f,
+    cascade_vp: array<mat4x4f, 4>,
+    cascade_splits: vec4f, // view depth where each cascade ends
+    cascade_texel: vec4f,  // world size of one shadow texel per cascade
+    camera_pos: vec4f,
+    camera_fwd: vec4f,     // w cascade count
+    sun_dir: vec4f,        // xyz direction light travels, w = 1 if there is a sun
+    sun_color: vec4f,      // rgb premultiplied by intensity, w = 1 if the sun casts shadows
+    sky_zenith: vec4f,     // w ambient intensity
+    sky_horizon: vec4f,    // w exposure
+    ground: vec4f,         // w fog density
+    fog_color: vec4f,      // w painterly amount
+    ambient: vec4f,        // rgb ambient colour, w sky share of the ambient (1 = all sky)
+    sky_band: vec4f,       // rgb mid-sky band, w its elevation (sine of the angle)
+    sky_params: vec4f,     // x 1 if there is a band, y sun disc size (0 = none)
+    clip_plane: vec4f,     // discard where dot(xyz, p) + w < 0 (the mirrored view); 0 = none
+    water: vec4f,          // x reflection strength, y ripple, z seconds, w 1 in the mirrored view
+    viewport: vec4f,       // xy target size in pixels
+    counts: vec4u,         // x light count, y shadow map size
+    lights: array<Light, MAX_LIGHTS>,
+    figures: array<Figure, MAX_FIGURES>,
+}
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(4) var shadow_map: texture_depth_2d_array;
+@group(0) @binding(5) var shadow_sampler: sampler_comparison;
+// The sky prefiltered by GGX: mip = roughness * (levels - 1) (ibl.rs).
+@group(0) @binding(7) var env_cube: texture_cube<f32>;
+@group(0) @binding(8) var env_sampler: sampler;
+const ENV_LEVELS: f32 = 6.0;
+// Material maps (glTF conventions). The water pass binds only 0 and 1 (the mirrored view).
+@group(1) @binding(0) var base_tex: texture_2d<f32>;
+@group(1) @binding(1) var base_sampler: sampler;
+@group(1) @binding(2) var normal_tex: texture_2d<f32>;   // tangent space, linear
+@group(1) @binding(3) var orm_tex: texture_2d<f32>;      // R occlusion, G roughness, B metallic
+@group(1) @binding(4) var emissive_tex: texture_2d<f32>; // sRGB, times the emissive factor
+
+struct VsOut {
+    @builtin(position) clip: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) @interpolate(flat) inst: u32,
+    @location(4) tangent: vec4f,
+}
+
+fn vs_out(idx: u32, wp: vec3f, n: vec3f, uv: vec2f, t: vec4f) -> VsOut {
+    var o: VsOut;
+    o.clip = frame.view_proj * vec4f(wp, 1.0);
+    o.world_pos = wp;
+    o.normal = n;
+    o.uv = uv;
+    o.inst = idx;
+    o.tangent = t;
+    return o;
+}
+
+@vertex
+fn vs_main(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid: u32) -> VsOut {
+    let idx = draw_indices[ii];
+    let inst = instances[idx];
+    if (inst.params.z < 0.0) {
+        let m = apply_morphs(u32(-inst.params.z), vid, v.pos, v.normal);
+        return vs_out(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v.uv, model_tangent(inst, v.tangent));
+    }
+    return vs_out(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v.uv, model_tangent(inst, v.tangent));
+}
+
+@vertex
+fn vs_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid: u32) -> VsOut {
+    let idx = draw_indices[ii];
+    let inst = instances[idx];
+    var pos = v.pos;
+    var normal = v.normal;
+    var base = u32(inst.params.z);
+    if (inst.params.z < 0.0) {
+        let h = u32(-inst.params.z);
+        base = u32(joints[h][0].x);
+        let m = apply_morphs(h, vid, pos, normal);
+        pos = m.pos;
+        normal = m.normal;
+    }
+    let sm = skin_matrix(s, base);
+    let p = (sm * vec4f(pos, 1.0)).xyz;
+    let n = (sm * vec4f(normal, 0.0)).xyz;
+    let t = vec4f((sm * vec4f(v.tangent.xyz, 0.0)).xyz, v.tangent.w);
+    return vs_out(idx, model_point(inst, p), model_normal(inst, n), v.uv, model_tangent(inst, t));
+}
+
+// The sky as a function of direction; also the ambient light source unless `ambient` is set.
+// Above the horizon: horizon -> zenith, halfway at the band height; or, with a band colour,
+// horizon -> band (purest at the band height) -> zenith, so a warm band can sit low under a
+// cool ceiling without the two mixing to grey.
+fn sky(dir: vec3f) -> vec3f {
+    let y = dir.y;
+    if (y >= 0.0) {
+        let h = frame.sky_band.w;
+        if (frame.sky_params.x > 0.5) {
+            if (y < h) {
+                return mix(frame.sky_horizon.rgb, frame.sky_band.rgb, smoothstep(0.0, 1.0, y / h));
+            }
+            return mix(frame.sky_band.rgb, frame.sky_zenith.rgb, smoothstep(0.0, 1.0, (y - h) / (1.0 - h)));
+        }
+        // pow(h, k) = 0.5: the default h = 0.315 gives k = 0.6, the original curve.
+        let k = log(0.5) / log(h);
+        return mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, pow(y, k));
+    }
+    return mix(frame.sky_horizon.rgb, frame.ground.rgb, pow(min(-y * 4.0, 1.0), 0.5));
+}
+
+// Diffuse ambient arriving at a surface facing `n`: the sky hemisphere, or the ambient colour
+// (brighter from above, like a sky) mixed with it.
+fn ambient_light(n: vec3f) -> vec3f {
+    let up = n.y * 0.5 + 0.5;
+    let hemi = mix(sky(vec3f(0.0, -1.0, 0.0)), sky(vec3f(0.0, 1.0, 0.0)), up);
+    let mix_sky = frame.ambient.w;
+    if (mix_sky >= 1.0) {
+        return hemi;
+    }
+    let own = frame.ambient.rgb * mix(0.55, 1.0, up);
+    return mix(own, hemi, mix_sky);
+}
+
+fn d_ggx(nh: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+fn v_smith(nv: f32, nl: f32, a: f32) -> f32 {
+    let k = a * 0.5;
+    return 0.25 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k));
+}
+
+fn f_schlick(f0: vec3f, vh: f32) -> vec3f {
+    return f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+}
+
+fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+    let nl = max(dot(n, l), 0.0);
+    if (nl <= 0.0) {
+        return vec3f(0.0);
+    }
+    let h = normalize(v + l);
+    let nv = max(dot(n, v), 1e-4);
+    let nh = max(dot(n, h), 0.0);
+    let vh = max(dot(v, h), 0.0);
+    let a = max(rough * rough, 0.002);
+    let f0 = mix(vec3f(0.04), base, metallic);
+    let f = f_schlick(f0, vh);
+    let spec = d_ggx(nh, a) * v_smith(nv, nl, a) * f;
+    let kd = (1.0 - f) * (1.0 - metallic);
+    return (kd * base / PI + spec) * nl;
+}
+
+// Skin: wrapped diffuse minus Lambert, the light that travels under the skin past the
+// terminator. Reddened, because blood scatters red farthest; this is what keeps a shadowed
+// cheek warm instead of grey (art direction: shadows are never cold).
+fn scatter(n: vec3f, l: vec3f, base: vec3f, sss: f32) -> vec3f {
+    if (sss <= 0.0) {
+        return vec3f(0.0);
+    }
+    let nl = dot(n, l);
+    let w = 0.6 * sss;
+    let wrapped = max((nl + w) / (1.0 + w), 0.0);
+    let extra = max(wrapped - max(nl, 0.0), 0.0);
+    return base * vec3f(1.0, 0.45, 0.3) * extra * (1.4 / PI);
+}
+
+// 7x7 tent-filtered PCF from 16 bilinear comparison taps (Castaño 2013): soft, noise-free edges.
+fn pcf(uv: vec2f, z: f32, layer: u32) -> f32 {
+    let size = f32(frame.counts.y);
+    let inv = 1.0 / size;
+    let st = uv * size;
+    var base = floor(st + 0.5);
+    let s = st.x + 0.5 - base.x;
+    let t = st.y + 0.5 - base.y;
+    base = (base - 0.5) * inv;
+    let uw = vec4f(5.0 * s - 6.0, 11.0 * s - 28.0, -(11.0 * s + 17.0), -(5.0 * s + 1.0));
+    let u = vec4f((4.0 * s - 5.0) / uw.x - 3.0, (4.0 * s - 16.0) / uw.y - 1.0, -(7.0 * s + 5.0) / uw.z + 1.0, -s / uw.w + 3.0);
+    let vw = vec4f(5.0 * t - 6.0, 11.0 * t - 28.0, -(11.0 * t + 17.0), -(5.0 * t + 1.0));
+    let vv = vec4f((4.0 * t - 5.0) / vw.x - 3.0, (4.0 * t - 16.0) / vw.y - 1.0, -(7.0 * t + 5.0) / vw.z + 1.0, -t / vw.w + 3.0);
+    var sum = 0.0;
+    for (var j = 0; j < 4; j++) {
+        for (var i = 0; i < 4; i++) {
+            let p = base + vec2f(u[i], vv[j]) * inv;
+            sum += uw[i] * vw[j] * textureSampleCompareLevel(shadow_map, shadow_sampler, p, layer, z);
+        }
+    }
+    return sum / 2704.0;
+}
+
+fn sample_cascade(c: u32, world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
+    // Normal offset scaled to the cascade's texel size, larger at grazing angles where acne starts.
+    let texel = frame.cascade_texel[c];
+    let p = frame.cascade_vp[c] * vec4f(world_pos + n * texel * (1.5 + 2.0 * (1.0 - nl)), 1.0);
+    let ndc = p.xyz / p.w;
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    return pcf(uv, ndc.z, c);
+}
+
+fn sun_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
+    if (frame.sun_color.w < 0.5) {
+        return 1.0;
+    }
+    let count = u32(frame.camera_fwd.w);
+    let depth = dot(world_pos - frame.camera_pos.xyz, frame.camera_fwd.xyz);
+    if (depth > frame.cascade_splits[count - 1u]) {
+        return 1.0;
+    }
+    var c = 0u;
+    while (c + 1u < count && depth > frame.cascade_splits[c]) {
+        c++;
+    }
+    var s = sample_cascade(c, world_pos, n, nl);
+    // Blend into the next cascade (or out to unshadowed past the last) so seams don't show.
+    let end = frame.cascade_splits[c];
+    let start = select(0.0, frame.cascade_splits[max(c, 1u) - 1u], c > 0u);
+    let f = (end - depth) / max((end - start) * 0.15, 1e-4);
+    if (f < 1.0) {
+        var next = 1.0;
+        if (c + 1u < count) {
+            next = sample_cascade(c + 1u, world_pos, n, nl);
+        }
+        s = mix(next, s, f);
+    }
+    return s;
+}
+
+// A surface channel for lookdev sheets (`Renderer::debug`), written as display values that the
+// post pass passes through untouched. `curv` is the screen-space change of the normal per metre.
+fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, occlusion: f32, curv: f32) -> vec4f {
+    switch mode {
+        case 1u: { return vec4f(pow(base, vec3f(1.0 / 2.2)), 1.0); }
+        case 2u: {
+            // View space, as a tangent-space map reads: +X right, +Y up, +Z toward the viewer.
+            let f = frame.camera_fwd.xyz;
+            let r = normalize(cross(f, vec3f(0.0, 1.0, 0.0)));
+            let u = cross(r, f);
+            return vec4f(vec3f(dot(n, r), dot(n, u), -dot(n, f)) * 0.5 + 0.5, 1.0);
+        }
+        case 3u: { return vec4f(vec3f(rough), 1.0); }
+        case 4u: { return vec4f(vec3f(occlusion), 1.0); }
+        // Dark is flat; lighter is a sharper bend (convex and concave alike), measured against
+        // the subject's size (`sky_params.w`) so a figure and a pebble read alike.
+        case 5u: { return vec4f(vec3f(0.08 + 0.92 * (1.0 - exp(-curv * frame.sky_params.w / 40.0))), 1.0); }
+        case 6u: { return vec4f(0.0, 0.0, 0.0, 1.0); }
+        default: { return vec4f(vec3f(metallic), 1.0); }
+    }
+}
+
+@fragment
+fn fs_main(i: VsOut) -> @location(0) vec4f {
+    // Every map is read up front, in uniform control flow (sampling needs screen derivatives).
+    let tex = textureSample(base_tex, base_sampler, i.uv);
+    let emissive_tex_c = textureSample(emissive_tex, base_sampler, i.uv).rgb;
+    // Per pixel: glTF ORM times the material factors. A material without maps samples white.
+    let orm = textureSample(orm_tex, base_sampler, i.uv).rgb;
+    let nmap = textureSample(normal_tex, base_sampler, i.uv).xyz * 2.0 - 1.0;
+    let inst = instances[i.inst];
+    let geo_n = normalize(i.normal);
+    var n = geo_n;
+    // The normal map bends the surface within the tangent frame (MikkTSpace: the frame is
+    // interpolated, not renormalized per vertex, and the bitangent is rebuilt here).
+    let strength = inst.figure.z;
+    if (strength > 0.0) {
+        // Skip a tangent that collapsed onto the normal (degenerate UVs): no frame to bend in.
+        let off_normal = i.tangent.xyz - geo_n * dot(geo_n, i.tangent.xyz);
+        if (dot(off_normal, off_normal) > 1e-10) {
+            let b = cross(i.normal, i.tangent.xyz) * i.tangent.w;
+            let ts = vec3f(nmap.xy * strength, nmap.z);
+            n = normalize(ts.x * i.tangent.xyz + ts.y * b + ts.z * i.normal);
+        }
+    }
+    let v = normalize(frame.camera_pos.xyz - i.world_pos);
+    if (dot(geo_n, v) < 0.0) {
+        n = -n; // two-sided lighting for planes and open meshes
+    }
+    let debug = u32(frame.sky_params.z);
+    var curv = 0.0;
+    if (debug == 5u) {
+        curv = length(fwidth(n)) / max(length(fwidth(i.world_pos)), 1e-5);
+    }
+
+    let albedo = inst.base_color * tex;
+    if (albedo.a < inst.params.w || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
+        discard;
+    }
+    let base = albedo.rgb;
+    let emissive = inst.emissive_metallic.rgb * emissive_tex_c;
+    let occlusion = orm.r;
+    let metallic = inst.emissive_metallic.w * orm.b;
+    let rough = clamp(inst.params.x * orm.g, 0.03, 1.0);
+    if (debug > 0u) {
+        return debug_channel(debug, base, n, rough, metallic, occlusion, curv);
+    }
+    if (inst.params.y > 0.5) {
+        return vec4f(base + emissive, 1.0);
+    }
+
+    let sss = inst.figure.x;
+    var color = vec3f(0.0);
+    if (frame.sun_dir.w > 0.5) {
+        let l = -frame.sun_dir.xyz;
+        let ndl = dot(n, l);
+        if (ndl > 0.0 || (sss > 0.0 && ndl > -0.6)) {
+            let lit = brdf(n, v, l, base, metallic, rough) + scatter(n, l, base, sss);
+            color += lit * frame.sun_color.rgb * sun_shadow(i.world_pos, n, max(ndl, 0.0));
+        }
+    }
+    let slot = u32(inst.figure.y);
+    var amb = frame.sky_zenith.w;
+    if (slot > 0u && slot <= MAX_FIGURES) {
+        // The figure's own key and rim: unshadowed painter's light that only this figure receives.
+        let fg = frame.figures[slot - 1u];
+        let kl = fg.key_dir.xyz;
+        color += (brdf(n, v, kl, base, metallic, rough) + scatter(n, kl, base, sss)) * fg.key_color.rgb * fg.key_dir.w;
+        color += brdf(n, v, fg.rim_dir.xyz, base, metallic, rough) * fg.rim_color.rgb * fg.rim_dir.w;
+        amb *= fg.key_color.w;
+    }
+    for (var k = 0u; k < min(frame.counts.x, MAX_LIGHTS); k++) {
+        let lt = frame.lights[k];
+        let to_l = lt.pos_range.xyz - i.world_pos;
+        let d = length(to_l);
+        let l = to_l / max(d, 1e-4);
+        let range = lt.pos_range.w;
+        var atten = clamp(1.0 - pow(d / range, 4.0), 0.0, 1.0);
+        atten = atten * atten / (d * d + 1.0);
+        if (lt.kind.x > 1.5) {
+            let cd = dot(-l, normalize(lt.dir_cos.xyz));
+            atten *= smoothstep(lt.dir_cos.w, mix(lt.dir_cos.w, 1.0, 0.2), cd);
+        }
+        color += brdf(n, v, l, base, metallic, rough) * lt.color_intensity.rgb * lt.color_intensity.w * atten;
+    }
+
+    // Ambient: diffuse from the sky hemisphere, specular from the sky in the reflected direction.
+    let f0 = mix(vec3f(0.04), base, metallic);
+    let nv = max(dot(n, v), 1e-4);
+    let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    let hemi = ambient_light(n);
+    let r = reflect(-v, n);
+    // Specular light: the sky blurred to this roughness. With an `ambient_color`, rough surfaces
+    // lean to that ambient as their diffuse does, so a turquoise sky doesn't tint them.
+    let spec_sky = textureSampleLevel(env_cube, env_sampler, r, rough * (ENV_LEVELS - 1.0)).rgb;
+    let spec_env = mix(spec_sky, hemi, rough * rough * (1.0 - frame.ambient.w));
+    // Baked occlusion darkens only the ambient: direct light has its own shadows.
+    color += (base * (1.0 - metallic) * hemi * (1.0 - fr) + spec_env * fr) * amb * occlusion;
+    color += emissive;
+
+    let fog = frame.ground.w;
+    if (fog > 0.0) {
+        let dist = length(frame.camera_pos.xyz - i.world_pos);
+        color = mix(frame.fog_color.rgb, color, exp(-fog * dist));
+    }
+    return vec4f(color, 1.0);
+}
+
+// ----- sky -----
+
+struct SkyOut {
+    @builtin(position) clip: vec4f,
+    @location(0) ndc: vec2f,
+}
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOut {
+    let xy = vec2f(f32((vi << 1u) & 2u), f32(vi & 2u)) * 2.0 - 1.0;
+    var o: SkyOut;
+    // At the far plane, so the sky can be drawn after opaque geometry and only fill what's left.
+    o.clip = vec4f(xy, 1.0, 1.0);
+    o.ndc = xy;
+    return o;
+}
+
+@fragment
+fn fs_sky(i: SkyOut) -> @location(0) vec4f {
+    // Channel views sit on a plain backdrop: mid grey, or white behind a silhouette.
+    let debug = u32(frame.sky_params.z);
+    if (debug == 6u) {
+        return vec4f(1.0);
+    }
+    if (debug > 0u) {
+        return vec4f(0.22, 0.22, 0.24, 1.0);
+    }
+    let far = frame.inv_view_proj * vec4f(i.ndc, 1.0, 1.0);
+    let dir = normalize(far.xyz / far.w - frame.camera_pos.xyz);
+    var c = sky(dir);
+    let disc = frame.sky_params.y;
+    if (frame.sun_dir.w > 0.5 && disc > 0.0) {
+        // The disc's angular size scales with `disc`; its halo fades out with small discs.
+        let s = max(dot(dir, -frame.sun_dir.xyz), 0.0);
+        let sharp = 1200.0 / (disc * disc);
+        c += frame.sun_color.rgb * (pow(s, sharp) * 8.0 + pow(s, 12.0) * 0.08 * min(disc, 1.0));
+    }
+    return vec4f(c, 1.0);
+}
+
+// ----- planar reflection -----
+
+// A shadow catcher (`Material::shadow_catcher`): draws nothing of its own, only the sun's shadow
+// on it, as an alpha that the blend state turns into `dst * (1 - a)`. Faces turned from the sun
+// are left alone: the picture under them (a splat world) already paints its own shade there.
+@fragment
+fn fs_catcher(i: VsOut) -> @location(0) vec4f {
+    if (frame.sun_dir.w < 0.5 || frame.sky_params.z > 0.5 || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
+        discard;
+    }
+    var n = normalize(i.normal);
+    if (dot(n, frame.camera_pos.xyz - i.world_pos) < 0.0) {
+        n = -n;
+    }
+    let l = -frame.sun_dir.xyz;
+    let nl = dot(n, l);
+    if (nl <= 0.0) {
+        discard;
+    }
+    let shade = 1.0 - sun_shadow(i.world_pos, n, nl);
+    let a = shade * instances[i.inst].base_color.a * smoothstep(0.0, 0.25, nl);
+    return vec4f(0.0, 0.0, 0.0, a);
+}
+
+// The reflecting surface, drawn again over its own shading: the mirrored view (bound as
+// `base_tex`) sampled at this pixel, mirrored in x (the mirrored view is flipped to keep its
+// winding), nudged by a slow two-wave ripple, and faded by a Fresnel term so it is strongest at
+// grazing angles and lets the surface's own colour through looking down.
+@fragment
+fn fs_water(i: VsOut) -> @location(0) vec4f {
+    var uv = i.clip.xy / frame.viewport.xy;
+    uv.x = 1.0 - uv.x;
+    let t = frame.water.z;
+    let p = i.world_pos.xz;
+    let ripple = vec2f(
+        sin(p.x * 3.1 + p.y * 1.7 + t * 1.3) + 0.5 * sin(p.x * 7.3 - p.y * 5.1 + t * 2.1),
+        sin(p.y * 2.9 - p.x * 1.3 + t * 1.1) + 0.5 * sin(p.y * 6.7 + p.x * 4.3 - t * 1.9),
+    ) * frame.water.y * 0.006;
+    let refl = textureSampleLevel(base_tex, base_sampler, clamp(uv + ripple, vec2f(0.001), vec2f(0.999)), 0.0).rgb;
+    let n = normalize(i.normal);
+    let v = normalize(frame.camera_pos.xyz - i.world_pos);
+    let nv = abs(dot(n, v));
+    let fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+    // Painterly water: a floor of reflection even looking down, so the mirror reads at all.
+    let a = frame.water.x * clamp(0.45 + fresnel, 0.0, 1.0);
+    // No fog here: the mirrored view already fogged each reflection over its whole path.
+    return vec4f(refl, a);
+}

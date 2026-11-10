@@ -1,0 +1,1173 @@
+//! Generation providers behind one trait: text/image → mesh (Meshy, Tripo), text → splat world
+//! (World Labs Marble), text → texture (Meshy), text → image (Google Gemini), text → sound
+//! effects, music and voice (ElevenLabs).
+//!
+//! Every provider call goes through [`Http`] (blocking `ureq` in production, a mock in tests)
+//! and a [`Meter`] (the platform crate charges credits; the default is free). Keys come from
+//! environment variables or `~/.velay/keys.json`. Long jobs return an id that
+//! `forge.job_status` polls; results are downloaded into `assets/forge/` and cached by request
+//! hash like every other forge output.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+#[cfg(feature = "providers")]
+use std::time::Duration;
+
+/// What kind of asset a request makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    TextToMesh,
+    ImageToMesh,
+    TextToWorld,
+    TextToTexture,
+    TextToImage,
+    TextToSfx,
+    TextToMusic,
+    TextToVoice,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 8] = [
+        Kind::TextToMesh,
+        Kind::ImageToMesh,
+        Kind::TextToWorld,
+        Kind::TextToTexture,
+        Kind::TextToImage,
+        Kind::TextToSfx,
+        Kind::TextToMusic,
+        Kind::TextToVoice,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::TextToMesh => "text_to_mesh",
+            Kind::ImageToMesh => "image_to_mesh",
+            Kind::TextToWorld => "text_to_world",
+            Kind::TextToTexture => "text_to_texture",
+            Kind::TextToImage => "text_to_image",
+            Kind::TextToSfx => "text_to_sfx",
+            Kind::TextToMusic => "text_to_music",
+            Kind::TextToVoice => "text_to_voice",
+        }
+    }
+}
+
+/// A blocking HTTP response.
+#[derive(Clone, Debug, Default)]
+pub struct Response {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn json(&self) -> Result<Value> {
+        serde_json::from_slice(&self.body).with_context(|| {
+            format!("expected JSON, got {:?}", String::from_utf8_lossy(&self.body[..self.body.len().min(200)]))
+        })
+    }
+}
+
+/// The network, as the forge sees it. Tests substitute a mock; nothing else touches sockets.
+pub trait Http: Send {
+    fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&Value>) -> Result<Response>;
+    /// Uploads raw bytes (a provider's presigned URL). The default refuses, for builds without a network.
+    fn put(&self, url: &str, _headers: &[(String, String)], _body: &[u8]) -> Result<Response> {
+        anyhow::bail!("this HTTP client cannot upload files (requested {url})")
+    }
+}
+
+/// Blocking HTTP through `ureq`, with timeouts so a stalled provider fails instead of hanging.
+#[cfg(feature = "providers")]
+pub struct UreqHttp {
+    agent: ureq::Agent,
+}
+
+#[cfg(feature = "providers")]
+impl Default for UreqHttp {
+    fn default() -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(120)))
+            .http_status_as_error(false)
+            .build();
+        UreqHttp { agent: config.into() }
+    }
+}
+
+#[cfg(feature = "providers")]
+impl Http for UreqHttp {
+    fn request(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&Value>) -> Result<Response> {
+        let mut res = match method {
+            "GET" => {
+                let mut r = self.agent.get(url);
+                for (k, v) in headers {
+                    r = r.header(k.as_str(), v.as_str());
+                }
+                r.call()
+            }
+            _ => {
+                let mut r = self.agent.post(url);
+                for (k, v) in headers {
+                    r = r.header(k.as_str(), v.as_str());
+                }
+                r.send_json(body.cloned().unwrap_or(Value::Null))
+            }
+        }
+        .with_context(|| format!("{method} {url} failed"))?;
+        let status = res.status().as_u16();
+        let content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let body = res.body_mut().with_config().limit(512 * 1024 * 1024).read_to_vec()?;
+        Ok(Response { status, content_type, body })
+    }
+
+    fn put(&self, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response> {
+        let mut r = self.agent.put(url);
+        for (k, v) in headers {
+            r = r.header(k.as_str(), v.as_str());
+        }
+        let mut res = r.send(body).with_context(|| format!("PUT {url} failed"))?;
+        let status = res.status().as_u16();
+        let content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let body = res.body_mut().read_to_vec()?;
+        Ok(Response { status, content_type, body })
+    }
+}
+
+/// No network: every request fails. Used when the forge is built without `providers` (players
+/// on the web and mobile, which animate forged characters but never call providers).
+pub struct NoHttp;
+
+impl Http for NoHttp {
+    fn request(&self, _: &str, url: &str, _: &[(String, String)], _: Option<&Value>) -> Result<Response> {
+        anyhow::bail!("this build has no network access for generation providers (requested {url})")
+    }
+}
+
+/// Credit metering. The platform crate implements this to charge users; `authorize` runs
+/// before a request is sent (and can refuse it), `record` after it succeeds.
+pub trait Meter: Send {
+    fn authorize(&self, provider: &str, kind: Kind) -> Result<()>;
+    fn record(&self, provider: &str, kind: Kind, job: &str);
+}
+
+/// No metering: bring-your-own-key use is free.
+pub struct FreeMeter;
+
+impl Meter for FreeMeter {
+    fn authorize(&self, _: &str, _: Kind) -> Result<()> {
+        Ok(())
+    }
+    fn record(&self, _: &str, _: Kind, _: &str) {}
+}
+
+/// Where API keys come from: explicit overrides, then environment variables, then
+/// `keys.json` in the Velay home (see [`Keys::get`]), as written by `platform.set_key`.
+#[derive(Clone, Debug, Default)]
+pub struct Keys {
+    pub overrides: BTreeMap<String, String>,
+    /// Read the process environment and the keys file (off in tests).
+    pub system: bool,
+}
+
+impl Keys {
+    pub fn system() -> Keys {
+        Keys { overrides: BTreeMap::new(), system: true }
+    }
+
+    /// `$VELAY_HOME/keys.json`, else `~/.velay/keys.json` — the file `platform.set_key` writes.
+    fn file() -> Option<PathBuf> {
+        if let Some(h) = std::env::var_os("VELAY_HOME").filter(|h| !h.is_empty()) {
+            return Some(PathBuf::from(h).join("keys.json"));
+        }
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".velay").join("keys.json"))
+    }
+
+    pub fn get(&self, provider: &str, env: &str) -> Option<String> {
+        if let Some(k) = self.overrides.get(provider) {
+            return Some(k.clone());
+        }
+        if !self.system {
+            return None;
+        }
+        if let Ok(k) = std::env::var(env)
+            && !k.is_empty()
+        {
+            return Some(k);
+        }
+        let text = std::fs::read_to_string(Self::file()?).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        // The platform writes `{"version": 1, "keys": {"meshy": "..."}}`; a flat map also works.
+        let keys = v.get("keys").filter(|k| k.is_object()).unwrap_or(&v);
+        // The platform calls World Labs "worldlabs"; the forge's adapter is "marble".
+        // The platform calls World Labs "worldlabs"; the TRELLIS worker uses the Hugging Face token.
+        let alias = match provider {
+            "marble" => "worldlabs",
+            "trellis" => "huggingface",
+            other => other,
+        };
+        keys.get(provider)
+            .or_else(|| keys.get(alias))
+            .or_else(|| keys.get(env))
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+    }
+}
+
+/// One generation request.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GenRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    /// Local images, read by `forge.generate` from `image_path` / `image_paths`, so a reference
+    /// never has to be hosted anywhere first. The first is the main view.
+    #[serde(skip)]
+    pub images: Vec<ImageInput>,
+    /// Provider-specific extras passed through (e.g. `art_style`, `voice_id`, `duration_seconds`).
+    #[serde(default)]
+    pub options: Value,
+}
+
+/// A local reference image.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImageInput {
+    /// `png`, `jpg` or `webp`.
+    pub ext: String,
+    pub bytes: Vec<u8>,
+}
+
+impl ImageInput {
+    /// The image as a `data:` URI, for APIs that take one in place of a URL.
+    pub fn data_uri(&self) -> String {
+        use base64::Engine as _;
+        let mime = if self.ext == "jpg" { "jpeg" } else { self.ext.as_str() };
+        format!("data:image/{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&self.bytes))
+    }
+}
+
+/// A produced file: where to get it and what to call it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutFile {
+    /// File extension (`glb`, `spz`, `mp3`, `png`).
+    pub ext: String,
+    /// Suffix added to the asset name (`""` for the main file, `"_collider"` ...).
+    pub suffix: String,
+    pub url: Option<String>,
+    #[serde(skip)]
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// The state of a provider job.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobState {
+    Pending { progress: f32 },
+    Done(Vec<OutFile>),
+    Failed(String),
+}
+
+/// A generation service.
+pub trait Provider: Send {
+    fn name(&self) -> &'static str;
+    /// The environment variable holding the key.
+    fn key_env(&self) -> &'static str;
+    fn kinds(&self) -> &'static [Kind];
+    /// Starts a job. Returns a provider job id, or the finished files for synchronous APIs.
+    fn submit(&self, http: &dyn Http, key: &str, kind: Kind, req: &GenRequest) -> Result<Result<String, Vec<OutFile>>>;
+    fn poll(&self, http: &dyn Http, key: &str, kind: Kind, job: &str) -> Result<JobState>;
+}
+
+fn check(res: &Response, provider: &str) -> Result<()> {
+    if res.status == 401 || res.status == 403 {
+        bail!(
+            "{provider} rejected the API key (HTTP {}); check it in the environment or ~/.velay/keys.json",
+            res.status
+        );
+    }
+    if res.status == 402 || res.status == 429 {
+        bail!(
+            "{provider} refused the request (HTTP {}): out of credits or rate limited: {}",
+            res.status,
+            String::from_utf8_lossy(&res.body)
+        );
+    }
+    if !(200..300).contains(&res.status) {
+        bail!(
+            "{provider} returned HTTP {}: {}",
+            res.status,
+            String::from_utf8_lossy(&res.body[..res.body.len().min(400)])
+        );
+    }
+    Ok(())
+}
+
+fn bearer(key: &str) -> Vec<(String, String)> {
+    vec![("Authorization".into(), format!("Bearer {key}")), ("Content-Type".into(), "application/json".into())]
+}
+
+/// Merges `options` into a JSON body (options win), so agents can pass provider extras.
+fn with_options(mut body: Value, options: &Value) -> Value {
+    if let (Some(b), Some(o)) = (body.as_object_mut(), options.as_object()) {
+        for (k, v) in o {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    body
+}
+
+/// Every string in a JSON tree that looks like a URL ending in one of `exts`.
+fn find_urls(v: &Value, exts: &[&str], out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if s.starts_with("http") => {
+            let path = s.split('?').next().unwrap_or(s).to_ascii_lowercase();
+            if exts.iter().any(|e| path.ends_with(&format!(".{e}"))) {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| find_urls(x, exts, out)),
+        Value::Object(o) => o.values().for_each(|x| find_urls(x, exts, out)),
+        _ => {}
+    }
+}
+
+/// Meshy: text → mesh, image → mesh, text → texture image.
+pub struct Meshy {
+    pub base: String,
+}
+
+impl Default for Meshy {
+    fn default() -> Self {
+        Meshy { base: "https://api.meshy.ai".into() }
+    }
+}
+
+impl Meshy {
+    /// The prefix on a job id that came from the multi-image endpoint, which polls elsewhere.
+    const MULTI: &'static str = "multi:";
+
+    fn path(kind: Kind) -> &'static str {
+        match kind {
+            Kind::ImageToMesh => "/openapi/v1/image-to-3d",
+            Kind::TextToTexture => "/openapi/v1/text-to-image",
+            _ => "/openapi/v2/text-to-3d",
+        }
+    }
+}
+
+impl Provider for Meshy {
+    fn name(&self) -> &'static str {
+        "meshy"
+    }
+    fn key_env(&self) -> &'static str {
+        "MESHY_API_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::TextToMesh, Kind::ImageToMesh, Kind::TextToTexture]
+    }
+    fn submit(&self, http: &dyn Http, key: &str, kind: Kind, req: &GenRequest) -> Result<Result<String, Vec<OutFile>>> {
+        // Several views of one object go to the multi-image endpoint; its first image is the front.
+        let multi = kind == Kind::ImageToMesh && req.images.len() > 1;
+        if req.images.len() > 4 {
+            bail!("Meshy takes at most 4 views of one object, got {}", req.images.len());
+        }
+        let body = match kind {
+            Kind::ImageToMesh if multi => {
+                json!({"image_urls": req.images.iter().map(ImageInput::data_uri).collect::<Vec<_>>(), "should_texture": true})
+            }
+            Kind::ImageToMesh => {
+                let image = match req.images.first() {
+                    Some(i) => i.data_uri(),
+                    None => req.image_url.clone().context("image_to_mesh needs image_path or image_url")?,
+                };
+                json!({"image_url": image, "should_texture": true})
+            }
+            Kind::TextToTexture => json!({"ai_model": "nano-banana", "prompt": req.prompt}),
+            _ => json!({"mode": "preview", "prompt": req.prompt, "art_style": "realistic", "should_remesh": true}),
+        };
+        let path = if multi { "/openapi/v1/multi-image-to-3d" } else { Self::path(kind) };
+        let res = http.request(
+            "POST",
+            &format!("{}{path}", self.base),
+            &bearer(key),
+            Some(&with_options(body, &req.options)),
+        )?;
+        check(&res, "Meshy")?;
+        let v = res.json()?;
+        let id = v.get("result").and_then(Value::as_str).context("Meshy did not return a task id")?;
+        Ok(Ok(if multi { format!("{}{id}", Self::MULTI) } else { id.to_string() }))
+    }
+    fn poll(&self, http: &dyn Http, key: &str, kind: Kind, job: &str) -> Result<JobState> {
+        let url = match job.strip_prefix(Self::MULTI) {
+            Some(id) => format!("{}/openapi/v1/multi-image-to-3d/{id}", self.base),
+            None => format!("{}{}/{job}", self.base, Self::path(kind)),
+        };
+        let res = http.request("GET", &url, &bearer(key), None)?;
+        check(&res, "Meshy")?;
+        let v = res.json()?;
+        let status = v.get("status").and_then(Value::as_str).unwrap_or("PENDING");
+        Ok(match status {
+            "SUCCEEDED" => {
+                let mut urls = vec![];
+                if kind == Kind::TextToTexture {
+                    find_urls(&v, &["png", "jpg", "jpeg", "webp"], &mut urls);
+                } else if let Some(u) = v.pointer("/model_urls/glb").and_then(Value::as_str) {
+                    urls.push(u.to_string());
+                } else {
+                    find_urls(&v, &["glb"], &mut urls);
+                }
+                let url = urls.into_iter().next().context("Meshy finished but returned no file URL")?;
+                let ext = if kind == Kind::TextToTexture { "png" } else { "glb" };
+                JobState::Done(vec![OutFile { ext: ext.into(), suffix: String::new(), url: Some(url), bytes: None }])
+            }
+            "FAILED" | "CANCELED" | "EXPIRED" => {
+                JobState::Failed(v.pointer("/task_error/message").and_then(Value::as_str).unwrap_or(status).to_string())
+            }
+            _ => {
+                JobState::Pending { progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 / 100.0 }
+            }
+        })
+    }
+}
+
+/// Tripo: text → mesh, image → mesh.
+pub struct Tripo {
+    pub base: String,
+}
+
+impl Default for Tripo {
+    fn default() -> Self {
+        Tripo { base: "https://api.tripo3d.ai".into() }
+    }
+}
+
+impl Provider for Tripo {
+    fn name(&self) -> &'static str {
+        "tripo"
+    }
+    fn key_env(&self) -> &'static str {
+        "TRIPO_API_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::TextToMesh, Kind::ImageToMesh]
+    }
+    fn submit(&self, http: &dyn Http, key: &str, kind: Kind, req: &GenRequest) -> Result<Result<String, Vec<OutFile>>> {
+        let body = match kind {
+            Kind::ImageToMesh => {
+                if !req.images.is_empty() {
+                    bail!("the Tripo adapter needs a public image_url; use provider \"meshy\" for a local image_path");
+                }
+                let url = req.image_url.clone().context("image_to_mesh needs image_url")?;
+                let ty = if url.to_ascii_lowercase().contains(".png") { "png" } else { "jpg" };
+                json!({"type": "image_to_model", "file": {"type": ty, "url": url}})
+            }
+            _ => json!({"type": "text_to_model", "prompt": req.prompt}),
+        };
+        let res = http.request(
+            "POST",
+            &format!("{}/v2/openapi/task", self.base),
+            &bearer(key),
+            Some(&with_options(body, &req.options)),
+        )?;
+        check(&res, "Tripo")?;
+        let v = res.json()?;
+        let id = v.pointer("/data/task_id").and_then(Value::as_str).context("Tripo did not return a task id")?;
+        Ok(Ok(id.to_string()))
+    }
+    fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
+        let res = http.request("GET", &format!("{}/v2/openapi/task/{job}", self.base), &bearer(key), None)?;
+        check(&res, "Tripo")?;
+        let v = res.json()?;
+        let d = v.get("data").cloned().unwrap_or_default();
+        Ok(match d.get("status").and_then(Value::as_str).unwrap_or("queued") {
+            "success" => {
+                let mut urls = vec![];
+                for p in ["/output/pbr_model", "/output/model", "/result/pbr_model/url", "/result/model/url"] {
+                    if let Some(u) = d.pointer(p).and_then(Value::as_str) {
+                        urls.push(u.to_string());
+                    }
+                }
+                if urls.is_empty() {
+                    find_urls(&d, &["glb"], &mut urls);
+                }
+                let url = urls.into_iter().next().context("Tripo finished but returned no model URL")?;
+                JobState::Done(vec![OutFile { ext: "glb".into(), suffix: String::new(), url: Some(url), bytes: None }])
+            }
+            "failed" | "cancelled" | "banned" | "expired" | "unknown" => {
+                JobState::Failed(format!("Tripo task {job} failed"))
+            }
+            _ => {
+                JobState::Pending { progress: d.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 / 100.0 }
+            }
+        })
+    }
+}
+
+/// World Labs Marble: text → Gaussian-splat world plus a collider mesh.
+pub struct Marble {
+    pub base: String,
+}
+
+impl Default for Marble {
+    fn default() -> Self {
+        Marble { base: "https://api.worldlabs.ai".into() }
+    }
+}
+
+impl Marble {
+    /// Uploads a local image as a media asset (free of credits); returns its id.
+    fn upload(&self, http: &dyn Http, headers: &[(String, String)], image: &ImageInput) -> Result<String> {
+        let body = json!({"file_name": format!("reference.{}", image.ext), "kind": "image", "extension": image.ext});
+        let res = http.request(
+            "POST",
+            &format!("{}/marble/v1/media-assets:prepare_upload", self.base),
+            headers,
+            Some(&body),
+        )?;
+        check(&res, "World Labs")?;
+        let v = res.json()?;
+        let id = v.pointer("/media_asset/id").or_else(|| v.pointer("/media_asset/media_asset_id"));
+        let id = id.and_then(Value::as_str).context("World Labs prepare_upload returned no media asset id")?;
+        let url = v
+            .pointer("/upload_info/upload_url")
+            .and_then(Value::as_str)
+            .context("World Labs prepare_upload returned no upload URL")?;
+        let required: Vec<(String, String)> = v
+            .pointer("/upload_info/required_headers")
+            .and_then(Value::as_object)
+            .map(|o| o.iter().filter_map(|(k, h)| Some((k.clone(), h.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        let res = http.put(url, &required, &image.bytes)?;
+        check(&res, "World Labs upload")?;
+        Ok(id.to_string())
+    }
+
+    /// A finished world's files: the splats (largest first, so it is the main file), the collider,
+    /// the panorama, and `_meta.json` with the world's scale, which the splats can't be placed without.
+    fn world_files(world: &Value) -> Vec<OutFile> {
+        let mut files = Vec::new();
+        let url = |p: &str| world.pointer(p).and_then(Value::as_str).filter(|u| u.starts_with("http"));
+        for (tier, suffix) in [("full_res", ""), ("500k", "_500k"), ("100k", "_100k")] {
+            if let Some(u) = url(&format!("/assets/splats/spz_urls/{tier}")) {
+                files.push(OutFile { ext: "spz".into(), suffix: suffix.into(), url: Some(u.into()), bytes: None });
+            }
+        }
+        // Older or differently shaped replies: any splat URL, preferring the fullest.
+        if files.is_empty() {
+            let mut splats = vec![];
+            find_urls(world, &["spz", "ply"], &mut splats);
+            if let Some(u) = splats.iter().find(|u| u.contains("full")).or(splats.last()) {
+                let ext = if u.split('?').next().unwrap_or(u).ends_with(".ply") { "ply" } else { "spz" };
+                files.push(OutFile { ext: ext.into(), suffix: String::new(), url: Some(u.clone()), bytes: None });
+            }
+        }
+        if !files.is_empty() {
+            let meta = json!({
+                "world_id": world.get("world_id").or_else(|| world.get("id")),
+                "caption": world.pointer("/assets/caption"),
+                "semantics": world.pointer("/assets/splats/semantics_metadata"),
+                "convention": "marble_raw_opencv",
+            });
+            let bytes = serde_json::to_vec_pretty(&meta).unwrap_or_default();
+            files.push(OutFile { ext: "json".into(), suffix: "_meta".into(), url: None, bytes: Some(bytes) });
+        }
+        let collider = url("/assets/mesh/collider_mesh_url").map(str::to_string).or_else(|| {
+            let mut meshes = vec![];
+            find_urls(world, &["glb"], &mut meshes);
+            meshes.into_iter().next()
+        });
+        if let Some(u) = collider {
+            files.push(OutFile { ext: "glb".into(), suffix: "_collider".into(), url: Some(u), bytes: None });
+        }
+        if let Some(u) = url("/assets/imagery/pano_url") {
+            let path = u.split('?').next().unwrap_or(u).to_ascii_lowercase();
+            let ext =
+                ["png", "webp", "jpg", "jpeg"].into_iter().find(|e| path.ends_with(&format!(".{e}"))).unwrap_or("png");
+            files.push(OutFile { ext: ext.into(), suffix: "_pano".into(), url: Some(u.into()), bytes: None });
+        }
+        files
+    }
+}
+
+impl Provider for Marble {
+    fn name(&self) -> &'static str {
+        "marble"
+    }
+    fn key_env(&self) -> &'static str {
+        "WORLDLABS_API_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::TextToWorld]
+    }
+    fn submit(
+        &self,
+        http: &dyn Http,
+        key: &str,
+        _kind: Kind,
+        req: &GenRequest,
+    ) -> Result<Result<String, Vec<OutFile>>> {
+        let headers =
+            vec![("WLT-Api-Key".to_string(), key.to_string()), ("Content-Type".into(), "application/json".into())];
+        if req.images.len() > 1 {
+            bail!("the Marble adapter takes one image per world, got {}", req.images.len());
+        }
+        // A local image is uploaded first and referred to by its media asset id.
+        let image = match (req.images.first(), &req.image_url) {
+            (Some(image), _) => {
+                Some(json!({"source": "media_asset", "media_asset_id": self.upload(http, &headers, image)?}))
+            }
+            (None, Some(uri)) => Some(json!({"source": "uri", "uri": uri})),
+            (None, None) => None,
+        };
+        let mut prompt = match image {
+            Some(image_prompt) => json!({"type": "image", "image_prompt": image_prompt}),
+            None => json!({"type": "text"}),
+        };
+        // Optional with an image: without one the API writes its own caption.
+        if !req.prompt.is_empty() {
+            prompt["text_prompt"] = json!(req.prompt);
+        }
+        let name: String = req.prompt.chars().take(60).collect();
+        let name = if name.is_empty() { "Velay world".to_string() } else { name };
+        let body = with_options(json!({"display_name": name, "world_prompt": prompt}), &req.options);
+        let res = http.request("POST", &format!("{}/marble/v1/worlds:generate", self.base), &headers, Some(&body))?;
+        check(&res, "World Labs")?;
+        let v = res.json()?;
+        let id = v
+            .get("operation_id")
+            .or_else(|| v.get("name"))
+            .or_else(|| v.get("id"))
+            .and_then(Value::as_str)
+            .context("World Labs did not return an operation id")?;
+        Ok(Ok(id.to_string()))
+    }
+    fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
+        let headers = vec![("WLT-Api-Key".to_string(), key.to_string())];
+        let res = http.request("GET", &format!("{}/marble/v1/operations/{job}", self.base), &headers, None)?;
+        check(&res, "World Labs")?;
+        let v = res.json()?;
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            return Ok(JobState::Failed(err.to_string()));
+        }
+        if !v.get("done").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(JobState::Pending {
+                progress: v.pointer("/metadata/progress").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            });
+        }
+        // The finished operation carries a snapshot of the world; if it has no assets, ask for the world.
+        let mut world = v.get("response").cloned().unwrap_or_else(|| v.clone());
+        if world.get("assets").is_none()
+            && let Some(id) = world.get("world_id").or_else(|| v.pointer("/metadata/world_id")).and_then(Value::as_str)
+        {
+            let res = http.request("GET", &format!("{}/marble/v1/worlds/{id}", self.base), &headers, None)?;
+            check(&res, "World Labs")?;
+            world = res.json()?;
+        }
+        let files = Self::world_files(&world);
+        if files.is_empty() {
+            return Ok(JobState::Failed("World Labs finished but returned no splat or mesh URLs".into()));
+        }
+        Ok(JobState::Done(files))
+    }
+}
+
+/// ElevenLabs: sound effects, music and voice. Synchronous: the response is the audio.
+pub struct ElevenLabs {
+    pub base: String,
+}
+
+impl Default for ElevenLabs {
+    fn default() -> Self {
+        ElevenLabs { base: "https://api.elevenlabs.io".into() }
+    }
+}
+
+impl Provider for ElevenLabs {
+    fn name(&self) -> &'static str {
+        "elevenlabs"
+    }
+    fn key_env(&self) -> &'static str {
+        "ELEVENLABS_API_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::TextToSfx, Kind::TextToMusic, Kind::TextToVoice]
+    }
+    fn submit(&self, http: &dyn Http, key: &str, kind: Kind, req: &GenRequest) -> Result<Result<String, Vec<OutFile>>> {
+        let headers =
+            vec![("xi-api-key".to_string(), key.to_string()), ("Content-Type".into(), "application/json".into())];
+        let (url, body) = match kind {
+            Kind::TextToSfx => (format!("{}/v1/sound-generation", self.base), json!({"text": req.prompt})),
+            Kind::TextToMusic => {
+                (format!("{}/v1/music", self.base), json!({"prompt": req.prompt, "music_length_ms": 30000}))
+            }
+            _ => {
+                // A calm, warm narrator by default; agents pass voice_id for others.
+                let voice = req.options.get("voice_id").and_then(Value::as_str).unwrap_or("JBFqnCBsd6RMkjVDRZzb");
+                (
+                    format!("{}/v1/text-to-speech/{voice}", self.base),
+                    json!({"text": req.prompt, "model_id": "eleven_multilingual_v2"}),
+                )
+            }
+        };
+        let mut opts = req.options.clone();
+        if let Some(o) = opts.as_object_mut() {
+            o.remove("voice_id");
+        }
+        let res = http.request("POST", &url, &headers, Some(&with_options(body, &opts)))?;
+        check(&res, "ElevenLabs")?;
+        if res.content_type.contains("json") {
+            bail!("ElevenLabs returned JSON instead of audio: {}", String::from_utf8_lossy(&res.body));
+        }
+        Ok(Err(vec![OutFile { ext: "mp3".into(), suffix: String::new(), url: None, bytes: Some(res.body) }]))
+    }
+    fn poll(&self, _: &dyn Http, _: &str, _: Kind, job: &str) -> Result<JobState> {
+        Ok(JobState::Failed(format!("ElevenLabs jobs are synchronous; {job} has nothing to poll")))
+    }
+}
+
+/// Google's Gemini image models: text → image (a painted portrait for the hero face tier,
+/// concept art, reference). Synchronous: the reply carries the image. Always saved as PNG.
+/// `options`: `model` (default [`Google::MODEL`]), `aspect_ratio` (default `3:4`, a portrait).
+/// `forge.generate`'s `reference_images` arrive as `options.reference_images` and are sent
+/// inline ahead of the prompt.
+pub struct Google {
+    pub base: String,
+}
+
+impl Google {
+    /// The default image model (Nano Banana 2).
+    pub const MODEL: &'static str = "gemini-3.1-flash-image";
+}
+
+impl Default for Google {
+    fn default() -> Self {
+        Google { base: "https://generativelanguage.googleapis.com".into() }
+    }
+}
+
+/// Every base64 image in a Gemini reply: `inlineData {mimeType, data}` parts (generateContent)
+/// or `{type: "image", data, mime_type}` items (the interactions shape), wherever they sit.
+fn gemini_images(v: &Value, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::Object(o) => {
+            for key in ["inlineData", "inline_data"] {
+                if let Some(d) = o.get(key) {
+                    let mime = d.get("mimeType").or_else(|| d.get("mime_type")).and_then(Value::as_str).unwrap_or("");
+                    if let (true, Some(data)) = (mime.starts_with("image/"), d.get("data").and_then(Value::as_str)) {
+                        out.push((mime.to_string(), data.to_string()));
+                    }
+                }
+            }
+            if o.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(data) = o.get("data").and_then(Value::as_str)
+            {
+                let mime =
+                    o.get("mime_type").or_else(|| o.get("mimeType")).and_then(Value::as_str).unwrap_or("image/png");
+                out.push((mime.to_string(), data.to_string()));
+            }
+            o.iter()
+                .filter(|(k, _)| !["inlineData", "inline_data"].contains(&k.as_str()))
+                .for_each(|(_, x)| gemini_images(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| gemini_images(x, out)),
+        _ => {}
+    }
+}
+
+impl Provider for Google {
+    fn name(&self) -> &'static str {
+        "google"
+    }
+    fn key_env(&self) -> &'static str {
+        "GEMINI_API_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::TextToImage]
+    }
+    fn submit(
+        &self,
+        http: &dyn Http,
+        key: &str,
+        _kind: Kind,
+        req: &GenRequest,
+    ) -> Result<Result<String, Vec<OutFile>>> {
+        use base64::Engine as _;
+        let model = req.options.get("model").and_then(Value::as_str).unwrap_or(Self::MODEL);
+        let aspect = req.options.get("aspect_ratio").and_then(Value::as_str).unwrap_or("3:4");
+        let url = format!("{}/v1beta/models/{model}:generateContent", self.base);
+        let headers =
+            vec![("x-goog-api-key".to_string(), key.to_string()), ("Content-Type".into(), "application/json".into())];
+        // Reference images first, then the instruction (Gemini reads parts in order).
+        let mut parts: Vec<Value> = req
+            .options
+            .get("reference_images")
+            .and_then(Value::as_array)
+            .map(|refs| {
+                refs.iter().map(|r| json!({"inlineData": {"mimeType": r["mime_type"], "data": r["data"]}})).collect()
+            })
+            .unwrap_or_default();
+        parts.push(json!({"text": req.prompt}));
+        let body = json!({
+            "contents": [{"parts": parts}],
+            "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": aspect}},
+        });
+        let res = http.request("POST", &url, &headers, Some(&body))?;
+        check(&res, "Google")?;
+        let v = res.json()?;
+        let mut found = Vec::new();
+        gemini_images(&v, &mut found);
+        let Some((mime, data)) = found.into_iter().next() else {
+            // A refusal or a text-only answer: pass on what the model said.
+            bail!("Google returned no image: {}", &v.to_string()[..v.to_string().len().min(400)]);
+        };
+        let raw =
+            base64::engine::general_purpose::STANDARD.decode(data.trim()).context("Google image data is not base64")?;
+        let png = if mime == "image/png" {
+            raw
+        } else {
+            let img = image::load_from_memory(&raw).with_context(|| format!("Google returned an unreadable {mime}"))?;
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png)?;
+            out.into_inner()
+        };
+        Ok(Err(vec![OutFile { ext: "png".into(), suffix: String::new(), url: None, bytes: Some(png) }]))
+    }
+    fn poll(&self, _: &dyn Http, _: &str, _: Kind, job: &str) -> Result<JobState> {
+        Ok(JobState::Failed(format!("Google image jobs are synchronous; {job} has nothing to poll")))
+    }
+}
+
+/// TRELLIS.2 (Microsoft, open weights) through a Velay GPU worker: image -> textured mesh.
+///
+/// The worker speaks a small contract Velay owns, so the engine never depends on where the
+/// model runs: `POST /v1/image_to_3d {image_base64, ext, resolution, seed}` -> `{job_id}`,
+/// `GET /v1/jobs/{id}` -> `{status: pending|done|failed, progress, error}`, and
+/// `GET /v1/jobs/{id}/model.glb`. `workers/trellis/worker.py` implements it today by calling
+/// Microsoft's TRELLIS.2 demo with your Hugging Face token (the `trellis` key falls back to
+/// `huggingface`); a worker on our own GPU will implement the same calls.
+pub struct Trellis {
+    pub base: String,
+}
+
+impl Default for Trellis {
+    fn default() -> Self {
+        let base = std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into());
+        Trellis { base: base.trim_end_matches('/').to_string() }
+    }
+}
+
+impl Provider for Trellis {
+    fn name(&self) -> &'static str {
+        "trellis"
+    }
+    fn key_env(&self) -> &'static str {
+        "HF_TOKEN"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::ImageToMesh]
+    }
+    fn submit(
+        &self,
+        http: &dyn Http,
+        key: &str,
+        _kind: Kind,
+        req: &GenRequest,
+    ) -> Result<Result<String, Vec<OutFile>>> {
+        use base64::Engine as _;
+        let [image] = req.images.as_slice() else {
+            bail!("the TRELLIS worker takes one image (image_path); got {}", req.images.len())
+        };
+        let body = with_options(
+            json!({
+                "image_base64": base64::engine::general_purpose::STANDARD.encode(&image.bytes),
+                "ext": image.ext,
+                "resolution": 1024,
+                "seed": 0,
+            }),
+            &req.options,
+        );
+        let res = http
+            .request("POST", &format!("{}/v1/image_to_3d", self.base), &bearer(key), Some(&body))
+            .with_context(|| {
+                format!(
+                    "no TRELLIS worker at {}: start one with `python3 workers/trellis/worker.py` (or set VELAY_TRELLIS_URL)",
+                    self.base
+                )
+            })?;
+        check(&res, "TRELLIS worker")?;
+        let v = res.json()?;
+        let id = v.get("job_id").and_then(Value::as_str).context("the TRELLIS worker returned no job_id")?;
+        Ok(Ok(id.to_string()))
+    }
+    fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
+        let res = http.request("GET", &format!("{}/v1/jobs/{job}", self.base), &bearer(key), None)?;
+        check(&res, "TRELLIS worker")?;
+        let v = res.json()?;
+        Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
+            "done" => JobState::Done(vec![OutFile {
+                ext: "glb".into(),
+                suffix: String::new(),
+                url: Some(format!("{}/v1/jobs/{job}/model.glb", self.base)),
+                bytes: None,
+            }]),
+            "failed" => JobState::Failed(v.get("error").and_then(Value::as_str).unwrap_or("failed").to_string()),
+            _ => JobState::Pending { progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 },
+        })
+    }
+}
+
+/// The built-in providers, in preference order per kind.
+pub fn builtin() -> Vec<Box<dyn Provider>> {
+    vec![
+        Box::new(Meshy::default()),
+        Box::new(Tripo::default()),
+        Box::new(Marble::default()),
+        Box::new(ElevenLabs::default()),
+        Box::new(Google::default()),
+        Box::new(Trellis::default()),
+    ]
+}
+
+/// A job the forge is tracking.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub provider: String,
+    pub kind: Kind,
+    pub name: String,
+    pub provider_job: String,
+    pub status: String,
+    pub progress: f32,
+    /// The original params (for the manifest and for spawning on completion).
+    pub params: Value,
+    pub request_hash: String,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+pub mod mock {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// (method, URL substring, responses in order).
+    type Route = (String, String, Vec<Response>);
+    /// (method, URL, JSON body) of each request made.
+    type Sent = (String, String, Option<Value>);
+
+    /// Canned responses by URL substring, recording every request.
+    #[derive(Clone, Default)]
+    pub struct MockHttp {
+        pub routes: Arc<Mutex<Vec<Route>>>,
+        pub log: Arc<Mutex<Vec<Sent>>>,
+    }
+
+    impl MockHttp {
+        pub fn on(&self, method: &str, url_part: &str, responses: Vec<Response>) {
+            self.routes.lock().unwrap().push((method.into(), url_part.into(), responses));
+        }
+        pub fn json(status: u16, v: Value) -> Response {
+            Response { status, content_type: "application/json".into(), body: serde_json::to_vec(&v).unwrap() }
+        }
+        pub fn bytes(ct: &str, b: &[u8]) -> Response {
+            Response { status: 200, content_type: ct.into(), body: b.to_vec() }
+        }
+        pub fn calls(&self) -> usize {
+            self.log.lock().unwrap().len()
+        }
+    }
+
+    impl Http for MockHttp {
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            _headers: &[(String, String)],
+            body: Option<&Value>,
+        ) -> Result<Response> {
+            self.log.lock().unwrap().push((method.into(), url.into(), body.cloned()));
+            let mut routes = self.routes.lock().unwrap();
+            for (m, part, responses) in routes.iter_mut() {
+                if m == method && url.contains(part.as_str()) && !responses.is_empty() {
+                    // The last response repeats, so a "done" poll can be read many times.
+                    return Ok(if responses.len() > 1 { responses.remove(0) } else { responses[0].clone() });
+                }
+            }
+            bail!("mock: no route for {method} {url}")
+        }
+
+        fn put(&self, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response> {
+            let sent = json!({"bytes": body.len(), "headers": headers});
+            self.request("PUT", url, &[], Some(&sent))
+        }
+    }
+
+    #[test]
+    fn marble_uploads_a_local_image_and_keeps_every_file_a_world_needs() {
+        let http = MockHttp::default();
+        http.on(
+            "POST",
+            "prepare_upload",
+            vec![MockHttp::json(
+                200,
+                json!({"media_asset": {"id": "asset1"}, "upload_info": {"upload_url": "https://up/x", "upload_method": "PUT", "required_headers": {"x-goog": "1"}}}),
+            )],
+        );
+        http.on("PUT", "https://up/x", vec![MockHttp::json(200, json!({}))]);
+        http.on("POST", "worlds:generate", vec![MockHttp::json(200, json!({"operation_id": "op1", "done": false}))]);
+        http.on(
+            "GET",
+            "operations/op1",
+            vec![
+                MockHttp::json(200, json!({"done": false, "metadata": {"progress": 0.5}})),
+                MockHttp::json(
+                    200,
+                    json!({"done": true, "response": {"world_id": "w1", "assets": {
+                        "caption": "a garden",
+                        "splats": {
+                            "spz_urls": {"100k": "https://f/a_100k.spz", "500k": "https://f/a_500k.spz", "full_res": "https://f/a_full.spz"},
+                            "semantics_metadata": {"metric_scale_factor": 2.5, "ground_plane_offset": 0.4}
+                        },
+                        "mesh": {"collider_mesh_url": "https://f/c.glb"},
+                        "imagery": {"pano_url": "https://f/p.webp?sig=1"}
+                    }}}),
+                ),
+            ],
+        );
+        let m = Marble { base: "https://mock".into() };
+        let req = GenRequest {
+            images: vec![ImageInput { ext: "png".into(), bytes: vec![1, 2, 3] }],
+            options: json!({"model": "marble-1.0-draft"}),
+            ..Default::default()
+        };
+        let job = m.submit(&http, "k", Kind::TextToWorld, &req).unwrap().unwrap();
+        assert_eq!(job, "op1");
+        {
+            let log = http.log.lock().unwrap();
+            assert_eq!(log[1].0, "PUT");
+            assert_eq!(log[1].2.as_ref().unwrap()["bytes"], 3);
+            let body = log[2].2.as_ref().unwrap();
+            assert_eq!(body["model"], "marble-1.0-draft");
+            assert_eq!(body["world_prompt"]["image_prompt"]["media_asset_id"], "asset1");
+            assert!(body["world_prompt"].get("text_prompt").is_none(), "the API captions an image on its own");
+        }
+        assert_eq!(m.poll(&http, "k", Kind::TextToWorld, "op1").unwrap(), JobState::Pending { progress: 0.5 });
+        let JobState::Done(files) = m.poll(&http, "k", Kind::TextToWorld, "op1").unwrap() else { panic!("not done") };
+        let names: Vec<String> = files.iter().map(|f| format!("{}.{}", f.suffix, f.ext)).collect();
+        assert_eq!(names, [".spz", "_500k.spz", "_100k.spz", "_meta.json", "_collider.glb", "_pano.webp"]);
+        assert_eq!(files[0].url.as_deref(), Some("https://f/a_full.spz"), "the fullest splats are the main file");
+        let meta: Value = serde_json::from_slice(files[3].bytes.as_ref().unwrap()).unwrap();
+        assert_eq!(meta["semantics"]["metric_scale_factor"], 2.5);
+    }
+
+    #[test]
+    fn trellis_worker_contract() {
+        let http = MockHttp::default();
+        http.on("POST", "/v1/image_to_3d", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
+        http.on(
+            "GET",
+            "/v1/jobs/j1",
+            vec![
+                MockHttp::json(200, json!({"status": "pending", "progress": 0.4})),
+                MockHttp::json(200, json!({"status": "done"})),
+            ],
+        );
+        let t = Trellis { base: "http://worker".into() };
+        let req =
+            GenRequest { images: vec![ImageInput { ext: "png".into(), bytes: vec![1, 2, 3] }], ..Default::default() };
+        assert_eq!(t.submit(&http, "hf", Kind::ImageToMesh, &req).unwrap().unwrap(), "j1");
+        assert_eq!(t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap(), JobState::Pending { progress: 0.4 });
+        let JobState::Done(files) = t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap() else { panic!("not done") };
+        assert_eq!(files[0].url.as_deref(), Some("http://worker/v1/jobs/j1/model.glb"));
+        let log = http.log.lock().unwrap();
+        assert_eq!(log[0].2.as_ref().unwrap()["image_base64"], "AQID");
+        drop(log);
+        let none = GenRequest::default();
+        assert!(t.submit(&http, "hf", Kind::ImageToMesh, &none).unwrap_err().to_string().contains("one image"));
+    }
+
+    #[test]
+    fn meshy_sends_local_images_inline_and_several_views_to_the_multi_endpoint() {
+        let image = ImageInput { ext: "png".into(), bytes: vec![1, 2, 3] };
+        let m = Meshy { base: "https://mock".into() };
+        let http = MockHttp::default();
+        http.on("POST", "/multi-image-to-3d", vec![MockHttp::json(200, json!({"result": "t2"}))]);
+        http.on("POST", "/image-to-3d", vec![MockHttp::json(200, json!({"result": "t1"}))]);
+        http.on(
+            "GET",
+            "/multi-image-to-3d/t2",
+            vec![MockHttp::json(200, json!({"status": "SUCCEEDED", "model_urls": {"glb": "https://f/m.glb"}}))],
+        );
+
+        let one = GenRequest { images: vec![image.clone()], ..Default::default() };
+        assert_eq!(m.submit(&http, "k", Kind::ImageToMesh, &one).unwrap().unwrap(), "t1");
+        let views = GenRequest { images: vec![image.clone(), image.clone()], ..Default::default() };
+        let job = m.submit(&http, "k", Kind::ImageToMesh, &views).unwrap().unwrap();
+        assert_eq!(job, "multi:t2");
+        let JobState::Done(files) = m.poll(&http, "k", Kind::ImageToMesh, &job).unwrap() else { panic!("not done") };
+        assert_eq!(files[0].url.as_deref(), Some("https://f/m.glb"));
+
+        let log = http.log.lock().unwrap();
+        assert_eq!(log[0].2.as_ref().unwrap()["image_url"], "data:image/png;base64,AQID");
+        assert_eq!(log[1].2.as_ref().unwrap()["image_urls"].as_array().unwrap().len(), 2);
+        drop(log);
+        let five = GenRequest { images: vec![image; 5], ..Default::default() };
+        assert!(m.submit(&http, "k", Kind::ImageToMesh, &five).unwrap_err().to_string().contains("at most 4"));
+    }
+
+    #[test]
+    fn google_text_to_image_saves_png() {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(4, 4, image::Rgb([120, 80, 40]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+        let http = MockHttp::default();
+        http.on(
+            "POST",
+            ":generateContent",
+            vec![MockHttp::json(
+                200,
+                json!({"candidates": [{"content": {"parts": [{"text": "here"}, {"inlineData": {"mimeType": "image/png", "data": data}}]}}]}),
+            )],
+        );
+        let g = Google { base: "https://mock".into() };
+        let req = GenRequest {
+            prompt: "a Baroque head".into(),
+            options: json!({"aspect_ratio": "1:1", "reference_images": [{"mime_type": "image/png", "data": "QQ=="}]}),
+            ..Default::default()
+        };
+        let files = g.submit(&http, "k", Kind::TextToImage, &req).unwrap().unwrap_err();
+        assert_eq!(files[0].ext, "png");
+        assert_eq!(files[0].bytes.as_deref(), Some(png.get_ref().as_slice()));
+        let log = http.log.lock().unwrap();
+        assert!(log[0].1.ends_with("/v1beta/models/gemini-3.1-flash-image:generateContent"), "{}", log[0].1);
+        let body = log[0].2.as_ref().unwrap();
+        assert_eq!(body["generationConfig"]["imageConfig"]["aspectRatio"], "1:1");
+        assert_eq!(body["contents"][0]["parts"][0]["inlineData"]["data"], "QQ==", "the reference goes first");
+        assert_eq!(body["contents"][0]["parts"][1]["text"], "a Baroque head");
+        drop(log);
+
+        // The interactions reply shape is read too, and a text-only reply is an error that says why.
+        let mut found = Vec::new();
+        gemini_images(
+            &json!({"steps": [{"content": [{"type": "image", "data": "QQ==", "mime_type": "image/png"}]}]}),
+            &mut found,
+        );
+        assert_eq!(found, vec![("image/png".to_string(), "QQ==".to_string())]);
+        let http = MockHttp::default();
+        http.on(
+            "POST",
+            ":generateContent",
+            vec![MockHttp::json(200, json!({"candidates": [{"content": {"parts": [{"text": "I can't"}]}}]}))],
+        );
+        let err = g.submit(&http, "k", Kind::TextToImage, &req).unwrap_err().to_string();
+        assert!(err.contains("no image") && err.contains("I can't"), "{err}");
+    }
+}

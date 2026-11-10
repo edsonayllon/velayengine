@@ -1,0 +1,81 @@
+//! Gameplay events: what happened during a tick, in a form play sessions can report back to an
+//! agent ("player entered trigger 'gate' at tick 312").
+//!
+//! Events live in the [`Events`] resource, not in components, so they never affect
+//! `World::hash()` and are not saved with the world. Systems push; whoever runs the session
+//! (the server's `sim.step`, a playtest, a test) calls [`drain_events`] to collect them.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::VecDeque;
+use velay_core::{EntityId, Time, World};
+
+/// One thing that happened in the simulation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Event {
+    /// The tick it happened on (`Time::tick`).
+    pub tick: u64,
+    /// What happened, e.g. `"trigger_enter"`, `"timer"`, `"expired"`.
+    pub kind: String,
+    /// The entity the event is about (the trigger, the timer's owner, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<EntityId>,
+    /// That entity's name at the time, so reports read well without another query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Event-specific details, e.g. `{"other": "player"}` for a trigger.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+}
+
+/// Per-world event buffer. Events older than `keep_ticks` are dropped at the start of each tick,
+/// so an undrained session can't grow without bound.
+#[derive(Clone, Debug)]
+pub struct Events {
+    pub events: VecDeque<Event>,
+    /// How many ticks of history to keep (default 600, ten seconds at 60 Hz).
+    pub keep_ticks: u64,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Events { events: VecDeque::new(), keep_ticks: 600 }
+    }
+}
+
+impl Events {
+    /// Events at or after `tick`, oldest first, without removing them.
+    pub fn since(&self, tick: u64) -> impl Iterator<Item = &Event> {
+        self.events.iter().filter(move |e| e.tick >= tick)
+    }
+
+    /// Events of one kind that happened on exactly `tick`.
+    pub fn on_tick<'a>(&'a self, tick: u64, kind: &'a str) -> impl Iterator<Item = &'a Event> {
+        self.events.iter().rev().take_while(move |e| e.tick >= tick).filter(move |e| e.tick == tick && e.kind == kind)
+    }
+}
+
+/// Appends an event stamped with the current tick and the entity's name.
+pub fn emit(world: &mut World, kind: impl Into<String>, entity: Option<EntityId>, data: Value) {
+    let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
+    let name = entity.and_then(|e| world.name(e)).map(String::from);
+    world.resource_or_default::<Events>().events.push_back(Event { tick, kind: kind.into(), entity, name, data });
+}
+
+/// Removes and returns every buffered event, oldest first.
+pub fn drain_events(world: &mut World) -> Vec<Event> {
+    match world.resource_mut::<Events>() {
+        Some(ev) => ev.events.drain(..).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// System: drops events older than `keep_ticks`. Runs first in the tick.
+pub fn prune_events(world: &mut World) {
+    let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
+    let ev = world.resource_or_default::<Events>();
+    let horizon = tick.saturating_sub(ev.keep_ticks);
+    while ev.events.front().is_some_and(|e| e.tick < horizon) {
+        ev.events.pop_front();
+    }
+}

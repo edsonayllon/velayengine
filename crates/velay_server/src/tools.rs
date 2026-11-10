@@ -1,0 +1,444 @@
+//! Descriptions and input schemas of the built-in engine methods. MCP tools are generated from
+//! these, so a method and its tool can't drift apart.
+
+use serde_json::{Value, json};
+use velay_core::ToolDef;
+
+/// The built-in methods as tool definitions.
+pub fn builtin_tools() -> Vec<ToolDef> {
+    // Two lists: one `json!` literal this size hits the macro recursion limit.
+    let (core, history, testing, person) = (builtin_json(), history_json(), testing_json(), person_json());
+    core.as_array()
+        .unwrap()
+        .iter()
+        .chain(history.as_array().unwrap())
+        .chain(testing.as_array().unwrap())
+        .chain(person.as_array().unwrap())
+        .map(|t| ToolDef {
+            name: t["name"].as_str().unwrap().to_string(),
+            description: t["description"].as_str().unwrap().to_string(),
+            input_schema: t["inputSchema"].clone(),
+        })
+        .collect()
+}
+
+fn builtin_json() -> Value {
+    let target = json!({
+        "branch": {"type": "string", "description": "Branch name (default: trunk)"},
+        "session": {"type": "string", "description": "Play session name, e.g. 'play'"}
+    });
+    let with_target = |mut props: Value| {
+        props.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+        props
+    };
+    let cameras = json!({"type": "array", "items": {"type": "object"},
+        "description": "List of {entity: name} or {eye:[x,y,z], target:[x,y,z], fov}; default: the world's active camera or an auto-framed view"});
+    let input = json!({"type": "object", "description": "Input held: {held: ['jump', ...], axes: {move_x: -1..1, ...}}",
+    "properties": {
+        "held": {"type": "array", "items": {"type": "string"}},
+        "axes": {"type": "object", "additionalProperties": {"type": "number"}}
+    }});
+    json!([
+        {
+            "name": "world.apply_ops",
+            "description": "Apply a list of ops atomically (all or none). Ops: \
+    {op:'spawn', name, components:{Name:{...}}} | {op:'set', entity, component, value} (replace) | \
+    {op:'patch', entity, component, value} (merge fields) | {op:'remove', entity, component} | \
+    {op:'despawn', entity} | {op:'rename', entity, name}. Returns spawned ids and the new head; pass hash:true for the world hash. \
+    Approved values: an entity's Approved component {locks: [{component, path (JSON pointer, '' = whole component; component '@name' locks the name), \
+    by, at, evidence, reason}]} locks values a person confirmed. A batch that changes a locked value, despawns its entity, or removes or edits \
+    an existing lock is refused with who approved it and why, unless it passes override: {reason}, which is recorded in world_log. \
+    Adding locks needs no override; at and by default to the server clock and the author.",
+            "inputSchema": {"type": "object", "required": ["ops"], "properties": {
+                "ops": {"type": "array", "items": {"type": "object"}},
+                "branch": {"type": "string", "description": "Apply to this branch instead of the trunk"},
+                "session": {"type": "string", "description": "Patch this running play session's world instead (debugging: \
+    change a component mid-run, then sim_step again). Not logged or saved; sim_reset discards it. Approved locks are not enforced \
+    here, because a session patch never reaches the trunk."},
+                "author": {"type": "string", "description": "Who is making the change (shown in world_log)"},
+                "hash": {"type": "boolean", "description": "Also return the world hash (costs a pass over the world)"},
+                "override": {"type": "object", "required": ["reason"], "properties": {"reason": {"type": "string"}},
+                    "description": "Change approved values anyway; the reason (required) is recorded on each op that broke a lock"}
+            }}
+        },
+        {
+            "name": "world.query",
+            "description": "Read entities. Filter by names/ids (entities), by components they all have (with), or by tag. \
+    Limit which components are returned with components, or get just ids and names with names_only. Default limit 100.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "entities": {"type": "array", "items": {}},
+                "with": {"type": "array", "items": {"type": "string"}},
+                "tag": {"type": "string"},
+                "components": {"type": "array", "items": {"type": "string"}},
+                "names_only": {"type": "boolean"},
+                "limit": {"type": "integer"},
+                "hash": {"type": "boolean", "description": "Also return the world's content hash"}
+            }))}
+        },
+        {
+            "name": "world.schema",
+            "description": "List component types (built-in and game-defined); pass component to get one component's JSON schema, op_schema:true for the op schema.",
+            "inputSchema": {"type": "object", "properties": {"component": {"type": "string"}, "op_schema": {"type": "boolean"}}}
+        },
+        {
+            "name": "world.undo",
+            "description": "Undo the last n ops (recorded as new ops, so it can itself be undone). Undoing into an approved value needs override: {reason}.",
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}, "branch": {"type": "string"},
+                "override": {"type": "object", "required": ["reason"], "properties": {"reason": {"type": "string"}}}}}
+        },
+        {
+            "name": "world.log",
+            "description": "Read the op history (who changed what). Default: the last 50 entries. Ops that overrode approved values carry override: {reason, broke}.",
+            "inputSchema": {"type": "object", "properties": {"since": {"type": "integer"}, "limit": {"type": "integer"}, "branch": {"type": "string"}}}
+        },
+        {
+            "name": "world.branch",
+            "description": "Fork the trunk into a named branch for isolated or parallel work. Each agent should use its own branch.",
+            "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+        },
+        {
+            "name": "world.merge",
+            "description": "Merge a branch into the trunk. Non-conflicting ops land; ops that touch an entity/component the trunk changed since the fork, \
+    or that would break an approved value on the trunk, are returned as conflicts to resolve with new ops. keep:true continues the branch from the merged trunk. \
+    override: {reason} lets the branch's ops change approved values (recorded in world_log).",
+            "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "keep": {"type": "boolean"},
+                "override": {"type": "object", "required": ["reason"], "properties": {"reason": {"type": "string"}}}}}
+        },
+        {
+            "name": "world.branches",
+            "description": "List open branches.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "world.snapshot",
+            "description": "The whole world as JSON (large; prefer world_query).",
+            "inputSchema": {"type": "object", "properties": with_target(json!({}))}
+        },
+        {
+            "name": "sim.reset",
+            "description": "Start (or restart) a play session: a running copy of the trunk or a branch with the game's systems.",
+            "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}, "branch": {"type": "string"}}}
+        },
+        {
+            "name": "sim.step",
+            "description": "Advance a play session by fixed ticks, headless and deterministic (starts session 'play' from the trunk if needed). Optional input is held from now on.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": "string"},
+                "ticks": {"type": "integer"},
+                "input": input.clone(),
+                "hash": {"type": "boolean"}
+            }}
+        },
+        {
+            "name": "view.capture",
+            "description": "Render the world to images (default 960x540) and return them.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "cameras": cameras.clone(),
+                "width": {"type": "integer"},
+                "height": {"type": "integer"}
+            }))}
+        },
+        {
+            "name": "view.inspect",
+            "description": "What is on screen, as facts instead of a picture. For each entity: state (on_screen, partly_off_screen, \
+    off_screen, behind_camera, not_drawn), pixels, pixels_alone (drawn with nothing in front), occluded_fraction and occluded_by, \
+    bbox, origin_px, and ui_over (UI covering it). For each point [x, y]: the entity, world point, depth and triangle under it, and \
+    the UI element there. For UI entities: rect, text_rect, glyph_px, contrast, shown_fraction, scroll extent. issues lists every \
+    layout problem on screen (off_screen, clipped_by_screen, overflows_parent, overflows_width, small_glyphs, text_overlap, \
+    focus_ring_clipped, low_contrast). No image unless image: 'full' or 'crop' (cropped to the entities asked about). \
+    Default size 1280x720 (UI is laid out at this size, so use the device's).",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "camera": {"type": "object", "description": "{entity: name} or {eye, target, fov}; default the world's camera"},
+                "width": {"type": "integer"}, "height": {"type": "integer"},
+                "entities": {"type": "array", "items": {}, "description": "Names or ids: meshes or UI elements"},
+                "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Pixels [x, y] from the top-left"},
+                "ui": {"type": "boolean", "description": "Run the UI layout checks (default true)"},
+                "min_glyph_px": {"type": "number", "description": "Default 9"},
+                "min_contrast": {"type": "number", "description": "Default 3 (:1)"},
+                "image": {"type": "string", "enum": ["full", "crop"]}
+            }))}
+        },
+        {
+            "name": "forge.preview",
+            "description": "Lookdev any mesh asset in the project: ONE contact-sheet PNG with front, side, back and three-quarter views under a \
+    fixed studio rig (warm key, cool fill, rim, shadow on the floor), a metric grid and part names, then the silhouette and the base colour, \
+    normal, roughness, AO and curvature channels; plus measures (bounds per part, height, height in heads for figures, triangles, \
+    texel density per material) and lint warnings. forge.model, forge.humanoid and forge.rig return the same by default. \
+    Example: {\"name\":\"urn\"} or {\"path\":\"assets/models/tree.glb\"}",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "A forge asset name (assets/forge/<name>.glb)"},
+                "path": {"type": "string", "description": "Any project .glb path (wins over name)"},
+                "width": {"type": "integer", "description": "Sheet width in pixels (default 1200, 480..2400)"}
+            }}
+        },
+        {
+            "name": "view.record",
+            "description": "Step a play session for `ticks` ticks, capturing every `every` ticks, and return ONE contact-sheet PNG \
+    (frames in a grid, each labelled t=<tick>) so you can see motion in a single image. The session keeps running from where it ends.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": "string", "description": "Session to step (default 'play'; started if missing)"},
+                "branch": {"type": "string", "description": "Branch to start the session from if it doesn't exist"},
+                "ticks": {"type": "integer", "description": "Total ticks to step (default 120)"},
+                "every": {"type": "integer", "description": "Capture every k ticks (default ticks/8); at most 64 frames"},
+                "input": input.clone(),
+                "cameras": {"type": "array", "items": {"type": "object"}, "description": "One camera (first is used)"},
+                "width": {"type": "integer", "description": "Frame width (default 320)"},
+                "height": {"type": "integer", "description": "Frame height (default 180)"},
+                "columns": {"type": "integer"}
+            }}
+        },
+        {
+            "name": "view.compare",
+            "description": "Capture the world and compare it with a golden PNG under the project's tests/golden/. Returns similarity (0..1), \
+    changed_fraction, pass (similarity >= min_similarity, default 0.99) and a diff image (changed pixels red). update:true writes the golden instead.",
+            "inputSchema": {"type": "object", "required": ["golden"], "properties": with_target(json!({
+                "golden": {"type": "string", "description": "Golden name or relative path, e.g. 'courtyard' -> tests/golden/courtyard.png"},
+                "update": {"type": "boolean"},
+                "threshold": {"type": "integer", "description": "Per-channel difference (0-255) that counts as changed (default 16)"},
+                "min_similarity": {"type": "number"},
+                "cameras": cameras,
+                "width": {"type": "integer"},
+                "height": {"type": "integer"}
+            }))}
+        },
+        {
+            "name": "physics.debug",
+            "description": "Explain the physics around one entity (usually in a session): its body and collider, every collider within \
+    radius meters (nearest first) with the exact distance, contact normal and whether it touches or penetrates, and for a \
+    CharacterController its settings, state (grounded, velocity) and the ground under its feet (slope, walkable, the \
+    correction the controller applies). Use it when something won't move, falls through, or floats.",
+            "inputSchema": {"type": "object", "required": ["entity"], "properties": with_target(json!({
+                "entity": {"description": "Name or id"},
+                "radius": {"type": "number", "description": "How far to look for nearby colliders, meters (default 3)"},
+                "limit": {"type": "integer", "description": "Most nearby colliders to list (default 20)"}
+            }))}
+        },
+        {
+            "name": "code.build",
+            "description": "Compile the project's Rust game crate (game/ : Cargo.toml + src/lib.rs exporting `pub const GAME: velay_core::Game`). \
+    Returns ok, or compiler errors as [{file, line, column, message, code, rendered}]. Does not swap the running code; code_reload does.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "code.reload",
+            "description": "Build (unless build:false) and hot-swap the game code while the server runs. Worlds and play sessions keep their \
+    entities, tick and input; sessions get the new systems. Returns compiler errors like code_build if the build fails.",
+            "inputSchema": {"type": "object", "properties": {"build": {"type": "boolean"}}}
+        },
+        {
+            "name": "engine.status",
+            "description": "Engine, project, game code build, GPU, last capture time, asset errors, branches and play sessions.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "perf.stats",
+            "description": "Per-method latency percentiles (p50/p90/p99/max ms), session sim speed, capture and build times.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "logs.tail",
+            "description": "Recent engine log lines (errors, merges, builds, GPU info). contains filters lines.",
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}, "contains": {"type": "string"}}}
+        }
+    ])
+}
+
+/// History steps and regression search: `history.*` and `world.bisect`.
+fn history_json() -> Value {
+    json!([
+        {
+            "name": "world.bisect",
+            "description": "Find the op that broke a playtest. Takes the same steps as playtest_run; the playtest must fail on the trunk now. \
+    Rebuilds the trunk as it was after earlier ops (from the inverses in the op log, on scratch copies: the trunk is never touched), \
+    runs the playtest on each, and binary-searches for the first op after which it fails. Without good, it searches back from the head \
+    (1, 2, 4, ... ops) for a passing world, so it finds the most recent regression. Returns {first_bad: {seq, author, op, step?}, last_good, tested, results}; \
+    step is the history step holding that op, with code_changed when that step also changed the game code. Captures in the steps are skipped. \
+    Reports nothing_to_bisect when the playtest passes at the head and fails_at_earliest when no rebuilt world passes.",
+            "inputSchema": {"type": "object", "required": ["steps"], "properties": {
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "playtest_run steps"},
+                "good": {"type": "integer", "description": "An op seq after which the playtest is known to pass (default: search back from the head)"}
+            }}
+        },
+        {
+            "name": "history.step",
+            "description": "Close a step in the history: every op since the previous step, under the request that caused it and one line \
+    saying what changed. Call it once when a request is done (like a commit). Records the world hash, the code (git commit of the project \
+    and the hot-reload build) and optional capture hash and cost. Returns the step with its op range.",
+            "inputSchema": {"type": "object", "required": ["summary"], "properties": {
+                "summary": {"type": "string", "description": "One line: what changed"},
+                "request": {"type": "string", "description": "The person's words, or omit for 'on its own'"},
+                "author": {"type": "string"},
+                "capture_hash": {"type": "string", "description": "Hash or name of a capture of the result"},
+                "cost": {"type": "string", "description": "What it cost, e.g. '12 credits'"},
+                "branch": {"type": "string", "description": "Record on this branch instead of the trunk (branch steps are not saved)"}
+            }}
+        },
+        {
+            "name": "history.list",
+            "description": "List history steps (compact): id, op range, request, summary, author, hash, code, cost. since: a step id (pass the returned next to get only new steps). Default: the last 20.",
+            "inputSchema": {"type": "object", "properties": {"since": {"type": "integer"}, "limit": {"type": "integer"}, "branch": {"type": "string"}}}
+        },
+        {
+            "name": "history.goto",
+            "description": "Move the trunk (or a branch) to the world right after a step: rebuilt from the inverses in the op log and committed as \
+    ordinary ops, so it is itself in the history (go to a later step, or world_undo, to come back). Returns hash_matches (the world hash equals the \
+    one recorded with the step) and a note when the code running now differs from the step's. Going back past an approval needs override: {reason}.",
+            "inputSchema": {"type": "object", "required": ["step"], "properties": {
+                "step": {"type": "integer"},
+                "branch": {"type": "string"},
+                "override": {"type": "object", "required": ["reason"], "properties": {"reason": {"type": "string"}}}
+            }}
+        }
+    ])
+}
+
+/// The testing tools: scripted playtests and fuzzing.
+fn testing_json() -> Value {
+    let input = json!({"type": "object", "description": "Input held: {held: ['jump', ...], axes: {move_x: -1..1, ...}, \
+pointers: [{id, kind: mouse|touch|pen|xr_aim, phase: hover|down|held|up, pos: [x, y], ray?: {origin, dir}, scroll?}], screen: [w, h]}"});
+    let expect = json!({"type": "array", "items": {"type": "object", "required": ["entity", "component", "op"]},
+        "description": "[{entity, component, path (JSON pointer like /translation/0, '' for the whole component), op: < <= > >= == != exists absent, value, tolerance?, when?: end|any|always}]"});
+    json!([
+        {
+            "name": "playtest.run",
+            "description": "Test the game: start a fresh session (from the trunk or a branch), run scripted steps, and check assertions. \
+    Each step runs, in order: tap? (down then up, two ticks), walk_to?, then its ticks with input held (absent = nothing held). Checks: \
+    expect (component values at the end of the step; when: 'any' = held at some tick of the step, 'always' = at every tick), \
+    events (what the step produced: [{kind, name?, data?: {field or /pointer: value}, count?, absent?}], e.g. {kind: 'tap', data: {face: '+z'}} \
+    or {kind: 'ui_click', data: {action: 'play'}}), and the UI layout checks after every step (off_screen, clipped_by_screen, overflows_parent, \
+    overflows_width, small_glyphs, text_overlap, focus_ring_clipped), which are on by default: turning them off needs layout_reason. \
+    tap: {at: [x, y]} | {ui: element} | {entity: name}. walk_to: {to: [x, z] | [x, y, z] | entity, entity?, arrive? (0.5 m), max_ticks? (3600), run?} \
+    steers the character in world space each tick (counts as an assertion). capture?: {cameras?, width?, height?}. \
+    file: 'tests/playtests/<name>.json' runs a saved playtest (playtest_fuzz writes them). Returns pass/fail per assertion with actual values, \
+    event counts, the final tick and hash (same script => same hash), timing and captures.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": "string", "description": "Session name (default 'playtest'); it is reset first and left running after"},
+                "branch": {"type": "string"},
+                "file": {"type": "string", "description": "A saved playtest in the project; other params given here override its own"},
+                "screen": {"type": "array", "items": {"type": "number"}, "description": "[w, h] pixels for layout and pointers (default 1280x720)"},
+                "layout": {"type": "boolean", "description": "Layout checks after every step (default true)"},
+                "layout_reason": {"type": "string", "description": "Required with layout: false"},
+                "min_glyph_px": {"type": "number", "description": "Default 9"},
+                "steps": {"type": "array", "items": {"type": "object", "properties": {
+                    "ticks": {"type": "integer"},
+                    "input": input.clone(),
+                    "tap": {"type": "object"},
+                    "expect": expect.clone(),
+                    "events": {"type": "array", "items": {"type": "object", "required": ["kind"]}},
+                    "capture": {"type": "object"},
+                    "walk_to": {"type": "object", "required": ["to"]}
+                }}}
+            }}
+        },
+        {
+            "name": "device.recording",
+            "description": "On a dev build (velay export --dev): everything the running game did since it started, every tick's input \
+    (pointers, held actions, axes, XR head pose) and every live op, as playtest_run params that replay it exactly on another machine. \
+    Returns {start: {tick, hash}, end: {tick, hash}, ticks, replay: {method, params}}. Replay on the project's trunk (same start \
+    hash) and add expect/events to turn a bug the person hit on the device into a test that fails on the Mac.",
+            "inputSchema": {"type": "object", "properties": {"session": {"type": "string", "description": "Default 'device'"}}}
+        },
+        {
+            "name": "playtest.fuzz",
+            "description": "Search for bugs with generated input: run many seeded random traces (held actions, axes, taps on buttons and \
+    anywhere) on fresh copies of the world, checking invariants and forbidden events every tick and the layout checks every layout_every \
+    ticks. The first failing trace is shrunk to its shortest form (fewer segments and ticks, less input) and saved as \
+    tests/playtests/<name>.json, which playtest_run {file} replays until the bug is fixed. Deterministic: same params, same result. \
+    Bounded by budget_s (default 60 s).",
+            "inputSchema": {"type": "object", "properties": {
+                "branch": {"type": "string"},
+                "traces": {"type": "integer", "description": "Default 100"},
+                "length": {"type": "integer", "description": "Ticks per trace (default 600)"},
+                "seed": {"type": "integer"},
+                "actions": {"type": "array", "items": {"type": "string"}, "description": "Default: ui_up/down/left/right, ui_confirm"},
+                "axes": {"type": "array", "items": {"type": "string"}},
+                "taps": {"type": "boolean", "description": "Default true"},
+                "screen": {"type": "array", "items": {"type": "number"}},
+                "invariants": expect,
+                "forbid_events": {"type": "array", "items": {"type": "string"}},
+                "layout": {"type": "boolean"},
+                "layout_every": {"type": "integer"},
+                "min_glyph_px": {"type": "number"},
+                "budget_s": {"type": "number"},
+                "save": {"type": "boolean"},
+                "name": {"type": "string"}
+            }}
+        }
+    ])
+}
+
+/// The person's side: the only ways an agent addresses the person.
+fn person_json() -> Value {
+    let when = "Use ONLY for: (1) a question only the person can answer (taste, a choice of direction); (2) something costly or \
+hard to undo (spending credits, publishing, deleting); (3) a finished request ready to look at; (4) a problem you can't get past. \
+Everything else you write goes to the history silently.";
+    json!([
+        {
+            "name": "ui.say",
+            "description": format!("Speak one short line to the person (spoken aloud, with a fading subtitle). {when}"),
+            "inputSchema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}
+        },
+        {
+            "name": "ui.ask",
+            "description": format!("Ask the person a question. For taste, show, don't tell: build two or three variants on branches \
+    (world_branch, then apply_ops with branch) and pass them as variants; the person sees them side by side and picks one. The chosen branch \
+    is merged into the trunk, and its locks become approved values later sessions can't silently undo. Returns at once with the question id \
+    (ui_feed shows the answer), or waits up to wait_s seconds. {when}"),
+            "inputSchema": {"type": "object", "required": ["question"], "properties": {
+                "question": {"type": "string"},
+                "choices": {"type": "array", "items": {"type": "string"}},
+                "variants": {"type": "array", "items": {"type": "object", "required": ["label", "branch"], "properties": {
+                    "label": {"type": "string"}, "branch": {"type": "string"}, "camera": {"type": "object"},
+                    "locks": {"type": "array", "items": {"type": "object", "required": ["entity", "component"],
+                        "properties": {"entity": {"type": "string"}, "component": {"type": "string"}, "path": {"type": "string"}}}}
+                }}},
+                "wait_s": {"type": "number", "description": "Wait for the answer up to this many seconds (max 600; default 0)"}
+            }}
+        },
+        {
+            "name": "ui.answer",
+            "description": "The person's answer to a ui_ask question (the app calls this): choice is a label or an index.",
+            "inputSchema": {"type": "object", "required": ["question", "choice"], "properties": {
+                "question": {"type": "integer"}, "choice": {}
+            }}
+        },
+        {
+            "name": "ui.tell",
+            "description": "What the person said (the app calls this), with what they pointed at: pointing [{entity, name, point}].",
+            "inputSchema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "pointing": {}}}
+        },
+        {
+            "name": "ui.status",
+            "description": "Set or read the sphere's state (idle, listening, thinking, working, needs_you) and a quiet progress note for \
+    long jobs (\"The statue's face, about 10 minutes\"; empty clears it). speech: false sends spoken lines to the history as text instead.",
+            "inputSchema": {"type": "object", "properties": {
+                "state": {"type": "string", "enum": ["idle", "listening", "thinking", "working", "needs_you"]},
+                "note": {"type": "string"}, "speech": {"type": "boolean"}
+            }}
+        },
+        {
+            "name": "ui.feed",
+            "description": "What was said, asked and answered since a cursor (pass back next as since), plus open questions, the sphere state \
+    and pending demonstrations. Agents use it to read the person's answers and words.",
+            "inputSchema": {"type": "object", "properties": {"since": {"type": "integer"}}}
+        },
+        {
+            "name": "ui.demo",
+            "description": "Answer with a demonstration: the person's app plays these playtest steps in its preview, in real time (\"Watch.\"). \
+    Use it for behaviour a still frame can't show, e.g. the door opening after the key is picked up.",
+            "inputSchema": {"type": "object", "required": ["steps"], "properties": {
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "playtest_run steps"},
+                "title": {"type": "string"}, "branch": {"type": "string"}
+            }}
+        },
+        {
+            "name": "history.timelapse",
+            "description": "Show how the game got here: the last steps' worlds rebuilt from the op log and rendered as one contact sheet, \
+    each frame labelled with its step.",
+            "inputSchema": {"type": "object", "properties": {
+                "last": {"type": "integer", "description": "How many recent steps (default 24, max 64)"},
+                "width": {"type": "integer"}, "height": {"type": "integer"}, "columns": {"type": "integer"}
+            }}
+        }
+    ])
+}

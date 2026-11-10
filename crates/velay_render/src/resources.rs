@@ -1,0 +1,884 @@
+//! GPU-side meshes and textures: upload, caching by key, hot reload of files and the error list
+//! the server reports to agents.
+
+use crate::assets::{self, AssetMaterial, ModelData};
+use anyhow::{Result, bail};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use rustc_hash::FxHashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+use velay_core::mesh::MeshData;
+use velay_core::{MeshSource, Primitive};
+use wgpu::util::DeviceExt;
+
+/// How often a cached file's modification time is checked. Agents rewrite forged assets in
+/// place; a quarter second keeps edit-to-see fast without stat-ing files every frame.
+const POLL: Duration = Duration::from_millis(250);
+/// The error list stays short: it is for an agent to read, not a log.
+const MAX_ERRORS: usize = 16;
+
+/// The texture id that means "no texture" (a 1x1 white texel). It is also the neutral ORM and
+/// emissive map: occlusion 1 and the material's own roughness, metallic and emissive factors.
+pub(crate) const WHITE: u32 = 0;
+/// A 1x1 flat tangent-space normal (linear), for parts with no normal map.
+pub(crate) const FLAT_NORMAL: u32 = 1;
+/// The material set of an untextured surface: white base, flat normal, white ORM and emissive.
+pub(crate) const DEFAULT_SET: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// xyz along +U, w handedness (see `MeshData::tangents`).
+    pub tangent: [f32; 4],
+}
+
+/// Per-vertex skin attributes, in a second vertex buffer so static meshes don't pay for them.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct SkinVertex {
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+/// A material resolved to GPU texture ids.
+#[derive(Clone, Debug)]
+pub(crate) struct PartMaterial {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub unlit: bool,
+    pub alpha_cutoff: f32,
+    pub texture: u32,
+    /// Normal map texture id (`FLAT_NORMAL` when none) and its strength (0 when none).
+    pub normal: u32,
+    pub normal_scale: f32,
+    /// The bind group of all four maps, with the ORM and emissive maps (or `WHITE`) that only it
+    /// carries (see [`Resources::material_set`]).
+    pub set: u32,
+    /// Light scattered under the surface, 0..1 (skin).
+    pub subsurface: f32,
+}
+
+/// The four maps a lit surface reads, by texture id: base colour, normal, ORM and emissive.
+pub(crate) type Maps = [u32; 4];
+
+pub(crate) struct GpuPart {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+    pub skinned: bool,
+    /// Some of this part's vertices have morph deltas (it reads `GpuModel::morph`).
+    pub morphed: bool,
+    pub material: PartMaterial,
+}
+
+/// Where a model's morph target deltas live in the shared morph buffer.
+///
+/// Layout: for target `t` and model vertex `v` in `first_vertex..first_vertex + vertex_count`,
+/// the POSITION delta is vec4 `base + (t * vertex_count + v - first_vertex) * stride`, and the
+/// NORMAL delta follows it when `stride` is 2. Only the vertex range of parts that have targets
+/// is stored, so a body with a morphing face doesn't pay for its hands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MorphInfo {
+    pub base: u32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub targets: u32,
+    pub stride: u32,
+    /// The longest position delta: how far a morph can move a vertex past the rest bounds.
+    pub reach: f32,
+}
+
+/// Skeleton data the renderer needs per frame: the rest pose and per-bone bounds.
+pub(crate) struct SkinInfo {
+    pub rest_skin: Vec<Mat4>,
+    pub spheres: Vec<(Vec3, f32)>,
+}
+
+pub(crate) struct GpuModel {
+    pub vertices: wgpu::Buffer,
+    pub skin_vertices: Option<wgpu::Buffer>,
+    pub indices: wgpu::Buffer,
+    pub parts: Vec<GpuPart>,
+    /// Local bounds (rest pose for skinned models).
+    pub bounds: (Vec3, Vec3),
+    pub skin: Option<SkinInfo>,
+    pub morph: Option<MorphInfo>,
+    /// Loaded from a file, so its own materials apply when the `MeshRenderer` keeps the default.
+    pub from_asset: bool,
+    /// Embedded textures this model owns (freed with it).
+    pub textures: Vec<u32>,
+}
+
+pub(crate) struct GpuTexture {
+    /// The texture alone with the material sampler (UI images, the mirrored view's layout).
+    pub bind_group: wgpu::BindGroup,
+    pub view: wgpu::TextureView,
+    /// Width and height in pixels (of the uploaded image, before any downsampling for mips).
+    pub size: (u32, u32),
+}
+
+/// Identifies a built-in primitive without allocating.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct PrimKey(u8, [u32; 3]);
+
+pub(crate) fn prim_key(p: &Primitive) -> PrimKey {
+    let b = |f: f32| f.to_bits();
+    match *p {
+        Primitive::Cube { size } => PrimKey(0, [b(size[0]), b(size[1]), b(size[2])]),
+        Primitive::Sphere { radius } => PrimKey(1, [b(radius), 0, 0]),
+        Primitive::Plane { size } => PrimKey(2, [b(size[0]), b(size[1]), 0]),
+        Primitive::Capsule { radius, height } => PrimKey(3, [b(radius), b(height), 0]),
+        Primitive::Cylinder { radius, height } => PrimKey(4, [b(radius), b(height), 0]),
+        Primitive::Cone { radius, height } => PrimKey(5, [b(radius), b(height), 0]),
+        Primitive::Torus { radius, tube } => PrimKey(6, [b(radius), b(tube), 0]),
+    }
+}
+
+/// A file-backed (or registered) cache entry.
+struct Slot {
+    /// `None` for meshes registered in memory, which never reload.
+    path: Option<PathBuf>,
+    stamp: Option<SystemTime>,
+    checked: Option<Instant>,
+    id: Option<u32>,
+    error: Option<String>,
+}
+
+pub(crate) struct Resources {
+    models: Vec<Option<GpuModel>>,
+    free_models: Vec<u32>,
+    textures: Vec<Option<GpuTexture>>,
+    free_textures: Vec<u32>,
+    /// Render-target textures by key (world-space UI panels, keyed by entity).
+    targets: FxHashMap<u64, (u32, (u32, u32))>,
+    prims: FxHashMap<PrimKey, u32>,
+    assets: FxHashMap<String, Slot>,
+    texture_files: FxHashMap<String, Slot>,
+    /// Asset keys in the order their errors happened, so the list reads oldest to newest.
+    error_order: Vec<(bool, String)>,
+    pub texture_layout: wgpu::BindGroupLayout,
+    /// Group 1 of the lit scene pipelines: base colour, sampler, normal, ORM, emissive.
+    pub material_layout: wgpu::BindGroupLayout,
+    /// Bind groups of every map combination in use, by id (`None` = free slot).
+    sets: Vec<Option<(Maps, wgpu::BindGroup)>>,
+    set_of: FxHashMap<Maps, u32>,
+    free_sets: Vec<u32>,
+    sampler: wgpu::Sampler,
+    pub asset_root: Option<PathBuf>,
+    /// Morph deltas of every model that has targets (see [`MorphInfo`]), by model id.
+    morph_blocks: std::collections::BTreeMap<u32, Vec<[f32; 4]>>,
+    /// All morph blocks packed into one storage buffer, rebuilt when a morphing model loads.
+    pub morph_buf: wgpu::Buffer,
+    /// Bumped whenever `morph_buf` is replaced, so bind groups that use it are rebuilt.
+    pub morph_generation: u64,
+}
+
+impl Resources {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Resources {
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        // Bindings 0 and 1 match `texture_layout`, so the water pass (which samples only
+        // `base_tex`) can keep binding a single-texture group from the same shader.
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material maps"),
+            entries: &[
+                tex_entry(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(2),
+                tex_entry(3),
+                tex_entry(4),
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        let mut r = Resources {
+            models: Vec::new(),
+            free_models: Vec::new(),
+            textures: Vec::new(),
+            free_textures: Vec::new(),
+            targets: FxHashMap::default(),
+            prims: FxHashMap::default(),
+            assets: FxHashMap::default(),
+            texture_files: FxHashMap::default(),
+            error_order: Vec::new(),
+            texture_layout,
+            material_layout,
+            sets: Vec::new(),
+            set_of: FxHashMap::default(),
+            free_sets: Vec::new(),
+            sampler,
+            asset_root: None,
+            morph_blocks: Default::default(),
+            morph_buf: morph_buffer(device, &[]),
+            morph_generation: 0,
+        };
+        let white = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
+        let id = r.upload_texture(device, queue, &white, false);
+        debug_assert_eq!(id, WHITE);
+        let flat = image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255]));
+        let id = r.upload_texture(device, queue, &flat, true);
+        debug_assert_eq!(id, FLAT_NORMAL);
+        let id = r.material_set(device, [WHITE, FLAT_NORMAL, WHITE, WHITE]);
+        debug_assert_eq!(id, DEFAULT_SET);
+        r
+    }
+
+    /// The bind group id for a combination of maps, created on first use. Sets are dropped when
+    /// any of their textures is freed, so an id never outlives what it binds.
+    pub fn material_set(&mut self, device: &wgpu::Device, maps: Maps) -> u32 {
+        if let Some(&id) = self.set_of.get(&maps) {
+            return id;
+        }
+        let view = |id: u32| &self.texture(id).view;
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material maps"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view(maps[0])) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view(maps[1])) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(maps[2])) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(maps[3])) },
+            ],
+        });
+        let id = match self.free_sets.pop() {
+            Some(id) => {
+                self.sets[id as usize] = Some((maps, bg));
+                id
+            }
+            None => {
+                self.sets.push(Some((maps, bg)));
+                (self.sets.len() - 1) as u32
+            }
+        };
+        self.set_of.insert(maps, id);
+        id
+    }
+
+    /// The bind group of a material set (the default maps if the id went stale).
+    pub fn set_bind_group(&self, id: u32) -> &wgpu::BindGroup {
+        match self.sets.get(id as usize) {
+            Some(Some((_, bg))) => bg,
+            _ => &self.sets[DEFAULT_SET as usize].as_ref().expect("the default set is never freed").1,
+        }
+    }
+
+    pub fn model(&self, id: u32) -> &GpuModel {
+        self.models[id as usize].as_ref().expect("live model id")
+    }
+
+    pub fn texture(&self, id: u32) -> &GpuTexture {
+        self.textures
+            .get(id as usize)
+            .and_then(|t| t.as_ref())
+            .unwrap_or_else(|| self.textures[WHITE as usize].as_ref().unwrap())
+    }
+
+    pub fn resolve(&self, key: &str) -> PathBuf {
+        match &self.asset_root {
+            Some(root) => root.join(key),
+            None => PathBuf::from(key),
+        }
+    }
+
+    /// The model for a mesh source, loading or reloading it as needed. `None` means missing.
+    pub fn model_for(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, src: &MeshSource) -> Option<u32> {
+        match src {
+            MeshSource::Primitive(p) => {
+                let k = prim_key(p);
+                if let Some(&id) = self.prims.get(&k) {
+                    return Some(id);
+                }
+                let data = ModelData::from_mesh(&MeshData::from_primitive(p));
+                let id = self.insert_model(device, queue, &data, false);
+                self.prims.insert(k, id);
+                Some(id)
+            }
+            MeshSource::Asset { asset } => self.asset_model(device, queue, asset),
+        }
+    }
+
+    fn asset_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> Option<u32> {
+        let now = Instant::now();
+        if let Some(slot) = self.assets.get(key) {
+            let due = slot.path.is_some() && slot.checked.is_none_or(|t| now.duration_since(t) >= POLL);
+            if !due {
+                return slot.id;
+            }
+        }
+        let path = match self.assets.get(key) {
+            Some(slot) => slot.path.clone()?,
+            None => self.resolve(key),
+        };
+        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let Some(slot) = self.assets.get_mut(key) {
+            slot.checked = Some(now);
+            if slot.stamp == stamp && (slot.id.is_some() || slot.error.is_some()) {
+                return slot.id;
+            }
+        }
+        // New, changed, appeared or vanished: (re)load.
+        let result = if stamp.is_none() {
+            Err(anyhow::anyhow!("asset file not found: {}", path.display()))
+        } else {
+            load_model_file(&path)
+        };
+        let old = self.assets.get(key).and_then(|s| s.id);
+        let (id, error) = match result {
+            Ok(data) => {
+                let id = match old {
+                    Some(id) => {
+                        self.replace_model(device, queue, id, &data);
+                        id
+                    }
+                    None => self.insert_model(device, queue, &data, true),
+                };
+                log::info!("loaded asset {key}");
+                (Some(id), None)
+            }
+            // A broken edit keeps the last good version on screen; the error says why it's stale.
+            Err(e) => (old, Some(format!("{key}: {e:#}"))),
+        };
+        self.set_error(false, key, error.is_some());
+        self.assets.insert(key.to_string(), Slot { path: Some(path), stamp, checked: Some(now), id, error });
+        id
+    }
+
+    /// Registers an in-memory mesh under `key` (replacing any earlier one).
+    pub fn register(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str, mesh: &MeshData) {
+        let data = ModelData::from_mesh(mesh);
+        let old = self.assets.get(key).and_then(|s| s.id);
+        let id = match old {
+            Some(id) => {
+                self.replace_model(device, queue, id, &data);
+                id
+            }
+            None => self.insert_model(device, queue, &data, false),
+        };
+        self.set_error(false, key, false);
+        self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
+    }
+
+    /// Makes the next use of a file-backed asset check its file now instead of after the poll
+    /// interval: for a caller that has just rewritten it and renders at once.
+    pub fn refresh_asset(&mut self, key: &str) {
+        if let Some(slot) = self.assets.get_mut(key) {
+            slot.checked = None;
+        }
+    }
+
+    pub fn has_asset(&self, key: &str) -> bool {
+        self.assets.get(key).is_some_and(|s| s.id.is_some())
+    }
+
+    /// Pixel size of an already loaded texture file.
+    pub fn texture_size(&self, key: &str) -> Option<(u32, u32)> {
+        let id = self.texture_files.get(key)?.id?;
+        self.textures.get(id as usize)?.as_ref().map(|t| t.size)
+    }
+
+    /// The texture for a project path, loading or reloading it as needed (white when missing).
+    pub fn texture_for(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> u32 {
+        let now = Instant::now();
+        if let Some(slot) = self.texture_files.get(key)
+            && slot.checked.is_some_and(|t| now.duration_since(t) < POLL)
+        {
+            return slot.id.unwrap_or(WHITE);
+        }
+        let path = self.resolve(key);
+        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let Some(slot) = self.texture_files.get_mut(key) {
+            slot.checked = Some(now);
+            if slot.stamp == stamp && (slot.id.is_some() || slot.error.is_some()) {
+                return slot.id.unwrap_or(WHITE);
+            }
+        }
+        let old = self.texture_files.get(key).and_then(|s| s.id);
+        let result = if stamp.is_none() {
+            Err(anyhow::anyhow!("texture file not found: {}", path.display()))
+        } else {
+            assets::load_image(&path)
+        };
+        let (id, error) = match result {
+            Ok(img) => {
+                if let Some(old) = old {
+                    self.free_texture(old);
+                }
+                (Some(self.upload_texture(device, queue, &img, false)), None)
+            }
+            Err(e) => (old, Some(format!("{key}: {e:#}"))),
+        };
+        self.set_error(true, key, error.is_some());
+        self.texture_files.insert(key.to_string(), Slot { path: Some(path), stamp, checked: Some(now), id, error });
+        id.unwrap_or(WHITE)
+    }
+
+    fn set_error(&mut self, texture: bool, key: &str, failed: bool) {
+        self.error_order.retain(|(t, k)| !(*t == texture && k == key));
+        if failed {
+            self.error_order.push((texture, key.to_string()));
+            if self.error_order.len() > MAX_ERRORS {
+                self.error_order.remove(0);
+            }
+        }
+    }
+
+    /// Current asset problems, oldest first, each naming the asset and the cause.
+    pub fn errors(&self) -> Vec<String> {
+        self.error_order
+            .iter()
+            .filter_map(|(t, k)| {
+                let map = if *t { &self.texture_files } else { &self.assets };
+                map.get(k).and_then(|s| s.error.clone())
+            })
+            .collect()
+    }
+
+    fn insert_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &ModelData, from_asset: bool) -> u32 {
+        let (m, morphs) = self.upload_model(device, queue, data, from_asset);
+        let id = match self.free_models.pop() {
+            Some(id) => {
+                self.models[id as usize] = Some(m);
+                id
+            }
+            None => {
+                self.models.push(Some(m));
+                (self.models.len() - 1) as u32
+            }
+        };
+        self.set_morphs(device, id, morphs);
+        id
+    }
+
+    /// Stores (or clears) a model's morph block and repacks the shared morph buffer. Only
+    /// models with targets trigger a repack, and only when they load.
+    fn set_morphs(&mut self, device: &wgpu::Device, id: u32, block: Vec<[f32; 4]>) {
+        let had = if block.is_empty() {
+            self.morph_blocks.remove(&id).is_some()
+        } else {
+            self.morph_blocks.insert(id, block);
+            true
+        };
+        if !had {
+            return;
+        }
+        let mut packed: Vec<[f32; 4]> = Vec::new();
+        for (&mid, b) in &self.morph_blocks {
+            if let Some(Some(m)) = self.models.get_mut(mid as usize)
+                && let Some(info) = &mut m.morph
+            {
+                info.base = packed.len() as u32;
+                packed.extend_from_slice(b);
+            }
+        }
+        self.morph_buf = morph_buffer(device, &packed);
+        self.morph_generation += 1;
+    }
+
+    fn replace_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u32, data: &ModelData) {
+        if let Some(old) = self.models[id as usize].take() {
+            for t in old.textures {
+                self.free_texture(t);
+            }
+            let (m, morphs) = self.upload_model(device, queue, data, old.from_asset);
+            self.models[id as usize] = Some(m);
+            self.set_morphs(device, id, morphs);
+        }
+    }
+
+    fn upload_model(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &ModelData,
+        from_asset: bool,
+    ) -> (GpuModel, Vec<[f32; 4]>) {
+        let textures: Vec<u32> =
+            data.images.iter().map(|img| self.upload_texture(device, queue, &img.pixels, img.linear)).collect();
+        let mut verts: Vec<Vertex> = Vec::new();
+        let mut skin_verts: Vec<SkinVertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut parts = Vec::with_capacity(data.parts.len());
+        let skel = data.skeleton.as_ref();
+        let any_skinned = skel.is_some() && data.parts.iter().any(|p| !p.mesh.joints.is_empty());
+        let rest_skin = skel.map(assets::rest_skin_matrices).unwrap_or_default();
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for part in &data.parts {
+            let m = &part.mesh;
+            let skinned = any_skinned && m.joints.len() == m.positions.len() && m.weights.len() == m.positions.len();
+            let base_vertex = verts.len() as i32;
+            let first_index = indices.len() as u32;
+            let has_tangents = m.tangents.len() == m.positions.len();
+            for i in 0..m.positions.len() {
+                let p = Vec3::from_array(m.positions[i]);
+                let placed = if skinned { assets::skin_point(&rest_skin, p, m.joints[i], m.weights[i]) } else { p };
+                lo = lo.min(placed);
+                hi = hi.max(placed);
+                verts.push(Vertex {
+                    pos: m.positions[i],
+                    normal: m.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                    uv: m.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                    // Unused without a normal map (the shader skips it), but kept valid.
+                    tangent: if has_tangents { m.tangents[i] } else { [1.0, 0.0, 0.0, 1.0] },
+                });
+                if any_skinned {
+                    skin_verts.push(if skinned {
+                        SkinVertex { joints: m.joints[i], weights: m.weights[i] }
+                    } else {
+                        SkinVertex { joints: [0; 4], weights: [0.0; 4] }
+                    });
+                }
+            }
+            indices.extend_from_slice(&m.indices);
+            let a: &AssetMaterial = &part.material;
+            let tex = |i: Option<usize>, none: u32| i.and_then(|i| textures.get(i).copied()).unwrap_or(none);
+            let (texture, orm, emissive_map) =
+                (tex(a.texture, WHITE), tex(a.orm_texture, WHITE), tex(a.emissive_texture, WHITE));
+            // A normal map is only usable with tangents to read it by.
+            let normal = if has_tangents { tex(a.normal_texture, FLAT_NORMAL) } else { FLAT_NORMAL };
+            let set = self.material_set(device, [texture, normal, orm, emissive_map]);
+            parts.push(GpuPart {
+                first_index,
+                index_count: m.indices.len() as u32,
+                base_vertex,
+                skinned,
+                morphed: !part.morph_positions.is_empty(),
+                material: PartMaterial {
+                    base_color: a.base_color,
+                    metallic: a.metallic,
+                    roughness: a.roughness,
+                    emissive: a.emissive,
+                    unlit: a.unlit,
+                    alpha_cutoff: a.alpha_cutoff,
+                    texture,
+                    normal,
+                    normal_scale: if normal == FLAT_NORMAL { 0.0 } else { a.normal_scale },
+                    set,
+                    subsurface: a.subsurface,
+                },
+            });
+        }
+        if !lo.x.is_finite() {
+            lo = Vec3::ZERO;
+            hi = Vec3::ZERO;
+        }
+        // Empty buffers aren't allowed; a degenerate vertex keeps empty meshes valid.
+        if verts.is_empty() {
+            verts.push(Vertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0] });
+        }
+        if indices.is_empty() {
+            indices.extend([0, 0, 0]);
+        }
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vertices"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let skin_vertices = any_skinned.then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skin vertices"),
+                contents: bytemuck::cast_slice(&skin_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let skin = (any_skinned).then(|| SkinInfo {
+            spheres: assets::bone_spheres(&data.parts, rest_skin.len()),
+            rest_skin: rest_skin.clone(),
+        });
+        let (morph, block) = morph_block(data, &parts);
+        let model = GpuModel {
+            vertices,
+            skin_vertices,
+            indices: index_buf,
+            parts,
+            bounds: (lo, hi),
+            skin,
+            morph,
+            from_asset,
+            textures,
+        };
+        (model, block)
+    }
+
+    fn free_texture(&mut self, id: u32) {
+        if id != WHITE
+            && id != FLAT_NORMAL
+            && (id as usize) < self.textures.len()
+            && self.textures[id as usize].take().is_some()
+        {
+            self.free_textures.push(id);
+            // Sets that bind it go too; their ids are reused by whatever set comes next.
+            for (sid, slot) in self.sets.iter_mut().enumerate() {
+                if slot.as_ref().is_some_and(|(maps, _)| maps.contains(&id)) {
+                    let (maps, _) = slot.take().unwrap();
+                    self.set_of.remove(&maps);
+                    self.free_sets.push(sid as u32);
+                }
+            }
+        }
+    }
+
+    /// Uploads an image with a full mip chain. Colour (`linear: false`) is stored sRGB and
+    /// filtered in linear light, so distant texels don't darken; data maps (normal, ORM) are
+    /// stored and filtered as they are.
+    /// A texture the renderer draws into (a world-space UI panel), kept per `key` and remade when
+    /// its size changes. Returns its texture id, usable in material sets like any texture.
+    pub fn render_target(&mut self, device: &wgpu::Device, key: u64, w: u32, h: u32) -> u32 {
+        if let Some(&(id, size)) = self.targets.get(&key)
+            && size == (w, h)
+        {
+            return id;
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui panel"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui panel"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        // A resized panel gets a new slot: material sets built on the old view stay valid until
+        // they're dropped with their buckets, so the old slot is not reused.
+        self.textures.push(Some(GpuTexture { bind_group, view, size: (w, h) }));
+        let id = (self.textures.len() - 1) as u32;
+        self.targets.insert(key, (id, (w, h)));
+        id
+    }
+
+    pub fn upload_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        img: &image::RgbaImage,
+        linear: bool,
+    ) -> u32 {
+        let (w, h) = img.dimensions();
+        let levels = 32 - w.max(h).max(1).leading_zeros();
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material texture"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if linear { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut level = img.clone();
+        for mip in 0..levels {
+            let (lw, lh) = level.dimensions();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                level.as_raw(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
+                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
+            );
+            if mip + 1 < levels {
+                level = if linear {
+                    image::imageops::resize(
+                        &level,
+                        (lw / 2).max(1),
+                        (lh / 2).max(1),
+                        image::imageops::FilterType::Triangle,
+                    )
+                } else {
+                    downsample_srgb(&level)
+                };
+            }
+        }
+        let view = tex.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material texture"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let t = GpuTexture { bind_group, view, size: (w, h) };
+        match self.free_textures.pop() {
+            Some(id) => {
+                self.textures[id as usize] = Some(t);
+                id
+            }
+            None => {
+                self.textures.push(Some(t));
+                (self.textures.len() - 1) as u32
+            }
+        }
+    }
+}
+
+/// A model's morph deltas in the shared buffer's layout (see [`MorphInfo`]); `base` is filled in
+/// when the buffer is packed.
+fn morph_block(data: &ModelData, parts: &[GpuPart]) -> (Option<MorphInfo>, Vec<[f32; 4]>) {
+    let morphing = || data.parts.iter().zip(parts).filter(|(p, _)| !p.morph_positions.is_empty());
+    let Some(first) = morphing().map(|(_, g)| g.base_vertex as u32).min() else { return (None, Vec::new()) };
+    let end = morphing().map(|(p, g)| g.base_vertex as u32 + p.mesh.positions.len() as u32).max().unwrap_or(first);
+    let targets = morphing().map(|(p, _)| p.morph_positions.len()).max().unwrap_or(0);
+    let stride = if morphing().any(|(p, _)| !p.morph_normals.is_empty()) { 2 } else { 1 };
+    let count = (end - first) as usize;
+    let mut block = vec![[0.0f32; 4]; targets * count * stride];
+    let mut reach = 0.0f32;
+    for (p, g) in morphing() {
+        let off = (g.base_vertex as u32 - first) as usize;
+        for (t, deltas) in p.morph_positions.iter().enumerate() {
+            for (v, d) in deltas.iter().enumerate() {
+                block[(t * count + off + v) * stride] = [d[0], d[1], d[2], 0.0];
+                reach = reach.max(Vec3::from_array(*d).length());
+            }
+        }
+        if stride == 2 {
+            for (t, deltas) in p.morph_normals.iter().enumerate() {
+                for (v, d) in deltas.iter().enumerate() {
+                    block[(t * count + off + v) * 2 + 1] = [d[0], d[1], d[2], 0.0];
+                }
+            }
+        }
+    }
+    if block.is_empty() {
+        return (None, Vec::new());
+    }
+    let info = MorphInfo {
+        base: 0,
+        first_vertex: first,
+        vertex_count: count as u32,
+        targets: targets as u32,
+        stride: stride as u32,
+        reach,
+    };
+    (Some(info), block)
+}
+
+/// The shared morph delta buffer (one zero vec4 when no model has targets: bindings can't be empty).
+fn morph_buffer(device: &wgpu::Device, data: &[[f32; 4]]) -> wgpu::Buffer {
+    let zero = [[0.0f32; 4]];
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("morph deltas"),
+        contents: bytemuck::cast_slice(if data.is_empty() { &zero } else { data }),
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+fn load_model_file(path: &Path) -> Result<ModelData> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "glb" | "gltf" => assets::load_gltf(path),
+        _ => bail!("unsupported mesh asset type .{ext} (use .glb or .gltf)"),
+    }
+}
+
+/// Halves an sRGB image with a 2x2 box filter in linear light.
+fn downsample_srgb(img: &image::RgbaImage) -> image::RgbaImage {
+    // Lookup tables: sRGB byte → linear, and linear (12-bit) → sRGB byte.
+    static TABLES: std::sync::OnceLock<([f32; 256], Vec<u8>)> = std::sync::OnceLock::new();
+    let (to_lin, to_srgb) = TABLES.get_or_init(|| {
+        let mut a = [0.0f32; 256];
+        for (i, v) in a.iter_mut().enumerate() {
+            let c = i as f32 / 255.0;
+            *v = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        }
+        let b = (0..4096)
+            .map(|i| {
+                let l = i as f32 / 4095.0;
+                let s = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                (s * 255.0 + 0.5) as u8
+            })
+            .collect();
+        (a, b)
+    });
+    let (w, h) = img.dimensions();
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = image::RgbaImage::new(nw, nh);
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut acc = [0.0f32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let p = img.get_pixel((x * 2 + dx).min(w - 1), (y * 2 + dy).min(h - 1)).0;
+                for c in 0..3 {
+                    acc[c] += to_lin[p[c] as usize];
+                }
+                acc[3] += p[3] as f32;
+            }
+            let px = [
+                to_srgb[((acc[0] * 0.25) * 4095.0) as usize],
+                to_srgb[((acc[1] * 0.25) * 4095.0) as usize],
+                to_srgb[((acc[2] * 0.25) * 4095.0) as usize],
+                (acc[3] * 0.25 + 0.5) as u8,
+            ];
+            out.put_pixel(x, y, image::Rgba(px));
+        }
+    }
+    out
+}

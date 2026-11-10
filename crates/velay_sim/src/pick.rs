@@ -1,0 +1,244 @@
+//! Picking: which entity, which triangle and where on it a ray or a screen position lands.
+//!
+//! Picking runs on the CPU against the same meshes the renderer draws (`MeshRenderer`
+//! primitives and mesh assets), so it works headless, in playtests and inside `Schedule::step`,
+//! and gives the same answer on every run. Skinned meshes are tested in their rest pose; shadow
+//! catchers (invisible receivers) and hidden renderers never pick.
+
+use glam::{Mat4, Quat, Vec2, Vec3};
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+use std::sync::{Arc, Mutex, OnceLock};
+use velay_core::mesh::MeshData;
+use velay_core::{Camera, EntityId, MeshRenderer, MeshSource, Primitive, World, global_transforms};
+
+/// A ray in world space. `dir` is normalized.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ray {
+    pub origin: Vec3,
+    pub dir: Vec3,
+}
+
+impl Ray {
+    /// A ray from `origin` along `dir` (normalized here; a zero `dir` points down -Z).
+    pub fn new(origin: Vec3, dir: Vec3) -> Ray {
+        Ray { origin, dir: dir.normalize_or(Vec3::NEG_Z) }
+    }
+}
+
+/// Where a ray landed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Hit {
+    pub entity: EntityId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The hit point in world space.
+    pub point: [f32; 3],
+    /// The triangle's world-space normal, facing the ray.
+    pub normal: [f32; 3],
+    /// Distance along the ray, in meters.
+    pub distance: f32,
+    /// The triangle's index in the mesh.
+    pub triangle: u32,
+    /// The mesh's texture coordinates at the hit point.
+    pub uv: [f32; 2],
+    /// For a `Cube` primitive, the face that was hit: `+x`, `-x`, `+y`, `-y`, `+z` or `-z` (in
+    /// the entity's own axes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face: Option<&'static str>,
+}
+
+/// The faces of [`velay_core::mesh::cube`] in the order it builds them, two triangles each.
+const CUBE_FACES: [&str; 6] = ["+x", "-x", "+y", "-y", "+z", "-z"];
+
+/// The ray through a screen position seen from a camera at `eye` with `rotation` (looking down its
+/// -Z) and a vertical field of view. `pos` is in pixels from the top-left of a `screen`-sized view.
+pub fn screen_ray(eye: Vec3, rotation: Quat, fov_y_deg: f32, pos: [f32; 2], screen: [f32; 2]) -> Ray {
+    let (w, h) = (screen[0].max(1.0), screen[1].max(1.0));
+    let ndc = Vec2::new(pos[0] / w * 2.0 - 1.0, 1.0 - pos[1] / h * 2.0);
+    let t = (fov_y_deg.to_radians() * 0.5).tan();
+    let local = Vec3::new(ndc.x * t * (w / h), ndc.y * t, -1.0);
+    Ray::new(eye, rotation * local)
+}
+
+/// The ray through a screen position from the world's first active [`Camera`]. `None` when the
+/// world has no active camera (the renderer's auto-framed view is a preview, not a game camera).
+pub fn camera_ray(world: &World, pos: [f32; 2], screen: [f32; 2]) -> Option<Ray> {
+    let cams = world.view::<Camera>();
+    let (e, cam) = cams.iter().find(|(_, c)| c.active)?;
+    let m = global_transforms(world).get(&e).copied().unwrap_or(Mat4::IDENTITY);
+    let (_, rot, pos3) = m.to_scale_rotation_translation();
+    Some(screen_ray(pos3, rot, cam.fov_y_deg, pos, screen))
+}
+
+/// The nearest visible mesh along `ray` within `max_distance`. Ties go to the lower entity id, so
+/// the answer never depends on storage order.
+pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
+    let globals = global_transforms(world);
+    let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());
+    let renderers = world.view::<MeshRenderer>();
+    let mut best: Option<(f32, EntityId, u32, Vec3, Vec3, Vec2, bool)> = None;
+    for (e, r) in renderers.iter() {
+        if !r.visible || r.material.shadow_catcher > 0.0 {
+            continue;
+        }
+        let Some(mesh) = mesh_for(&r.mesh, root.as_deref()) else { continue };
+        let m = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+        // Broad phase: the mesh's bounding sphere in world space.
+        let (lo, hi) = mesh.bounds();
+        let center = m.transform_point3((lo + hi) * 0.5);
+        let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+        let radius = (hi - lo).length() * 0.5 * scale;
+        let limit = best.as_ref().map(|b| b.0).unwrap_or(max_distance);
+        let oc = center - ray.origin;
+        let along = oc.dot(ray.dir);
+        if along + radius < 0.0 || along - radius > limit || oc.length_squared() - along * along > radius * radius {
+            continue;
+        }
+        // Narrow phase in the mesh's own space; distances measured back in world space.
+        let inv = m.inverse();
+        let lo_o = inv.transform_point3(ray.origin);
+        let lo_d = inv.transform_vector3(ray.dir);
+        let tris = mesh.indices.len() / 3;
+        for t in 0..tris {
+            let [a, b, c] = [0, 1, 2].map(|k| mesh.indices[t * 3 + k] as usize);
+            let (Some(pa), Some(pb), Some(pc)) = (mesh.positions.get(a), mesh.positions.get(b), mesh.positions.get(c))
+            else {
+                continue;
+            };
+            let (pa, pb, pc) = (Vec3::from(*pa), Vec3::from(*pb), Vec3::from(*pc));
+            let Some((s, u, v)) = intersect(lo_o, lo_d, pa, pb, pc) else { continue };
+            let local_hit = lo_o + lo_d * s;
+            let world_hit = m.transform_point3(local_hit);
+            let dist = (world_hit - ray.origin).dot(ray.dir);
+            if dist < 0.0 || dist > max_distance {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some(b) => dist < b.0 - 1e-6 || (dist <= b.0 + 1e-6 && e < b.1),
+            };
+            if better {
+                let n_local = (pb - pa).cross(pc - pa);
+                let mut n = inv.transpose().transform_vector3(n_local).normalize_or_zero();
+                if n.dot(ray.dir) > 0.0 {
+                    n = -n;
+                }
+                let uv_at = |i: usize| mesh.uvs.get(i).map(|uv| Vec2::from(*uv)).unwrap_or(Vec2::ZERO);
+                let uv = uv_at(a) * (1.0 - u - v) + uv_at(b) * u + uv_at(c) * v;
+                let is_cube = matches!(r.mesh, MeshSource::Primitive(Primitive::Cube { .. }));
+                best = Some((dist, e, t as u32, world_hit, n, uv, is_cube));
+            }
+        }
+    }
+    best.map(|(distance, entity, triangle, point, normal, uv, is_cube)| Hit {
+        entity,
+        name: world.name(entity).map(String::from),
+        point: point.to_array(),
+        normal: normal.to_array(),
+        distance,
+        triangle,
+        uv: uv.to_array(),
+        face: is_cube.then(|| CUBE_FACES.get(triangle as usize / 2).copied()).flatten(),
+    })
+}
+
+/// Picks the entity under a screen position through the world's active camera.
+pub fn pick_screen(world: &World, pos: [f32; 2], screen: [f32; 2]) -> Option<Hit> {
+    raycast(world, camera_ray(world, pos, screen)?, f32::MAX)
+}
+
+/// Möller–Trumbore: the ray parameter and barycentrics (u for b, v for c) of a hit on the
+/// triangle, from either side.
+fn intersect(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f32)> {
+    let e1 = b - a;
+    let e2 = c - a;
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = o - a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = d.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t >= 0.0).then_some((t, u, v))
+}
+
+/// The CPU mesh for a renderer's source: primitives built once per shape, assets through
+/// `velay_assets`' cache.
+fn mesh_for(src: &MeshSource, root: Option<&std::path::Path>) -> Option<Arc<MeshData>> {
+    match src {
+        MeshSource::Asset { asset } => velay_assets::load_mesh(&velay_assets::resolve(root, asset)).ok(),
+        MeshSource::Primitive(p) => {
+            static CACHE: OnceLock<Mutex<FxHashMap<String, Arc<MeshData>>>> = OnceLock::new();
+            let key = serde_json::to_string(p).ok()?;
+            let cache = CACHE.get_or_init(Default::default);
+            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = c.get(&key) {
+                return Some(m.clone());
+            }
+            if c.len() > 512 {
+                c.clear();
+            }
+            let m = Arc::new(MeshData::from_primitive(p));
+            c.insert(key, m.clone());
+            Some(m)
+        }
+    }
+}
+
+/// Where a ray meets a world-space UI panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelHit {
+    pub panel: EntityId,
+    pub distance: f32,
+    /// 0..1 across the panel from its top-left corner (as its UI is laid out).
+    pub uv: [f32; 2],
+}
+
+/// The nearest visible `UiWorld` panel the ray meets from the front (its +Z side).
+pub fn raycast_panels(world: &World, ray: Ray, max_distance: f32) -> Option<PanelHit> {
+    let panels = world.view::<velay_core::UiWorld>();
+    if panels.is_empty() {
+        return None;
+    }
+    let globals = global_transforms(world);
+    let mut best: Option<PanelHit> = None;
+    for (e, p) in panels.iter() {
+        if !p.visible {
+            continue;
+        }
+        let m = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+        let inv = m.inverse();
+        let o = inv.transform_point3(ray.origin);
+        let d = inv.transform_vector3(ray.dir);
+        // Only from the front: the ray must travel toward -Z in the panel's space.
+        if d.z >= -1e-6 {
+            continue;
+        }
+        let t = -o.z / d.z;
+        if t < 0.0 {
+            continue;
+        }
+        let hit = o + d * t;
+        let (w, h) = (p.size[0], p.size[1]);
+        if hit.x.abs() > w * 0.5 || hit.y.abs() > h * 0.5 {
+            continue;
+        }
+        let dist = (m.transform_point3(hit) - ray.origin).length();
+        if dist > max_distance || best.is_some_and(|b| b.distance < dist || (b.distance == dist && b.panel < e)) {
+            continue;
+        }
+        best = Some(PanelHit { panel: e, distance: dist, uv: [hit.x / w + 0.5, 0.5 - hit.y / h] });
+    }
+    best
+}

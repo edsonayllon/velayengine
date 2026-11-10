@@ -1,0 +1,8 @@
+/target
+**/.velay/server.json
+**/.velay/server.log
+.DS_Store
+/.claude/worktrees
+
+# The maintainer's private notes for agents (proving games, private docs)
+CLAUDE.local.md

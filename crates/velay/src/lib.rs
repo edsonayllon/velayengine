@@ -1,0 +1,395 @@
+//! Velay: an AI-first game engine.
+//!
+//! A game binary is one line: `fn main() { velay::run(my_game::GAME) }`. The binary then
+//! understands every Velay command (`serve`, `mcp`, `view`, `play`, ...), so the game's own
+//! systems run in the dev server, in play sessions agents drive, and in the shipped build.
+
+mod app;
+mod hub;
+pub mod look;
+pub mod on_target;
+pub mod studio;
+mod window;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use velay_server::{Client, Engine, Project};
+
+pub use velay_core as core;
+pub use velay_core::{Game, Schedule, World};
+pub use velay_render as render;
+pub use velay_sim as sim;
+
+/// The stock game: no game code of its own, but every `velay_sim` component and system
+/// (physics, character controller, cameras, behaviours, triggers, audio), so projects built
+/// purely from world data still move. Games with Rust systems call `velay_sim::setup` and
+/// `velay_sim::add_systems` from their own `Game`.
+pub use velay_std::standard_game;
+
+const HELP: &str = "\
+velay — an AI-first game engine
+
+USAGE: velay <command> [options]
+
+COMMANDS
+  hub [DIR...] [--capture F [--dark] [--hover]]
+                              Browse your projects and open them (DIRs are remembered as places to
+                              look); --capture renders the hub to a PNG instead of opening it
+  app [--out PATH]            Make Velay.app, which opens the hub from Finder or the Dock (macOS;
+                              default ~/Applications/Velay.app; run again after rebuilding velay)
+  studio [--chat] [--credits] The person's side: the game full screen, a sphere for the AI, voice
+                              or typing (build with --features voice for the on-device speech model;
+                              otherwise macOS Dictation types into it), pointing, history (Tab). Runs your own
+                              Claude Code as the agent (--credits: Velay's own agent on credits,
+                              or ANTHROPIC_API_KEY). --capture F renders one frame instead
+  agent-proxy [--port 8787]   The reference credits proxy for Velay's agent (ANTHROPIC_API_KEY,
+                              VELAY_PROXY_TOKEN; meters turns on the local ledger)
+  new <dir> [--name N]        Create a project
+  serve                       Run the dev server for the project (agents and viewers connect to it)
+  mcp [--in-process]          MCP server on stdio for AI agents (starts the dev server if needed)
+  view [--session S|--branch B]  Watch a world live as agents change it
+  play                        Play the game in a window
+  capture [--out F] [--session S|--branch B] [--width W] [--height H]
+                              Render the world to a PNG
+  call <method> [json]        Call an engine method (e.g. world.query '{}')
+  status                      Show the server status
+  doctor                      what this machine can build and run on, as JSON: toolchains,
+                              attached devices and simulators, blockers, recorded proofs
+  verify                      run every package's tests here and record what passed
+  proofs [--plan]             recorded runs (item, target, level); --plan rewrites the status
+                              table in plan.md from them and features.json (see VELAY_DOCS)
+  export <target> [--release] [--out DIR] [--smoke]
+                              Package the game (macos, windows, linux, web, ios, ios-sim, android,
+                              quest, visionos, visionos-sim, steam); `velay export --help` for more
+
+OPTIONS
+  --project DIR               Project folder (default: the folder containing velay.json above the cwd)
+";
+
+struct Args {
+    cmd: String,
+    positional: Vec<String>,
+    flags: Vec<(String, Option<String>)>,
+}
+
+impl Args {
+    fn parse() -> Args {
+        // Finder used to pass a `-psn_…` process serial number to apps; it means nothing here.
+        let mut it = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).peekable();
+        // Opened as Velay.app (from Finder or the Dock), there's no command: open the hub.
+        let cmd = it.next().unwrap_or_else(|| if app::launched_as_app() { "hub".into() } else { "help".into() });
+        let mut positional = Vec::new();
+        let mut flags = Vec::new();
+        while let Some(a) = it.next() {
+            if let Some(name) = a.strip_prefix("--") {
+                let value = match it.peek() {
+                    Some(v) if !v.starts_with("--") && !is_switch(name) => it.next(),
+                    _ => None,
+                };
+                flags.push((name.to_string(), value));
+            } else {
+                positional.push(a);
+            }
+        }
+        Args { cmd, positional, flags }
+    }
+
+    fn flag(&self, name: &str) -> Option<&str> {
+        self.flags.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.flags.iter().any(|(n, _)| n == name)
+    }
+
+    fn project_root(&self) -> Result<PathBuf> {
+        if let Some(p) = self.flag("project").map(String::from).or_else(|| std::env::var("VELAY_PROJECT").ok()) {
+            return Ok(PathBuf::from(p));
+        }
+        let cwd = std::env::current_dir()?;
+        Project::find(&cwd).with_context(|| {
+            format!("no Velay project here ({}); create one with `velay new <dir>` or pass --project", cwd.display())
+        })
+    }
+
+    fn target(&self) -> String {
+        match (self.flag("session"), self.flag("branch")) {
+            (Some(s), _) => format!("session:{s}"),
+            (None, Some(b)) => format!("branch:{b}"),
+            _ => "trunk".into(),
+        }
+    }
+
+    fn target_params(&self) -> Value {
+        let mut p = json!({});
+        if let Some(s) = self.flag("session") {
+            p["session"] = json!(s);
+        }
+        if let Some(b) = self.flag("branch") {
+            p["branch"] = json!(b);
+        }
+        p
+    }
+}
+
+fn is_switch(name: &str) -> bool {
+    matches!(name, "in-process" | "help" | "release" | "generate-only" | "smoke" | "dark" | "hover")
+}
+
+/// Runs the Velay command line for `game`. Call this from your game's `main`.
+pub fn run(game: Game) {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    if let Err(e) = run_cli(game, Args::parse()) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli(game: Game, args: Args) -> Result<()> {
+    match args.cmd.as_str() {
+        "new" => {
+            let dir = args.positional.first().context("usage: velay new <dir>")?;
+            let root = PathBuf::from(dir);
+            if root.join("velay.json").exists() {
+                bail!("{} is already a Velay project", root.display());
+            }
+            let name = args.flag("name").map(String::from).unwrap_or_else(|| {
+                root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into())
+            });
+            Project::create(&root, &name)?;
+            write_mcp_config(&root)?;
+            hub::remember(&root);
+            println!("Created {} — open it with Claude Code and use the velay MCP tools.", root.display());
+            Ok(())
+        }
+        "serve" => {
+            let project = Project::open(&args.project_root()?)?;
+            let engine = Engine::new(game, Some(project))?;
+            velay_server::serve(engine, args.flag("addr").unwrap_or("127.0.0.1:0"))
+        }
+        "mcp" => {
+            let root = args.project_root()?;
+            if args.has("in-process") {
+                let mut engine = Engine::new(game, Some(Project::open(&root)?))?;
+                velay_mcp::run_stdio(&mut engine)
+            } else {
+                let mut client = Client::for_project(&root, true)?;
+                velay_mcp::run_stdio(&mut client)
+            }
+        }
+        "app" => {
+            let app = app::build(args.flag("out").map(Path::new))?;
+            println!("Made {}: open it from Finder or Spotlight, or drag it to the Dock.", app.display());
+            // A copy opened before this rebuild keeps running the old app: closing its window
+            // doesn't quit it, so say so instead of leaving the person looking at the old one.
+            let running = std::process::Command::new("pgrep")
+                .arg("-f")
+                .arg(app.join("Contents/MacOS"))
+                .output()
+                .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+            if running {
+                println!("Velay is open and still running the old version: quit it (Cmd+Q) and open it again.");
+            }
+            Ok(())
+        }
+        "hub" => {
+            let folders: Vec<PathBuf> = args.positional.iter().map(PathBuf::from).collect();
+            let capture = args.flag("capture").map(|out| hub::Capture {
+                out: Path::new(out),
+                width: args.flag("width").and_then(|w| w.parse::<u32>().ok()).unwrap_or(1280),
+                height: args.flag("height").and_then(|h| h.parse::<u32>().ok()).unwrap_or(720),
+                dark: args.has("dark"),
+                hover: args.has("hover"),
+            });
+            hub::run(&folders, capture)
+        }
+        "view" => {
+            let root = args.project_root()?;
+            hub::remember(&root);
+            let client = Client::for_project(&root, true)?;
+            let target = args.target();
+            let updates = Arc::new(Mutex::new(Vec::new()));
+            let feed = updates.clone();
+            let mut stream = client.subscribe(&target)?;
+            std::thread::spawn(move || {
+                for u in &mut stream {
+                    if let Ok(mut q) = feed.lock() {
+                        // A snapshot replaces everything queued before it.
+                        if u.is_snapshot() {
+                            q.clear();
+                        }
+                        q.push(u);
+                    }
+                }
+            });
+            let mut world = World::new();
+            world.insert_resource(velay_core::AssetRoot(root.clone()));
+            (game.setup)(&mut world);
+            let title = format!("Velay — {}", project_name(&root));
+            window::run(game, title, Some(root), world, window::Mode::Watch { updates, target })
+        }
+        "agent-proxy" => {
+            // The reference credits proxy: Velay's API key stays here; turns are metered on the
+            // local ledger. For development of the cloud service.
+            let key =
+                std::env::var("ANTHROPIC_API_KEY").context("agent-proxy forwards with Velay's ANTHROPIC_API_KEY")?;
+            let token =
+                std::env::var("VELAY_PROXY_TOKEN").context("set VELAY_PROXY_TOKEN: the bearer token clients send")?;
+            let port = args.flag("port").unwrap_or("8787");
+            let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}"))?;
+            eprintln!(
+                "velay agent proxy on http://{} (ledger in {})",
+                listener.local_addr()?,
+                velay_platform::velay_home().display()
+            );
+            let meter: Arc<dyn velay_platform::Meter> =
+                Arc::new(velay_platform::Ledger::open(&velay_platform::velay_home()));
+            studio::credits::serve_proxy(
+                listener,
+                token,
+                meter,
+                Arc::new(studio::credits::Anthropic::new(key)),
+                velay_platform::agent::AgentPrices::default(),
+            );
+            Ok(())
+        }
+        "studio" => {
+            let root = args.project_root()?;
+            hub::remember(&root);
+            let mode = if args.has("chat") { studio::overlay::Mode::Chat } else { studio::overlay::Mode::Voice };
+            if args.has("credits") {
+                // SAFETY: set before any thread reads the environment (the studio starts below).
+                unsafe { std::env::set_var("VELAY_AGENT", "velay") };
+            }
+            let capture = args.flag("capture").map(|out| studio::Capture {
+                out: PathBuf::from(out),
+                width: args.flag("width").and_then(|w| w.parse::<u32>().ok()).unwrap_or(1280),
+                height: args.flag("height").and_then(|h| h.parse::<u32>().ok()).unwrap_or(720),
+                sphere: args
+                    .flag("sphere")
+                    .and_then(|s| serde_json::from_value(serde_json::json!(s)).ok())
+                    .unwrap_or_default(),
+                mode,
+                history: args.has("history"),
+                say: args.flag("say").map(String::from),
+                typed: args.flag("typed").map(String::from),
+                ask: args.flag("ask").map(String::from),
+                setup: args.has("setup"),
+                voice: args.has("voice"),
+                speak: args.has("speak"),
+                fold: args.flag("fold").and_then(|f| f.parse::<f32>().ok()),
+                mind: args.has("mind"),
+                selected: args.has("selected"),
+            });
+            studio::run(&root, game, capture)
+        }
+        "play" => {
+            let root = args.project_root()?;
+            hub::remember(&root);
+            // Only the windowed player opens an audio device; headless sessions stay silent.
+            velay_sim::enable_audio_output(Some(root.clone()));
+            let project = Project::open(&root)?;
+            let mut saved = World::new();
+            saved.insert_resource(velay_core::AssetRoot(root.clone()));
+            (game.setup)(&mut saved);
+            let saved = project.load(saved)?.world;
+            let world = window::start_world(game, &saved, Some(&root));
+            let mode = window::Mode::Play { schedule: (game.schedule)(), initial: Box::new(saved) };
+            window::run(game, project.config.name.clone(), Some(root), world, mode)
+        }
+        "capture" => {
+            let root = args.project_root()?;
+            let mut client = Client::for_project(&root, true)?;
+            let mut p = args.target_params();
+            p["width"] = json!(args.flag("width").and_then(|w| w.parse::<u32>().ok()).unwrap_or(1280));
+            p["height"] = json!(args.flag("height").and_then(|h| h.parse::<u32>().ok()).unwrap_or(720));
+            let r = client.call("view.capture", p)?;
+            let b64 = r["images"][0]["png_base64"].as_str().context("no image returned")?;
+            use base64::Engine as _;
+            let png = base64::engine::general_purpose::STANDARD.decode(b64)?;
+            let out = args.flag("out").unwrap_or("capture.png");
+            std::fs::write(out, png)?;
+            println!("wrote {out} ({} ms)", r["images"][0]["render_ms"].as_f64().unwrap_or(0.0).round());
+            Ok(())
+        }
+        "call" => {
+            let method = args.positional.first().context("usage: velay call <method> [json]")?;
+            let params: Value = match args.positional.get(1) {
+                Some(s) => serde_json::from_str(s).context("params must be JSON")?,
+                None => json!({}),
+            };
+            let mut client = Client::for_project(&args.project_root()?, true)?;
+            let r = client.call(method, params)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
+        "status" => {
+            let mut client = Client::for_project(&args.project_root()?, false)?;
+            println!("{}", serde_json::to_string_pretty(&client.call("engine.status", json!({}))?)?);
+            Ok(())
+        }
+        "export" => export(&args),
+        "verify" => {
+            let r = velay_export::proof::verify_host()?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            if r["failed"] != 0 {
+                bail!("{} tests failed", r["failed"]);
+            }
+            Ok(())
+        }
+        "proofs" => {
+            if args.has("plan") {
+                print!("{}", velay_export::proof::write_plan()?);
+            } else {
+                print!("{}", velay_export::proof::table());
+            }
+            Ok(())
+        }
+        "doctor" => {
+            println!("{}", serde_json::to_string_pretty(&velay_export::doctor::report())?);
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            print!("{HELP}");
+            Ok(())
+        }
+        other => bail!("unknown command {other:?}\n\n{HELP}"),
+    }
+}
+
+/// `velay export <target>`: packaging lives in `velay_export`; this only maps flags.
+fn export(args: &Args) -> Result<()> {
+    let Some(target) = args.positional.first().filter(|_| !args.has("help")) else {
+        print!("{}", velay_export::HELP);
+        return Ok(());
+    };
+    let opts = velay_export::ExportOptions {
+        release: args.has("release"),
+        out: args.flag("out").map(PathBuf::from),
+        generate_only: args.has("generate-only"),
+        smoke: args.has("smoke"),
+        jobs: args.flag("jobs").and_then(|j| j.parse().ok()),
+        dev: args.has("dev"),
+        on_running: Some(on_target::suite),
+    };
+    let r = velay_export::export(&args.project_root()?, velay_export::Target::parse(target)?, opts)?;
+    println!("exported {} → {}", r.target, r.artifact.display());
+    for n in r.notes {
+        println!("  - {n}");
+    }
+    Ok(())
+}
+
+fn project_name(root: &Path) -> String {
+    Project::open(root).map(|p| p.config.name).unwrap_or_else(|_| "game".into())
+}
+
+/// Writes `.mcp.json` so Claude Code in the project folder finds the velay tools.
+fn write_mcp_config(root: &Path) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let cfg = json!({"mcpServers": {"velay": {"command": exe, "args": ["mcp"]}}});
+    std::fs::write(root.join(".mcp.json"), serde_json::to_string_pretty(&cfg)?)?;
+    Ok(())
+}

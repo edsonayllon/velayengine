@@ -1,0 +1,22 @@
+//! Velay's renderer, on wgpu (Metal, Vulkan, DX12 and WebGPU).
+//!
+//! The same [`Renderer`] draws into a window for people and into an offscreen texture for agents
+//! ([`Renderer::capture`]), so what an agent sees is exactly what ships.
+
+mod assets;
+mod gpu;
+mod ibl;
+mod post;
+mod renderer;
+mod resources;
+mod shadow;
+mod splat;
+mod ssao;
+mod ui;
+mod view;
+
+pub use gpu::Gpu;
+pub use renderer::{DebugView, FrameStats, IdBuffer, PixelStats, Renderer};
+pub use ui::UI_HEIGHT;
+pub use view::View;
+pub use wgpu;

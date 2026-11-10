@@ -1,0 +1,16 @@
+[package]
+name = "velay_ui"
+description = "Velay's screen-space UI layout without a GPU: fonts, text wrapping, element rectangles, clipping and hit testing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+log.workspace = true
+ab_glyph = "0.2.32"
+
+[dev-dependencies]
+serde_json.workspace = true

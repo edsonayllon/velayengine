@@ -1,0 +1,159 @@
+use serde_json::json;
+use velay_core::Game;
+use velay_server::{Engine, Project};
+
+fn engine(name: &str) -> (Engine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("velay_engine_test_{}_{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = Project::create(&dir, "t").unwrap();
+    (Engine::new(Game::empty(), Some(p)).unwrap(), dir)
+}
+
+#[test]
+fn ops_persist_and_reload() {
+    let (e, dir) = engine("persist");
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [{"op": "spawn", "name": "a", "components": {"Transform": {"translation": [1, 2, 3]}}}]}),
+    )
+    .unwrap();
+    let hash = e.trunk().world.hash();
+    // world.json is written in the background; the op log alone must be enough to reload.
+    let reloaded = Engine::new(Game::empty(), Some(Project::open(&dir).unwrap())).unwrap();
+    assert_eq!(reloaded.trunk().world.hash(), hash);
+    assert_eq!(reloaded.trunk().head(), 2, "op numbering continues after reload");
+    drop(reloaded);
+
+    // After a flush, world.json records its head and nothing is replayed twice.
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "b"}]})).unwrap();
+    e.flush().unwrap();
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [{"op": "patch", "entity": "a", "component": "Transform", "value": {"translation": [4, 5, 6]}}]}),
+    )
+    .unwrap();
+    let hash = e.trunk().world.hash();
+    drop(e);
+    let reloaded = Engine::new(Game::empty(), Some(Project::open(&dir).unwrap())).unwrap();
+    assert_eq!(reloaded.trunk().world.hash(), hash);
+    assert_eq!(reloaded.trunk().head(), 4);
+}
+
+#[test]
+fn tools_cover_every_dispatch() {
+    let (e, _) = engine("tools");
+    let tools = e.call("engine.tools", json!({})).unwrap();
+    let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for n in names.iter().filter(|n| !n.starts_with("forge.")) {
+        // Every listed method dispatches (it may fail on params, but never as unknown).
+        if let Err(err) = e.call(n, json!({"__probe": true})) {
+            assert!(!format!("{err:#}").contains("unknown method"), "{n} is listed but not dispatched");
+        }
+    }
+    for n in [
+        "world.apply_ops",
+        "world.query",
+        "view.capture",
+        "sim.step",
+        "world.merge",
+        "playtest.run",
+        "view.record",
+        "view.compare",
+        "code.build",
+        "code.reload",
+        "perf.stats",
+        "physics.debug",
+    ] {
+        assert!(names.contains(&n), "{n} missing from engine.tools");
+    }
+    for t in tools.as_array().unwrap() {
+        assert!(t["inputSchema"]["type"] == "object", "{} needs an object schema", t["name"]);
+    }
+}
+
+#[test]
+fn branches_and_sessions() {
+    let (e, _) = engine("branches");
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "a", "components": {"Transform": {}}}]})).unwrap();
+    e.call("world.branch", json!({"name": "agent1"})).unwrap();
+    e.call("world.apply_ops", json!({"branch": "agent1", "ops": [{"op": "spawn", "name": "b"}]})).unwrap();
+    assert!(e.trunk().world.find("b").is_none());
+    let r = e.call("world.merge", json!({"name": "agent1"})).unwrap();
+    assert_eq!(r["applied"], 1);
+    assert!(e.trunk().world.find("b").is_some());
+    let r = e.call("sim.step", json!({"ticks": 120})).unwrap();
+    assert_eq!(r["tick"], 120);
+    let err = e.call("world.query", json!({"entities": ["nobody"]})).unwrap_err();
+    assert!(format!("{err:#}").contains("nobody"));
+    let err = e.call("world.apply_ops", json!({"branch": "gone", "ops": []})).unwrap_err();
+    assert!(format!("{err:#}").contains("world_branch"), "errors say how to fix them: {err:#}");
+}
+
+#[test]
+fn kept_branch_does_not_replay_merged_ops() {
+    let (e, _) = engine("keep");
+    e.call("world.branch", json!({"name": "a"})).unwrap();
+    e.call("world.apply_ops", json!({"branch": "a", "ops": [{"op": "spawn", "name": "x"}]})).unwrap();
+    assert_eq!(e.call("world.merge", json!({"name": "a", "keep": true})).unwrap()["applied"], 1);
+    e.call("world.apply_ops", json!({"branch": "a", "ops": [{"op": "spawn", "name": "y"}]})).unwrap();
+    assert_eq!(e.call("world.merge", json!({"name": "a"})).unwrap()["applied"], 1);
+    assert_eq!(e.trunk().world.entity_count(), 2);
+}
+
+#[test]
+fn stats_track_latency() {
+    let (e, _) = engine("stats");
+    for _ in 0..10 {
+        e.call("world.query", json!({})).unwrap();
+    }
+    let s = e.call("perf.stats", json!({})).unwrap();
+    assert_eq!(s["methods"]["world.query"]["count"], 10);
+    assert!(s["methods"]["world.query"]["p99_ms"].as_f64().is_some());
+    let st = e.call("engine.status", json!({})).unwrap();
+    assert!(st.get("gpu").is_some() && st.get("last_capture_ms").is_some());
+}
+
+#[test]
+fn forged_models_come_back_with_a_lookdev_sheet_and_measures() {
+    let (e, _) = engine("lookdev");
+    let model = json!({
+        "name": "post",
+        "resolution": 24,
+        "parts": [
+            {"sdf": {"type": "round_box", "size": [0.3, 1.2, 0.3], "radius": 0.03}, "transform": {"translate": [0, 0.6, 0]}},
+            {"sdf": {"type": "sphere", "radius": 0.2}, "transform": {"translate": [0, 1.35, 0]}}
+        ]
+    });
+    let r = e.call("forge.model", model.clone()).unwrap();
+    let m = &r["measures"];
+    assert!((m["height"].as_f64().unwrap() - 1.55).abs() < 0.05, "{m}");
+    assert_eq!(m["parts"].as_array().unwrap().len(), 2, "{m}");
+    match r.get("images") {
+        Some(images) => {
+            let png = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                images[0]["png_base64"].as_str().unwrap(),
+            )
+            .unwrap();
+            let img = image::load_from_memory(&png).unwrap();
+            assert_eq!(img.width(), 1200);
+            assert_eq!(images[0]["kind"], "lookdev");
+        }
+        // No GPU here: the measures still come, with the reason the picture didn't.
+        None => assert!(r["preview_error"].as_str().unwrap().contains("GPU"), "{r}"),
+    }
+
+    // Opting out skips the sheet and the measures.
+    let mut q = model.clone();
+    q["preview"] = json!(false);
+    let quiet = e.call("forge.model", q).unwrap();
+    assert_eq!(quiet["cached"], true, "preview must not change the cache key");
+    assert!(quiet.get("images").is_none() && quiet.get("measures").is_none());
+
+    // Any project asset on demand.
+    let p = e.call("forge.preview", json!({"name": "post", "width": 600})).unwrap();
+    assert_eq!(p["path"], "assets/forge/post.glb");
+    assert!(p["measures"]["triangles"].as_u64().unwrap() > 0);
+    let err = e.call("forge.preview", json!({"name": "nope"})).unwrap_err();
+    assert!(format!("{err:#}").contains("no asset at"), "{err:#}");
+}
