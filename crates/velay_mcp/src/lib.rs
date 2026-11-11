@@ -65,7 +65,8 @@ contact sheet. Testing: playtest_run runs scripted input with assertions from a 
 returns pass/fail with actual values; view_compare checks a capture against a golden image in \
 tests/golden/. Game logic in Rust lives in the project's game/ crate: edit it, then code_reload \
 (compiles and hot-swaps in about a second, keeping worlds and sessions; compiler errors come back \
-as file/line/message). perf_stats and logs_tail help when something is slow or failing.";
+as file/line/message). perf_stats and logs_tail help when something is slow or failing; on a dev \
+build, perf_stats frames gives the device's frame rate and GPU time by render stage.";
 
 /// Tool results longer than this are cut, with a note on how to narrow the request.
 const MAX_TEXT: usize = 60_000;

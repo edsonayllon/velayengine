@@ -98,3 +98,124 @@ impl Stats {
 pub fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
+
+/// A frame's GPU stages as `[{stage, ms, passes}]`, in the order the frame ran them.
+pub(crate) fn stages_json(g: &velay_render::GpuTimes) -> Value {
+    g.stages.iter().map(|s| json!({"stage": s.name, "ms": round3(s.ms as f64), "passes": s.passes})).collect()
+}
+
+/// Frames a live session keeps: about eight seconds at 72 Hz.
+const FRAMES: usize = 600;
+
+/// One frame a running game drew, as its player measured it.
+#[derive(Clone, Debug, Default)]
+pub struct FrameSample {
+    /// Wall-clock time since the previous frame, in milliseconds: the frame rate the person
+    /// sees, vsync and compositor included. `None` for the first frame.
+    pub interval_ms: Option<f32>,
+    /// CPU time the renderer took to encode the frame.
+    pub cpu_ms: f32,
+    /// A timed frame's GPU time, when one came back since the last sample (they arrive a frame
+    /// or two late, so this isn't always this frame's).
+    pub gpu: Option<velay_render::GpuTimes>,
+}
+
+/// The last [`FRAMES`] frames of a running game, for `perf.stats`.
+#[derive(Default)]
+pub(crate) struct FrameLog {
+    ring: std::collections::VecDeque<FrameSample>,
+    total: u64,
+    /// Whether the game's GPU has timestamp queries (as last reported).
+    gpu_timing: bool,
+}
+
+impl FrameLog {
+    pub fn push(&mut self, f: FrameSample, gpu_timing: bool) {
+        if self.ring.len() == FRAMES {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(f);
+        self.total += 1;
+        self.gpu_timing = gpu_timing;
+    }
+
+    /// `{frames, total, window_s, fps, interval_ms, cpu_ms, gpu_ms, gpu_stages, gpu_timing}`
+    /// over the frames kept; each `*_ms` is `{p50, p95, max}`.
+    pub fn summary(&self) -> Value {
+        let pct = |mut v: Vec<f32>| -> Value {
+            if v.is_empty() {
+                return Value::Null;
+            }
+            v.sort_unstable_by(f32::total_cmp);
+            let at = |q: f64| round3(v[((v.len() - 1) as f64 * q).round() as usize] as f64);
+            json!({"p50": at(0.5), "p95": at(0.95), "max": at(1.0)})
+        };
+        let intervals: Vec<f32> = self.ring.iter().filter_map(|f| f.interval_ms).collect();
+        let window_ms: f64 = intervals.iter().map(|&x| x as f64).sum();
+        let timed: Vec<&velay_render::GpuTimes> = self.ring.iter().filter_map(|f| f.gpu.as_ref()).collect();
+        // Stages in the order frames first ran them; a frame without a stage counts it as 0.
+        let mut names: Vec<&'static str> = Vec::new();
+        for g in &timed {
+            for s in &g.stages {
+                if !names.contains(&s.name) {
+                    names.push(s.name);
+                }
+            }
+        }
+        let stages: Vec<Value> = names
+            .iter()
+            .map(|&n| {
+                let v: Vec<f32> =
+                    timed.iter().map(|g| g.stages.iter().filter(|s| s.name == n).map(|s| s.ms).sum()).collect();
+                let mut row = pct(v);
+                row["stage"] = json!(n);
+                row
+            })
+            .collect();
+        json!({
+            "frames": self.ring.len(),
+            "total": self.total,
+            "window_s": round3(window_ms / 1000.0),
+            "fps": if window_ms > 0.0 { round3(intervals.len() as f64 * 1000.0 / window_ms) } else { 0.0 },
+            "interval_ms": pct(intervals),
+            "cpu_ms": pct(self.ring.iter().map(|f| f.cpu_ms).collect()),
+            "gpu_ms": pct(timed.iter().map(|g| g.frame_ms).collect()),
+            "gpu_stages": stages,
+            "gpu_timing": self.gpu_timing,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velay_render::{GpuTimes, StageTime};
+
+    fn timed(frame_ms: f32, main: f32) -> Option<GpuTimes> {
+        Some(GpuTimes { frame_ms, stages: vec![StageTime { name: "main", ms: main, passes: 1 }], untimed_passes: 0 })
+    }
+
+    #[test]
+    fn a_frame_log_reports_rate_and_percentiles_over_its_window() {
+        let mut log = FrameLog::default();
+        log.push(FrameSample { interval_ms: None, cpu_ms: 1.0, gpu: None }, true);
+        for i in 0..99 {
+            let gpu = if i % 2 == 0 { timed(10.0 + i as f32 * 0.01, 6.0) } else { None };
+            log.push(FrameSample { interval_ms: Some(1000.0 / 72.0), cpu_ms: 2.0, gpu }, true);
+        }
+        let s = log.summary();
+        assert_eq!(s["frames"], 100);
+        assert!((s["fps"].as_f64().unwrap() - 72.0).abs() < 0.01, "{s}");
+        assert_eq!(s["cpu_ms"]["p50"], 2.0);
+        assert!(s["gpu_ms"]["p50"].as_f64().unwrap() > 10.0, "{s}");
+        assert_eq!(s["gpu_stages"][0]["stage"], "main");
+        assert_eq!(s["gpu_stages"][0]["p95"], 6.0);
+        for _ in 0..FRAMES {
+            log.push(FrameSample { interval_ms: Some(16.0), cpu_ms: 1.0, gpu: None }, false);
+        }
+        let s = log.summary();
+        assert_eq!((s["frames"].as_u64(), s["total"].as_u64()), (Some(FRAMES as u64), Some(100 + FRAMES as u64)));
+        assert_eq!(s["gpu_ms"], Value::Null);
+        assert_eq!(s["gpu_timing"], false);
+    }
+}

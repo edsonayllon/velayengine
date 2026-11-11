@@ -129,6 +129,11 @@ pub struct FrameStats {
     pub splats: u32,
     /// CPU time spent in [`Renderer::render`] (gather, cull, upload, encode), in milliseconds.
     pub cpu_ms: f32,
+    /// GPU time of a frame, first pass start to last pass end, in milliseconds (the stages are in
+    /// [`Renderer::gpu_times`]). After a capture it is that capture's frame; in a window it is
+    /// the newest frame whose timestamps have come back, a frame or two behind. `None` when the
+    /// device has no timestamp queries (see [`Renderer::gpu_timing`]) or the frame went untimed.
+    pub gpu_ms: Option<f32>,
 }
 
 /// What the eyes of one stereo frame share.
@@ -292,6 +297,8 @@ pub struct Renderer {
     ssao: crate::ssao::Ssao,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
     ids: Option<ids::IdPass>,
+    /// Timestamps around every pass (off on devices without timestamp queries).
+    timer: crate::timing::GpuTimer,
     pub stats: FrameStats,
     /// Set for the length of [`Renderer::render_stereo`].
     stereo: Option<StereoFrame>,
@@ -659,7 +666,26 @@ impl Renderer {
             env_cube: crate::ibl::EnvCube::new(device),
             ssao: crate::ssao::Ssao::new(device, HDR_FORMAT),
             ids: None,
+            timer: crate::timing::GpuTimer::new(device, &gpu.queue),
         }
+    }
+
+    /// Whether this device times passes on the GPU (it has timestamp queries). Without them
+    /// [`FrameStats::gpu_ms`] and [`Renderer::gpu_times`] stay `None`.
+    pub fn gpu_timing(&self) -> bool {
+        self.timer.enabled()
+    }
+
+    /// The GPU time of the newest timed frame, by stage: after a capture, that capture's frame;
+    /// in a window, a frame or two behind the one just drawn.
+    pub fn gpu_times(&self) -> Option<&crate::GpuTimes> {
+        self.timer.latest()
+    }
+
+    /// Like [`Renderer::gpu_times`], but each timed frame comes out once: `None` until the next
+    /// one's timestamps are back. For players that log every frame.
+    pub fn take_gpu_times(&mut self) -> Option<crate::GpuTimes> {
+        self.timer.take()
     }
 
     /// Uploads a mesh under an asset key, so `MeshSource::Asset { asset: key }` can draw it.
@@ -1137,7 +1163,10 @@ impl Renderer {
 
         let started = std::time::Instant::now();
         let second_eye = self.stereo.as_ref().is_some_and(|s| s.drawn);
+        // A stereo frame is one timed frame: it opens at the first eye and resolves at the second.
+        let ends_frame = self.stereo.is_none() || second_eye;
         if !second_eye {
+            self.timer.begin_frame();
             self.draw_panels(gpu, world);
         }
         let (scene_lo, scene_hi, missing) = self.gather(gpu, world);
@@ -1386,7 +1415,7 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.timer.pass("shadow"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1426,7 +1455,7 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.timer.pass("mirror"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1480,7 +1509,8 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                // Opaque meshes, sky, water, splats and shadow catchers.
+                timestamp_writes: self.timer.pass("main"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1568,6 +1598,7 @@ impl Renderer {
                     radius: env.ssao_radius,
                     strength: env.ssao,
                 },
+                &self.timer,
             );
         }
 
@@ -1584,12 +1615,19 @@ impl Renderer {
             grade: env.grade.clone(),
             passthrough,
         };
-        self.post.run(device, &gpu.queue, &mut enc, target, format, &params);
+        self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
         // ----- screen-space UI over the finished image -----
-        self.ui.draw(gpu, &mut self.res, world, &mut enc, target, format, width, height);
+        self.ui.draw(gpu, &mut self.res, world, &mut enc, target, format, width, height, &self.timer);
+        if ends_frame {
+            self.timer.resolve(&mut enc);
+        }
         gpu.queue.submit([enc.finish()]);
+        if ends_frame {
+            self.timer.submitted();
+        }
         self.belt.recall();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
+        stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
         self.stats = stats;
         if let Some(s) = &mut self.stereo {
             s.drawn = true;
@@ -1622,7 +1660,17 @@ impl Renderer {
         for (e, (w, h)) in panels {
             let id = self.res.render_target(&gpu.device, e.0, w, h);
             let view = self.res.texture(id).view.clone();
-            self.ui.draw_panel(gpu, &mut self.res, world, e, &view, wgpu::TextureFormat::Rgba8UnormSrgb, w, h);
+            self.ui.draw_panel(
+                gpu,
+                &mut self.res,
+                world,
+                e,
+                &view,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                w,
+                h,
+                &self.timer,
+            );
         }
     }
 
@@ -1737,13 +1785,22 @@ impl Renderer {
         });
         let view_tex = tex.create_view(&Default::default());
         self.render(gpu, world, view, &view_tex, format, width, height);
-        readback(gpu, &tex, width, height)
+        let image = readback(gpu, &tex, width, height);
+        self.finish_timing(device);
+        image
+    }
+
+    /// After a capture: waits for its frame's timestamps, so the stats are that frame's.
+    fn finish_timing(&mut self, device: &wgpu::Device) {
+        self.timer.wait(device);
+        self.stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
     }
 
     /// Draws both eyes of a headset frame. The shadow maps and world-space panels are drawn once
     /// and shared: the cascades are fitted to cover both eyes, so the eyes also agree on where
     /// shadow edges fall. Eyes that aren't parallel fall back to two independent renders.
-    /// `stats` afterwards adds up both eyes.
+    /// `stats` afterwards adds up both eyes; its `gpu_ms` spans both (or, for eyes that fell
+    /// back, is the second eye's alone).
     #[allow(clippy::too_many_arguments)]
     pub fn render_stereo(
         &mut self,
@@ -1801,7 +1858,9 @@ impl Renderer {
         let (left, right) = (eye(), eye());
         let (l, r) = (left.create_view(&Default::default()), right.create_view(&Default::default()));
         self.render_stereo(gpu, world, views, [&l, &r], format, width, height);
-        Ok([readback(gpu, &left, width, height)?, readback(gpu, &right, width, height)?])
+        let eyes = [readback(gpu, &left, width, height)?, readback(gpu, &right, width, height)?];
+        self.finish_timing(&gpu.device);
+        Ok(eyes)
     }
 }
 

@@ -128,4 +128,42 @@ fn an_agent_reads_and_tunes_the_running_game() {
     assert_eq!(replay["final"]["tick"], 59);
     assert_eq!(replay["final"]["hash"], rec["end"]["hash"], "the replay reaches the device's exact state: {replay:#}");
     assert_eq!(replay["events"]["tap"], 1, "the recorded tap replays: {:#}", replay["events"]);
+
+    // Frame budget on the device: every frame the game draws is logged, and perf.stats reports
+    // the device's frame rate and GPU time by stage. Needs a GPU; skip quietly where there is none.
+    let p = agent.call("perf.stats", json!({})).unwrap();
+    assert_eq!(p["frames"]["device"]["frames"], 0, "nothing drawn yet: {:#}", p["frames"]);
+    let Ok(gpu) = velay_render::Gpu::headless() else { return };
+    let mut renderer = velay_render::Renderer::new(&gpu);
+    let format = velay_render::wgpu::TextureFormat::Rgba8UnormSrgb;
+    let target = gpu
+        .device
+        .create_texture(&velay_render::wgpu::TextureDescriptor {
+            label: None,
+            size: velay_render::wgpu::Extent3d { width: 320, height: 180, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: velay_render::wgpu::TextureDimension::D2,
+            format,
+            usage: velay_render::wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    for _ in 0..10 {
+        game.step(Input::default());
+        renderer.render(&gpu, &game.world, &game.view(), &target, format, 320, 180);
+        // A presented frame waits for the GPU; offscreen, wait here so timestamps come back.
+        let _ = gpu.device.poll(velay_render::wgpu::PollType::Wait { submission_index: None, timeout: None });
+        game.rendered(&mut renderer);
+    }
+    let f = &agent.call("perf.stats", json!({})).unwrap()["frames"]["device"];
+    assert_eq!(f["frames"], 10, "{f:#}");
+    assert!(f["fps"].as_f64().unwrap() > 0.0 && f["cpu_ms"]["p50"].as_f64().unwrap() > 0.0, "{f:#}");
+    assert_eq!(f["gpu_timing"], renderer.gpu_timing(), "{f:#}");
+    if renderer.gpu_timing() {
+        assert!(f["gpu_ms"]["p95"].as_f64().unwrap() > 0.0, "{f:#}");
+        let stages: Vec<&str> =
+            f["gpu_stages"].as_array().unwrap().iter().map(|s| s["stage"].as_str().unwrap()).collect();
+        assert!(stages.contains(&"main") && stages.contains(&"tonemap"), "{f:#}");
+    }
 }

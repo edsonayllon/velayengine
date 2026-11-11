@@ -24,3 +24,4 @@ pub use engine::{Engine, LiveLink};
 pub use feed::Update;
 pub use net::{Client, ServerHandle, serve, spawn_server};
 pub use project::Project;
+pub use stats::FrameSample;

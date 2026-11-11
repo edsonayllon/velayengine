@@ -247,7 +247,8 @@ fn a_capture_without_ui_shows_the_scene_alone() {
     let centre = |params: serde_json::Value| -> [u8; 4] {
         use base64::Engine as _;
         let r = e.call("view.capture", params).unwrap();
-        let png = base64::engine::general_purpose::STANDARD.decode(r["images"][0]["png_base64"].as_str().unwrap()).unwrap();
+        let png =
+            base64::engine::general_purpose::STANDARD.decode(r["images"][0]["png_base64"].as_str().unwrap()).unwrap();
         image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(32, 32).0
     };
     let with = centre(json!({"width": 64, "height": 64}));
@@ -256,4 +257,25 @@ fn a_capture_without_ui_shows_the_scene_alone() {
     assert!(!(without[0] > 200 && without[1] < 60 && without[2] > 200), "the scene alone: {without:?}");
     // The world keeps its UI: only the picture left it out.
     assert_eq!(centre(json!({"width": 64, "height": 64})), with);
+}
+
+#[test]
+fn a_capture_reports_its_gpu_time_by_stage() {
+    let e = engine("gpu_time");
+    if !has_gpu(&e) {
+        return;
+    }
+    let r = e.call("view.capture", json!({"width": 64, "height": 64})).unwrap();
+    let img = &r["images"][0];
+    // A GPU without timestamp queries leaves both out; Apple, desktop and Quest GPUs have them.
+    let Some(ms) = img["gpu_ms"].as_f64() else {
+        assert!(img.get("gpu_stages").is_none(), "{img:#}");
+        return;
+    };
+    assert!(ms > 0.0, "{img:#}");
+    let stages = img["gpu_stages"].as_array().unwrap();
+    assert_eq!(stages[0]["stage"], "shadow", "{stages:#?}");
+    assert_eq!(stages[0]["passes"], 4, "the sun's four cascades add up as one stage");
+    let sum: f64 = stages.iter().map(|s| s["ms"].as_f64().unwrap()).sum();
+    assert!(sum <= ms + 0.01, "stages add up to at most the frame: {sum} > {ms}");
 }

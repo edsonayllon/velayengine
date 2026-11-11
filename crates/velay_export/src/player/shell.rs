@@ -110,6 +110,7 @@ impl App {
         r.session.advance_with(|| input.next_tick());
         let view = r.session.view();
         r.screen.render(&r.session.world, &view);
+        r.session.rendered(&mut r.screen.renderer);
     }
 }
 

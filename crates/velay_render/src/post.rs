@@ -282,6 +282,7 @@ impl PostFx {
     }
 
     /// Records the post chain from the HDR image into `target`.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
         device: &wgpu::Device,
@@ -290,6 +291,7 @@ impl PostFx {
         target: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         p: &PostParams,
+        timer: &crate::timing::GpuTimer,
     ) {
         let sized = self.sized.as_ref().expect("post resized before run");
         let (h, paint_height, all_levels) = (sized.size.1, sized.paint_height, sized.levels);
@@ -339,7 +341,8 @@ impl PostFx {
                           view: &wgpu::TextureView,
                           pipeline: &wgpu::RenderPipeline,
                           bg: &wgpu::BindGroup,
-                          load: bool| {
+                          load: bool,
+                          stage: &'static str| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -352,7 +355,7 @@ impl PostFx {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timer.pass(stage),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -367,10 +370,10 @@ impl PostFx {
             let up = self.pipeline(device, "fs_up", WORK_FORMAT, true);
             let s = self.sized.as_ref().unwrap();
             for i in 0..levels as usize {
-                fullscreen(enc, &s.bloom_mips[i], if i == 0 { &first } else { &down }, &s.down[i], false);
+                fullscreen(enc, &s.bloom_mips[i], if i == 0 { &first } else { &down }, &s.down[i], false, "bloom");
             }
             for i in (0..levels as usize - 1).rev() {
-                fullscreen(enc, &s.bloom_mips[i], &up, &s.up[i], true);
+                fullscreen(enc, &s.bloom_mips[i], &up, &s.up[i], true, "bloom");
             }
         }
         if painterly > 0.0 {
@@ -381,16 +384,16 @@ impl PostFx {
             let kuwahara = self.pipeline(device, "fs_kuwahara", WORK_FORMAT, false);
             let finish = self.pipeline(device, "fs_finish", format, false);
             let s = self.sized.as_ref().unwrap();
-            fullscreen(enc, &s.ldr, &composite, &s.composite, false);
-            fullscreen(enc, &s.tensor[0], &tensor, &s.tensor_bg, false);
-            fullscreen(enc, &s.tensor[1], &blur_h, &s.blur_h, false);
-            fullscreen(enc, &s.tensor[0], &blur_v, &s.blur_v, false);
-            fullscreen(enc, &s.filtered, &kuwahara, &s.kuwahara, false);
-            fullscreen(enc, target, &finish, &s.finish, false);
+            fullscreen(enc, &s.ldr, &composite, &s.composite, false, "tonemap");
+            fullscreen(enc, &s.tensor[0], &tensor, &s.tensor_bg, false, "painterly");
+            fullscreen(enc, &s.tensor[1], &blur_h, &s.blur_h, false, "painterly");
+            fullscreen(enc, &s.tensor[0], &blur_v, &s.blur_v, false, "painterly");
+            fullscreen(enc, &s.filtered, &kuwahara, &s.kuwahara, false, "painterly");
+            fullscreen(enc, target, &finish, &s.finish, false, "painterly");
         } else {
             let composite = self.pipeline(device, "fs_composite", format, false);
             let s = self.sized.as_ref().unwrap();
-            fullscreen(enc, target, &composite, &s.composite, false);
+            fullscreen(enc, target, &composite, &s.composite, false, "tonemap");
         }
     }
 }

@@ -92,6 +92,7 @@ impl Embedded {
         self.haptics();
         let view = self.session.view();
         self.screen.render(&self.session.world, &view);
+        self.session.rendered(&mut self.screen.renderer);
     }
 
     /// Button presses (and the game's own `haptic` events) since the last frame, as haptic

@@ -266,6 +266,15 @@ impl Session {
         }
     }
 
+    /// Call after presenting each game frame: dev builds log it for `perf.stats` (frame rate,
+    /// CPU and GPU time by stage on the device). Release builds do nothing.
+    pub fn rendered(&mut self, _renderer: &mut Renderer) {
+        #[cfg(feature = "dev")]
+        if let Some(d) = &mut self.dev {
+            d.frame(_renderer);
+        }
+    }
+
     /// The embedded dev server's address, in dev builds.
     pub fn dev_addr(&self) -> Option<String> {
         #[cfg(feature = "dev")]
@@ -338,7 +347,9 @@ impl Screen {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("velay-player"),
-                required_features: wgpu::Features::empty(),
+                // Timestamp queries time each pass on the GPU (`perf.stats` frames in dev builds);
+                // free to enable, and left off where the adapter lacks them.
+                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
                 // Whatever the adapter offers: mobile GPUs and the iOS simulator fall short of
                 // the desktop defaults (e.g. 15 inter-stage variables, not 16).
                 required_limits: adapter.limits(),
@@ -551,6 +562,9 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         }
         fn world(&self) -> &World {
             &self.0.world
+        }
+        fn rendered(&mut self, renderer: &mut Renderer) {
+            self.0.rendered(renderer);
         }
     }
     let bundle = Bundle::load_dir(dir)?;

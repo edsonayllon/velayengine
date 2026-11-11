@@ -12,11 +12,13 @@ mod resources;
 mod shadow;
 mod splat;
 mod ssao;
+mod timing;
 mod ui;
 mod view;
 
 pub use gpu::Gpu;
 pub use renderer::{DebugView, FrameStats, IdBuffer, PixelStats, Renderer};
+pub use timing::{GpuTimes, StageTime};
 pub use ui::UI_HEIGHT;
 pub use view::View;
 pub use wgpu;

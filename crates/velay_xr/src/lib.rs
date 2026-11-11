@@ -30,6 +30,9 @@ pub trait XrApp {
     fn update(&mut self, input: Input);
     /// The world to draw.
     fn world(&self) -> &World;
+    /// Called after each frame is drawn (both eyes), with the renderer that drew it: dev builds
+    /// log its CPU and GPU times. Does nothing by default.
+    fn rendered(&mut self, _renderer: &mut velay_render::Renderer) {}
 }
 
 /// Session settings.

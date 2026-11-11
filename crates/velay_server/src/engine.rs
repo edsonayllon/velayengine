@@ -19,7 +19,7 @@ use crate::gpu::GpuWorker;
 use crate::hot::{BuildOutcome, GameCode, HotState};
 use crate::persist::Persister;
 use crate::project::Project;
-use crate::stats::{Stats, round3};
+use crate::stats::{FrameLog, FrameSample, Stats, round3, stages_json};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use glam::Vec3;
@@ -54,6 +54,8 @@ pub(crate) struct Live {
     /// Op batches agents applied, waiting for the game's next frame.
     pub queue: Mutex<Vec<Vec<Op>>>,
     pub rec: Mutex<Recording>,
+    /// The frames the game drew lately, for `perf.stats`.
+    pub frames: Mutex<FrameLog>,
 }
 
 /// Every tick the running game took since it attached: the input, and the live ops applied
@@ -116,6 +118,12 @@ impl LiveLink {
             s.world = copy;
         }
         self.engine.changes.notify();
+    }
+
+    /// Records one frame the game drew, after presenting it. `gpu_timing` says whether its GPU
+    /// can time passes at all, so `perf.stats` can tell "unsupported" from "not back yet".
+    pub fn record_frame(&self, frame: FrameSample, gpu_timing: bool) {
+        lock(&self.live.frames).push(frame, gpu_timing);
     }
 
     /// The op batches agents applied since the last call, oldest first. The game applies each
@@ -1072,12 +1080,24 @@ impl Engine {
         width: u32,
         height: u32,
     ) -> Result<(Vec<Frame>, velay_render::FrameStats)> {
+        self.render_world_timed(world, specs, width, height).map(|(frames, stats, _)| (frames, stats))
+    }
+
+    /// [`Engine::render_world`], plus each image's GPU time by stage.
+    #[allow(clippy::type_complexity)]
+    fn render_world_timed(
+        &self,
+        world: World,
+        specs: &[CameraSpec],
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<Frame>, velay_render::FrameStats, Vec<Option<velay_render::GpuTimes>>)> {
         let views = Self::views(&world, specs)?;
         let gpu = self.gpu()?;
         let t0 = Instant::now();
         let r = gpu.render(world, views.clone(), width, height)?;
         *lock(&self.last_capture_ms) = Some(t0.elapsed().as_secs_f64() * 1000.0);
-        Ok((r.images.into_iter().zip(views).map(|((img, ms), v)| (img, ms, v)).collect(), r.stats))
+        Ok((r.images.into_iter().zip(views).map(|((img, ms), v)| (img, ms, v)).collect(), r.stats, r.gpu))
     }
 
     fn capture(&self, p: Value) -> Result<Value> {
@@ -1089,11 +1109,16 @@ impl Engine {
         if p.get("ui").and_then(Value::as_bool) == Some(false) {
             velay_ui::strip_screen_ui(&mut world);
         }
-        let (frames, stats) = self.render_world(world, &specs, width, height)?;
+        let (frames, stats, gpu) = self.render_world_timed(world, &specs, width, height)?;
         let t1 = Instant::now();
         let mut images = Vec::new();
-        for (img, ms, view) in frames {
-            images.push(image_json(&png(&img)?, json!({"eye": view.eye.to_array(), "render_ms": round3(ms)})));
+        for ((img, ms, view), g) in frames.into_iter().zip(gpu) {
+            let mut meta = json!({"eye": view.eye.to_array(), "render_ms": round3(ms)});
+            if let Some(g) = g {
+                meta["gpu_ms"] = json!(round3(g.frame_ms as f64));
+                meta["gpu_stages"] = stages_json(&g);
+            }
+            images.push(image_json(&png(&img)?, meta));
         }
         Ok(json!({
             "images": images, "width": width, "height": height, "target": t.label(),
@@ -1271,8 +1296,18 @@ impl Engine {
 
     fn perf(&self) -> Value {
         let hot = lock(&self.hot);
+        // Live sessions (a dev build's running game): what its frames cost on the device.
+        let frames: serde_json::Map<String, Value> = rd(&self.sessions)
+            .iter()
+            .filter_map(|(n, c)| {
+                let live = c.session.try_lock().ok()?.live.clone()?;
+                let summary = lock(&live.frames).summary();
+                Some((n.clone(), summary))
+            })
+            .collect();
         json!({
             "methods": self.stats.report(),
+            "frames": frames,
             "gpu": self.gpu_status(),
             "last_capture_ms": lock(&self.last_capture_ms).map(round3),
             "last_build_ms": hot.last_build_ms.map(round3),

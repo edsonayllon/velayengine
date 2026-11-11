@@ -26,9 +26,10 @@ impl Gpu {
         .context("no GPU adapter found")?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("velay"),
-            // Optional: lets the ID buffer report which triangle is under a pixel. Enabling it
-            // costs nothing; without it `IdBuffer::primitives` is `None`.
-            required_features: adapter.features() & wgpu::Features::PRIMITIVE_INDEX,
+            // Optional, and free to enable. PRIMITIVE_INDEX lets the ID buffer report which
+            // triangle is under a pixel (else `IdBuffer::primitives` is `None`); TIMESTAMP_QUERY
+            // times each pass on the GPU (else `FrameStats::gpu_ms` is `None`).
+            required_features: adapter.features() & (wgpu::Features::PRIMITIVE_INDEX | wgpu::Features::TIMESTAMP_QUERY),
             // The usual limits, lowered to what this adapter has: a simulator's GPU offers less
             // than the defaults in places (15 inter-stage variables, not 16), and asking for more
             // than it has fails the whole device.

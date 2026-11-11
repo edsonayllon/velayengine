@@ -8,6 +8,7 @@
 
 use crate::Gpu;
 use crate::resources::Resources;
+use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
 use velay_core::{EntityId, UiAlign, UiButton, UiImage, UiPanel, UiText, World};
@@ -490,8 +491,9 @@ impl UiPass {
         format: wgpu::TextureFormat,
         w: u32,
         h: u32,
+        timer: &GpuTimer,
     ) {
-        self.draw_layout(gpu, res, world, None, enc, target, format, w, h);
+        self.draw_layout(gpu, res, world, None, enc, target, format, w, h, timer, "ui");
     }
 
     /// Draws a world-space panel's UI into its own texture, cleared to transparent first, and
@@ -508,6 +510,7 @@ impl UiPass {
         format: wgpu::TextureFormat,
         w: u32,
         h: u32,
+        timer: &GpuTimer,
     ) {
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel") });
         // An empty pass clears the texture even when the panel has no UI yet.
@@ -523,11 +526,11 @@ impl UiPass {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timer.pass("panels"),
             occlusion_query_set: None,
             multiview_mask: None,
         }));
-        self.draw_layout(gpu, res, world, Some(panel), &mut enc, target, format, w, h);
+        self.draw_layout(gpu, res, world, Some(panel), &mut enc, target, format, w, h, timer, "panels");
         gpu.queue.submit([enc.finish()]);
     }
 
@@ -543,6 +546,8 @@ impl UiPass {
         format: wgpu::TextureFormat,
         w: u32,
         h: u32,
+        timer: &GpuTimer,
+        stage: &'static str,
     ) {
         let (fw, fh) = (w as f32, h as f32);
         if !self.build(gpu, res, world, panel, fw, fh) {
@@ -578,7 +583,7 @@ impl UiPass {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timer.pass(stage),
             occlusion_query_set: None,
             multiview_mask: None,
         });

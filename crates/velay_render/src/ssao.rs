@@ -3,6 +3,7 @@
 //! something only when it is on: the depth is kept (instead of discarded) and two fullscreen
 //! passes run, one at half resolution. Off (the default), nothing changes.
 
+use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
 
 const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -20,6 +21,7 @@ fn pass<'e>(
     enc: &'e mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
+    timer: &GpuTimer,
 ) -> wgpu::RenderPass<'e> {
     enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("ssao"),
@@ -30,7 +32,7 @@ fn pass<'e>(
             ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: timer.pass("ssao"),
         occlusion_query_set: None,
         multiview_mask: None,
     })
@@ -216,7 +218,14 @@ impl Ssao {
     }
 
     /// Computes AO from the depth and multiplies it into `hdr`.
-    pub fn run(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, hdr: &wgpu::TextureView, p: &SsaoParams) {
+    pub fn run(
+        &self,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        hdr: &wgpu::TextureView,
+        p: &SsaoParams,
+        timer: &GpuTimer,
+    ) {
         let Some(s) = &self.sized else { return };
         let u = SsaoUniform {
             proj: [p.p00, p.p11, p.near, p.far],
@@ -224,12 +233,12 @@ impl Ssao {
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         {
-            let mut ps = pass(enc, &s.ao, wgpu::LoadOp::Clear(wgpu::Color::WHITE));
+            let mut ps = pass(enc, &s.ao, wgpu::LoadOp::Clear(wgpu::Color::WHITE), timer);
             ps.set_pipeline(&self.ao_pipeline);
             ps.set_bind_group(0, &s.ao_bg, &[]);
             ps.draw(0..3, 0..1);
         }
-        let mut ps = pass(enc, hdr, wgpu::LoadOp::Load);
+        let mut ps = pass(enc, hdr, wgpu::LoadOp::Load, timer);
         ps.set_pipeline(&self.apply_pipeline);
         ps.set_bind_group(0, &s.apply_bg, &[]);
         ps.draw(0..3, 0..1);

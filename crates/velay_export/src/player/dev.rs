@@ -31,6 +31,8 @@ pub struct Dev {
     pub addr: String,
     last_publish: Option<Instant>,
     dirty: bool,
+    /// When the last frame was recorded, for the frame interval.
+    last_frame: Option<Instant>,
 }
 
 impl Dev {
@@ -45,7 +47,7 @@ impl Dev {
             let addr = server.addr.clone();
             log::info!("velay dev server on {addr} (session \"{SESSION}\")");
             link.log(format!("dev build serving the running game on {addr}"));
-            Ok(Dev { link, _server: server, addr, last_publish: None, dirty: true })
+            Ok(Dev { link, _server: server, addr, last_publish: None, dirty: true, last_frame: None })
         };
         match start() {
             Ok(d) => Some(d),
@@ -88,6 +90,17 @@ impl Dev {
             self.last_publish = Some(Instant::now());
             self.dirty = false;
         }
+    }
+
+    /// Records a frame the game just drew, for `perf.stats`: the time since the last one, the
+    /// renderer's CPU time, and GPU times by stage when a timed frame has come back.
+    pub fn frame(&mut self, renderer: &mut velay_render::Renderer) {
+        let now = Instant::now();
+        let interval_ms = self.last_frame.map(|t| now.duration_since(t).as_secs_f32() * 1000.0);
+        self.last_frame = Some(now);
+        let sample =
+            velay_server::FrameSample { interval_ms, cpu_ms: renderer.stats.cpu_ms, gpu: renderer.take_gpu_times() };
+        self.link.record_frame(sample, renderer.gpu_timing());
     }
 
     /// The engine behind the server (for tests and host tooling).

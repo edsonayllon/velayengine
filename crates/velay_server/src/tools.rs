@@ -131,7 +131,10 @@ fn builtin_json() -> Value {
         },
         {
             "name": "view.capture",
-            "description": "Render the world to images (default 960x540) and return them.",
+            "description": "Render the world to images (default 960x540) and return them. Each image carries gpu_ms (the frame's \
+    GPU time) and gpu_stages ([{stage, ms, passes}]: shadow, mirror, main, ssao, bloom, tonemap, painterly, ui, panels; the GPU time each \
+    adds) when the GPU has timestamp queries. That is the capture machine's GPU, and a first capture at a size pays one-off costs: for a \
+    device's frame budget read perf_stats frames from the running dev build.",
             "inputSchema": {"type": "object", "properties": with_target(json!({
                 "cameras": cameras.clone(),
                 "width": {"type": "integer"},
@@ -233,7 +236,9 @@ fn builtin_json() -> Value {
         },
         {
             "name": "perf.stats",
-            "description": "Per-method latency percentiles (p50/p90/p99/max ms), session sim speed, capture and build times.",
+            "description": "Per-method latency percentiles (p50/p90/p99/max ms), session sim speed, capture and build times. \
+    frames: for a running dev build (session 'device'), its last ~600 frames as drawn on the device: fps, interval_ms (frame to frame, \
+    what the player sees), cpu_ms, gpu_ms and gpu_stages (each {p50, p95, max}); gpu_timing false means the GPU can't time passes.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {

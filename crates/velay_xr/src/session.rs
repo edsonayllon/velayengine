@@ -79,7 +79,8 @@ unsafe fn create_gpu(xr_instance: &xr::Instance, system: xr::SystemId, sdk_versi
             .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
             .context("the XR GPU has no graphics queue")? as u32;
 
-        let features = wgpu::Features::empty();
+        // Timestamp queries time each pass on the GPU (dev builds report them in `perf.stats`).
+        let features = exposed.features & wgpu::Features::TIMESTAMP_QUERY;
         let dev_exts: Vec<&'static CStr> = exposed.adapter.required_device_extensions(features);
         let mut phd_features = exposed.adapter.physical_device_features(&dev_exts, features);
         let dev_ext_ptrs: Vec<_> = dev_exts.iter().map(|e| e.as_ptr()).collect();
@@ -512,9 +513,17 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 Fov { left: v.fov.angle_left, right: v.fov.angle_right, up: v.fov.angle_up, down: v.fov.angle_down };
             eyes.push(rig.eye_view(pose, fov, cam.near.max(0.01), cam.far));
         }
-        if let [left, right] = eyes.as_slice() {
+        let drawn = if let [left, right] = eyes.as_slice() {
             let targets = [&sc.eye_views[image][0], &sc.eye_views[image][1]];
             renderer.render_stereo(&xg.gpu, world, [left, right], targets, sc.format, sc.width, sc.height);
+            true
+        } else {
+            false
+        };
+        // Read from the world before `app` is borrowed again to log the frame.
+        let wants_room = world.view::<velay_core::Environment>().values().first().is_some_and(|e| e.passthrough);
+        if drawn {
+            app.rendered(&mut renderer);
         }
         sc.handle.release_image().map_err(xr_err("release"))?;
         let rect = xr::Rect2Di {
@@ -527,7 +536,6 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
             )
         };
         let layer_views = [proj(0), proj(1)];
-        let wants_room = world.view::<velay_core::Environment>().values().first().is_some_and(|e| e.passthrough);
         if wants_room && passthrough.is_none() && !passthrough_failed {
             if available.fb_passthrough {
                 let made = session.create_passthrough(xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION).and_then(|pt| {

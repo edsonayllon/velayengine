@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use velay_core::EntityId;
 use velay_core::World;
-use velay_render::{DebugView, FrameStats, Gpu, IdBuffer, Renderer, View};
+use velay_render::{DebugView, FrameStats, Gpu, GpuTimes, IdBuffer, Renderer, View};
 
 /// What one capture job produced: one image per view, with the GPU time each took.
 pub(crate) struct Rendered {
     pub images: Vec<(image::RgbaImage, f64)>,
+    /// Each image's GPU time by stage (`None` without timestamp queries).
+    pub gpu: Vec<Option<GpuTimes>>,
     pub stats: FrameStats,
     /// For an inspect job: the first view's ID buffer, then one solo buffer per requested set.
     pub ids: Option<(IdBuffer, Vec<IdBuffer>)>,
@@ -64,6 +66,7 @@ impl GpuWorker {
             for job in rx {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut images = Vec::with_capacity(job.views.len());
+                    let mut gpu_times = Vec::with_capacity(job.views.len());
                     for key in &job.refresh {
                         renderer.refresh_asset(key);
                     }
@@ -77,10 +80,11 @@ impl GpuWorker {
                             .map(|set| renderer.capture_ids(&gpu, &job.world, view, job.width, job.height, Some(set)))
                             .collect::<Result<Vec<_>>>()?;
                         images.push((img, t0.elapsed().as_secs_f64() * 1000.0));
+                        gpu_times.push(renderer.gpu_times().cloned());
                         if let Ok(mut e) = errors_out.lock() {
                             *e = renderer.asset_errors();
                         }
-                        return Ok(Rendered { images, stats: renderer.stats, ids: Some((ids, solos)) });
+                        return Ok(Rendered { images, gpu: gpu_times, stats: renderer.stats, ids: Some((ids, solos)) });
                     }
                     for (view, debug) in &job.views {
                         let t0 = std::time::Instant::now();
@@ -88,11 +92,12 @@ impl GpuWorker {
                         let img = renderer.capture(&gpu, &job.world, view, job.width, job.height);
                         renderer.debug = DebugView::Lit;
                         images.push((img?, t0.elapsed().as_secs_f64() * 1000.0));
+                        gpu_times.push(renderer.gpu_times().cloned());
                     }
                     if let Ok(mut e) = errors_out.lock() {
                         *e = renderer.asset_errors();
                     }
-                    Ok(Rendered { images, stats: renderer.stats, ids: None })
+                    Ok(Rendered { images, gpu: gpu_times, stats: renderer.stats, ids: None })
                 }))
                 .unwrap_or_else(|p| Err(anyhow!("the renderer panicked: {}", crate::engine::panic_message(&*p))));
                 let _ = job.reply.send(result);
