@@ -4,6 +4,7 @@
 //! understands every Velay command (`serve`, `mcp`, `view`, `play`, ...), so the game's own
 //! systems run in the dev server, in play sessions agents drive, and in the shipped build.
 
+pub mod agent_hook;
 mod app;
 mod hub;
 pub mod look;
@@ -45,6 +46,10 @@ COMMANDS
                               otherwise macOS Dictation types into it), pointing, history (Tab). Runs your own
                               Claude Code as the agent (--credits: Velay's own agent on credits,
                               or ANTHROPIC_API_KEY). --capture F renders one frame instead
+  tidy [--dry-run]            Remove old builds from the engine's and your projects' build folders
+                              (the hub does it daily); keeps what hot reload links to
+  agent-hook [working|idle]   Tell open studios an outside agent is working (Claude Code's hooks run
+                              it with the event on stdin); --install adds those hooks
   agent-proxy [--port 8787]   The reference credits proxy for Velay's agent (ANTHROPIC_API_KEY,
                               VELAY_PROXY_TOKEN; meters turns on the local ledger)
   new <dir> [--name N]        Create a project
@@ -144,6 +149,52 @@ fn is_switch(name: &str) -> bool {
 }
 
 /// Runs the Velay command line for `game`. Call this from your game's `main`.
+/// The build folders Velay makes: the engine's own (a development build), and each known
+/// project's `target`.
+fn build_folders() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let projects = hub::HubConfig::load().recent;
+    let mut targets: Vec<PathBuf> = velay_server::engine_target_dir().into_iter().collect();
+    for p in &projects {
+        let t = p.join("target");
+        if t.is_dir() && !targets.contains(&t) {
+            targets.push(t);
+        }
+    }
+    (targets, projects)
+}
+
+/// Removes the builds no build can use again (`velay_server::tidy`).
+fn tidy(dry: bool) -> velay_server::tidy::Report {
+    let (targets, projects) = build_folders();
+    let protect = velay_server::tidy::hot_links(&projects);
+    let mut r = velay_server::tidy::Report::default();
+    for t in targets {
+        r += velay_server::tidy::tidy_target(&t, &protect, dry);
+    }
+    r
+}
+
+/// Tidies the build folders in the background, at most once a day, so building games doesn't
+/// slowly fill the disk.
+fn tidy_daily() {
+    let stamp = velay_platform::velay_home().join("tidied");
+    let due = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().unwrap_or_default() > std::time::Duration::from_secs(24 * 3600))
+        .unwrap_or(true);
+    if !due {
+        return;
+    }
+    let _ = std::fs::create_dir_all(velay_platform::velay_home());
+    let _ = std::fs::write(&stamp, "");
+    std::thread::spawn(|| {
+        let r = tidy(false);
+        if r.files > 0 {
+            log::info!("tidied the build folders: {} files, {:.1} GB", r.files, r.bytes as f64 / 1e9);
+        }
+    });
+}
+
 pub fn run(game: Game) {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     if let Err(e) = run_cli(game, Args::parse()) {
@@ -210,7 +261,21 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 scroll: args.flag("scroll").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                 removed: args.has("removed"),
             });
+            if capture.is_none() {
+                tidy_daily();
+            }
             hub::run(game, &folders, capture)
+        }
+        "tidy" => {
+            let dry = args.has("dry-run");
+            let r = tidy(dry);
+            println!(
+                "{} {} files, {:.1} GB",
+                if dry { "would remove" } else { "removed" },
+                r.files,
+                r.bytes as f64 / 1e9
+            );
+            Ok(())
         }
         "view" => {
             let root = args.project_root()?;
@@ -374,6 +439,16 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
         }
         "doctor" => {
             println!("{}", serde_json::to_string_pretty(&velay_export::doctor::report())?);
+            Ok(())
+        }
+        "agent-hook" => {
+            if args.has("install") {
+                let path = agent_hook::install(&std::env::current_exe()?)?;
+                println!("Claude Code's hooks now tell open studios when it's working ({})", path.display());
+                return Ok(());
+            }
+            // A hook never fails the agent it runs in.
+            let _ = agent_hook::run(args.positional.first().map(String::as_str));
             Ok(())
         }
         "help" | "--help" | "-h" => {

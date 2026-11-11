@@ -462,3 +462,34 @@ fn the_preview_shows_what_the_games_code_draws() {
     s.update();
     assert!(s.frame_world(1280, 720).0.find("late").is_some());
 }
+
+/// The person follows along: an agent working through the server (their own Claude in a
+/// terminal) shows in the sphere, and the studio draws the session it works in, not only the
+/// game's first frame.
+#[test]
+fn an_agent_in_the_terminal_shows_in_the_sphere_and_the_view_follows_it() {
+    let root = project("follow", true);
+    let mut s = Studio::open(&root, velay_core::Game::empty()).unwrap();
+    s.update();
+    assert!(matches!(s.engine.ui_state().sphere, Sphere::Idle));
+    // An agent's call through the project's server.
+    let mut agent = velay_server::Client::for_project(&root, false).unwrap();
+    agent.call("sim.reset", json!({"session": "menus"})).unwrap();
+    agent
+        .call("world.apply_ops", json!({"session": "menus", "ops": [{"op": "spawn", "name": "menu_marker", "components": {}}]}))
+        .unwrap();
+    s.update();
+    assert!(matches!(s.engine.ui_state().sphere, Sphere::Thinking), "the sphere shows the agent at work");
+    let (world, _) = s.frame_world(640, 400);
+    assert!(world.find("menu_marker").is_some(), "the studio draws the session the agent works in");
+    // The agent's turn ends: the hub's picture of the world is redrawn from the game as it runs
+    // (the hub can't draw it itself, it doesn't run the game's code).
+    let picture = root.join(".velay/picture.png");
+    let _ = std::fs::remove_file(&picture);
+    agent.call("ui.agent", json!({"state": "idle"})).unwrap();
+    s.update();
+    assert!(matches!(s.engine.ui_state().sphere, Sphere::Idle), "the sphere rests when the turn ends");
+    if velay_render::Gpu::headless().is_ok() {
+        assert!(picture.is_file(), "the hub's picture is redrawn after an outside agent's turn");
+    }
+}

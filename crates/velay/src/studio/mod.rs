@@ -48,6 +48,8 @@ const GLOW_S: f32 = 1.6;
 /// The session holding the game's first frame: what the window shows while the game isn't running.
 /// Agents can capture it (`view.capture {session: "preview"}`) to see what the person sees.
 const PREVIEW: &str = "preview";
+/// The session the hub's picture of the world is drawn from.
+const PICTURE_SESSION: &str = "hub_picture";
 
 /// The game being played in the studio's window: a session stepped in real time on the
 /// person's own clicks and keys.
@@ -129,6 +131,19 @@ pub struct Studio {
     agent_session: Option<String>,
     /// The agent is in the middle of a turn.
     busy: bool,
+    /// The sphere is showing an agent that works through the server (not the studio's own).
+    remote: bool,
+    /// The world's picture in the hub should be redrawn: the studio opened without one, or an
+    /// agent working from outside finished a turn (its changes never pass through a step here).
+    picture_due: bool,
+    /// The due picture follows an outside agent's turn (so it's redrawn even if one exists).
+    picture_after_turn: bool,
+    /// The followed session and the window size it was last given.
+    followed_screen: Option<(String, [f32; 2])>,
+    /// The text bar is tucked away (remembered across launches, in `<velay home>/studio.json`).
+    tucked: bool,
+    /// This studio's record for `velay agent-hook` (removed when the studio closes).
+    _registration: crate::agent_hook::Registration,
     /// The request just sent, shown back as a quiet thought until the agent says or notes
     /// something: the sign that the words were taken in, where the last reply would otherwise sit.
     taking_in: Option<String>,
@@ -174,7 +189,11 @@ impl Studio {
             pid: std::process::id(),
         })?;
         let seen_head = engine.trunk().head();
+        let registration = crate::agent_hook::Registration::new(&project.root, &server.addr);
+        // The studio's own icons ship inside the app: put where its renderer looks for them.
+        velay_assets::put(project.root.join(overlay::EYE_ICON), overlay::EYE_PNG.to_vec());
         Ok(Studio {
+            _registration: registration,
             engine,
             root: project.root.clone(),
             _server: server,
@@ -220,6 +239,11 @@ impl Studio {
             mind: Mind::from_prefs(&prefs()),
             mind_open: false,
             agent_mind: None,
+            remote: false,
+            picture_due: true,
+            picture_after_turn: false,
+            followed_screen: None,
+            tucked: pref_on("tucked"),
             agent_session: None,
             busy: false,
             taking_in: None,
@@ -737,6 +761,16 @@ impl Studio {
     pub fn set_play_screen(&mut self, w: f32, h: f32) {
         if let Some(p) = &mut self.play {
             p.screen = [w, h];
+            return;
+        }
+        // The session the person follows lays itself out for their window (a phone-shaped
+        // window gets the game's upright layout), as it would if they were playing it.
+        let focus = self.engine.focus();
+        let Some(name) = focus.strip_prefix("session:").filter(|n| *n != PREVIEW) else { return };
+        let shape = (name.to_string(), [w, h]);
+        if self.followed_screen.as_ref() != Some(&shape) {
+            let _ = self.engine.call("sim.input", json!({"session": name, "events": [], "screen": [w, h]}));
+            self.followed_screen = Some(shape);
         }
     }
 
@@ -951,7 +985,98 @@ impl Studio {
         self.turn = (self.turn + self.spin * dt).rem_euclid(TAU);
     }
 
+    /// Tucks the text bar away or brings it back, and remembers the choice.
+    pub fn toggle_tuck(&mut self) {
+        self.tucked = !self.tucked;
+        // Folds like hands-free (the sphere to the foot, the bar to a capsule), microphone off.
+        self.hands_at = Some(Instant::now());
+        if self.tucked {
+            self.focused = false;
+        }
+        save_pref("tucked", json!(self.tucked));
+    }
+
+    /// The session the agent is working in, when it isn't the trunk: the person follows along
+    /// on the screen being built (a menu, a table mid-hand), not only the game's first frame.
+    fn followed_world(&self) -> Option<World> {
+        let focus = self.engine.focus();
+        let name = focus.strip_prefix("session:")?;
+        if name == PREVIEW {
+            return None;
+        }
+        self.engine.session_world(name).ok()
+    }
+
+    /// An agent working through the server (the person's own Claude in a terminal, MCP) shows
+    /// in the sphere like the studio's own: thinking while its calls come in, at rest after.
+    /// Draws the world's picture in the hub (`.velay/picture.png`) from the game as the person
+    /// sees it, framed for the hub's portrait tiles: the scene without the game's words over it
+    /// (they'd fight the hub's name band), unless the game is all screen UI and there's no scene
+    /// without it. The hub can't draw this itself: it doesn't run the game's own code.
+    fn write_picture(&mut self) {
+        self.picture_due = false;
+        self.refresh_preview();
+        let ui = !velay_ui::has_scene(&self.built_world());
+        let [w, h] = crate::hub::PICTURE;
+        let mut picture = json!({"width": w, "height": h, "ui": ui});
+        // Its own session, told the tile's shape, so the game lays itself out for a portrait
+        // picture (the preview session keeps whatever shape it had), and given half a second to
+        // settle into its first screen.
+        let laid_out = self
+            .engine
+            .call("sim.reset", json!({"session": PICTURE_SESSION}))
+            .and_then(|_| {
+                self.engine.call("sim.step", json!({"session": PICTURE_SESSION, "ticks": 30, "input": {"screen": [w, h]}}))
+            })
+            .is_ok();
+        if laid_out {
+            picture["session"] = json!(PICTURE_SESSION);
+        } else if self.preview_ok {
+            picture["session"] = json!(PREVIEW);
+        }
+        if let Some(src) = self.capture_to(picture, "picture.png") {
+            let _ = std::fs::create_dir_all(self.root.join(".velay"));
+            let _ = std::fs::rename(&src, self.root.join(".velay/picture.png"));
+        }
+    }
+
+    /// Whether a due picture is worth drawing now: always after an outside agent's turn; at
+    /// opening only when the world has none yet (drawing costs a capture).
+    fn has_picture_due_reason(&mut self) -> bool {
+        if self.root.join(".velay/picture.png").is_file() && !self.picture_after_turn {
+            self.picture_due = false;
+            return false;
+        }
+        self.picture_after_turn = false;
+        true
+    }
+
+    fn follow_remote_agent(&mut self) {
+        if self.busy || self.agent_question.is_some() {
+            return;
+        }
+        let active = self.engine.agent_active(std::time::Duration::from_secs(4));
+        let state = self.engine.ui_state().sphere;
+        if active && matches!(state, Sphere::Idle) {
+            self.remote = true;
+            self.set_state(Sphere::Thinking);
+        } else if !active && self.remote {
+            self.remote = false;
+            self.picture_due = true;
+            self.picture_after_turn = true;
+            if matches!(state, Sphere::Thinking | Sphere::Working) {
+                self.set_state(Sphere::Idle);
+            }
+        }
+    }
+
     pub fn update(&mut self) {
+        self.follow_remote_agent();
+        // Opened without a picture, or an outside agent's turn ended: redraw it once the world
+        // is still (no turn of the studio's own agent in progress).
+        if self.picture_due && !self.busy && !self.remote && self.has_picture_due_reason() {
+            self.write_picture();
+        }
         // Hover and presses ease toward where the pointer is: lit in about 0.12 s, sprung back
         // in about 0.2 s.
         let dt = self.eased_at.elapsed().as_secs_f32().min(0.1);
@@ -1021,17 +1146,7 @@ impl Studio {
                                 },
                             )
                         });
-                        // The world's picture in the hub, framed for its portrait tiles: the scene
-                        // without the game's words over it (they'd fight the hub's name band),
-                        // unless the game is all screen UI and there's no scene without it.
-                        let ui = !velay_ui::has_scene(&self.built_world());
-                        let mut picture = json!({"width": crate::hub::PICTURE[0], "height": crate::hub::PICTURE[1], "ui": ui});
-                        if self.preview_ok {
-                            picture["session"] = json!(PREVIEW);
-                        }
-                        if let Some(src) = self.capture_to(picture, "picture.png") {
-                            let _ = std::fs::rename(&src, self.root.join(".velay/picture.png"));
-                        }
+                        self.write_picture();
                     }
                 }
                 Signal::Exited(why) => {
@@ -1215,7 +1330,7 @@ impl Studio {
                 self.engine.session_world("play").unwrap_or_else(|_| self.engine.trunk().world.clone())
             }
             Some(_) => self.engine.session_world("demo").unwrap_or_else(|_| self.engine.trunk().world.clone()),
-            None => self.built_world(),
+            None => self.followed_world().unwrap_or_else(|| self.built_world()),
         };
         // What the person is pointing at stays marked until they point elsewhere or send: an
         // outline on something drawn on the screen, a steady light on something in the scene.
@@ -1284,6 +1399,7 @@ impl Studio {
             selected: self.selected && !self.input.is_empty(),
             mind: self.mind,
             mind_open: self.mind_open,
+            tucked: self.tucked,
             playing: self.play.is_some(),
             listen: self.listen,
             speak: self.speak,
@@ -1291,7 +1407,7 @@ impl Studio {
                 // Eased out whichever way it goes: fast at the start, soft at the end.
                 let k = self.hands_at.map_or(1.0, |at| (at.elapsed().as_secs_f32() / crate::look::PANEL).min(1.0));
                 let k = crate::look::ease_out(k);
-                if self.listen { k } else { 1.0 - k }
+                if self.listen || self.tucked { k } else { 1.0 - k }
             },
             subtitle,
             note,
@@ -1428,6 +1544,7 @@ impl Studio {
             // On the Model sheet the card takes a click only so it doesn't close; the bar is behind it.
             // In hands-free there is no bar to put the caret in.
             Action::Input => self.focused = !self.mind_open && !self.listen,
+            Action::ToggleTuck => self.toggle_tuck(),
             Action::ToggleListen => self.toggle_listen(),
             Action::ToggleSpeak => self.toggle_speak(),
             Action::TogglePlay => self.toggle_play(),
@@ -1829,6 +1946,8 @@ impl ApplicationHandler for App {
                     // The bar has no selection, so copy and cut take the whole line.
                     Key::Character(c) if shortcut(self.mods) => match c.to_lowercase().as_str() {
                         "a" => self.studio.select_all(),
+                        // Tuck the text bar away, or bring it back.
+                        "\\" => self.studio.toggle_tuck(),
                         // Close: back to the hub, when the studio was opened from it.
                         "w" => el.exit(),
                         "," => self.studio.toggle_mind(),

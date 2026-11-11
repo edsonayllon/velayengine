@@ -90,6 +90,9 @@ pub struct State {
     pub mind: Mind,
     /// The Model sheet is up.
     pub mind_open: bool,
+    /// The text bar is tucked away over a game (the person talks to their agent somewhere else,
+    /// e.g. Claude Code in a terminal): only the small sphere stays, and the game has the window.
+    pub tucked: bool,
     /// The subtitle line and its opacity (it fades).
     pub subtitle: Option<(String, f32)>,
     /// How far the subtitle has arrived, 0..1: a new line rises from the sphere as it appears.
@@ -169,6 +172,8 @@ pub enum Action {
     /// Choose a model, or an effort, on the Model sheet.
     Model(Model),
     Effort(Effort),
+    /// Tuck the text bar away (the "Hide" beside it), or bring it back (the sphere, while tucked).
+    ToggleTuck,
 }
 
 /// Width of the history panel, in UI units.
@@ -322,7 +327,7 @@ fn sphere(b: &mut B, st: &State, cx: f32, cy: f32, d: f32, z: i32) -> EntityId {
             ..Default::default()
         },
     );
-    // What a click lands on: the body itself, not its halo.
+    // What a click lands on: the body itself, not its halo. Tucked, it brings the bar back.
     let body = b.circle(cx, cy, d * scale, [0.0; 4], None, z + 1);
     b.act(body, Action::Input);
     body
@@ -535,10 +540,49 @@ fn bar(b: &mut B, st: &State, x: f32, bottom: f32, w: f32, in_panel: bool) {
         at += BAR_BUTTON + 4.0;
     }
     if !in_panel {
-        let bw = button_w("History", BUTTON_S, 0.0);
-        let rect = [at, row_y + (BAR_BUTTON - BUTTON_S) * 0.5, bw, BUTTON_S];
-        b.button(Some(bar), rect, "History", false, 97, Action::ToggleHistory);
-        at += bw + 8.0;
+        // History: a clock (what was made, step by step). An icon; pressing it says the rest.
+        let a = Action::ToggleHistory;
+        let (fill, rim, _) = look::button_colors(&T, false, b.lit(a));
+        let clock = b.panel(
+            Some(bar),
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [at, row_y + b.sink(a)],
+                size: [BAR_BUTTON, BAR_BUTTON],
+                color: fill,
+                corner_radius: BAR_BUTTON * 0.5,
+                border_width: 1.0,
+                border_color: rim,
+                z: 97,
+                ..Default::default()
+            },
+        );
+        b.act(clock, a);
+        clock_glyph(b, clock);
+        at += BAR_BUTTON + 8.0;
+        // Beside History, which also changes the view: hide the bar, so the game has the window
+        // (for a person talking to their agent elsewhere). It folds away as hands-free does.
+        if st.has_game {
+            let a = Action::ToggleTuck;
+            let (fill, rim, _) = look::button_colors(&T, false, b.lit(a));
+            let eye = b.panel(
+                Some(bar),
+                UiPanel {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [at, row_y + b.sink(a)],
+                    size: [BAR_BUTTON, BAR_BUTTON],
+                    color: fill,
+                    corner_radius: BAR_BUTTON * 0.5,
+                    border_width: 1.0,
+                    border_color: rim,
+                    z: 97,
+                    ..Default::default()
+                },
+            );
+            b.act(eye, a);
+            eye_glyph(b, eye);
+            at += BAR_BUTTON + 8.0;
+        }
     }
     // The mind, left of the microphone: which model works and how hard it thinks. Its right edge
     // is fixed, so it grows leftward when the words change and the round buttons never move.
@@ -617,6 +661,50 @@ fn speaker_glyph(b: &mut B, on: EntityId, speaks: bool) {
     }
 }
 
+/// The clock: its face and two hands. Opens the history.
+fn clock_glyph(b: &mut B, on: EntityId) {
+    let u = BAR_BUTTON / 38.0;
+    b.panel(
+        Some(on),
+        UiPanel {
+            anchor: UiAnchor::Center,
+            size: [18.0 * u, 18.0 * u],
+            color: [0.0; 4],
+            corner_radius: 9.0 * u,
+            border_width: 1.5,
+            border_color: T.text2(),
+            z: 98,
+            ..Default::default()
+        },
+    );
+    // The hands meet without overlapping (two flat shapes, side by side).
+    shape(b, on, [2.0, 5.5], [0.0, -3.9], 1.0, T.text2());
+    shape(b, on, [5.0, 2.0], [3.6, 0.0], 1.0, T.text2());
+}
+
+/// The studio's eye icon, as its renderer finds it (`Studio::open` puts the bytes there).
+pub const EYE_ICON: &str = "velay/icons/eye.png";
+/// The icon's picture: a pointed lens and a ring for the iris, white to be tinted.
+pub const EYE_PNG: &[u8] = include_bytes!("../../assets/icons/eye.png");
+
+/// The eye: a pointed lens and its iris (a picture, since its corners are points). Hides the bar.
+fn eye_glyph(b: &mut B, on: EntityId) {
+    let u = BAR_BUTTON / 38.0;
+    let e = b.world.spawn();
+    b.world.insert(e, velay_core::Parent { entity: on });
+    b.world.insert(
+        e,
+        velay_core::UiImage {
+            texture: EYE_ICON.into(),
+            anchor: UiAnchor::Center,
+            size: [22.0 * u, 15.8 * u],
+            tint: T.text2(),
+            z: 98,
+            ..Default::default()
+        },
+    );
+}
+
 /// The keyboard: its outline, three keys and the space bar. The way back to typing.
 fn keyboard_glyph(b: &mut B, on: EntityId) {
     let u = BAR_BUTTON / 38.0;
@@ -675,8 +763,7 @@ fn type_capsule_w() -> f32 {
 /// The way back to typing in hands-free: the bar, folded into a glass capsule ("Type", with a
 /// keyboard) in the bottom-right corner, where the bar slid to as it folded. It is quieter than
 /// the sphere and needs no legend. `cx`, `cy` are its centre.
-fn type_capsule(b: &mut B, cx: f32, cy: f32) {
-    let a = Action::ToggleListen;
+fn type_capsule(b: &mut B, cx: f32, cy: f32, a: Action) {
     let mut l = label("Type", CONTROL, SMALL, T.ink, UiAlign::Left, UiAnchor::Left);
     let w = type_capsule_w();
     let rect = [cx - w * 0.5, cy - BAR_BUTTON * 0.5 + b.sink(a), w, BAR_BUTTON];
@@ -1031,7 +1118,9 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     // with the bar, and the bar keeps clear of that much on both sides so it stays centred.
     // Hands-free (the microphone is on) has no bar at all, whichever mode it was entered from:
     // the sphere takes the bar's place at the foot, with the way back and the speaker beside it.
-    let hands_free = st.listen;
+    // Tucked looks like hands-free (the sphere at the foot, the bar folded into the corner), with
+    // the microphone off: the person talks to their agent elsewhere.
+    let hands_free = st.listen || st.tucked;
     let mode = if hands_free { Mode::Voice } else { st.mode };
     let companion = mode == Mode::Voice && st.has_game;
     let centred = mode == Mode::Chat && !st.has_game && st.question.is_none() && !panel_open;
@@ -1326,14 +1415,21 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
         let from = [cx - t_w * 0.5, t_bottom - t_h, t_w, t_h];
         let w = type_capsule_w();
         let to = [capsule[0] - w * 0.5, capsule[1] - BAR_BUTTON * 0.5, w, BAR_BUTTON];
-        folding_bar(&mut b, from, to, fold, if st.listen { Action::ToggleListen } else { Action::Input });
+        let back = if st.listen {
+            Action::ToggleListen
+        } else if st.tucked {
+            Action::ToggleTuck
+        } else {
+            Action::Input
+        };
+        folding_bar(&mut b, from, to, fold, back);
     } else if hands_free {
         // No bar: the person speaks, and points at the game while they do. Velay always answers
         // aloud here, so there is no speaker to turn off. Sphere and bar have both shifted right:
         // the sphere to the centre, the bar folded into "Type" in the bottom-right corner, the
         // sphere's old corner mirrored. What's being pointed at rides on the sphere's left,
         // balancing it; with no game yet (the big sphere is up in the middle) it's at the centre.
-        type_capsule(&mut b, capsule[0], capsule[1]);
+        type_capsule(&mut b, capsule[0], capsule[1], if st.listen { Action::ToggleListen } else { Action::ToggleTuck });
         if let Some(p) = &st.pointing {
             let half = if st.has_game { ORB_COLUMN * 0.5 } else { 0.0 };
             let room = if st.has_game { cx - half - left - EDGE } else { uw - left - 2.0 * ORB_COLUMN };
@@ -1348,10 +1444,30 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     b.actions
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use velay_core::Parent;
+
+    /// Tucked (the person talks to their agent elsewhere): no text bar over the game, the bar
+    /// folded into the corner capsule that brings it back, and the microphone stays off.
+    #[test]
+    fn tucked_folds_the_bar_away_without_listening() {
+        let mut st = state(Mode::Voice, true);
+        st.tucked = true;
+        st.hands = 1.0;
+        let mut w = World::new();
+        let acts = build(&mut w, &st, 1280.0, 800.0);
+        assert!(acts.iter().any(|a| a.1 == Action::ToggleTuck), "the capsule brings the bar back");
+        assert!(!acts.iter().any(|a| a.1 == Action::Send), "no text bar to send from");
+        assert!(!acts.iter().any(|a| a.1 == Action::ToggleListen), "nothing turns the microphone on");
+        st.tucked = false;
+        st.hands = 0.0;
+        let mut w = World::new();
+        let acts = build(&mut w, &st, 1280.0, 800.0);
+        assert!(acts.iter().any(|a| a.1 == Action::ToggleTuck), "the eye sits beside History in the bar");
+    }
 
     fn state(mode: Mode, has_game: bool) -> State {
         State {
@@ -1377,6 +1493,7 @@ mod tests {
             selected: false,
             mind: Mind::default(),
             mind_open: false,
+            tucked: false,
             setup: None,
             arrive: 1.0,
             touch: Touch::default(),

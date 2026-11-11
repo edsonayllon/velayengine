@@ -273,6 +273,11 @@ fn library_links(deps: &Path, hot: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The engine's own build folder (`target`), when this is a development build.
+pub fn engine_target_dir() -> Option<PathBuf> {
+    Some(deps_dir().ok()?.parent()?.parent()?.to_path_buf())
+}
+
 fn deps_dir() -> Result<PathBuf> {
     if let Ok(d) = std::env::var("VELAY_DEPS_DIR") {
         return Ok(PathBuf::from(d));

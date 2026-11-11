@@ -277,7 +277,20 @@ pub struct Engine {
     /// Where the agent is working: the session or branch it last stepped, edited, captured or
     /// inspected (`session:play`), else `trunk`. A view of `focus` follows it.
     focus: Mutex<String>,
+    /// When an agent last worked through the server (the terminal's Claude, MCP), so the
+    /// person's side can show it working even when the studio didn't start it.
+    agent_seen: Mutex<Option<Instant>>,
+    /// Until when an agent said it's working (`ui.agent {state: "working"}`, from Claude Code's
+    /// hooks: a turn's whole length, not only its engine calls).
+    agent_until: Mutex<Option<Instant>>,
 }
+
+/// How long `ui.agent working` holds without another word: a turn that dies without `idle`
+/// doesn't leave the sphere thinking forever.
+const AGENT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Calls from outside that aren't an agent working: watching and playing.
+const PASSIVE: [&str; 6] = ["sim.input", "engine.status", "ui.feed", "ui.state", "perf.stats", "engine.methods"];
 
 /// What a request reads or renders: the trunk, a branch, or a play session.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -421,6 +434,8 @@ impl Engine {
             runners: Mutex::default(),
             me: std::sync::OnceLock::new(),
             focus: Mutex::new("trunk".into()),
+            agent_seen: Mutex::new(None),
+            agent_until: Mutex::new(None),
         })
     }
 
@@ -578,6 +593,35 @@ impl Engine {
         lock(&self.focus).clone()
     }
 
+    /// Notes a call that came through the server: unless it's only watching or playing
+    /// ([`PASSIVE`]), an agent is at work.
+    pub fn note_remote_call(&self, method: &str) {
+        if !PASSIVE.contains(&method) {
+            *lock(&self.agent_seen) = Some(Instant::now());
+        }
+    }
+
+    /// Whether an agent is working: it said so (`ui.agent`), or it called through the server
+    /// within `within`.
+    pub fn agent_active(&self, within: std::time::Duration) -> bool {
+        lock(&self.agent_until).is_some_and(|t| Instant::now() < t) || lock(&self.agent_seen).is_some_and(|t| t.elapsed() <= within)
+    }
+
+    /// `ui.agent {state}`: an agent outside the studio says it's `working` (a turn began, a
+    /// tool ran) or `idle` (the turn ended).
+    fn agent_state(&self, p: Value) -> Result<Value> {
+        let state = p["state"].as_str().unwrap_or("");
+        match state {
+            "working" => *lock(&self.agent_until) = Some(Instant::now() + AGENT_HOLD),
+            "idle" => {
+                *lock(&self.agent_until) = None;
+                *lock(&self.agent_seen) = None;
+            }
+            other => bail!("ui.agent state is \"working\" or \"idle\", not {other:?}"),
+        }
+        Ok(json!({"state": state}))
+    }
+
     /// Notes where an agent's call worked, for views that follow the agent.
     fn note_focus(&self, method: &str, p: &Value) {
         const WORK: [&str; 8] =
@@ -651,6 +695,7 @@ impl Engine {
             "view.capture" => self.capture(p),
             "view.inspect" => self.inspect(p),
             "device.recording" => self.recording(p),
+            "ui.agent" => self.agent_state(p),
             "ui.say" | "ui.ask" | "ui.answer" | "ui.tell" | "ui.status" | "ui.feed" | "ui.demo" => {
                 self.ui_call(method, p)
             }

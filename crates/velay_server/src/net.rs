@@ -21,6 +21,21 @@ use std::time::{Duration, Instant};
 
 /// Serves an engine on `addr` (use port 0 for any free port). Blocks forever.
 pub fn serve(engine: Engine, addr: &str) -> Result<()> {
+    // One engine per project: a second server would split the agent's work from what the
+    // person watches (the studio serves its project itself).
+    if let Some(p) = engine.project()
+        && let Some(info) = p.read_server_info()
+        && info.pid != std::process::id()
+        && Client::connect(&info.addr).is_ok()
+    {
+        bail!(
+            "{} is already served at {} (process {}, e.g. the studio); agents reach it with `velay call`, \
+             so there's nothing to start",
+            p.root.display(),
+            info.addr,
+            info.pid
+        );
+    }
     let listener = TcpListener::bind(addr)?;
     let local = listener.local_addr()?.to_string();
     if let Some(p) = engine.project() {
@@ -114,6 +129,7 @@ fn serve_requests(engine: &Arc<Engine>, stream: TcpStream, writer: &Writer, clos
                 .spawn(move || push_updates(&engine, &writer, &target, &closed))?;
             continue;
         }
+        engine.note_remote_call(method);
         let reply = match engine.call_shared(method, params) {
             Ok(result) => json!({"id": id, "result": result}),
             Err(e) => json!({"id": id, "error": format!("{e:#}")}),

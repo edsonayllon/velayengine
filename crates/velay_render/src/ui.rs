@@ -29,6 +29,16 @@ struct Quad {
     color: [f32; 4],
     color2: [f32; 4],
     params: [f32; 4],
+    /// Per-corner radii in pixels, or `NO_RADII` for the one radius in `params`.
+    radii: [f32; 4],
+}
+
+/// A quad without per-corner radii.
+const NO_RADII: [f32; 4] = [-1.0; 4];
+
+/// A panel's per-corner radii in pixels, if it has them.
+fn panel_radii(panel: &velay_core::UiPanel, unit: f32) -> [f32; 4] {
+    if panel.corner_radii.iter().all(|r| *r <= 0.0) { NO_RADII } else { panel.corner_radii.map(|r| r.max(0.0) * unit) }
 }
 
 #[repr(C)]
@@ -250,7 +260,7 @@ impl UiPass {
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<Quad>() as u64,
                             step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4],
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
                         })],
                         compilation_options: Default::default(),
                     },
@@ -339,6 +349,11 @@ impl UiPass {
                 res.texture_for(&gpu.device, &gpu.queue, &im.texture);
             }
         }
+        for (_, p) in panels.iter() {
+            if !p.texture.is_empty() {
+                res.texture_for(&gpu.device, &gpu.queue, &p.texture);
+            }
+        }
         self.fonts.root = res.asset_root.clone();
         let layout = {
             let res = &*res;
@@ -356,6 +371,25 @@ impl UiPass {
             let e = el.entity;
             self.clip = el.clip;
             let panel = panels.get(e);
+            if let Some(panel) = panel
+                && panel.shadow_color[3] > 0.0
+                && panel.orb <= 0.0
+            {
+                // A hard shadow: the panel's shape, offset, in one flat colour.
+                let [ox, oy] = panel.shadow_offset;
+                let r = el.rect;
+                self.push(
+                    None,
+                    Quad {
+                        rect: [r[0] + ox * unit, r[1] + oy * unit, r[2], r[3]],
+                        uv: [0.0; 4],
+                        color: linear(panel.shadow_color, el.opacity),
+                        color2: [0.0; 4],
+                        params: [0.0, panel.corner_radius * unit, 0.0, 0.0],
+                        radii: panel_radii(panel, unit),
+                    },
+                );
+            }
             if let Some(panel) = panel {
                 let color = linear(panel.color, el.opacity);
                 let mut border = linear(panel.border_color, el.opacity);
@@ -375,8 +409,32 @@ impl UiPass {
                         } else {
                             [0.0, panel.corner_radius * unit, panel.border_width * unit, panel.wash.clamp(0.0, 1.0)]
                         },
+                        radii: if panel.orb > 0.0 { NO_RADII } else { panel_radii(panel, unit) },
                     },
                 );
+                if !panel.texture.is_empty() && panel.orb <= 0.0 {
+                    // The texture over the fill: a crop of it as big as the panel when it has a
+                    // span (the same grain on every panel), else stretched over it.
+                    let id = res.texture_for(&gpu.device, &gpu.queue, &panel.texture);
+                    let r = el.rect;
+                    let uv = if panel.texture_span > 0.0 {
+                        let span = panel.texture_span * unit;
+                        [0.0, 0.0, (r[2] / span).min(1.0), (r[3] / span).min(1.0)]
+                    } else {
+                        [0.0, 0.0, 1.0, 1.0]
+                    };
+                    self.push(
+                        Some(id),
+                        Quad {
+                            rect: r,
+                            uv,
+                            color: linear([1.0; 4], el.opacity),
+                            color2: [0.0; 4],
+                            params: [1.0, panel.corner_radius * unit, 0.0, 0.0],
+                            radii: panel_radii(panel, unit),
+                        },
+                    );
+                }
             }
             if let (Some(im), Some(rect)) = (images.get(e), el.image_rect) {
                 let id = res.texture_for(&gpu.device, &gpu.queue, &im.texture);
@@ -387,8 +445,10 @@ impl UiPass {
                         rect,
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: linear(im.tint, alpha),
-                        color2: [0.0; 4],
+                        // Images carry their turn (radians) in the second colour.
+                        color2: [im.rotation.to_radians(), 0.0, 0.0, 0.0],
                         params: [1.0, im.corner_radius * unit, 0.0, 0.0],
+                        radii: NO_RADII,
                     },
                 );
             }
@@ -414,6 +474,7 @@ impl UiPass {
                         color: [0.0; 4],
                         color2: linear(b.focus_color, el.opacity),
                         params: [0.0, radius, g, 0.0],
+                        radii: panel.map(|p| panel_radii(p, unit)).filter(|r| r[0] >= 0.0).map(|r| r.map(|x| x + g)).unwrap_or(NO_RADII),
                     },
                 );
             }
@@ -459,12 +520,12 @@ impl UiPass {
                 let rect = [r[0] + shadow_offset, r[1] + shadow_offset, r[2], r[3]];
                 self.push(
                     None,
-                    Quad { rect, uv: *uv, color: shadow_color, color2: [0.0; 4], params: [3.0, 0.0, 0.0, blur] },
+                    Quad { rect, uv: *uv, color: shadow_color, color2: [0.0; 4], params: [3.0, 0.0, 0.0, blur], radii: NO_RADII },
                 );
             }
         }
         for (rect, uv) in glyph_quads {
-            self.push(None, Quad { rect, uv, color, color2: [0.0; 4], params: [2.0, 0.0, 0.0, 0.0] });
+            self.push(None, Quad { rect, uv, color, color2: [0.0; 4], params: [2.0, 0.0, 0.0, 0.0], radii: NO_RADII });
         }
         true
     }

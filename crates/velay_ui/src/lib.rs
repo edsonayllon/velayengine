@@ -67,7 +67,28 @@ impl Fonts {
         }
     }
 
-    /// The font index for a `UiText.font` name, loading a project font file on first use. A
+    /// Loads a font, set to `axes` (`wght=500,opsz=36`) when it's a variable font. An axis the
+/// font doesn't have is an error naming it.
+fn with_axes(bytes: Vec<u8>, axes: &str) -> Result<FontArc, String> {
+    use ab_glyph::VariableFont;
+    let mut font = ab_glyph::FontVec::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
+    for part in axes.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (tag, value) = part.split_once('=').ok_or_else(|| format!("axis {part:?} isn't tag=value"))?;
+        let value: f32 = value.trim().parse().map_err(|_| format!("axis {tag} value {value:?} isn't a number"))?;
+        let tag = tag.trim().as_bytes();
+        let Ok(tag) = <[u8; 4]>::try_from(tag) else {
+            return Err(format!("axis tag {:?} isn't four letters", String::from_utf8_lossy(tag)));
+        };
+        if !font.set_variation(&tag, value) {
+            let have: Vec<String> =
+                font.variations().iter().map(|v| String::from_utf8_lossy(&v.tag).into_owned()).collect();
+            return Err(format!("no axis {} (it has {})", String::from_utf8_lossy(&tag), have.join(", ")));
+        }
+    }
+    Ok(FontArc::new(font))
+}
+
+/// The font index for a `UiText.font` name, loading a project font file on first use. A
     /// file that fails to load falls back to `sans` and is reported in [`Fonts::errors`].
     pub fn index(&mut self, name: &str) -> u32 {
         if let Some(i) = builtin_index(name) {
@@ -76,14 +97,16 @@ impl Fonts {
         if let Some(i) = self.files.get(name) {
             return i.unwrap_or(1);
         }
+        // A variable font's axes follow the path: `Jost.ttf#wght=500,opsz=36`.
+        let (file, axes) = name.split_once('#').unwrap_or((name, ""));
         let path = match &self.root {
-            Some(r) => r.join(name),
-            None => PathBuf::from(name),
+            Some(r) => r.join(file),
+            None => PathBuf::from(file),
         };
         let loaded = match velay_assets::read(&path) {
             // On its way (the web): `sans` for now, asked again next time.
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return 1,
-            r => r.map_err(|e| format!("{e}")).and_then(|bytes| FontArc::try_from_vec(bytes).map_err(|e| format!("{e}"))),
+            r => r.map_err(|e| format!("{e}")).and_then(|bytes| Self::with_axes(bytes, axes)),
         };
         let idx = match loaded {
             Ok(f) => {
@@ -248,11 +271,30 @@ pub fn text_block_scaled(fonts: &mut Fonts, t: &UiText, unit: f32, text_scale: f
     let f = fonts.get(font);
     let px = (t.font_size * unit * text_scale.clamp(0.5, 4.0)).max(1.0);
     let max_width = t.max_width * unit;
-    let lines = if t.align == UiAlign::Center {
+    // A headline that shrinks to its width instead of wrapping.
+    let px = if t.shrink && max_width > 0.0 {
+        let wide = layout(f, px, &t.text, 0.0).iter().map(|l| l.width).fold(0.0, f32::max);
+        if wide > max_width { (px * max_width / wide).max(1.0) } else { px }
+    } else {
+        px
+    };
+    let max_width = if t.shrink { 0.0 } else { max_width };
+    let mut lines = if t.align == UiAlign::Center {
         layout_balanced(f, px, &t.text, max_width)
     } else {
         layout(f, px, &t.text, max_width)
     };
+    if t.max_lines > 0 {
+        // Cut to the lines allowed; the last ends in "…" if text was cut or a word too long to
+        // break runs past the width.
+        let cut = lines.len() > t.max_lines as usize;
+        lines.truncate(t.max_lines as usize);
+        if let Some(last) = lines.last_mut()
+            && (cut || (max_width > 0.0 && last.width > max_width))
+        {
+            ellipsize(f, px, last, max_width);
+        }
+    }
     let sf = f.as_scaled(px_scale(f, px));
     let advance = t.line_height * px;
     let width = lines.iter().map(|l| l.width).fold(0.0, f32::max);
@@ -306,9 +348,26 @@ pub fn has_scene(world: &World) -> bool {
 
 /// Takes the screen UI off `world`: every `UiPanel`, `UiText`, `UiImage`, `UiButton` and
 /// `UiScroll` not inside a world-space panel loses those components, so a render shows the scene
-/// alone. UI on `UiWorld` panels is part of the scene and stays. Used for pictures of a game
-/// (the hub's tiles), where the game's own words would fight whatever is laid over the picture.
+/// alone. UI on `UiWorld` panels is part of the scene and stays, and so does screen art the game
+/// tags `decor` (with what's under it): a fan of cards or drifting shapes is the picture, not
+/// words over it. Used for pictures of a game (the hub's tiles), where the game's own words
+/// would fight whatever is laid over the picture.
 pub fn strip_screen_ui(world: &mut World) {
+    let decor = |e: EntityId| {
+        let tags = world.view::<velay_core::Tags>();
+        let parents = world.view::<Parent>();
+        let mut cur = e;
+        for _ in 0..64 {
+            if tags.get(cur).is_some_and(|t| t.0.iter().any(|x| x == "decor")) {
+                return true;
+            }
+            match parents.get(cur).map(|p| p.entity).filter(|p| *p != cur) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    };
     let screen: Vec<EntityId> = world
         .entities()
         .filter(|&e| {
@@ -318,6 +377,7 @@ pub fn strip_screen_ui(world: &mut World) {
                 || world.has::<UiButton>(e)
                 || world.has::<UiScroll>(e))
                 && panel_of(world, e).is_none()
+                && !decor(e)
         })
         .collect();
     for e in screen {
@@ -442,6 +502,26 @@ fn layout_tree(
         img_sizes.insert(e, image_box(im, px.unwrap_or((1, 1)), unit));
     }
 
+    // Stacks: each visible child moves down by what its earlier siblings take up (pixels), and
+    // a fitted stack is as tall as its children (worked out innermost first).
+    let stacks = world.view::<velay_core::UiStack>();
+    let mut stacked: FxHashMap<EntityId, f32> = FxHashMap::default();
+    let mut fitted: FxHashMap<EntityId, f32> = FxHashMap::default();
+    if !stacks.is_empty() {
+        // `ids` is in id order, so siblings stack in spawn order.
+        let mut kids: FxHashMap<EntityId, Vec<EntityId>> = FxHashMap::default();
+        for &e in &ids {
+            if let Some(p) = ui_parent(e).filter(|p| stacks.contains(*p)) {
+                kids.entry(p).or_default().push(e);
+            }
+        }
+        let sizes = Sizes { panels: &panels, images: &images, texts: &texts, blocks: &blocks, img_sizes: &img_sizes, unit };
+        let mut seen = rustc_hash::FxHashSet::default();
+        for &e in kids.keys() {
+            stack_height(e, &sizes, &stacks, &kids, &mut stacked, &mut fitted, &mut seen, 0);
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct Placed {
         rect: [f32; 4],
@@ -451,10 +531,19 @@ fn layout_tree(
     }
     let own = |e: EntityId, container: [f32; 4]| -> ([f32; 4], f32, bool) {
         let px2 = |v: [f32; 2]| [v[0] * unit, v[1] * unit];
+        // In a stack, the container's top is below the siblings before it.
+        let container = match stacked.get(&e) {
+            Some(&dy) => [container[0], container[1] + dy, container[2], container[3]],
+            None => container,
+        };
         if let Some(p) = panels.get(e) {
             let size = [
                 if p.size[0] <= 0.0 { container[2] } else { p.size[0] * unit },
-                if p.size[1] <= 0.0 { container[3] } else { p.size[1] * unit },
+                match fitted.get(&e) {
+                    Some(&h) => h,
+                    None if p.size[1] <= 0.0 => container[3],
+                    None => p.size[1] * unit,
+                },
             ];
             return (place(container, p.anchor, px2(p.offset), size), p.opacity, p.visible);
         }
@@ -645,7 +734,8 @@ impl Default for CheckOptions {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Issue {
     /// `off_screen`, `clipped_by_screen`, `overflows_parent`, `overflows_width`, `small_glyphs`,
-    /// `missing_glyph`, `text_overlap`, `panel_overlap` or `focus_ring_clipped`.
+    /// `missing_glyph`, `text_overlap`, `panel_overlap`, `focus_ring_clipped` or
+    /// `clipped_by_viewport`.
     pub kind: &'static str,
     pub entity: EntityId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -687,10 +777,18 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
     let inside = |a: [f32; 4], b: [f32; 4]| {
         a[0] >= b[0] - 0.5 && a[1] >= b[1] - 0.5 && a[0] + a[2] <= b[0] + b[2] + 0.5 && a[1] + a[3] <= b[1] + b[3] + 0.5
     };
+    // Tags a game sets on purpose: `decor` (moving background art that may drift past the
+    // edges) skips every check for it and what's under it; `overlap_ok` (the parts of a
+    // lockup set tight on purpose, like a wordmark) skips only the overlap checks.
+    let tags = world.view::<velay_core::Tags>();
+    let tagged = |e: EntityId, tag: &str| {
+        layout.up(e, |a| tags.get(a).is_some_and(|t| t.0.iter().any(|x| x == tag))).is_some()
+            || tags.get(e).is_some_and(|t| t.0.iter().any(|x| x == tag))
+    };
     let mut drawn_text: Vec<(EntityId, [f32; 4])> = Vec::new();
     for el in &layout.elements {
         // Hidden, transparent or scrolled wholly out of its viewport: nothing to look at.
-        if !el.drawn() {
+        if !el.drawn() || tagged(el.entity, "decor") {
             continue;
         }
         let e = el.entity;
@@ -712,6 +810,35 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
                 ),
             );
             continue;
+        }
+        // In a viewport that scrolls only one way, running past it the other way is a cut, not
+        // something scrolling reaches (a headline past the edge of an upright page).
+        if scrolled
+            && el.text.is_some()
+            && let Some(v) = layout.up(e, |a| scrolls.contains(a)).filter(|&v| v != e)
+            && let (Some(view), Some(s)) = (layout.get(v), scrolls.get(v))
+        {
+            let vr = view.rect;
+            let past_x = !s.horizontal && (shown[0] < vr[0] - 0.5 || shown[0] + shown[2] > vr[0] + vr[2] + 0.5);
+            let past_y = !s.vertical && (shown[1] < vr[1] - 0.5 || shown[1] + shown[3] > vr[1] + vr[3] + 0.5);
+            if past_x || past_y {
+                issue(
+                    "clipped_by_viewport",
+                    e,
+                    Some(v),
+                    format!(
+                        "[{}, {}, {}, {}] runs past its viewport [{}, {}, {}, {}], which doesn't scroll that way",
+                        r(shown[0]),
+                        r(shown[1]),
+                        r(shown[2]),
+                        r(shown[3]),
+                        r(vr[0]),
+                        r(vr[1]),
+                        r(vr[2]),
+                        r(vr[3])
+                    ),
+                );
+            }
         }
         if !scrolled && !inside(shown, screen) {
             issue(
@@ -787,7 +914,9 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
                 Some(c) => intersect(tr, c),
                 None => Some(tr),
             };
-            if let Some(v) = visible {
+            if let Some(v) = visible
+                && !tagged(e, "overlap_ok")
+            {
                 drawn_text.push((e, v));
             }
         }
@@ -843,7 +972,13 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
     let opaque: Vec<&Element> = layout
         .elements
         .iter()
-        .filter(|el| el.drawn() && el.has_panel && panels.get(el.entity).is_some_and(|p| p.color[3] * el.opacity >= 0.5))
+        .filter(|el| {
+            el.drawn()
+                && el.has_panel
+                && panels.get(el.entity).is_some_and(|p| p.color[3] * el.opacity >= 0.5)
+                && !tagged(el.entity, "decor")
+                && !tagged(el.entity, "overlap_ok")
+        })
         .collect();
     for (i, a) in opaque.iter().enumerate() {
         for b in &opaque[i + 1..] {
@@ -975,6 +1110,79 @@ pub fn layout_balanced(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<
     best
 }
 
+/// What a stack needs to measure its children.
+struct Sizes<'a> {
+    panels: &'a velay_core::storage::SparseSet<UiPanel>,
+    images: &'a velay_core::storage::SparseSet<UiImage>,
+    texts: &'a velay_core::storage::SparseSet<UiText>,
+    blocks: &'a FxHashMap<EntityId, TextBlock>,
+    img_sizes: &'a FxHashMap<EntityId, [f32; 2]>,
+    unit: f32,
+}
+
+/// The height `e` takes in a stack (pixels), placing its own children if it stacks them:
+/// a fitted stack's is its children's, anything else's its own size. `None` when it isn't drawn.
+#[allow(clippy::too_many_arguments)]
+fn stack_height(
+    e: EntityId,
+    s: &Sizes,
+    stacks: &velay_core::storage::SparseSet<velay_core::UiStack>,
+    kids: &FxHashMap<EntityId, Vec<EntityId>>,
+    stacked: &mut FxHashMap<EntityId, f32>,
+    fitted: &mut FxHashMap<EntityId, f32>,
+    seen: &mut rustc_hash::FxHashSet<EntityId>,
+    depth: u32,
+) -> Option<(f32, f32)> {
+    let (offset_y, own, visible) = if let Some(p) = s.panels.get(e) {
+        (p.offset[1], p.size[1].max(0.0) * s.unit, p.visible)
+    } else if let Some(im) = s.images.get(e) {
+        (im.offset[1], s.img_sizes.get(&e).map(|z| z[1]).unwrap_or(0.0), im.visible)
+    } else {
+        let t = s.texts.get(e)?;
+        (t.offset[1], s.blocks.get(&e).map(|b| b.size[1]).unwrap_or(0.0), t.visible)
+    };
+    let mut height = own;
+    // Place this element's children once (a parent cycle or a very deep tree stops here).
+    if let Some(stack) = stacks.get(e)
+        && depth < 32
+        && seen.insert(e)
+    {
+        let mut run: Option<f32> = None;
+        for &c in kids.get(&e).map(Vec::as_slice).unwrap_or(&[]) {
+            let Some((dy, h)) = stack_height(c, s, stacks, kids, stacked, fitted, seen, depth + 1) else { continue };
+            let start = run.map_or(0.0, |r| r + stack.gap * s.unit);
+            stacked.insert(c, start);
+            run = Some(start + dy + h);
+        }
+        if stack.fit && s.panels.contains(e) {
+            height = run.unwrap_or(0.0);
+            fitted.insert(e, height);
+        }
+    } else if let Some(&h) = fitted.get(&e) {
+        height = h;
+    }
+    visible.then_some((offset_y * s.unit, height))
+}
+
+/// Ends a line that was cut short with "…", dropping glyphs until it fits in `max_width`
+/// (0 = no limit) with the ellipsis on.
+fn ellipsize(f: &FontArc, px: f32, line: &mut Line, max_width: f32) {
+    let sf = f.as_scaled(px_scale(f, px));
+    let dots = f.glyph_id('…');
+    let dots_w = sf.h_advance(dots);
+    let end = |l: &Line| l.glyphs.last().map(|&(g, x)| x + sf.h_advance(g)).unwrap_or(0.0);
+    while max_width > 0.0 && !line.glyphs.is_empty() && end(line) + dots_w > max_width {
+        line.glyphs.pop();
+    }
+    // No dangling space or punctuation before the ellipsis.
+    while line.glyphs.last().is_some_and(|&(g, _)| [' ', ',', '.', ';', ':'].iter().any(|&c| g == f.glyph_id(c))) {
+        line.glyphs.pop();
+    }
+    let x = end(line);
+    line.glyphs.push((dots, x));
+    line.width = x + dots_w;
+}
+
 /// Greedy word wrap: breaks at spaces once a line passes `max_width` pixels (0 = never), and at
 /// every `\n`. Pen positions include kerning.
 pub fn layout(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<Line> {
@@ -1026,6 +1234,134 @@ pub fn layout(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<Line> {
 mod tests {
     use super::*;
     use velay_core::{Op, ops::apply_batch};
+
+    /// Tags a game sets on purpose: `decor` art may drift off the screen, `overlap_ok` text may
+    /// be set tight; anything else is still checked.
+    /// A stack puts each child below the last; a wrapped paragraph pushes the next one down,
+    /// and a hidden child takes no room.
+    #[test]
+    fn a_stack_places_children_one_under_another() {
+        let mut w = World::new();
+        let page = w.spawn();
+        w.insert(page, UiPanel { anchor: UiAnchor::TopLeft, size: [300.0, 600.0], ..Default::default() });
+        w.insert(page, velay_core::UiStack { gap: 10.0, fit: false });
+        let mut kids = Vec::new();
+        for (i, text) in ["Heading", "A paragraph long enough that it wraps onto several lines in a narrow column.", "Hidden", "After"].iter().enumerate() {
+            let e = w.spawn();
+            w.insert(e, velay_core::Parent { entity: page });
+            w.insert(e, UiText { text: (*text).into(), font_size: 20.0, max_width: 280.0, align: UiAlign::Left, anchor: UiAnchor::TopLeft, visible: i != 2, ..Default::default() });
+            kids.push(e);
+        }
+        let mut fonts = Fonts::new(None);
+        let l = layout_world(&w, &mut fonts, 1280.0, 720.0, &mut |_| None);
+        let r = |e| l.get(e).unwrap().rect;
+        assert_eq!(r(kids[0])[1], 0.0);
+        assert!((r(kids[1])[1] - (r(kids[0])[3] + 10.0)).abs() < 0.01, "below the heading, one gap down");
+        assert!(r(kids[1])[3] > 50.0, "the paragraph wraps");
+        assert!((r(kids[3])[1] - (r(kids[1])[1] + r(kids[1])[3] + 10.0)).abs() < 0.01, "the hidden one takes no room");
+    }
+
+    /// A fitted stack is as tall as its children, and fitted stacks nest: a plate holding a
+    /// column of wrapped text and a button grows when the column is narrower.
+    #[test]
+    fn a_fitted_stack_is_as_tall_as_what_it_holds() {
+        let plate_height = |width: f32| {
+            let mut w = World::new();
+            let plate = w.spawn();
+            w.insert(plate, UiPanel { anchor: UiAnchor::TopLeft, size: [width, 999.0], ..Default::default() });
+            w.insert(plate, velay_core::UiStack { gap: 0.0, fit: true });
+            let col = w.spawn();
+            w.insert(col, velay_core::Parent { entity: plate });
+            w.insert(col, UiPanel { anchor: UiAnchor::TopLeft, offset: [20.0, 20.0], size: [width - 40.0, 0.0], ..Default::default() });
+            w.insert(col, velay_core::UiStack { gap: 8.0, fit: true });
+            for _ in 0..3 {
+                let t = w.spawn();
+                w.insert(t, velay_core::Parent { entity: col });
+                w.insert(t, UiText { text: "Words enough to wrap onto more lines when the column is narrow.".into(), font_size: 18.0, max_width: width - 40.0, align: UiAlign::Left, anchor: UiAnchor::TopLeft, ..Default::default() });
+            }
+            let button = w.spawn();
+            w.insert(button, velay_core::Parent { entity: plate });
+            w.insert(button, UiPanel { anchor: UiAnchor::Top, offset: [0.0, 16.0], size: [100.0, 40.0], ..Default::default() });
+            let mut fonts = Fonts::new(None);
+            let l = layout_world(&w, &mut fonts, 1280.0, 720.0, &mut |_| None);
+            let (p, c, b) = (l.get(plate).unwrap().rect, l.get(col).unwrap().rect, l.get(button).unwrap().rect);
+            assert!((b[1] - (c[1] + c[3] + 16.0)).abs() < 0.01, "the button follows the column");
+            assert!((p[3] - (20.0 + c[3] + 16.0 + 40.0)).abs() < 0.01, "the plate holds both: {p:?} {c:?}");
+            p[3]
+        };
+        assert!(plate_height(300.0) > plate_height(700.0) + 30.0, "narrower wraps more, and the plate grows");
+    }
+
+    /// `shrink` scales a headline down to its width instead of wrapping it; and a line past a
+    /// viewport that scrolls only up and down is reported.
+    #[test]
+    fn a_headline_shrinks_to_fit_and_a_sideways_overflow_is_reported() {
+        let mut fonts = Fonts::new(None);
+        let t = UiText { text: "GAME OVER".into(), font_size: 80.0, max_width: 200.0, shrink: true, ..Default::default() };
+        let b = text_block(&mut fonts, &t, 1.0);
+        assert_eq!(b.lines.len(), 1, "one line");
+        assert!(b.size[0] <= 200.5 && b.size[0] > 190.0, "as wide as it may be: {}", b.size[0]);
+        let mut w = World::new();
+        let page = w.spawn();
+        w.insert(page, UiPanel { anchor: UiAnchor::TopLeft, size: [300.0, 400.0], ..Default::default() });
+        w.insert(page, UiScroll::default());
+        let wide = w.spawn();
+        w.insert(wide, velay_core::Parent { entity: page });
+        w.insert(wide, UiText { text: "A headline far too wide for its page".into(), font_size: 60.0, anchor: UiAnchor::TopLeft, ..Default::default() });
+        let _ = w.set_name(wide, Some("wide".into()));
+        let l = layout_world(&w, &mut fonts, 1280.0, 720.0, &mut |_| None);
+        let issues = check(&w, &l, &CheckOptions::default());
+        assert!(issues.iter().any(|i| i.kind == "clipped_by_viewport" && i.name.as_deref() == Some("wide")), "{issues:#?}");
+    }
+
+    /// `max_lines` cuts a long text to its lines, the last ending in an ellipsis that fits.
+    #[test]
+    fn max_lines_ends_the_last_line_with_an_ellipsis() {
+        let mut fonts = Fonts::new(None);
+        let t = UiText {
+            text: "The lanterns were lit one by one along the harbour wall, and the boats came home.".into(),
+            font_size: 20.0,
+            max_width: 200.0,
+            align: UiAlign::Left,
+            ..Default::default()
+        };
+        let full = text_block(&mut fonts, &t, 1.0);
+        assert!(full.lines.len() > 1);
+        let one = text_block(&mut fonts, &UiText { max_lines: 1, ..t.clone() }, 1.0);
+        assert_eq!(one.lines.len(), 1);
+        assert!(one.size[0] <= 200.5, "fits: {}", one.size[0]);
+        let f = fonts.get(one.font);
+        assert_eq!(one.lines[0].glyphs.last().map(|g| g.0), Some(f.glyph_id('…')));
+        // One word too long for the width is cut too.
+        let word = text_block(&mut fonts, &UiText { text: "Supercalifragilisticexpialidocious".into(), max_width: 120.0, max_lines: 1, ..t }, 1.0);
+        assert!(word.size[0] <= 120.5, "fits: {}", word.size[0]);
+    }
+
+    #[test]
+    fn decor_and_overlap_ok_are_exempt_from_the_checks() {
+        let mut w = World::new();
+        let ghost = w.spawn();
+        w.insert(ghost, UiPanel { anchor: UiAnchor::TopLeft, offset: [-80.0, 10.0], size: [60.0, 60.0], color: [1.0; 4], ..Default::default() });
+        let stray = w.spawn();
+        w.insert(stray, UiPanel { anchor: UiAnchor::TopLeft, offset: [-80.0, 200.0], size: [60.0, 60.0], color: [1.0; 4], ..Default::default() });
+        let a = w.spawn();
+        w.insert(a, UiText { text: "Poker".into(), anchor: UiAnchor::TopLeft, offset: [100.0, 300.0], font_size: 40.0, ..Default::default() });
+        let b = w.spawn();
+        w.insert(b, UiText { text: "Ranked".into(), anchor: UiAnchor::TopLeft, offset: [100.0, 320.0], font_size: 40.0, ..Default::default() });
+        let kinds = |w: &World| {
+            let l = layout_world(w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+            check(w, &l, &CheckOptions::default()).into_iter().map(|i| (i.kind, i.entity)).collect::<Vec<_>>()
+        };
+        let before = kinds(&w);
+        assert!(before.contains(&("off_screen", ghost)) && before.contains(&("off_screen", stray)));
+        assert!(before.iter().any(|(k, _)| *k == "text_overlap"));
+        w.insert(ghost, velay_core::Tags(vec!["decor".into()]));
+        w.insert(a, velay_core::Tags(vec!["overlap_ok".into()]));
+        let after = kinds(&w);
+        assert!(!after.iter().any(|(_, e)| *e == ghost), "decor isn't checked");
+        assert!(after.contains(&("off_screen", stray)), "untagged things still are");
+        assert!(!after.iter().any(|(k, _)| *k == "text_overlap"), "a tight lockup isn't an overlap");
+    }
 
     #[test]
     fn pinned_panels_follow_their_point_through_the_camera() {

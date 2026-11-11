@@ -16,6 +16,8 @@ mod persist;
 mod play;
 pub mod project;
 pub mod stats;
+pub mod tidy;
+pub use hot::engine_target_dir;
 pub mod tools;
 pub mod ui;
 pub mod visual;

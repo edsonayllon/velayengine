@@ -324,13 +324,22 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     if (debug > 0u) {
         return debug_channel(debug, base, n, rough, metallic, occlusion, curv);
     }
-    if (inst.params.y > 0.5) {
+    if (inst.params.y > 0.5 && inst.params.y < 1.5) {
         return vec4f(base + emissive, 1.0);
     }
+    // Painted (Material::painted): the sun lights it in three flat tones, lit, halftone and
+    // shade, with crisp edges; its shadow is the shade tone. Light and shade fall as shapes.
+    let painted = inst.params.y > 1.5;
 
     let sss = inst.figure.x;
     var color = vec3f(0.0);
-    if (frame.sun_dir.w > 0.5) {
+    if (frame.sun_dir.w > 0.5 && painted) {
+        let l = -frame.sun_dir.xyz;
+        let ndl = dot(n, l);
+        let t = max(ndl, 0.0) * select(0.0, sun_shadow(i.world_pos, n, max(ndl, 0.0)), ndl > 0.0);
+        let tone = 0.5 * smoothstep(0.08, 0.12, t) + 0.42 * smoothstep(0.40, 0.44, t);
+        color += base * frame.sun_color.rgb * tone * (1.0 / PI) * 1.6;
+    } else if (frame.sun_dir.w > 0.5) {
         let l = -frame.sun_dir.xyz;
         let ndl = dot(n, l);
         if (ndl > 0.0 || (sss > 0.0 && ndl > -0.6)) {

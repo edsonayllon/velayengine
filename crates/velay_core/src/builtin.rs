@@ -29,6 +29,8 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiPin>();
     w.register::<UiTextField>();
     w.register::<Store>();
+    w.register::<UiStack>();
+    w.register::<UiSlider>();
     w.register::<Auth>();
     w.register::<CloudSave>();
     w.register::<Net>();
@@ -305,6 +307,12 @@ pub struct Material {
     /// to white after tone mapping; for a glow that keeps its hue, use a lit material with a
     /// modest `emissive`.
     pub unlit: bool,
+    /// Lit as a painting: three flat tones by how each part faces the sun (lit, halftone,
+    /// shade) with crisp edges between them, and the sun's shadow taking the shade tone, so
+    /// light and shade fall as shapes. For stylised props and clouds; on a model it applies to
+    /// every part.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub painted: bool,
     /// Optional base-color texture (project path or forge hash).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
@@ -340,6 +348,7 @@ impl Default for Material {
             roughness: 0.6,
             emissive: [0.0; 3],
             unlit: false,
+            painted: false,
             shadow_catcher: 0.0,
             texture: None,
             tint: [1.0; 4],
@@ -805,7 +814,8 @@ pub struct UiText {
     pub text: String,
     /// `"serif"` (EB Garamond), `"sans"` (Lato), `"inter"` (with `"inter-light"` and
     /// `"inter-medium"`; a neutral sans drawn for interfaces), or a project path to a
-    /// `.ttf`/`.otf`.
+    /// `.ttf`/`.otf`. A variable font takes its axes after `#`:
+    /// `"assets/fonts/Jost.ttf#wght=500"`, `"assets/fonts/Fraunces.ttf#wght=700,opsz=36,SOFT=100"`.
     pub font: String,
     /// Font size (em height) in UI units (1/720 of the screen height).
     pub font_size: f32,
@@ -820,6 +830,12 @@ pub struct UiText {
     pub max_width: f32,
     /// Line spacing as a multiple of `font_size`.
     pub line_height: f32,
+    /// At most this many lines (0 = no limit): the last one kept ends in "…" when the text
+    /// runs on. With `max_lines: 1` and a `max_width`, a long name in a list row stays on its row.
+    pub max_lines: u32,
+    /// With a `max_width`: one line, scaled down until it fits that width, instead of
+    /// wrapping (a headline on a narrow screen).
+    pub shrink: bool,
     /// Multiplies the colour's alpha, 0..1: animate it to fade a card in and out.
     pub opacity: f32,
     /// Strength of a soft dark drop shadow behind the glyphs, 0..1 (0 = none). Keeps text
@@ -843,6 +859,8 @@ impl Default for UiText {
             offset: [0.0; 2],
             max_width: 0.0,
             line_height: 1.25,
+            max_lines: 0,
+            shrink: false,
             opacity: 1.0,
             shadow: 0.0,
             z: 0,
@@ -865,6 +883,10 @@ pub struct UiPanel {
     pub color: [f32; 4],
     /// Corner radius in UI units.
     pub corner_radius: f32,
+    /// Each corner's own radius in UI units: top left, top right, bottom right, bottom left.
+    /// All zero (the default) uses `corner_radius` for every corner. A tag with a round end is
+    /// `[h/2, 6, 6, h/2]`.
+    pub corner_radii: [f32; 4],
     /// Border width in UI units (0 = none), drawn inside the edge.
     pub border_width: f32,
     pub border_color: [f32; 4],
@@ -895,8 +917,24 @@ pub struct UiPanel {
     /// it directly.
     #[serde(skip_serializing_if = "is_zero")]
     pub orb_turn: f32,
+    /// A hard shadow under the panel (no blur, like a plate printed slightly off register):
+    /// its colour (alpha 0 = none) and how far it's offset, in UI units (+y down).
+    #[serde(skip_serializing_if = "is_clear")]
+    pub shadow_color: [f32; 4],
+    pub shadow_offset: [f32; 2],
+    /// A picture over the fill (paper, cloth), under the panel's text, clipped to its corners.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub texture: String,
+    /// How many UI units the texture spans, so its grain is the same size on every panel that
+    /// shares it (0 stretches it over the panel).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub texture_span: f32,
 }
 component!(UiPanel, "UiPanel");
+
+fn is_clear(c: &[f32; 4]) -> bool {
+    c[3] <= 0.0
+}
 
 impl Default for UiPanel {
     fn default() -> Self {
@@ -906,6 +944,7 @@ impl Default for UiPanel {
             size: [200.0, 100.0],
             color: [0.0, 0.0, 0.0, 0.6],
             corner_radius: 0.0,
+            corner_radii: [0.0; 4],
             border_width: 0.0,
             border_color: [1.0, 1.0, 1.0, 1.0],
             opacity: 1.0,
@@ -916,6 +955,10 @@ impl Default for UiPanel {
             orb_time: 0.0,
             orb_swirl: 0.0,
             orb_turn: 0.0,
+            shadow_color: [0.0; 4],
+            shadow_offset: [3.0, 4.0],
+            texture: String::new(),
+            texture_span: 0.0,
         }
     }
 }
@@ -937,6 +980,10 @@ pub struct UiImage {
     pub opacity: f32,
     pub z: i32,
     pub visible: bool,
+    /// Turns the picture about its centre, in degrees clockwise (a fanned hand of cards). Only
+    /// how it's drawn: layout and hit testing keep the unturned box.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rotation: f32,
 }
 component!(UiImage, "UiImage");
 
@@ -952,7 +999,43 @@ impl Default for UiImage {
             opacity: 1.0,
             z: 0,
             visible: true,
+            rotation: 0.0,
         }
+    }
+}
+
+/// Stacks a UI element's children top to bottom, like a column of paragraphs: each visible
+/// child starts below the one before it (in spawn order), at that one's measured height, so
+/// text that wraps onto more lines pushes what follows down. A child's own `offset` still
+/// applies (its vertical part is space before it); `gap` is added between children. Put it on a
+/// `UiScroll` panel for a long page (credits, rules, a changelog).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiStack {
+    /// Space between children, in UI units.
+    pub gap: f32,
+    /// The element is as tall as what it stacks (its `size[1]` is ignored), like a Godot
+    /// container: a plate whose paragraphs wrap more on a narrow screen grows to hold them.
+    /// Stacks nest: a fitted plate can stack a fitted column of text and a button.
+    pub fit: bool,
+}
+component!(UiStack, "UiStack");
+
+/// A slider on a UI element (its track, usually a `UiPanel`): pressing or dragging along the
+/// track sets `value` (0 at the left edge, 1 at the right) and emits `ui_slide {action, value}`.
+/// The sim writes `value`; the game draws the fill and the knob from it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiSlider {
+    pub value: f32,
+    /// What it sets, e.g. `"volume:music"`; sent in `ui_slide`.
+    pub action: String,
+}
+component!(UiSlider, "UiSlider");
+
+impl Default for UiSlider {
+    fn default() -> Self {
+        UiSlider { value: 0.5, action: String::new() }
     }
 }
 

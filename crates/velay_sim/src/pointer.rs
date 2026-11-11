@@ -84,6 +84,8 @@ struct Press {
     /// The scroll viewport the press started in, if any.
     scroll: Option<EntityId>,
     dragged: bool,
+    /// The slider this press moves, if it began on one.
+    slider: Option<EntityId>,
 }
 
 /// Pointer state carried between ticks, and what each pointer is over this tick. A resource: it
@@ -216,13 +218,28 @@ fn scroll_by(world: &mut World, layout: &Layout, e: EntityId, delta: [f32; 2]) {
 }
 
 /// System: pointers, buttons, focus and scrolling for this tick.
+/// Sets slider `s` from a pointer at `at` (layout pixels) along its track, and emits
+/// `ui_slide` when the value changes.
+fn slide(world: &mut World, layout: &Layout, s: EntityId, at: [f32; 2], events: &mut Vec<(&'static str, Option<EntityId>, Value)>) {
+    let (Some(el), Some(mut sl)) = (layout.get(s), world.get::<velay_core::UiSlider>(s)) else { return };
+    let r = el.rect;
+    let v = ((at[0] - r[0]) / r[2].max(1.0)).clamp(0.0, 1.0);
+    if (v - sl.value).abs() > 1e-4 {
+        sl.value = v;
+        events.push(("ui_slide", Some(s), json!({"action": sl.action, "value": v})));
+        world.insert(s, sl);
+    }
+}
+
 pub fn ui_pointers(world: &mut World) {
     let input = world.resource::<Input>().cloned().unwrap_or_default();
     let prev_held = std::mem::take(&mut world.resource_or_default::<Pointers>().prev_held);
     let pressed_now = |a: &str| input.held(a) && !prev_held.contains(a);
     let nav: Option<[f32; 2]> = NAV.iter().find(|(a, _)| pressed_now(a)).map(|(_, d)| *d);
     let confirm = pressed_now("ui_confirm");
-    let has_ui = !world.view::<UiButton>().is_empty() || !world.view::<UiScroll>().is_empty();
+    let has_ui = !world.view::<UiButton>().is_empty()
+        || !world.view::<UiScroll>().is_empty()
+        || !world.view::<velay_core::UiSlider>().is_empty();
     let has_presses = !world.resource_or_default::<Pointers>().presses.is_empty();
     let stale = world.view::<UiButton>().values().iter().any(|b| b.hovered || b.pressed);
     if input.pointers.is_empty() && nav.is_none() && !confirm && !has_presses && !stale {
@@ -274,15 +291,29 @@ pub fn ui_pointers(world: &mut World) {
                     Some(PointerTarget::Ui { entity, .. }) => scroll_of(world, &layouts[&space], *entity),
                     _ => None,
                 };
-                presses
-                    .insert(p.id, Press { target: target.clone(), space, start: at, last: at, scroll, dragged: false });
+                // A press on a slider (or anything on it) moves the slider, not the page.
+                let slider = match &target {
+                    Some(PointerTarget::Ui { entity, .. }) => {
+                        let sliders = world.view::<velay_core::UiSlider>();
+                        layouts[&space].up(*entity, |a| sliders.contains(a))
+                    }
+                    _ => None,
+                };
+                let scroll = if slider.is_some() { None } else { scroll };
+                if let Some(s) = slider {
+                    slide(world, &layouts[&space], s, at, &mut events);
+                }
+                presses.insert(p.id, Press { target: target.clone(), space, start: at, last: at, scroll, dragged: false, slider });
             }
             PointerPhase::Held => {
                 if let Some(press) = presses.get_mut(&p.id)
                     && press.space == space
                 {
                     let moved = ((at[0] - press.start[0]).powi(2) + (at[1] - press.start[1]).powi(2)).sqrt();
-                    if moved > DRAG_SLOP {
+                    if let Some(s) = press.slider {
+                        // A slider follows the pointer from the first pixel.
+                        slide(world, &layouts[&space], s, at, &mut events);
+                    } else if moved > DRAG_SLOP {
                         press.dragged = true;
                     }
                     if press.dragged

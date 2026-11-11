@@ -1010,7 +1010,14 @@ impl Renderer {
                     // A morphed part points at its morph header instead (negative: see common.wgsl).
                     params: [
                         roughness,
-                        if unlit { 1.0 } else { 0.0 },
+                        // 1 unlit, 2 painted (three flat tones), 0 lit.
+                        if unlit {
+                            1.0
+                        } else if r.material.painted {
+                            2.0
+                        } else {
+                            0.0
+                        },
                         if morph_header > 0 && part.morphed { -(morph_header as f32) } else { joint_base as f32 },
                         cutoff,
                     ],
@@ -1235,7 +1242,9 @@ impl Renderer {
                 let dir = (rot * Vec3::NEG_Z).normalize();
                 let color = Vec3::from_array(l.color);
                 match l.kind {
-                    LightKind::Directional if !have_sun => {
+                    // The first lit directional light is the sun; one at zero intensity is off
+                    // (a stage's own sun, switched off while another stage is shown).
+                    LightKind::Directional if !have_sun && l.intensity > 0.0 => {
                         have_sun = true;
                         let shadows = l.cast_shadows && scene_lo.x.is_finite();
                         frame.sun_dir = dir.extend(1.0).into();

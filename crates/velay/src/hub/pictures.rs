@@ -31,7 +31,7 @@ const SOFT: [u32; 2] = [160, 200];
 /// How much the soft copy is blurred, in its own pixels.
 const SOFT_SIGMA: f32 = 6.0;
 /// Bumped when the hub's own render changes, so pictures made the old way are redone.
-const RENDER_VERSION: &[u8] = b"render-3";
+const RENDER_VERSION: &[u8] = b"render-4";
 
 /// A world's picture in the hub's two forms.
 #[derive(Clone, Debug, PartialEq)]
@@ -315,7 +315,15 @@ mod tests {
         let m = scene.spawn();
         scene.insert(m, MeshRenderer::default());
         assert!(velay_ui::has_scene(&scene), "with a scene under it, the game's words come off");
+        // Background art the game tags `decor` (a fan of cards over the stage) is the picture.
+        let art = scene.spawn();
+        scene.insert(art, velay_core::UiImage::default());
+        scene.insert(art, velay_core::Tags(vec!["decor".into()]));
+        let under = scene.spawn();
+        scene.insert(under, velay_core::UiImage::default());
+        scene.insert(under, velay_core::Parent { entity: art });
         velay_ui::strip_screen_ui(&mut scene);
         assert!(!scene.has::<UiPanel>(e) && scene.has::<MeshRenderer>(m));
+        assert!(scene.has::<velay_core::UiImage>(art) && scene.has::<velay_core::UiImage>(under), "decor stays");
     }
 }

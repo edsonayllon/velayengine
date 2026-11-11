@@ -19,6 +19,7 @@ struct Quad {
     @location(3) color2: vec4f, // border colour (panels)
     // Mode 4 is an orb: y liveliness, z time in seconds, w swirl.
     @location(4) params: vec4f, // x mode (0 panel, 1 image, 2 glyph, 3 glyph shadow), y corner radius, z border, w blur (glyph shadows) or wash (panels)
+    @location(5) radii: vec4f,  // per-corner radii in pixels (top left, top right, bottom right, bottom left); x < 0 uses params.y
 }
 
 struct VsOut {
@@ -29,12 +30,20 @@ struct VsOut {
     @location(3) @interpolate(flat) color: vec4f,
     @location(4) @interpolate(flat) color2: vec4f,
     @location(5) @interpolate(flat) params: vec4f,
+    @location(6) @interpolate(flat) radii: vec4f,
 }
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
     let corner = vec2f(f32(vi & 1u), f32((vi >> 1u) & 1u));
-    let px = q.rect.xy + corner * q.rect.zw;
+    var px = q.rect.xy + corner * q.rect.zw;
+    // An image turned about its centre (radians in color2.x, clockwise on screen).
+    if (q.params.x > 0.5 && q.params.x < 1.5 && q.color2.x != 0.0) {
+        let c = cos(q.color2.x);
+        let s = sin(q.color2.x);
+        let d = (corner - 0.5) * q.rect.zw;
+        px = q.rect.xy + 0.5 * q.rect.zw + vec2f(d.x * c - d.y * s, d.x * s + d.y * c);
+    }
     var o: VsOut;
     o.pos = vec4f(px.x / ui.screen.x * 2.0 - 1.0, 1.0 - px.y / ui.screen.y * 2.0, 0.0, 1.0);
     o.uv = mix(q.uv.xy, q.uv.zw, corner);
@@ -43,6 +52,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
     o.color = q.color;
     o.color2 = q.color2;
     o.params = q.params;
+    o.radii = q.radii;
     return o;
 }
 
@@ -51,6 +61,23 @@ fn rounded_box(p: vec2f, half_size: vec2f, r: f32) -> f32 {
     let rr = min(r, min(half_size.x, half_size.y));
     let q = abs(p) - half_size + rr;
     return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - rr;
+}
+
+// A rounded box with each corner's own radius (top left, top right, bottom right, bottom left;
+// y grows downward on screen).
+fn rounded_box4(p: vec2f, half_size: vec2f, r4: vec4f) -> f32 {
+    let side = select(vec2f(r4.x, r4.w), vec2f(r4.y, r4.z), p.x > 0.0);
+    let r = min(select(side.x, side.y, p.y > 0.0), min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + r;
+    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// The quad's shape: its per-corner radii when it has them, else one radius.
+fn shape(i: VsOut) -> f32 {
+    if (i.radii.x >= 0.0) {
+        return rounded_box4(i.local, i.half_size, i.radii);
+    }
+    return rounded_box(i.local, i.half_size, i.params.y);
 }
 
 fn to_srgb(c: vec3f) -> vec3f {
@@ -187,7 +214,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         return out(vec4f(o.rgb, o.a * i.color.a));
     }
     if (mode < 0.5) {
-        var d = rounded_box(i.local, i.half_size, i.params.y);
+        var d = shape(i);
         let amount = i.params.w;
         if (amount > 0.0) {
             // A brushed edge: the outline wavers with the blotches.
@@ -208,7 +235,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     }
     if (mode < 1.5) {
         let s = textureSampleGrad(tex, samp, i.uv, dx, dy);
-        let d = rounded_box(i.local, i.half_size, i.params.y);
+        let d = shape(i);
         let fill = clamp(0.5 - d, 0.0, 1.0);
         return out(vec4f(s.rgb * i.color.rgb, s.a * i.color.a * fill));
     }

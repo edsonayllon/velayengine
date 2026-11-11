@@ -241,3 +241,24 @@ fn an_orb_panel_is_rings_of_light_with_no_square_edge() {
     turned.save(out_dir().join("orb-turned.png")).unwrap();
     assert_ne!(a.as_raw(), turned.as_raw(), "turning moves the rings in 3D");
 }
+
+/// `corner_radii`: each corner rounds on its own (a tag's round end, square corners elsewhere).
+#[test]
+fn a_panel_rounds_each_corner_on_its_own() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let w = world(json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": {"sky_zenith": [0.0, 0.0, 0.0], "sky_horizon": [0.0, 0.0, 0.0], "ground": [0.0, 0.0, 0.0]}}},
+        {"op": "spawn", "name": "tag", "components": {"UiPanel": {"size": [400, 400], "color": [1.0, 1.0, 1.0, 1.0], "corner_radius": 30, "corner_radii": [120, 0, 40, 0]}}}
+    ]));
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 5.0), glam::Vec3::ZERO, 45.0);
+    let a = r.capture(&gpu, &w, &view, 640, 360).unwrap();
+    a.save(out_dir().join("corner_radii.png")).unwrap();
+    // The panel spans 220..420 x 80..280 pixels (half a pixel per UI unit).
+    let lit = |x, y| a.get_pixel(x, y).0[0] > 200;
+    assert!(!lit(224, 84), "the top left corner is cut by its 60 px radius");
+    assert!(lit(417, 83), "the top right corner is square");
+    assert!(lit(223, 277), "the bottom left corner is square");
+    assert!(!lit(418, 278), "the bottom right corner is rounded");
+    assert!(lit(320, 180), "filled in the middle");
+}

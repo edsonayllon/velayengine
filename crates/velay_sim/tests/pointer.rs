@@ -312,3 +312,32 @@ fn world_space_panels_take_aim_rays_and_taps() {
     let layout = velay_sim::ui_layout(&mut w, SCREEN);
     assert!(layout.get(id(&w, "start")).is_none());
 }
+
+/// A slider: a press on its track sets the value where it lands, and dragging moves it.
+#[test]
+fn a_slider_follows_the_pointer_along_its_track() {
+    use velay_core::{Pointer, PointerKind, PointerPhase, UiAnchor, UiPanel, UiSlider};
+    let mut w = velay_core::World::new();
+    velay_sim::setup(&mut w);
+    w.insert_resource(velay_core::Time::default());
+    let mut sched = velay_sim::schedule();
+    let track = w.spawn();
+    w.insert(track, UiPanel { anchor: UiAnchor::TopLeft, offset: [100.0, 100.0], size: [200.0, 20.0], color: [1.0; 4], ..Default::default() });
+    w.insert(track, UiSlider { value: 0.0, action: "volume".into() });
+    let at = |x: f32, phase| velay_core::Input {
+        screen: [1280.0, 720.0],
+        pointers: vec![Pointer { id: 0, kind: PointerKind::Mouse, phase, pos: [x, 110.0], ..Default::default() }],
+        ..Default::default()
+    };
+    w.insert_resource(at(150.0, PointerPhase::Down));
+    sched.step(&mut w);
+    assert!((w.get::<UiSlider>(track).unwrap().value - 0.25).abs() < 0.01, "pressed a quarter of the way along");
+    let slid = velay_sim::drain_events(&mut w).into_iter().find(|e| e.kind == "ui_slide").expect("ui_slide");
+    assert_eq!(slid.data["action"], "volume");
+    w.insert_resource(at(260.0, PointerPhase::Held));
+    sched.step(&mut w);
+    assert!((w.get::<UiSlider>(track).unwrap().value - 0.8).abs() < 0.01, "dragged along");
+    w.insert_resource(at(400.0, PointerPhase::Held));
+    sched.step(&mut w);
+    assert_eq!(w.get::<UiSlider>(track).unwrap().value, 1.0, "past the end stays at the end");
+}

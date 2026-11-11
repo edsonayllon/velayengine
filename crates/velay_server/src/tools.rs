@@ -459,6 +459,14 @@ Everything else you write goes to the history silently.";
             }}
         },
         {
+            "name": "ui.agent",
+            "description": "An agent outside the studio (Claude Code in a terminal, through `velay agent-hook`) says it's working (a turn \
+    began, a tool ran) or idle (the turn ended), so the person's sphere shows it thinking for the whole turn.",
+            "inputSchema": {"type": "object", "required": ["state"], "properties": {
+                "state": {"type": "string", "enum": ["working", "idle"]}
+            }}
+        },
+        {
             "name": "ui.feed",
             "description": "What was said, asked and answered since a cursor (pass back next as since), plus open questions, the sphere state \
     and pending demonstrations. Agents use it to read the person's answers and words.",
