@@ -5,7 +5,22 @@ use serde_json::json;
 use velay::studio::{Studio, overlay::Mode};
 use velay_server::ui::Sphere;
 
+/// Points the Velay home at a folder of this run's own, before any studio opens. A studio reads
+/// the person's preferences from there, and one left with the speaker on would make every test
+/// that presses Play say "Starting the game" aloud on their computer. Set once per process, so
+/// tests running in parallel never see the real home in between.
+fn isolate_home() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let home = std::env::temp_dir().join(format!("velay_studio_test_{}_home", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        // SAFETY: the first thing any test here does, before it starts a studio or its threads.
+        unsafe { std::env::set_var("VELAY_HOME", home) };
+    });
+}
+
 fn project(name: &str, scene: bool) -> std::path::PathBuf {
+    isolate_home();
     let dir = std::env::temp_dir().join(format!("velay_studio_test_{}_{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     velay_server::Project::create(&dir, name).unwrap();
@@ -157,8 +172,6 @@ cat >/dev/null
     // SAFETY: set before the studio starts its agent; no other test in this binary reads them.
     unsafe {
         std::env::set_var("VELAY_AGENT_CMD", &script);
-        // What the person allows is kept per computer: keep this run's answer out of the real one.
-        std::env::set_var("VELAY_HOME", root.join("home"));
         std::env::set_var("VELAY_BIN", env!("CARGO_BIN_EXE_velay"));
     }
     // SAFETY: as above. A stand-in key makes credits look available; it's never used, because
@@ -337,6 +350,7 @@ fn a_click_reaches_a_worlds_own_game_code() {
     let root = std::path::PathBuf::from(std::env::var("VELAY_PLAY_WORLD").expect("VELAY_PLAY_WORLD"));
     let click = std::env::var("VELAY_PLAY_CLICK").unwrap_or("340,110".into());
     let (x, y) = click.split_once(',').map(|(x, y)| (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap())).unwrap();
+    isolate_home();
     let mut s = Studio::open(&root, velay::standard_game()).unwrap();
     s.toggle_play();
     wait(&mut s, 300, "the game to build and start", |s| s.playing() || s.overlay_state().subtitle.is_some());
