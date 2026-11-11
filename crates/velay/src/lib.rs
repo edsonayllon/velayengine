@@ -54,7 +54,8 @@ COMMANDS
   play                        Play the game in a window
   capture [--out F] [--session S|--branch B] [--width W] [--height H]
                               Render the world to a PNG
-  call <method> [json]        Call an engine method (e.g. world.query '{}')
+  call <method> [json|@file]  Call an engine method (e.g. world.query '{}'); @file.json or @- reads
+                              the params from a file or stdin
   status                      Show the server status
   doctor                      what this machine can build and run on, as JSON: toolchains,
                               attached devices and simulators, blockers, recorded proofs
@@ -320,7 +321,16 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
         "call" => {
             let method = args.positional.first().context("usage: velay call <method> [json]")?;
             let params: Value = match args.positional.get(1) {
-                Some(s) => serde_json::from_str(s).context("params must be JSON")?,
+                // `@file.json` (or `@-` for stdin) reads the params from a file: nested JSON is
+                // fragile to quote on a command line, and some sandboxes refuse it.
+                Some(s) if s.starts_with('@') => {
+                    let text = match &s[1..] {
+                        "-" => std::io::read_to_string(std::io::stdin())?,
+                        path => std::fs::read_to_string(path).with_context(|| format!("reading params from {path}"))?,
+                    };
+                    serde_json::from_str(&text).with_context(|| format!("params in {} must be JSON", &s[1..]))?
+                }
+                Some(s) => serde_json::from_str(s).context("params must be JSON (or @file.json to read a file)")?,
                 None => json!({}),
             };
             let mut client = Client::for_project(&args.project_root()?, true)?;
