@@ -179,6 +179,9 @@ pub const SMALL: f32 = 14.0;
 pub const BODY: f32 = 16.0;
 /// The text bar and the sphere's thoughts.
 pub const LARGE: f32 = 20.0;
+/// A world's name on its picture in the hub: a step above [`LARGE`], so the name holds its own
+/// over any picture and stands clearly apart from the small Open beside it.
+pub const NAME: f32 = 22.0;
 /// Sheet and panel titles, questions, spoken lines.
 pub const HEADING: f32 = 26.0;
 /// A screen's one title.
@@ -206,6 +209,21 @@ pub const BUTTON_L: f32 = 44.0;
 pub const PAGE: f32 = 32.0;
 /// How far the studio's own things keep from the window's edge.
 pub const EDGE: f32 = 24.0;
+
+// The hub's mosaic. Worlds are pictures set close, so they read as one surface (Unity); where the
+// mosaic runs off the window it melts into blur, like the edge of a remembered scene, instead of
+// ending in a hard cut. Only pictures cut by the window soften: never one being chosen among.
+
+/// Between pictures in the mosaic: none. They meet edge to edge, like prints laid side by side,
+/// so the mosaic reads as one surface.
+pub const GAP_TILE: f32 = 0.0;
+/// A picture's corners in the mosaic: square, like a photograph, so pictures meet without the
+/// notches round corners would leave between them. What's pressable on a picture (its plate)
+/// is still a capsule.
+pub const R_TILE: f32 = 0.0;
+/// How strongly the chosen world's picture colours the hub's ground. Low enough that the title
+/// keeps 3:1 over the brightest picture, day or night.
+pub const GROUND: f32 = 0.35;
 
 // ----- Motion -----
 //

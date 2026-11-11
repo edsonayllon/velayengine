@@ -203,8 +203,10 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 height: args.flag("height").and_then(|h| h.parse::<u32>().ok()).unwrap_or(720),
                 dark: args.has("dark"),
                 hover: args.has("hover"),
+                scroll: args.flag("scroll").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                removed: args.has("removed"),
             });
-            hub::run(&folders, capture)
+            hub::run(game, &folders, capture)
         }
         "view" => {
             let root = args.project_root()?;

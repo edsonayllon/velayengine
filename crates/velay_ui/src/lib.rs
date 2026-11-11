@@ -293,6 +293,38 @@ pub fn panel_of(world: &World, e: EntityId) -> Option<EntityId> {
     None
 }
 
+/// Whether `world` has a scene to show apart from its screen UI: anything drawn in 3D (a mesh,
+/// or a world-space UI panel). A game made only of screen UI (cards, a board) has none: its UI
+/// *is* the game, so a picture of it must keep the UI.
+pub fn has_scene(world: &World) -> bool {
+    world.entities().any(|e| world.has::<velay_core::MeshRenderer>(e) || world.has::<UiWorld>(e))
+}
+
+/// Takes the screen UI off `world`: every `UiPanel`, `UiText`, `UiImage`, `UiButton` and
+/// `UiScroll` not inside a world-space panel loses those components, so a render shows the scene
+/// alone. UI on `UiWorld` panels is part of the scene and stays. Used for pictures of a game
+/// (the hub's tiles), where the game's own words would fight whatever is laid over the picture.
+pub fn strip_screen_ui(world: &mut World) {
+    let screen: Vec<EntityId> = world
+        .entities()
+        .filter(|&e| {
+            (world.has::<UiPanel>(e)
+                || world.has::<UiText>(e)
+                || world.has::<UiImage>(e)
+                || world.has::<UiButton>(e)
+                || world.has::<UiScroll>(e))
+                && panel_of(world, e).is_none()
+        })
+        .collect();
+    for e in screen {
+        world.remove::<UiPanel>(e);
+        world.remove::<UiText>(e);
+        world.remove::<UiImage>(e);
+        world.remove::<UiButton>(e);
+        world.remove::<UiScroll>(e);
+    }
+}
+
 /// Screen UI (`root: None`, everything not inside a world-space panel) or one panel's UI.
 fn layout_tree(
     world: &World,

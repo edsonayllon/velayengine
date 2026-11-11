@@ -231,3 +231,29 @@ fn walk_to_steers_a_camera_relative_character_in_world_space() {
     assert_eq!(r["final"], again["final"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_capture_without_ui_shows_the_scene_alone() {
+    let e = engine("no_ui");
+    if !has_gpu(&e) {
+        return;
+    }
+    // A solid magenta panel over the whole screen: the game's own UI.
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [{"op": "spawn", "name": "curtain", "components": {"UiPanel": {"size": [0, 0], "color": [1, 0, 1, 1]}}}]}),
+    )
+    .unwrap();
+    let centre = |params: serde_json::Value| -> [u8; 4] {
+        use base64::Engine as _;
+        let r = e.call("view.capture", params).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode(r["images"][0]["png_base64"].as_str().unwrap()).unwrap();
+        image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(32, 32).0
+    };
+    let with = centre(json!({"width": 64, "height": 64}));
+    assert!(with[0] > 200 && with[1] < 60 && with[2] > 200, "the panel covers the scene: {with:?}");
+    let without = centre(json!({"width": 64, "height": 64, "ui": false}));
+    assert!(!(without[0] > 200 && without[1] < 60 && without[2] > 200), "the scene alone: {without:?}");
+    // The world keeps its UI: only the picture left it out.
+    assert_eq!(centre(json!({"width": 64, "height": 64})), with);
+}

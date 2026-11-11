@@ -12,6 +12,21 @@ pub(crate) enum MenuCommand {
     NewWorld,
     /// File ▸ Add Folder…, in the hub.
     AddFolder,
+    /// File ▸ Rename…, in the hub: the chosen world.
+    Rename,
+    /// File ▸ Remove from Hub, in the hub: the chosen world leaves the list (its files stay).
+    Remove,
+    /// Edit ▸ Undo, in the hub: brings back the last world removed.
+    Undo,
+}
+
+/// What the person chose from a world's menu in the hub (a right-click on its picture).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorldChoice {
+    Open,
+    Rename,
+    ShowInFinder,
+    Remove,
 }
 
 /// The installed menu bar. Keep it alive for as long as the window: its items live here.
@@ -29,11 +44,28 @@ impl AppMenu {
         Self::install(&[MenuCommand::NewWindow])
     }
 
-    /// The hub's menu: File ▸ New World and (where there's a folder picker) Add Folder….
+    /// The hub's menu: File ▸ New World, Add Folder… (where there's a folder picker), Rename…
+    /// and Remove from Hub; Edit ▸ Undo.
     pub fn for_hub(can_add_folder: bool) -> Option<AppMenu> {
-        let items: &[MenuCommand] =
-            if can_add_folder { &[MenuCommand::NewWorld, MenuCommand::AddFolder] } else { &[MenuCommand::NewWorld] };
-        Self::install(items)
+        let mut items = vec![MenuCommand::NewWorld];
+        if can_add_folder {
+            items.push(MenuCommand::AddFolder);
+        }
+        items.extend([MenuCommand::Rename, MenuCommand::Remove, MenuCommand::Undo]);
+        Self::install(&items)
+    }
+
+    /// Shows a world's menu at the pointer in `window` and waits for the choice (`None` if the
+    /// person dismissed it). macOS only; elsewhere the keyboard does the same (F2 renames,
+    /// Delete removes).
+    pub fn world_menu(&self, window: &winit::window::Window) -> Option<WorldChoice> {
+        #[cfg(target_os = "macos")]
+        return mac::world_menu(window);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            None
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -63,9 +95,45 @@ impl AppMenu {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::MenuCommand;
+    use super::{MenuCommand, WorldChoice};
     use muda::accelerator::{Accelerator, Code, Modifiers};
-    use muda::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+    use muda::{ContextMenu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    /// A world's menu at the pointer: Open, Rename…, Show in Finder, then Remove from Hub.
+    pub fn world_menu(window: &winit::window::Window) -> Option<WorldChoice> {
+        let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
+        let menu = muda::Menu::new();
+        let mut items = Vec::new();
+        for (text, choice) in [
+            ("Open", WorldChoice::Open),
+            ("Rename…", WorldChoice::Rename),
+            ("Show in Finder", WorldChoice::ShowInFinder),
+            ("Remove from Hub", WorldChoice::Remove),
+        ] {
+            if choice == WorldChoice::Remove {
+                menu.append(&PredefinedMenuItem::separator()).ok()?;
+            }
+            let item = MenuItem::new(text, true, None);
+            menu.append(&item).ok()?;
+            items.push((item.id().clone(), choice));
+        }
+        // SAFETY: the view is this window's own NSView, alive for the whole call; the menu runs
+        // modally on the main thread and returns once it closes.
+        let chosen = unsafe { menu.show_context_menu_for_nsview(handle.ns_view.as_ptr(), None) };
+        if !chosen {
+            return None;
+        }
+        // The item's event is sent before the menu returns; take it here, before the menu
+        // bar's own poll could drop it as not one of its own.
+        let mut choice = None;
+        while let Ok(e) = MenuEvent::receiver().try_recv() {
+            if let Some((_, c)) = items.iter().find(|(id, _)| *id == e.id) {
+                choice = Some(*c);
+            }
+        }
+        choice
+    }
 
     pub struct Menu {
         _bar: muda::Menu,
@@ -91,16 +159,27 @@ mod mac {
                 &PredefinedMenuItem::quit(None),
             ])?;
             let menu_file = Submenu::new("File", true);
+            let menu_edit = Submenu::new("Edit", true);
             let mut items = Vec::new();
             for &c in file {
                 let (text, key) = match c {
-                    MenuCommand::NewWindow => ("New Window", Accelerator::new(cmd | Modifiers::SHIFT, Code::KeyN)),
-                    MenuCommand::NewWorld => ("New World", Accelerator::new(cmd, Code::KeyN)),
-                    MenuCommand::AddFolder => ("Add Folder…", Accelerator::new(cmd, Code::KeyO)),
+                    MenuCommand::NewWindow => ("New Window", Some(Accelerator::new(cmd | Modifiers::SHIFT, Code::KeyN))),
+                    MenuCommand::NewWorld => ("New World", Some(Accelerator::new(cmd, Code::KeyN))),
+                    MenuCommand::AddFolder => ("Add Folder…", Some(Accelerator::new(cmd, Code::KeyO))),
+                    MenuCommand::Rename => ("Rename…", None),
+                    MenuCommand::Remove => ("Remove from Hub", Some(Accelerator::new(cmd, Code::Backspace))),
+                    MenuCommand::Undo => ("Undo", Some(Accelerator::new(cmd, Code::KeyZ))),
                 };
-                let item = MenuItem::new(text, true, Some(key));
+                let item = MenuItem::new(text, true, key);
                 items.push((item.id().clone(), c));
-                menu_file.append(&item)?;
+                match c {
+                    MenuCommand::Undo => menu_edit.append(&item)?,
+                    MenuCommand::Rename => {
+                        menu_file.append(&PredefinedMenuItem::separator())?;
+                        menu_file.append(&item)?;
+                    }
+                    _ => menu_file.append(&item)?,
+                }
             }
             menu_file.append_items(&[&PredefinedMenuItem::separator(), &PredefinedMenuItem::close_window(None)])?;
             let window = Submenu::new("Window", true);
@@ -111,7 +190,11 @@ mod mac {
                 &PredefinedMenuItem::separator(),
                 &PredefinedMenuItem::bring_all_to_front(None),
             ])?;
-            bar.append_items(&[&app, &menu_file, &window])?;
+            if menu_edit.items().is_empty() {
+                bar.append_items(&[&app, &menu_file, &window])?;
+            } else {
+                bar.append_items(&[&app, &menu_file, &menu_edit, &window])?;
+            }
             bar.init_for_nsapp();
             window.set_as_windows_menu_for_nsapp();
             Ok(Menu { _bar: bar, items })

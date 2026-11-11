@@ -1084,7 +1084,11 @@ impl Engine {
         let t: Target = serde_json::from_value(p.clone())?;
         let (specs, width, height) = Self::capture_params(&p, 960, 540)?;
         let t0 = Instant::now();
-        let world = self.clone_world(&t)?;
+        let mut world = self.clone_world(&t)?;
+        // `"ui": false` draws the scene alone: a picture of the game without its words on top.
+        if p.get("ui").and_then(Value::as_bool) == Some(false) {
+            velay_ui::strip_screen_ui(&mut world);
+        }
         let (frames, stats) = self.render_world(world, &specs, width, height)?;
         let t1 = Instant::now();
         let mut images = Vec::new();

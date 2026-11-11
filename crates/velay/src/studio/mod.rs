@@ -1019,6 +1019,17 @@ impl Studio {
                                 },
                             )
                         });
+                        // The world's picture in the hub, framed for its portrait tiles: the scene
+                        // without the game's words over it (they'd fight the hub's name band),
+                        // unless the game is all screen UI and there's no scene without it.
+                        let ui = !velay_ui::has_scene(&self.built_world());
+                        let mut picture = json!({"width": crate::hub::PICTURE[0], "height": crate::hub::PICTURE[1], "ui": ui});
+                        if self.preview_ok {
+                            picture["session"] = json!(PREVIEW);
+                        }
+                        if let Some(src) = self.capture_to(picture, "picture.png") {
+                            let _ = std::fs::rename(&src, self.root.join(".velay/picture.png"));
+                        }
                     }
                 }
                 Signal::Exited(why) => {

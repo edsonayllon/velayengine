@@ -135,7 +135,8 @@ fn builtin_json() -> Value {
             "inputSchema": {"type": "object", "properties": with_target(json!({
                 "cameras": cameras.clone(),
                 "width": {"type": "integer"},
-                "height": {"type": "integer"}
+                "height": {"type": "integer"},
+                "ui": {"type": "boolean", "description": "Draw the screen UI (default true); false shows the scene alone"}
             }))}
         },
         {

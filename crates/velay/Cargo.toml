@@ -38,6 +38,8 @@ arboard = { version = "3", default-features = false }
 # and elsewhere it would pull in GTK; other platforms keep the keyboard shortcuts.
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.21", default-features = false }
+# Moving a world to the Trash the way Finder does, so Put Back works.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
 
 [features]
 # The studio listens through the microphone and speaks, both with on-device models.
