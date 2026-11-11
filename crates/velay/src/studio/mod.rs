@@ -1215,17 +1215,17 @@ impl Studio {
         };
         // What the person is pointing at stays marked until they point elsewhere or send: an
         // outline on something drawn on the screen, a steady light on something in the scene.
-        // Gold, the colour of the person's attention everywhere in Velay.
-        let gold = crate::look::Theme::DARK.gold;
+        // Topaz, the colour of the person's attention everywhere in Velay.
+        let topaz = crate::look::Theme::DARK.topaz;
         if let Some((e, _, _)) = &self.pointing
             && self.play.is_none()
         {
             if let Some(mut p) = w.get::<velay_core::UiPanel>(*e) {
                 p.border_width = p.border_width.max(3.0);
-                p.border_color = gold;
+                p.border_color = topaz;
                 w.insert(*e, p);
             } else if let Some(mut r) = w.get::<MeshRenderer>(*e) {
-                for (c, g) in r.material.emissive.iter_mut().zip(gold) {
+                for (c, g) in r.material.emissive.iter_mut().zip(topaz) {
                     *c += 0.3 * g;
                 }
                 w.insert(*e, r);

@@ -373,9 +373,9 @@ fn pointing_at_something_on_the_screen_marks_it() {
     let (world, _) = s.frame_world(1280, 720);
     let id = world.view::<velay_core::UiPanel>().iter().find(|(e, _)| world.name(*e) == Some("card")).unwrap().0;
     let card = world.get::<velay_core::UiPanel>(id).unwrap();
-    // Gold: the colour of the person's attention everywhere in Velay.
-    let gold = velay::look::Theme::DARK.gold;
-    assert!(card.border_width >= 3.0 && card.border_color == gold, "and it's outlined in gold: {card:?}");
+    // Topaz: the colour of the person's attention everywhere in Velay.
+    let topaz = velay::look::Theme::DARK.topaz;
+    assert!(card.border_width >= 3.0 && card.border_color == topaz, "and it's outlined in topaz: {card:?}");
     // The outline is only drawn, never written into the world.
     let trunk = s.engine.trunk();
     let saved = trunk.world.get::<velay_core::UiPanel>(id).unwrap();

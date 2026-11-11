@@ -338,7 +338,7 @@ pub enum Status {
 //
 // The hub draws from Velay's one look (`crate::look`): one title in Velay's light voice, and
 // worlds as pictures, edge to edge as one mosaic. Nothing on a picture until the pointer is on it;
-// then the picture comes a little toward you with a gold rim (the person's attention), and a
+// then the picture comes a little toward you with a topaz rim (the person's attention), and a
 // night plate under it names the world and says "Open". The ground is the chosen world's own
 // colour, blurred, and the mosaic softens where the window cuts it.
 //
@@ -653,7 +653,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             let ww = crate::look::measure(&words)[0];
             spawn_ui(&mut world, None, top_left(cx - ww / 2.0, cy + 32.0, words));
             if lit > 0.0 {
-                spawn_ui(&mut world, None, surface([0.0; 4], 2.0, alpha(t.gold, lit), z + 2));
+                spawn_ui(&mut world, None, surface([0.0; 4], 2.0, alpha(t.topaz, lit), z + 2));
             }
             if soft < 0.5 {
                 hits.push(Hit { rect: [x, y, tw, th], hot: Hot::Tile(k), action: Some(Action::NewWorld) });
@@ -683,8 +683,8 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             }
         }
         if lit > 0.0 {
-            // Gold: the person's attention is here. Over the band, so the rim stays whole.
-            spawn_ui(&mut world, None, surface([0.0; 4], 2.0, alpha(t.gold, lit), z + 6));
+            // Topaz: the person's attention is here. Over the band, so the rim stays whole.
+            spawn_ui(&mut world, None, surface([0.0; 4], 2.0, alpha(t.topaz, lit), z + 6));
         }
 
         let pill = match status {
@@ -756,7 +756,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             let mid = foot - PLATE_H / 2.0;
             let ink = alpha(PEARL, lit);
             if let Some(draft) = renaming {
-                // The name as it's typed, its end in view, and the caret after it in gold (the
+                // The name as it's typed, its end in view, and the caret after it in topaz (the
                 // person's attention). Return keeps it, Escape leaves the name as it was.
                 let room = drawn[2] - 32.0 - 4.0;
                 let mut shown = draft.to_string();
@@ -773,7 +773,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
                         anchor: UiAnchor::TopLeft,
                         offset: [drawn[0] + 16.0 + w + 1.0, mid - NAME * 0.65],
                         size: [2.0, NAME * 1.3],
-                        color: t.gold,
+                        color: t.topaz,
                         z: z + 5,
                         ..Default::default()
                     },

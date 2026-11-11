@@ -82,7 +82,7 @@ pub struct State {
     pub speak: bool,
     /// How far sphere and bar have travelled to their hands-free places, 0..1, already eased.
     pub hands: f32,
-    /// The text bar was clicked: it shows a caret and a gold edge until a click elsewhere.
+    /// The text bar was clicked: it shows a caret and a topaz edge until a click elsewhere.
     pub focused: bool,
     /// The bar's text is all selected (⌘A): drawn on the selection, with no caret.
     pub selected: bool,
@@ -253,7 +253,7 @@ impl B<'_> {
         self.act(e, a);
     }
     /// A plate: the surface that holds words over a game. Near solid, with a rim and a soft
-    /// shadow. `edge` is its rim's colour (gold where the person's attention is).
+    /// shadow. `edge` is its rim's colour (topaz where the person's attention is).
     fn plate(&mut self, rect: [f32; 4], radius: f32, edge: Rgba, opacity: f32, z: i32) -> EntityId {
         if opacity >= 1.0 {
             look::rest_shadow(self.world, &T, rect, radius, z - 1);
@@ -468,7 +468,7 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
 }
 
 /// A round control in the bar's row, `right` units in from the bar's right edge: glass, or
-/// `fill` when it has one, with a rim that turns gold under the pointer. It sinks when pressed.
+/// `fill` when it has one, with a rim that turns topaz under the pointer. It sinks when pressed.
 fn round(b: &mut B, bar: EntityId, right: f32, fill: Option<Rgba>, edge: Rgba, a: Action) -> EntityId {
     let lit = b.lit(a);
     let e = b.panel(
@@ -480,7 +480,7 @@ fn round(b: &mut B, bar: EntityId, right: f32, fill: Option<Rgba>, edge: Rgba, a
             color: fill.unwrap_or(mix(T.glass, T.glass_hover, lit)),
             corner_radius: BAR_BUTTON * 0.5,
             border_width: 1.0,
-            border_color: mix(edge, alpha(T.gold, 0.6), lit),
+            border_color: mix(edge, alpha(T.topaz, 0.6), lit),
             z: 97,
             ..Default::default()
         },
@@ -497,8 +497,8 @@ fn round(b: &mut B, bar: EntityId, right: f32, fill: Option<Rgba>, edge: Rgba, a
 fn bar(b: &mut B, st: &State, x: f32, bottom: f32, w: f32, in_panel: bool) {
     let (lines, color) = bar_text(st, w);
     let h = bar_height(lines.len());
-    // Gold where the caret is: the edge says the bar has the person's attention.
-    let edge = if st.focused { T.gold } else { T.rim };
+    // Topaz where the caret is: the edge says the bar has the person's attention.
+    let edge = if st.focused { T.topaz } else { T.rim };
     let bar = b.plate([x, bottom - h, w, h], R_SHEET, edge, 1.0, 95);
     b.act(bar, Action::Input);
     let line_h = BAR_FONT * BAR_LINE_HEIGHT;
@@ -639,14 +639,14 @@ fn keyboard_glyph(b: &mut B, on: EntityId) {
     shape(b, on, [9.0, 2.0], [0.0, 2.5], 1.0, T.text2());
 }
 
-/// What's pointed at, marked in gold like the thing itself: it rides along with the person's
+/// What's pointed at, marked in topaz like the thing itself: it rides along with the person's
 /// words, typed or spoken. A capsule at `at` in `parent` (or on the screen), `room` wide at most.
 fn pointing_chip(b: &mut B, parent: Option<EntityId>, at: [f32; 2], name: &str, room: f32) {
     let name = fit(name, CONTROL, SMALL, (room - 44.0).min(200.0));
     let mut l = label(&name, CONTROL, SMALL, T.ink, UiAlign::Left, UiAnchor::Left);
     l.offset = [32.0, 0.0];
     l.z = 98;
-    let mut arrow = label("→", CONTROL, BODY, T.gold, UiAlign::Left, UiAnchor::Left);
+    let mut arrow = label("→", CONTROL, BODY, T.topaz, UiAlign::Left, UiAnchor::Left);
     arrow.offset = [12.0, -1.0];
     arrow.z = 98;
     let chip = b.panel(
@@ -655,10 +655,10 @@ fn pointing_chip(b: &mut B, parent: Option<EntityId>, at: [f32; 2], name: &str, 
             anchor: UiAnchor::TopLeft,
             offset: at,
             size: [measure(&l)[0] + 44.0, BUTTON_S],
-            color: alpha(T.gold, 0.16),
+            color: alpha(T.topaz, 0.16),
             corner_radius: BUTTON_S * 0.5,
             border_width: 1.0,
-            border_color: alpha(T.gold, 0.6),
+            border_color: alpha(T.topaz, 0.6),
             z: 97,
             ..Default::default()
         },
@@ -929,7 +929,7 @@ fn history_panel(b: &mut B, rows: &[Row], dock_top: f32) {
                 color: mix(T.card, T.card_hover, lit),
                 corner_radius: R_CARD,
                 border_width: 1.0,
-                border_color: mix(T.rim, alpha(T.gold, 0.6), lit),
+                border_color: mix(T.rim, alpha(T.topaz, 0.6), lit),
                 z: 81,
                 ..Default::default()
             },
@@ -1245,7 +1245,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
                         color: mix(T.card, T.card_hover, lit),
                         corner_radius: R_CARD,
                         border_width: 1.0,
-                        border_color: mix(T.rim, alpha(T.gold, 0.6), lit),
+                        border_color: mix(T.rim, alpha(T.topaz, 0.6), lit),
                         z: 111,
                         ..Default::default()
                     },
@@ -1833,7 +1833,7 @@ mod tests {
     #[test]
     fn the_sphere_is_the_only_light() {
         // Intelligence: nothing but the sphere carries a saturated colour, so wherever there is
-        // light a mind is present. Gold marks the person's attention and is not a light.
+        // light a mind is present. Topaz marks the person's attention as a line and is not a light.
         let saturated = |c: Rgba| {
             let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
             c[3] > 0.0 && hi - lo > 0.25

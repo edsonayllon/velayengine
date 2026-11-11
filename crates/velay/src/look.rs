@@ -38,9 +38,12 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 // ----- Colour -----
 //
 // Paper and graphite. Two neutrals, pearl and night, that trade places between day and night;
-// one gold; and the sphere's five lights. The ground carries no hue of its own, so the person's
-// game supplies the colour. Nothing here glows: surfaces are still (paper, glass, a rim, a soft
-// black shadow), and the only light in the app is the sphere ([`light`]).
+// one accent, blue topaz; and the sphere's lights. Topaz is Velay's colour: clear, cool and
+// exact, a stone you see through rather than one that shines. It marks the person's attention as
+// a line (a rim, a caret) and the mind as light (the sphere), and nothing else; fills stay
+// neutral, so the person's game supplies the colour. Nothing here glows: surfaces are still
+// (paper, glass, a rim, a soft black shadow), and the only light in the app is the sphere
+// ([`light`]).
 
 /// The colour tokens, by day or by night.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,8 +51,9 @@ pub struct Theme {
     pub dark: bool,
     /// Text. Secondary text is [`Theme::text2`], hints are [`Theme::text3`].
     pub ink: Rgba,
-    /// The person's attention: what the pointer is on, where the caret is, what's pointed at.
-    pub gold: Rgba,
+    /// Blue topaz, the person's attention: what the pointer is on, where the caret is, what's
+    /// pointed at. Only ever a line or a faint band, never a fill.
+    pub topaz: Rgba,
     /// Cards, rows and tiles, at rest and under the pointer.
     pub card: Rgba,
     pub card_hover: Rgba,
@@ -82,12 +86,12 @@ pub const NIGHT: Rgba = hex(0x16161A, 1.0);
 pub const SCRIM: Rgba = hex(0x09090B, 0.6);
 
 impl Theme {
-    /// Day: paper, a shade cooler at the top than at the foot. The hub wears it when the system
+    /// Day: paper, a shade cooler at the top than at the foot, as if lit through topaz. The hub wears it when the system
     /// is light.
     pub const LIGHT: Theme = Theme {
         dark: false,
         ink: NIGHT,
-        gold: hex(0xA9790F, 1.0),
+        topaz: hex(0x1F7FB0, 1.0),
         card: hex(0xFFFFFF, 0.82),
         card_hover: hex(0xFFFFFF, 0.98),
         plate: hex(0xFCFBF9, 0.96),
@@ -100,14 +104,14 @@ impl Theme {
         good: hex(0x9CCFB4, 1.0),
         trouble: hex(0xE9A898, 1.0),
         shadow: 1.0,
-        dawn: [0xEDF0F3, 0xF2F1EE, 0xEEEBE5],
+        dawn: [0xEAF0F4, 0xF2F1EE, 0xEEEBE5],
     };
-    /// Night: graphite, a shade lighter at the foot. The hub wears it when the system is dark,
+    /// Night: graphite, a shade lighter at the foot, with the faintest topaz at the top. The hub wears it when the system is dark,
     /// and the studio always does: over someone's game the glass should recede, and dark recedes.
     pub const DARK: Theme = Theme {
         dark: true,
         ink: PEARL,
-        gold: hex(0xE9BE5C, 1.0),
+        topaz: hex(0x6CC4E8, 1.0),
         card: hex(0x232327, 0.94),
         card_hover: hex(0x303036, 0.96),
         plate: hex(0x16161A, 0.94),
@@ -120,7 +124,7 @@ impl Theme {
         good: hex(0x7CC7A1, 1.0),
         trouble: hex(0xE0907E, 1.0),
         shadow: 2.2,
-        dawn: [0x101013, 0x141417, 0x1A191C],
+        dawn: [0x0E1216, 0x141417, 0x1A191C],
     };
 
     /// Secondary text: ink at 66%.
@@ -133,27 +137,32 @@ impl Theme {
         alpha(self.ink, 0.48)
     }
 
-    /// Selected text's band: gold, the person's attention, faint enough that ink reads on it.
+    /// Selected text's band: topaz, the person's attention, faint enough that ink reads on it.
     pub fn selection(&self) -> Rgba {
-        alpha(self.gold, 0.32)
+        alpha(self.topaz, 0.32)
     }
 }
 
-/// The sphere's light in each state: the only saturated colours in the app. They appear on the
-/// sphere, on what the mind is touching in the scene, and on the microphone's edge while it
-/// listens. Each state also moves differently, so none is told by colour alone.
+/// The sphere's light in each state: with topaz, the only saturated colours in the app. They
+/// appear on the sphere, on what the mind is touching in the scene, and on the microphone's edge
+/// while it listens. Three of them are topaz, the stone's own range from pale to deep, so the
+/// mind at rest, hearing and at work is Velay's colour. Thinking and needing you step out of it
+/// to the stones on either side, tanzanite and aquamarine: each about 50° of hue from topaz, at
+/// its clarity, so the five read as one set. Each state also moves differently, so none is told
+/// by colour alone.
 pub fn light(s: Sphere) -> [f32; 3] {
     match s {
-        // Blue: the colour of a screen, so at rest it reads as software, not a soul.
-        Sphere::Idle => [0.34, 0.56, 0.98],
-        // Cyan.
-        Sphere::Listening => [0.36, 0.84, 0.94],
-        // Violet.
-        Sphere::Thinking => [0.68, 0.52, 0.98],
-        // Amber.
-        Sphere::Working => [0.98, 0.72, 0.34],
-        // Green.
-        Sphere::NeedsYou => [0.52, 0.90, 0.68],
+        // Sky blue topaz: Velay's colour at rest, cool like a screen, so it reads as software,
+        // not a soul.
+        Sphere::Idle => [0.42, 0.77, 0.91],
+        // Pale topaz, nearly clear: the stone held up to the light.
+        Sphere::Listening => [0.72, 0.91, 0.98],
+        // Tanzanite: blue-violet, turned inward.
+        Sphere::Thinking => [0.60, 0.53, 0.97],
+        // Swiss blue topaz, the deepest and most saturated: doing it.
+        Sphere::Working => [0.24, 0.64, 0.94],
+        // Aquamarine: sea green, something to look at.
+        Sphere::NeedsYou => [0.47, 0.90, 0.76],
     }
 }
 
@@ -380,7 +389,7 @@ pub fn rest_shadow(world: &mut World, t: &Theme, rect: [f32; 4], radius: f32, z:
 }
 
 /// A capsule button: where it is (in its parent), its label, whether it's the view's one filled
-/// action (otherwise glass with a rim that turns gold under the pointer), how lit it is (the eased
+/// action (otherwise glass with a rim that turns topaz under the pointer), how lit it is (the eased
 /// hover amount) and its draw order.
 pub struct Button<'a> {
     pub rect: [f32; 4],
@@ -395,7 +404,7 @@ pub fn button_colors(t: &Theme, primary: bool, lit: f32) -> (Rgba, Rgba, Rgba) {
     if primary {
         (mix(t.primary_fill, t.primary_hover, lit), [0.0; 4], t.primary_text)
     } else {
-        (mix(t.glass, t.glass_hover, lit), mix(t.rim, alpha(t.gold, 0.6), lit), t.ink)
+        (mix(t.glass, t.glass_hover, lit), mix(t.rim, alpha(t.topaz, 0.6), lit), t.ink)
     }
 }
 
@@ -405,9 +414,9 @@ pub fn button_colors(t: &Theme, primary: bool, lit: f32) -> (Rgba, Rgba, Rgba) {
 /// the view's next step, not a setting.
 pub fn choice_colors(t: &Theme, chosen: bool, lit: f32) -> (Rgba, Rgba, Rgba) {
     if chosen {
-        (mix(t.glass_hover, t.ink, 0.12), mix(alpha(t.ink, 0.9), t.gold, lit), t.ink)
+        (mix(t.glass_hover, t.ink, 0.12), mix(alpha(t.ink, 0.9), t.topaz, lit), t.ink)
     } else {
-        (mix(t.glass, t.glass_hover, lit), mix(t.rim, alpha(t.gold, 0.6), lit), t.text2())
+        (mix(t.glass, t.glass_hover, lit), mix(t.rim, alpha(t.topaz, 0.6), lit), t.text2())
     }
 }
 

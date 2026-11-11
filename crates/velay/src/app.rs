@@ -152,7 +152,7 @@ fn info_plist(version: &str) -> String {
 
 /// Paints the icon at 1024 px, in the family of Delecto's: on deep indigo in the macOS rounded
 /// square (824 px on the 1024 canvas, per Apple's icon grid), an iridescent orb (a world, in
-/// celadon, lavender and shell) circled by a fine antique-gold orbit. The orbit is Velay's
+/// celadon, lavender and shell) circled by a fine blue-topaz orbit, Velay's colour. The orbit is Velay's
 /// velocity and play: a moon at its head, a trail tapering behind it, passing behind the world
 /// and back in front. Everything outside the rounded square is transparent.
 pub fn render_icon() -> image::RgbaImage {
@@ -178,7 +178,8 @@ pub fn render_icon() -> image::RgbaImage {
     }
     let (top, bottom, glow) = (hex(0x2C2864), hex(0x17153A), hex(0x3E3886));
     let (celadon, lavender, shell) = (hex(0xA6E3D3), hex(0xCFC0F0), hex(0xF5C4CC));
-    let (gold_hi, gold_lo) = (hex(0xF0DA9E), hex(0xB08D45));
+    // Topaz from deep at the trail's end to nearly clear at the moon.
+    let (topaz_hi, topaz_lo) = (hex(0xCDEEFA), hex(0x3A93C4));
     let (sin, cos) = TILT.sin_cos();
     let (mx, my) = (
         ORB.0 + ORBIT.0 * HEAD.cos() * cos - ORBIT.1 * HEAD.sin() * sin,
@@ -204,11 +205,11 @@ pub fn render_icon() -> image::RgbaImage {
         let taper = (1.0 - behind).clamp(0.0, 1.0);
         let stroke = LINE * taper.powf(0.8);
         let ring = (0.5 - (dist.abs() - stroke / 2.0)).clamp(0.0, 1.0) * taper.powf(0.6);
-        let gold = lerp(gold_lo, gold_hi, taper);
+        let topaz = lerp(topaz_lo, topaz_hi, taper);
         let in_front = w > 0.0;
 
         if !in_front {
-            c = lerp(c, gold, ring);
+            c = lerp(c, topaz, ring);
         }
         // The orb: iridescent along the diagonal, lit from the upper left, a little darker at its
         // limb so it reads as a sphere.
@@ -222,11 +223,11 @@ pub fn render_icon() -> image::RgbaImage {
             c = lerp(c, o, cover);
         }
         if in_front {
-            c = lerp(c, gold, ring);
+            c = lerp(c, topaz, ring);
         }
         // The moon at the head of the orbit, the brightest point in the icon.
         let md = ((px - mx).powi(2) + (py - my).powi(2)).sqrt();
-        c = lerp(c, lerp(gold_hi, [1.0; 3], 0.35), (0.5 - (md - MOON)).clamp(0.0, 1.0));
+        c = lerp(c, lerp(topaz_hi, [1.0; 3], 0.35), (0.5 - (md - MOON)).clamp(0.0, 1.0));
 
         let (qx, qy) = ((px - 512.0).abs() - HALF + RADIUS, (py - 512.0).abs() - HALF + RADIUS);
         let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - RADIUS;
