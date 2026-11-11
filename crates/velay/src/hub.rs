@@ -742,6 +742,15 @@ pub fn replaced_since(exe: &Path, launched: std::time::SystemTime) -> bool {
     std::fs::metadata(exe).and_then(|m| m.modified()).is_ok_and(|now| now > launched)
 }
 
+/// The command that starts the replaced app the way this one was started. The arguments must
+/// carry over: `velay` with none opens the hub only inside Velay.app, so a hub run as
+/// `velay hub` (`cargo hub`) would otherwise relaunch into the help text and exit.
+fn relaunch(exe: &Path, args: impl IntoIterator<Item = std::ffi::OsString>) -> Command {
+    let mut c = Command::new(exe);
+    c.args(args);
+    c
+}
+
 /// Where New world puts worlds: `~/Velay` (`VELAY_WORLDS` overrides it).
 fn worlds_folder() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("VELAY_WORLDS") {
@@ -909,7 +918,7 @@ impl HubApp {
             Action::NewWorld => self.new_world(),
             Action::Restart => {
                 if let Some((exe, _)) = &self.launched {
-                    match Command::new(exe).spawn() {
+                    match relaunch(exe, std::env::args_os().skip(1)).spawn() {
                         // Games opened from this hub keep running; only the hub is replaced.
                         Ok(_) => std::process::exit(0),
                         Err(e) => log::error!("couldn't start the updated app: {e}"),
@@ -1519,5 +1528,13 @@ mod tests {
         for other in scene.hits.iter().filter(|h| matches!(h.action, Some(Action::NewWorld | Action::AddFolder))) {
             assert!(restart[0] + restart[2] <= other.rect[0], "Restart overlaps {:?}", other.action);
         }
+    }
+
+    #[test]
+    fn restart_relaunches_with_the_same_arguments() {
+        // Started as `velay hub ~/Games`, the new copy must open the hub too, not print help.
+        let c = relaunch(Path::new("/bin/velay"), ["hub".into(), "/games".into()]);
+        assert_eq!(c.get_program(), "/bin/velay");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["hub", "/games"]);
     }
 }
