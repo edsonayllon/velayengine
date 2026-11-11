@@ -4,15 +4,20 @@
 //! the normal renderer, rebuilt every frame from the hub's state (it is a few dozen entities).
 //! Projects come from folders saved in `$VELAY_HOME/hub.json` (scanned two levels deep) and from
 //! the projects most recently opened with `velay play`, `view` or `new`. A game opens as a child
-//! process, so the hub stays up: projects with their own binary (a `Cargo.toml` with
-//! `src/main.rs` at the project root) run through `cargo run`, so their Rust systems are in;
-//! the rest run on the stock engine.
+//! process: projects with their own binary (a `Cargo.toml` with `src/main.rs` at the project
+//! root) run through `cargo run`, so their Rust systems are in; the rest run on the stock engine.
+//!
+//! Each game is one window. The game opens in the hub's place, the hub hides once the game's
+//! first frame is on screen (until then it shows the game opening, which may be a build), and it
+//! comes back when the last game closes. ⌘⇧N in any game or studio window brings the hub back to
+//! open another project alongside, as many as the machine can carry; closing the hub then only
+//! hides it again.
 
 use crate::look::{
     BODY, BUTTON, BUTTON_S, Button, CAPTION, DISPLAY, HEADING, PAGE, R_CARD, R_PICTURE, R_SHEET, Rgba, SINK, SMALL,
     TEXT, Theme, Touch, VOICE, alpha, button, hex, mix, rest_shadow, shadow, spawn_ui,
 };
-use crate::window::{FramePacer, Gfx};
+use crate::window::{FramePacer, Gfx, HUB_FRAME, HUB_READY, HUB_SHOW};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -22,7 +27,7 @@ use velay_render::View;
 use velay_server::Project;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, WindowId};
 
@@ -279,7 +284,10 @@ impl Hit {
 /// What a card says about its game.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
-    /// Running with this verb.
+    /// Started with this verb; its window isn't up yet (a project with its own binary builds
+    /// first).
+    Opening(Verb),
+    /// Running with this verb, in its own window.
     Open(Verb),
     /// The last run failed; the message says how.
     Failed(String),
@@ -595,9 +603,9 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             world.insert(thumb, UiText { font: VOICE.into(), ..label(&initial, 56.0, alpha(t.ink, 0.5)) });
         }
         let pill = match state.status.get(i).and_then(|s| s.as_ref()) {
-            Some(Status::Open(Verb::Play)) => Some(("Playing", t.good)),
-            Some(Status::Open(Verb::View)) => Some(("Viewing", t.good)),
-            Some(Status::Open(Verb::Build)) => Some(("Building", t.good)),
+            Some(Status::Opening(Verb::Play) | Status::Open(Verb::Play)) => Some(("Playing", t.good)),
+            Some(Status::Opening(Verb::View) | Status::Open(Verb::View)) => Some(("Viewing", t.good)),
+            Some(Status::Opening(Verb::Build) | Status::Open(Verb::Build)) => Some(("Building", t.good)),
             Some(Status::Failed(_)) => Some(("Closed with an error", t.trouble)),
             None => None,
         };
@@ -631,6 +639,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
         );
         let meta = match state.status.get(i).and_then(|s| s.as_ref()) {
             Some(Status::Failed(msg)) => msg.clone(),
+            Some(Status::Opening(_)) => "Opening…".into(),
             Some(Status::Open(_)) => "In its own window".into(),
             None => short_path(&entry.root),
         };
@@ -783,6 +792,39 @@ struct Running {
     child: Child,
     /// Where the game's output goes when the hub has no terminal (opened from Finder).
     log: Option<PathBuf>,
+    /// The file the game creates when its window is up; `None` once it has.
+    ready: Option<PathBuf>,
+}
+
+impl Running {
+    /// Whether the game's window is on screen (so the hub steps aside for it).
+    fn shown(&self) -> bool {
+        self.ready.is_none()
+    }
+
+    /// What its card says.
+    fn status(&self) -> Status {
+        if self.shown() { Status::Open(self.verb) } else { Status::Opening(self.verb) }
+    }
+}
+
+/// How often the hidden hub checks on the games it handed off to.
+const HIDDEN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// A fresh path under `$VELAY_HOME/hub/handoff/` for this hub, named `<pid>-<what>`.
+fn handoff_file(what: &str) -> Option<PathBuf> {
+    let dir = velay_platform::velay_home().join("hub/handoff");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{}-{what}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    Some(path)
+}
+
+/// A fresh path for a game's [`HUB_READY`] file.
+fn ready_file() -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    handoff_file(&NEXT.fetch_add(1, Ordering::Relaxed).to_string())
 }
 
 /// With no terminal to print to, a game's output goes to `$VELAY_HOME/hub/logs/<folder>.log`.
@@ -820,6 +862,14 @@ struct HubApp {
     gfx: Option<Gfx>,
     pacer: FramePacer,
     error: Option<anyhow::Error>,
+    /// Whether the hub's window is hidden behind a game it opened.
+    hidden: bool,
+    /// The file a game creates to bring the hub back ([`HUB_SHOW`]).
+    show_file: Option<PathBuf>,
+    /// A game asked for the hub; it stays up until the next game opens or the person closes it.
+    summoned: bool,
+    /// File ▸ New World and Add Folder… in the menu bar.
+    menu: Option<crate::menu::AppMenu>,
 }
 
 impl HubApp {
@@ -891,21 +941,39 @@ impl HubApp {
     fn open(&mut self, index: usize, verb: Verb) {
         let Some(entry) = self.state.entries.get(index) else { return };
         if self.running.iter().any(|r| r.index == index && r.verb == verb) {
-            return; // already open
+            // Already open in its own window: step aside to it rather than open it twice.
+            self.summoned = false;
+            return;
         }
         let log = log_file(entry);
+        let ready = ready_file();
+        // The game opens where the hub is, so it reads as the same window changing.
+        let frame = self.gfx.as_ref().and_then(|g| {
+            let at = g.window.outer_position().ok()?;
+            let size = g.window.inner_size();
+            Some(format!("{},{},{},{}", at.x, at.y, size.width, size.height))
+        });
         let spawned = entry.command(verb).and_then(|mut c| {
             if let Some((_, file)) = &log {
                 c.stdout(file.try_clone()?).stderr(file.try_clone()?);
+            }
+            if let Some(path) = &ready {
+                c.env(HUB_READY, path);
+            }
+            if let Some(frame) = &frame {
+                c.env(HUB_FRAME, frame);
+            }
+            if let Some(show) = &self.show_file {
+                c.env(HUB_SHOW, show);
             }
             c.spawn().context("starting the game")
         });
         let status = match spawned {
             Ok(child) => {
-                self.running.push(Running { index, verb, child, log: log.map(|(p, _)| p) });
+                self.running.push(Running { index, verb, child, log: log.map(|(p, _)| p), ready });
                 remember(&entry.root);
                 self.cfg = HubConfig { recent: HubConfig::load().recent, ..self.cfg.clone() };
-                Status::Open(verb)
+                Status::Opening(verb)
             }
             Err(e) => Status::Failed(format!("Couldn't open: {e:#}")),
         };
@@ -929,12 +997,35 @@ impl HubApp {
                 self.refresh();
             }
         }
+        for r in &mut self.running {
+            if r.ready.as_ref().is_some_and(|p| p.exists()) {
+                let _ = std::fs::remove_file(r.ready.take().expect("checked"));
+                // A game just came up in the hub's place: the hub steps aside for it.
+                self.summoned = false;
+                if let Some(slot) = self.state.status.get_mut(r.index) {
+                    *slot = Some(r.status());
+                }
+            }
+        }
+        // A game asked for the hub (to open another one alongside it).
+        if let Some(show) = &self.show_file
+            && show.exists()
+        {
+            let _ = std::fs::remove_file(show);
+            self.summoned = true;
+            if let Some(g) = self.gfx.as_ref().filter(|_| !self.hidden) {
+                g.window.focus_window();
+            }
+        }
         let mut i = 0;
         while i < self.running.len() {
             match self.running[i].child.try_wait() {
                 Ok(None) => i += 1,
                 done => {
                     let r = self.running.remove(i);
+                    if let Some(p) = &r.ready {
+                        let _ = std::fs::remove_file(p);
+                    }
                     if let Some(slot) = self.state.status.get_mut(r.index) {
                         *slot = match done {
                             Ok(Some(code)) if !code.success() => Some(Status::Failed(match code.code() {
@@ -944,11 +1035,36 @@ impl HubApp {
                                 },
                                 None => "Closed by a signal".into(),
                             })),
-                            _ => self.running.iter().find(|o| o.index == r.index).map(|o| Status::Open(o.verb)),
+                            _ => self.running.iter().find(|o| o.index == r.index).map(Running::status),
                         };
                     }
                 }
             }
+        }
+        // One window per game: the hub steps aside while a game it opened is on screen, and
+        // comes back (in front) when the last one closes or a game asks for it.
+        let visible = self.summoned || !self.running.iter().any(Running::shown);
+        if visible == self.hidden
+            && let Some(g) = &self.gfx
+        {
+            self.hidden = !visible;
+            g.window.set_visible(visible);
+            if visible {
+                g.window.focus_window();
+                self.cursor = None;
+                self.refresh();
+            }
+        }
+    }
+
+    /// Closing the hub (its close button or Escape): with games open, it only steps aside, so a
+    /// game can bring it back; otherwise the hub quits.
+    fn close(&mut self, el: &ActiveEventLoop) {
+        if self.running.iter().any(Running::shown) {
+            self.summoned = false;
+            self.poll();
+        } else {
+            el.exit();
         }
     }
 
@@ -1045,6 +1161,7 @@ impl ApplicationHandler for HubApp {
                     let dark = g.window.theme() == Some(winit::window::Theme::Dark);
                     self.gfx = Some(g);
                     self.set_theme(dark);
+                    self.menu = crate::menu::AppMenu::for_hub(self.state.can_add_folder);
                 }
                 Err(e) => {
                     self.error = Some(e);
@@ -1056,7 +1173,7 @@ impl ApplicationHandler for HubApp {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => self.close(el),
             WindowEvent::Resized(size) => {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(size);
@@ -1069,7 +1186,7 @@ impl ApplicationHandler for HubApp {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
-                        KeyCode::Escape => el.exit(),
+                        KeyCode::Escape => self.close(el),
                         _ => self.key(code),
                     }
                 }
@@ -1102,7 +1219,19 @@ impl ApplicationHandler for HubApp {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if let Some(g) = &self.gfx {
+        match self.menu.as_ref().and_then(|m| m.poll()) {
+            Some(crate::menu::MenuCommand::NewWorld) => self.act(Action::NewWorld),
+            Some(crate::menu::MenuCommand::AddFolder) => self.act(Action::AddFolder),
+            Some(crate::menu::MenuCommand::NewWindow) | None => {}
+        }
+        // A hidden window gets no redraws, so `frame` (which polls) doesn't run; wake on a timer
+        // to notice the game closing.
+        if self.hidden {
+            self.poll();
+        }
+        if self.hidden {
+            el.set_control_flow(ControlFlow::WaitUntil(std::time::Instant::now() + HIDDEN_POLL));
+        } else if let Some(g) = &self.gfx {
             self.pacer.schedule(el, &g.window);
         }
     }
@@ -1177,6 +1306,10 @@ pub fn run(folders: &[PathBuf], capture: Option<Capture>) -> Result<()> {
         gfx: None,
         pacer: FramePacer::new(std::time::Instant::now()),
         error: None,
+        hidden: false,
+        show_file: handoff_file("show"),
+        summoned: false,
+        menu: None,
     };
     EventLoop::new()?.run_app(&mut app)?;
     // Games opened from the hub keep running after it closes.

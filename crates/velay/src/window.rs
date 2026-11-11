@@ -34,6 +34,41 @@ const MAX_CATCH_UP_STEPS: u32 = 8;
 /// within [`MAX_CATCH_UP_STEPS`], long enough not to burn a core on frames that draw nothing.
 const HIDDEN_FRAME: Duration = Duration::from_millis(50);
 
+/// Set by the hub on a game it opens: the hub window's frame as `x,y,w,h` in physical pixels,
+/// so the game's window opens in its place.
+pub(crate) const HUB_FRAME: &str = "VELAY_HUB_FRAME";
+/// Set by the hub on a game it opens: a file the game creates once its first frame is on screen.
+/// That is the hub's cue to hide, so there is one window and never a blank wait in between.
+pub(crate) const HUB_READY: &str = "VELAY_HUB_READY";
+
+/// Set by the hub on a game it opens: a file the game creates to bring the hub back, so the
+/// person can open another project alongside this one (⌘⇧N, Ctrl+Shift+N elsewhere).
+pub(crate) const HUB_SHOW: &str = "VELAY_HUB_SHOW";
+
+/// Whether `mods` + `key` is the "show the hub" shortcut: ⌘⇧N on macOS, Ctrl+Shift+N elsewhere,
+/// as New Window is in editors.
+pub(crate) fn is_hub_shortcut(mods: winit::keyboard::ModifiersState, key: PhysicalKey) -> bool {
+    let command = if cfg!(target_os = "macos") { mods.super_key() } else { mods.control_key() };
+    command && mods.shift_key() && key == PhysicalKey::Code(KeyCode::KeyN)
+}
+
+/// Brings back the hub this window was opened from. Does nothing when it wasn't (a game run
+/// from a terminal, an exported game).
+pub(crate) fn show_hub() {
+    if let Some(path) = std::env::var_os(HUB_SHOW)
+        && let Err(e) = std::fs::write(&path, b"")
+    {
+        log::warn!("could not bring back the hub: {e}");
+    }
+}
+
+/// Parses a [`HUB_FRAME`] value: `x,y,w,h`.
+pub(crate) fn parse_frame(s: &str) -> Option<(i32, i32, u32, u32)> {
+    let mut it = s.split(',').map(str::trim);
+    let frame = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+    (it.next().is_none() && frame.2 > 0 && frame.3 > 0).then_some(frame)
+}
+
 /// What became of a frame handed to [`Gfx::draw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drawn {
@@ -104,14 +139,31 @@ pub(crate) struct Gfx {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     pub renderer: Renderer,
+    /// The hub's [`HUB_READY`] file, until the first frame creates it.
+    hub_ready: Option<std::path::PathBuf>,
 }
 
 impl Gfx {
-    /// Opens a 1280×720 window titled `title` and sets up the GPU for it.
+    /// Opens a 1280×720 window titled `title` (or, opened from the hub, one in the hub's place)
+    /// and sets up the GPU for it.
     pub fn new(el: &ActiveEventLoop, title: &str, asset_root: Option<&std::path::Path>) -> Result<Gfx> {
-        let attrs =
+        let mut attrs =
             Window::default_attributes().with_title(title).with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+        let hub_frame = std::env::var(HUB_FRAME).ok().as_deref().and_then(parse_frame);
+        if let Some((_, _, w, h)) = hub_frame {
+            // Opened hidden and placed before it shows: a creation-time position means the
+            // content's corner on macOS but the frame's elsewhere, while `set_outer_position`
+            // means the frame everywhere.
+            attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)).with_visible(false);
+        }
+        let hub_ready = std::env::var_os(HUB_READY).map(std::path::PathBuf::from);
         let window = Arc::new(el.create_window(attrs)?);
+        if let Some((x, y, _, _)) = hub_frame {
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+            log::debug!("opened in the hub's place: asked {x},{y}, at {:?}", window.outer_position());
+            window.set_visible(true);
+            window.focus_window();
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone())));
         let surface = instance.create_surface(window.clone())?;
         let gpu = Gpu::with_instance(instance, Some(&surface))?;
@@ -126,7 +178,7 @@ impl Gfx {
             renderer.set_asset_root(root.to_path_buf());
         }
         log::info!("window ready on {}", gpu.adapter_name());
-        Ok(Gfx { window, gpu, surface, config, renderer })
+        Ok(Gfx { window, gpu, surface, config, renderer, hub_ready })
     }
 
     /// The surface size in physical pixels.
@@ -156,6 +208,11 @@ impl Gfx {
         let (w, h) = self.size();
         self.renderer.render(&self.gpu, world, view, &target, self.config.format, w, h);
         self.gpu.queue.present(frame);
+        if let Some(path) = self.hub_ready.take()
+            && let Err(e) = std::fs::write(&path, b"")
+        {
+            log::warn!("could not tell the hub this window is up ({}): {e}", path.display());
+        }
         Drawn::Presented
     }
 }
@@ -189,10 +246,13 @@ struct App {
     world: World,
     version: u64,
     gfx: Option<Gfx>,
+    /// File ▸ New Window, when the hub opened this window.
+    menu: Option<crate::menu::AppMenu>,
     orbit: Option<Orbit>,
     dragging: Option<MouseButton>,
     last_cursor: Option<(f64, f64)>,
     keys: BTreeSet<KeyCode>,
+    mods: winit::keyboard::ModifiersState,
     /// The mouse as a game pointer (play mode), edges delivered once per tick.
     pointers: velay_core::PointerQueue,
     cursor: (f32, f32),
@@ -223,10 +283,12 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
         world,
         version: u64::MAX,
         gfx: None,
+        menu: None,
         orbit: None,
         dragging: None,
         last_cursor: None,
         keys: BTreeSet::new(),
+        mods: Default::default(),
         pointers: Default::default(),
         cursor: (0.0, 0.0),
         pacer: FramePacer::new(Instant::now()),
@@ -244,6 +306,7 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
 impl App {
     fn init_gfx(&mut self, el: &ActiveEventLoop) -> Result<()> {
         self.gfx = Some(Gfx::new(el, &self.title, self.asset_root.as_deref())?);
+        self.menu = crate::menu::AppMenu::for_game();
         Ok(())
     }
 
@@ -387,6 +450,13 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // The hub's shortcut is the engine's, not the game's: it never reaches the game.
+            WindowEvent::KeyboardInput { event, .. } if is_hub_shortcut(self.mods, event.physical_key) => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    show_hub();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
@@ -477,6 +547,9 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(crate::menu::MenuCommand::NewWindow) = self.menu.as_ref().and_then(|m| m.poll()) {
+            show_hub();
+        }
         if let Some(g) = &self.gfx {
             self.pacer.schedule(el, &g.window);
         }
@@ -516,6 +589,25 @@ mod tests {
             }
         }
         frames
+    }
+
+    #[test]
+    fn hub_frame_parses_only_a_whole_frame() {
+        assert_eq!(parse_frame("-10, 40,2560,1440"), Some((-10, 40, 2560, 1440)));
+        for bad in ["", "1,2,3", "1,2,3,4,5", "1,2,0,4", "a,2,3,4", "1,2,-3,4"] {
+            assert_eq!(parse_frame(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_hub_shortcut_needs_command_and_shift() {
+        use winit::keyboard::ModifiersState as M;
+        let command = if cfg!(target_os = "macos") { M::SUPER } else { M::CONTROL };
+        let n = PhysicalKey::Code(KeyCode::KeyN);
+        assert!(is_hub_shortcut(command | M::SHIFT, n));
+        assert!(!is_hub_shortcut(command, n), "plain New stays the game's");
+        assert!(!is_hub_shortcut(M::SHIFT, n));
+        assert!(!is_hub_shortcut(command | M::SHIFT, PhysicalKey::Code(KeyCode::KeyM)));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 mod app;
 mod hub;
 pub mod look;
+mod menu;
 pub mod on_target;
 pub mod studio;
 mod window;

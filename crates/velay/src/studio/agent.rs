@@ -289,6 +289,10 @@ impl Agent {
             // it themselves.
             .env("DISABLE_AUTOUPDATER", "1")
             .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1")
+            // The hub's hand-off is for the studio's own window, not one the agent opens.
+            .env_remove(crate::window::HUB_FRAME)
+            .env_remove(crate::window::HUB_READY)
+            .env_remove(crate::window::HUB_SHOW)
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             // Making a game playable means writing its code. `acceptEdits` lets the agent create and
             // edit files inside this world's folder (its working directory) and nowhere else, so

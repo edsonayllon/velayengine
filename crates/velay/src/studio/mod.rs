@@ -1665,6 +1665,8 @@ fn clipboard() -> Result<arboard::Clipboard> {
 struct App {
     studio: Studio,
     gfx: Option<Gfx>,
+    /// File ▸ New Window, when the hub opened the studio.
+    menu: Option<crate::menu::AppMenu>,
     pacer: FramePacer,
     cursor: (f32, f32),
     /// The pointer is inside the window, and whether it has moved since hover was last worked out.
@@ -1710,6 +1712,7 @@ impl ApplicationHandler for App {
                     // macOS Dictation (and other input methods) type into the studio through IME.
                     g.window.set_ime_allowed(true);
                     self.gfx = Some(g);
+                    self.menu = crate::menu::AppMenu::for_game();
                 }
                 Err(e) => {
                     self.error = Some(e);
@@ -1729,6 +1732,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.frame(),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // Back to the hub to open another project alongside this one; works while playing too.
+            WindowEvent::KeyboardInput { event, .. } if crate::window::is_hub_shortcut(self.mods, event.physical_key) => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    crate::window::show_hub();
+                }
+            }
             // While the game runs the keyboard is the player's; Escape is the way back.
             WindowEvent::KeyboardInput { event, .. } if self.studio.playing() => {
                 let down = event.state == ElementState::Pressed;
@@ -1782,6 +1791,8 @@ impl ApplicationHandler for App {
                     // The bar has no selection, so copy and cut take the whole line.
                     Key::Character(c) if shortcut(self.mods) => match c.to_lowercase().as_str() {
                         "a" => self.studio.select_all(),
+                        // Close: back to the hub, when the studio was opened from it.
+                        "w" => el.exit(),
                         "," => self.studio.toggle_mind(),
                         "v" => match clipboard().and_then(|mut cb| Ok(cb.get_text()?)) {
                             Ok(t) => self.studio.paste(&t),
@@ -1830,6 +1841,9 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(crate::menu::MenuCommand::NewWindow) = self.menu.as_ref().and_then(|m| m.poll()) {
+            crate::window::show_hub();
+        }
         if let Some(g) = &self.gfx {
             self.pacer.schedule(el, &g.window);
         }
@@ -1914,6 +1928,7 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
     let mut app = App {
         studio,
         gfx: None,
+        menu: None,
         pacer: FramePacer::new(Instant::now()),
         cursor: (0.0, 0.0),
         inside: false,

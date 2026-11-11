@@ -34,6 +34,11 @@ env_logger.workspace = true
 # Paste into and copy from the studio's text bar (text only, so no image support).
 arboard = { version = "3", default-features = false }
 
+# The menu bar (File ▸ New Window, ...). macOS only: there it's where people look for windows,
+# and elsewhere it would pull in GTK; other platforms keep the keyboard shortcuts.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.21", default-features = false }
+
 [features]
 # The studio listens through the microphone and speaks, both with on-device models.
 voice = ["dep:velay_voice"]
