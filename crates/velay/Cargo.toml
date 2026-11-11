@@ -20,6 +20,7 @@ velay_std.workspace = true
 velay_platform.workspace = true
 velay_export.workspace = true
 velay_ui.workspace = true
+velay_net.workspace = true
 velay_voice = { workspace = true, optional = true, features = ["mic", "speak"] }
 ureq = { version = "3", features = ["json"] }
 anyhow.workspace = true

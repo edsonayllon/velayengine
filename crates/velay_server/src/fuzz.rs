@@ -336,7 +336,7 @@ impl Engine {
         world.insert_resource(Time::with_hz(hz));
         world.insert_resource(Input::default());
         let schedule = code.schedule()?;
-        Ok(Session { world, schedule, source: "fuzz".into(), code, last_step: None, live: None })
+        Ok(Session { world, schedule, source: "fuzz".into(), code, last_step: None, live: None, net: None, save: None })
     }
 
     pub(crate) fn fuzz(&self, p: Value) -> Result<Value> {

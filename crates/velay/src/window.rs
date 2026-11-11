@@ -259,6 +259,10 @@ struct App {
     pacer: FramePacer,
     sim_t0: Instant,
     sim_accum: f64,
+    /// The game's network (play mode): replies land between ticks (see `velay_net`).
+    net: velay_net::LiveNet,
+    /// The game's `LocalSave` on disk: the project's `.velay/save.json` while developing.
+    save: velay_net::SaveFile,
     error: Option<anyhow::Error>,
     /// The "Made with Velay" card (play mode, per the project's plan) and when it started
     /// (its first drawn frame).
@@ -294,8 +298,11 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
         pacer: FramePacer::new(Instant::now()),
         sim_t0: Instant::now(),
         sim_accum: 0.0,
+        net: Default::default(),
+        save: velay_net::SaveFile::at(None),
         error: None,
     };
+    app.save = velay_net::SaveFile::at(app.asset_root.as_ref().map(|r| r.join(".velay/save.json")));
     event_loop.run_app(&mut app)?;
     match app.error {
         Some(e) => Err(e),
@@ -333,6 +340,8 @@ impl App {
                     input.pointers = self.pointers.next_tick();
                     input.screen = [screen.0 as f32, screen.1 as f32];
                     self.world.insert_resource(input);
+                    velay_net::pump(&mut self.world, &mut self.net);
+                    self.save.pump(&mut self.world);
                     schedule.step(&mut self.world);
                     self.sim_accum += dt;
                     steps += 1;
@@ -478,6 +487,11 @@ impl ApplicationHandler for App {
                                         *schedule = (self.game.schedule)();
                                         self.world = start_world(self.game, initial, self.asset_root.as_deref());
                                     }
+                                    // A fresh network too: the old world's sockets close.
+                                    self.net = Default::default();
+                                    self.save = velay_net::SaveFile::at(
+                                        self.asset_root.as_ref().map(|r| r.join(".velay/save.json")),
+                                    );
                                     self.sim_t0 = Instant::now();
                                     self.sim_accum = 0.0;
                                 }

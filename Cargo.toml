@@ -32,6 +32,7 @@ velay_std = { path = "crates/velay_std" }
 velay_assets = { path = "crates/velay_assets" }
 velay_ui = { path = "crates/velay_ui" }
 velay_voice = { path = "crates/velay_voice" }
+velay_net = { path = "crates/velay_net" }
 
 anyhow = "1"
 thiserror = "2"

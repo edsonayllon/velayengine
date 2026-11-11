@@ -1,0 +1,18 @@
+[package]
+name = "velay_net"
+description = "Velay host I/O for a world: its Net requests (HTTP, WebSockets) and its LocalSave on disk, delivered between ticks as ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }

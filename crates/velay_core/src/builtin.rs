@@ -28,6 +28,8 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiWorld>();
     w.register::<Store>();
     w.register::<CloudSave>();
+    w.register::<Net>();
+    w.register::<LocalSave>();
     w.register::<UiSettings>();
     w.register::<Reflection>();
     w.register::<crate::approve::Approved>();
@@ -252,8 +254,9 @@ fn ten2() -> [f32; 2] {
     [10.0; 2]
 }
 
-/// Where a mesh comes from.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Where a mesh comes from: `{"shape": "cube", "size": [1, 1, 1]}` (a [`Primitive`]) or
+/// `{"asset": "assets/hero.glb"}`.
+#[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum MeshSource {
     Primitive(Primitive),
@@ -261,6 +264,24 @@ pub enum MeshSource {
     Asset {
         asset: String,
     },
+}
+
+/// By hand rather than `untagged`, so a wrong shape says what a right one looks like (an
+/// untagged enum only reports "did not match any variant").
+impl<'de> Deserialize<'de> for MeshSource {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        const FORMS: &str = "a mesh is {\"shape\": \"cube\"|\"sphere\"|\"plane\"|\"capsule\"|\"cylinder\"|\"cone\"|\"torus\", ...size fields} or {\"asset\": \"assets/x.glb\"}";
+        let v = serde_json::Value::deserialize(d)?;
+        if let Some(asset) = v.get("asset") {
+            let asset = asset.as_str().ok_or_else(|| D::Error::custom("mesh \"asset\" must be a string path"))?;
+            return Ok(MeshSource::Asset { asset: asset.into() });
+        }
+        if v.get("shape").is_some() {
+            return Primitive::deserialize(v).map(MeshSource::Primitive).map_err(|e| D::Error::custom(format!("{e} ({FORMS})")));
+        }
+        Err(D::Error::custom(format!("got {v}; {FORMS}")))
+    }
 }
 
 impl Default for MeshSource {
@@ -1079,6 +1100,111 @@ pub struct CloudSave {
     pub values: std::collections::BTreeMap<String, serde_json::Value>,
 }
 component!(CloudSave, "CloudSave");
+
+/// Save data kept on this device only (settings, a device id, a session token): the host loads
+/// it from disk before the first tick and writes it back whenever it changes. Unlike
+/// [`CloudSave`] it never leaves the device. Loading arrives as an op, so recordings replay it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct LocalSave {
+    pub values: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Set by the host once it has loaded what was on disk (nothing to load counts too), so the
+    /// game knows a missing value really is missing.
+    pub loaded: bool,
+    /// A random id the host makes once per install and keeps with the save (a device id for
+    /// guest sign-in, a seed). The simulation has no entropy of its own, by design.
+    pub install_id: String,
+}
+component!(LocalSave, "LocalSave");
+
+/// A request from the game to the network, by the id the game chose for it. Ids are the game's
+/// own: a reply carries the same id, and a socket keeps its id until it closes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetRequest {
+    /// One HTTP request. `method` is `GET`, `POST`, `PUT` or `DELETE`; `body` is sent as is.
+    Http {
+        id: String,
+        #[serde(default = "get_method")]
+        method: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        headers: std::collections::BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
+    },
+    /// Opens a WebSocket (`ws://` or `wss://`).
+    Open { id: String, url: String },
+    /// Sends one text frame on an open socket.
+    Send { id: String, text: String },
+    /// Closes a socket.
+    Close { id: String },
+}
+
+fn get_method() -> String {
+    "GET".into()
+}
+
+/// What came back from the network.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetReply {
+    /// An HTTP request finished. `status` is 0 when no response arrived; `error` then says why
+    /// (`"timed out"`, `"connection refused"`, ...). Non-2xx responses keep their body.
+    Http {
+        id: String,
+        status: u16,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        error: String,
+    },
+    /// A socket finished its handshake.
+    Opened { id: String },
+    /// A text frame arrived on a socket.
+    Message { id: String, text: String },
+    /// A socket closed (or never opened: `code` 0 and `reason` say why).
+    Closed {
+        id: String,
+        code: u16,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
+    },
+}
+
+/// The network, as data: HTTP requests and WebSockets. Put it on one entity (named `net` by
+/// convention). The game appends to `requests`; the host (`velay_net`) does the I/O off the
+/// simulation and appends what came back to `inbox` between ticks, as ops, so a recorded session
+/// replays the same replies on the same ticks. The game takes replies out of `inbox` (clearing
+/// what it handled). The simulation itself never touches a socket or reads a clock.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Net {
+    /// Waiting for the host (the game appends; the host clears).
+    pub requests: Vec<NetRequest>,
+    /// Replies not yet handled (the host appends; the game clears).
+    pub inbox: Vec<NetReply>,
+    /// Sockets that are open now, by id (written by the host).
+    pub open: Vec<String>,
+}
+component!(Net, "Net");
+
+impl Net {
+    /// Queues a request.
+    pub fn request(&mut self, r: NetRequest) {
+        self.requests.push(r);
+    }
+
+    /// Takes every reply out of the inbox.
+    pub fn take_inbox(&mut self) -> Vec<NetReply> {
+        std::mem::take(&mut self.inbox)
+    }
+
+    /// Whether socket `id` is open.
+    pub fn is_open(&self, id: &str) -> bool {
+        self.open.iter().any(|o| o == id)
+    }
+}
 
 /// Player-facing UI settings, on one entity. The host fills `text_scale` from the system's text
 /// size (Dynamic Type on Apple), so layouts are laid out, drawn and checked at the size the player

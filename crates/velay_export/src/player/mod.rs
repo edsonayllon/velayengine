@@ -109,6 +109,12 @@ pub struct Session {
     dev: Option<dev::Dev>,
     /// The platform's store and cloud save, when the host provides one.
     store: Option<(StoreHostKind, store::Services)>,
+    /// The game's network (HTTP and WebSockets for a `Net` component). Not on the web yet,
+    /// where sockets would go through the browser.
+    #[cfg(not(target_arch = "wasm32"))]
+    net: velay_net::LiveNet,
+    /// The game's `LocalSave`, in the platform's per-user data folder.
+    save: velay_net::SaveFile,
 }
 
 /// Where a session's store requests go.
@@ -143,6 +149,9 @@ impl Session {
             #[cfg(feature = "dev")]
             dev,
             store: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            net: Default::default(),
+            save: velay_net::SaveFile::for_game(game.name),
         })
     }
 
@@ -227,6 +236,17 @@ impl Session {
         if let Some(d) = &mut self.dev {
             d.apply(&mut self.world);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut _ops = velay_net::pump(&mut self.world, &mut self.net);
+            _ops.extend(self.save.pump(&mut self.world));
+            #[cfg(feature = "dev")]
+            if let Some(d) = &self.dev
+                && !_ops.is_empty()
+            {
+                d.record_ops(&_ops);
+            }
+        }
         if let Some((host, st)) = &mut self.store {
             let host: &mut dyn store::StoreHost = match host {
                 StoreHostKind::Channel(c) => c,
@@ -288,6 +308,11 @@ impl Session {
     pub fn restart(&mut self) {
         self.schedule = (self.game.schedule)();
         self.world = start_world(self.game, &self.saved, self.root.as_deref());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.net = Default::default();
+        }
+        self.save = velay_net::SaveFile::for_game(self.game.name);
         self.t0 = Instant::now();
         self.accum = 0.0;
     }

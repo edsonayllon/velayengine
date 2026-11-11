@@ -46,6 +46,11 @@ pub struct Session {
     /// For a live session (a running game on a device, see [`Engine::attach_live`]): op batches
     /// waiting for the game, and the recording of what the game did.
     pub(crate) live: Option<Arc<Live>>,
+    /// The real network for a world with a `Net` component, opened on its first `sim.step`
+    /// (playtests never open one: they stay deterministic and offline).
+    pub(crate) net: Option<velay_net::LiveNet>,
+    /// The session's `LocalSave` on disk (the project's `.velay/save.json`), opened with `net`.
+    pub(crate) save: Option<velay_net::SaveFile>,
 }
 
 /// A live session's shared state between the engine and the running game.
@@ -420,6 +425,8 @@ impl Engine {
             code,
             last_step: None,
             live: Some(live.clone()),
+            net: None,
+            save: None,
         };
         wr(&self.sessions)
             .insert(name.into(), Arc::new(SessionCell { generation: self.next_gen(), session: Mutex::new(session) }));
@@ -909,7 +916,7 @@ impl Engine {
         let systems: Vec<String> = schedule.names().into_iter().map(String::from).collect();
         let entities = world.entity_count();
         let session =
-            Session { world, schedule, source: from.unwrap_or("trunk").to_string(), code, last_step: None, live: None };
+            Session { world, schedule, source: from.unwrap_or("trunk").to_string(), code, last_step: None, live: None, net: None, save: None };
         wr(&self.sessions)
             .insert(name.clone(), Arc::new(SessionCell { generation: self.next_gen(), session: Mutex::new(session) }));
         self.changes.notify();
@@ -940,7 +947,28 @@ impl Engine {
                 s.world.insert_resource(input);
             }
             let t0 = Instant::now();
-            let stepped = s.code.clone().step(&mut s.schedule, &mut s.world, ticks);
+            // A networked game (a `Net` component, not a live device that does its own I/O) gets
+            // the real network, with replies landing between ticks as they would in the window.
+            let networked = s.live.is_none()
+                && (s.world.view::<velay_core::Net>().iter().next().is_some()
+                    || s.world.view::<velay_core::LocalSave>().iter().next().is_some());
+            let stepped = if networked {
+                let net = s.net.get_or_insert_with(Default::default);
+                let root = self.project.as_ref().map(|p| p.root.join(".velay/save.json"));
+                let save = s.save.get_or_insert_with(|| velay_net::SaveFile::at(root));
+                let mut r = Ok(());
+                for _ in 0..ticks {
+                    velay_net::pump(&mut s.world, net);
+                    save.pump(&mut s.world);
+                    r = s.code.clone().step(&mut s.schedule, &mut s.world, 1);
+                    if r.is_err() {
+                        break;
+                    }
+                }
+                r
+            } else {
+                s.code.clone().step(&mut s.schedule, &mut s.world, ticks)
+            };
             let secs = t0.elapsed().as_secs_f64();
             let time = s.world.resource::<Time>().copied().unwrap_or_default();
             let realtime = ticks as f64 * time.dt as f64;

@@ -12,6 +12,7 @@ velay_forge.workspace = true
 velay_platform.workspace = true
 velay_sim.workspace = true
 velay_ui.workspace = true
+velay_net.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

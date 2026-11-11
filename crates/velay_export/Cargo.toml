@@ -17,6 +17,7 @@ player = [
     "dep:velay_sim",
     "dep:velay_std",
     "dep:velay_platform",
+    "dep:velay_net",
     "dep:winit",
     "dep:glam",
     "dep:pollster",
@@ -42,6 +43,7 @@ velay_render = { workspace = true, optional = true }
 velay_sim = { workspace = true, optional = true }
 velay_std = { workspace = true, optional = true }
 velay_platform = { workspace = true, optional = true }
+velay_net = { workspace = true, optional = true }
 velay_xr = { workspace = true, optional = true }
 velay_server = { workspace = true, optional = true }
 velay_ui = { workspace = true, optional = true }
