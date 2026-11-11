@@ -1,0 +1,102 @@
+#!/bin/sh
+# Blocks private terms from reaching the public repo.
+#
+# The terms live in `.private-terms` at the repo root (gitignored), or in the file named by
+# $VELAY_PRIVATE_TERMS. One term per line, matched case-insensitively as a substring; a line
+# starting with `w:` matches only as a whole word (for short names). `#` starts a comment.
+# Without a terms file this script passes, so contributors who don't have one are unaffected.
+#
+# Usage:
+#   check-private staged          the staged diff and file names (pre-commit)
+#   check-private message FILE    a commit message (commit-msg)
+#   check-private commits RANGE   every commit in a rev-list range (pre-push)
+#   check-private text            text on stdin (the Claude Code guard)
+#
+# Exits 1 and names each hit when something matches.
+
+set -u
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$(pwd)
+terms=${VELAY_PRIVATE_TERMS:-$root/.private-terms}
+GREP=/usr/bin/grep
+[ -x "$GREP" ] || GREP=grep
+
+# Files that must never be committed, whatever the terms file says.
+never_commit='(^|/)(\.private-terms|CLAUDE\.local\.md)$'
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/check-private.XXXXXX") || exit 2
+trap 'rm -rf "$tmp"' EXIT
+
+if [ -f "$terms" ]; then
+  sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e '/^[[:space:]]*$/d' "$terms" > "$tmp/all"
+  $GREP -v '^w:' "$tmp/all" > "$tmp/sub" || true
+  $GREP '^w:' "$tmp/all" | sed 's/^w://' > "$tmp/word" || true
+else
+  : > "$tmp/sub"; : > "$tmp/word"
+fi
+
+# A hit is recorded as a file, not a variable: scan often runs at the end of a pipeline,
+# which is a subshell, and a variable set there would be lost.
+found() { : > "$tmp/found"; }
+
+# scan LABEL < text: prints matching lines and records a hit.
+scan() {
+  cat > "$tmp/in"
+  hits=""
+  [ -s "$tmp/sub" ] && hits=$($GREP -n -i -F -f "$tmp/sub" "$tmp/in")
+  [ -s "$tmp/word" ] && hits="$hits$($GREP -n -i -F -w -f "$tmp/word" "$tmp/in")"
+  if [ -n "$hits" ]; then
+    echo "check-private: private term in $1:" >&2
+    printf '%s\n' "$hits" | head -20 | sed 's/^/  /' >&2
+    found
+  fi
+}
+
+# Added lines of a diff, without the +++ headers.
+added() { $GREP '^+' | $GREP -v '^+++ ' || true; }
+
+case "${1:-}" in
+  staged)
+    names=$(git diff --cached --name-only --diff-filter=ACMR)
+    bad=$(printf '%s\n' "$names" | $GREP -E "$never_commit" || true)
+    if [ -n "$bad" ]; then
+      echo "check-private: these files are private and must not be committed:" >&2
+      printf '  %s\n' $bad >&2
+      found
+    fi
+    printf '%s\n' "$names" | scan "staged file names"
+    git diff --cached -U0 --no-color --diff-filter=ACMR | added | scan "staged changes"
+    ;;
+  message)
+    # Drop git's own comment lines before scanning.
+    $GREP -v '^#' "$2" | scan "the commit message"
+    ;;
+  commits)
+    # RANGE may be several rev-list arguments ("SHA --not --remotes"), so it is split on purpose.
+    # shellcheck disable=SC2086
+    for c in $(git rev-list $2) ; do
+      short=$(git rev-parse --short "$c")
+      bad=$(git show --format= --name-only "$c" | $GREP -E "$never_commit" || true)
+      if [ -n "$bad" ]; then
+        echo "check-private: commit $short adds private file(s): $bad" >&2
+        found
+      fi
+      git log -1 --format=%B "$c" | scan "the message of $short"
+      git show --format= --name-only "$c" | scan "file names in $short"
+      git show --format= -U0 --no-color "$c" | added | scan "changes in $short"
+    done
+    ;;
+  text)
+    scan "the command"
+    ;;
+  *)
+    echo "usage: check-private staged | message FILE | commits RANGE | text" >&2
+    exit 2
+    ;;
+esac
+
+if [ -e "$tmp/found" ]; then
+  echo "check-private: blocked. Remove the private text (see .private-terms) and try again." >&2
+  exit 1
+fi
+exit 0

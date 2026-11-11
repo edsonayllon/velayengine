@@ -6,3 +6,5 @@
 
 # The maintainer's private notes for agents (proving games, private docs)
 CLAUDE.local.md
+# Terms the git hooks keep out of the repo (see .githooks/check-private)
+.private-terms

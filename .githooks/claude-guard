@@ -1,0 +1,25 @@
+#!/bin/sh
+# Claude Code PreToolUse hook for Bash (wired up in .claude/settings.local.json).
+# Exit 2 blocks the command and shows the agent why.
+#   - No skipping the git hooks: `--no-verify`, `git commit -n`, or changing core.hooksPath.
+#   - Anything sent to GitHub through `gh` (PRs, issues, releases, comments, gists) is public,
+#     so its text is checked for private terms first.
+input=$(cat)
+cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
+[ -n "$cmd" ] || exit 0
+
+if printf '%s' "$cmd" | grep -Eq -- '--no-verify|git[^|;&]*commit[^|;&]*[[:space:]]-[a-zA-Z]*n[a-zA-Z]*([[:space:]]|$)'; then
+  echo "Blocked: don't skip the git hooks. They keep private terms out of the public repo. Fix what they report instead." >&2
+  exit 2
+fi
+if printf '%s' "$cmd" | grep -q 'core\.hooksPath'; then
+  echo "Blocked: core.hooksPath stays at .githooks (the private-term checks). Ask the person to change it." >&2
+  exit 2
+fi
+if printf '%s' "$cmd" | grep -Eq '(^|[^[:alnum:]_-])gh[[:space:]]'; then
+  if ! printf '%s' "$cmd" | "$(dirname "$0")/check-private" text; then
+    echo "Blocked: this gh command would publish a private term to GitHub. Reword it." >&2
+    exit 2
+  fi
+fi
+exit 0

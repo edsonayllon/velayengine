@@ -13,6 +13,10 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   an engine change, run `cargo test` in each. `velay verify` finds them on its own.
 - Never name a proving game, its characters or its setting in this repo: not in code, tests, docs or
   commit messages. Say "the proving game" and use neutral fixture names (`hero`, `mira`).
+- This repo is public, and so are its issues, PRs, release notes and images. `.githooks/` refuses
+  commits and pushes that contain a term from `.private-terms` (gitignored, kept by the maintainer).
+  Turn it on once per clone with `git config core.hooksPath .githooks`. When it blocks, reword;
+  never bypass it with `--no-verify`.
 - Try the loop by hand: `velay new /tmp/p && cd /tmp/p && velay call world.apply_ops '{"ops":[...]}' && velay capture --out a.png`.
 - `velay view` opens a live window on the project's server. `velay play` runs the game.
 - `velay studio` is the person's side (the game, the sphere, voice or chat, history on Tab); it runs
