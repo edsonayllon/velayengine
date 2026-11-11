@@ -16,6 +16,8 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "android")]
+pub mod google;
 #[cfg(feature = "dev")]
 pub mod dev;
 #[cfg(target_vendor = "apple")]
@@ -25,6 +27,7 @@ mod input;
 pub mod metal_eye;
 #[cfg(not(target_os = "visionos"))]
 pub mod shell;
+pub mod auth;
 pub mod store;
 // The Meta Platform SDK: used on Quest; compiled (and its loader tested) on every Unix.
 #[cfg(unix)]
@@ -109,12 +112,13 @@ pub struct Session {
     dev: Option<dev::Dev>,
     /// The platform's store and cloud save, when the host provides one.
     store: Option<(StoreHostKind, store::Services)>,
-    /// The game's network (HTTP and WebSockets for a `Net` component). Not on the web yet,
-    /// where sockets would go through the browser.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The game's network (HTTP and WebSockets for a `Net` component): threads natively, the
+    /// browser's `fetch` and `WebSocket` on the web.
     net: velay_net::LiveNet,
     /// The game's `LocalSave`, in the platform's per-user data folder.
     save: velay_net::SaveFile,
+    /// Sign-in where it isn't the store channel's (Steam).
+    auth: Option<Box<dyn auth::AuthHost + Send>>,
 }
 
 /// Where a session's store requests go.
@@ -149,9 +153,9 @@ impl Session {
             #[cfg(feature = "dev")]
             dev,
             store: None,
-            #[cfg(not(target_arch = "wasm32"))]
             net: Default::default(),
             save: velay_net::SaveFile::for_game(game.name),
+            auth: auth::take(),
         })
     }
 
@@ -236,7 +240,6 @@ impl Session {
         if let Some(d) = &mut self.dev {
             d.apply(&mut self.world);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         {
             let mut _ops = velay_net::pump(&mut self.world, &mut self.net);
             _ops.extend(self.save.pump(&mut self.world));
@@ -260,8 +263,24 @@ impl Session {
                 d.record_ops(&_ops);
             }
             for (kind, e, data) in events {
-                velay_sim::emit(&mut self.world, kind, e, data);
+                velay_sim::emit_next(&mut self.world, kind, e, data);
             }
+        }
+        // Sign-in: the Swift app answers through the store channel; Steam through its own host.
+        let host: Option<&mut dyn auth::AuthHost> = match (&mut self.store, &mut self.auth) {
+            (Some((StoreHostKind::Channel(c), _)), _) => Some(c),
+            (_, Some(a)) => Some(a.as_mut()),
+            _ => None,
+        };
+        let (_ops, events) = auth::pump(&mut self.world, host);
+        #[cfg(feature = "dev")]
+        if let Some(d) = &self.dev
+            && !_ops.is_empty()
+        {
+            d.record_ops(&_ops);
+        }
+        for (kind, e, data) in events {
+            velay_sim::emit_next(&mut self.world, kind, e, data);
         }
     }
 
@@ -468,6 +487,10 @@ fn main_native(game: Game) -> Result<()> {
     }
     #[cfg(feature = "steam")]
     let _steam = steam::Steam::init_from_bundle(&dir);
+    #[cfg(feature = "steam")]
+    if let Some(s) = &_steam {
+        auth::provide(Box::new(s.auth()));
+    }
     velay_sim::enable_audio_output(Some(dir.clone()));
     #[cfg(not(target_os = "visionos"))]
     return shell::run_native(game, dir);
@@ -561,6 +584,17 @@ pub fn android_main(game: Game, app: AndroidApp) {
             return;
         }
     };
+    // Google sign-in, when the export turned it on (the Java half is in the APK then).
+    if let Some(cfg) = std::fs::read_to_string(dir.join("velay.json"))
+        .ok()
+        .and_then(|c| crate::ExportConfig::from_project_json(&c).ok())
+        && cfg.sign_in.iter().any(|p| p == "google")
+    {
+        match cfg.google_client_id {
+            Some(id) => auth::provide(Box::new(google::GoogleAuth::new(app.vm_as_ptr(), app.activity_as_ptr(), id))),
+            None => log::warn!("export.sign_in has google but export.google_client_id is unset"),
+        }
+    }
     #[cfg(feature = "xr")]
     {
         if let Err(e) = xr_main(game, &dir, app) {

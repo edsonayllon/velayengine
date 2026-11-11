@@ -56,6 +56,9 @@ pub enum Key {
     Run,
     /// Enter
     Confirm,
+    /// Any key by name, held as that action: `key_a`..`key_z`, `key_0`..`key_9`, `key_space`,
+    /// `key_enter`, `key_escape`, `key_backspace`, `key_tab`, `key_up` (see [`key_name`]).
+    Named(&'static str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +77,8 @@ pub struct InputState {
     pub pointers: PointerQueue,
     /// Screen size in pixels (touch zones and stick radius scale with it).
     pub screen: (f32, f32),
+    /// Text typed since the last tick.
+    typed: String,
 }
 
 impl InputState {
@@ -89,6 +94,16 @@ impl InputState {
         } else {
             self.keys.remove(&key);
         }
+    }
+
+    /// Text was typed (a key's text, an IME commit, a soft keyboard).
+    pub fn type_text(&mut self, text: &str) {
+        self.typed.push_str(text);
+    }
+
+    /// Lets go of every key (the window lost focus, so their releases will never arrive).
+    pub fn release_keys(&mut self) {
+        self.keys.clear();
     }
 
     /// A touch event at `x`,`y` pixels.
@@ -138,6 +153,7 @@ impl InputState {
         let mut input = self.current();
         input.pointers = self.pointers.next_tick();
         input.screen = [self.screen.0, self.screen.1];
+        input.text = std::mem::take(&mut self.typed);
         input
     }
 
@@ -167,6 +183,11 @@ impl InputState {
                 input.held.insert(action.into());
             }
         }
+        for key in &self.keys {
+            if let Key::Named(n) = key {
+                input.held.insert((*n).into());
+            }
+        }
         for (key, action) in [
             (Key::Up, "ui_up"),
             (Key::Down, "ui_down"),
@@ -180,6 +201,45 @@ impl InputState {
         }
         input
     }
+}
+
+/// Every key's own held action, so games can bind any key (`F` folds): `key_` and the key's
+/// name in lower case.
+#[cfg(not(target_os = "visionos"))]
+pub fn key_name(code: winit::keyboard::KeyCode) -> Option<&'static str> {
+    use winit::keyboard::KeyCode as K;
+    const LETTERS: [&str; 26] = [
+        "key_a", "key_b", "key_c", "key_d", "key_e", "key_f", "key_g", "key_h", "key_i", "key_j", "key_k", "key_l",
+        "key_m", "key_n", "key_o", "key_p", "key_q", "key_r", "key_s", "key_t", "key_u", "key_v", "key_w", "key_x",
+        "key_y", "key_z",
+    ];
+    const DIGITS: [&str; 10] = ["key_0", "key_1", "key_2", "key_3", "key_4", "key_5", "key_6", "key_7", "key_8", "key_9"];
+    let letters = [
+        K::KeyA, K::KeyB, K::KeyC, K::KeyD, K::KeyE, K::KeyF, K::KeyG, K::KeyH, K::KeyI, K::KeyJ, K::KeyK, K::KeyL,
+        K::KeyM, K::KeyN, K::KeyO, K::KeyP, K::KeyQ, K::KeyR, K::KeyS, K::KeyT, K::KeyU, K::KeyV, K::KeyW, K::KeyX,
+        K::KeyY, K::KeyZ,
+    ];
+    let digits = [K::Digit0, K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
+    if let Some(i) = letters.iter().position(|k| *k == code) {
+        return Some(LETTERS[i]);
+    }
+    if let Some(i) = digits.iter().position(|k| *k == code) {
+        return Some(DIGITS[i]);
+    }
+    Some(match code {
+        K::Space => "key_space",
+        K::Enter | K::NumpadEnter => "key_enter",
+        K::Escape => "key_escape",
+        K::Backspace => "key_backspace",
+        K::Tab => "key_tab",
+        K::ArrowUp => "key_up",
+        K::ArrowDown => "key_down",
+        K::ArrowLeft => "key_left",
+        K::ArrowRight => "key_right",
+        K::Minus | K::NumpadSubtract => "key_minus",
+        K::Equal | K::NumpadAdd => "key_plus",
+        _ => return None,
+    })
 }
 
 /// Maps a winit key code to a player key.

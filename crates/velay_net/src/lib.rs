@@ -8,9 +8,10 @@
 //!
 //! The same hosts keep [`velay_core::LocalSave`] on disk through [`SaveFile`].
 //!
-//! Hosts: [`LiveNet`] does the real I/O on background threads (HTTP through `ureq`, WebSockets
-//! through `tungstenite`, TLS through rustls); [`ScriptedNet`] answers from a function, for
-//! tests that play a networked game without a server.
+//! Hosts: [`LiveNet`] does the real I/O: natively on background threads (HTTP through `ureq`,
+//! WebSockets through `tungstenite`, TLS through rustls), in the browser through `fetch` and
+//! `WebSocket`. [`ScriptedNet`] answers from a function, for tests that play a networked game
+//! without a server.
 
 use serde_json::json;
 use std::collections::VecDeque;
@@ -19,9 +20,14 @@ use velay_core::{Net, NetReply, NetRequest, Op, World};
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
 mod save;
+#[cfg(target_arch = "wasm32")]
+mod web;
 pub use save::SaveFile;
 #[cfg(not(target_arch = "wasm32"))]
 pub use live::LiveNet;
+/// On the web, the real network is the browser's `fetch` and `WebSocket`.
+#[cfg(target_arch = "wasm32")]
+pub use web::LiveNet;
 
 /// Something that answers network requests.
 pub trait NetHost {

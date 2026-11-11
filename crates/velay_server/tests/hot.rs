@@ -128,8 +128,10 @@ fn build_reload_keep_session_report_errors() {
     e.call("sim.step", json!({"session": "play", "ticks": 1})).unwrap();
     assert_eq!(x_of(&e, "play"), 32.0);
 
-    // A panicking system is an error from sim.step, not a dead server.
-    std::fs::write(&lib, game_source(1.0, true, "if w.find(\"mover\").is_some() { panic!(\"game bug\"); }")).unwrap();
+    // A panicking system is an error from sim.step, not a dead server. (The game quiets its own
+    // panic hook first, so the expected panic doesn't read as a failure in the test log.)
+    let body = "if w.find(\"mover\").is_some() { std::panic::set_hook(Box::new(|_| {})); panic!(\"game bug\"); }";
+    std::fs::write(&lib, game_source(1.0, true, body)).unwrap();
     assert_eq!(e.call("code.reload", json!({})).unwrap()["ok"], true);
     let err = e.call("sim.step", json!({"session": "play", "ticks": 1})).unwrap_err();
     assert!(format!("{err:#}").contains("game bug"), "{err:#}");

@@ -5,7 +5,25 @@
 
 use crate::events::emit;
 use serde_json::json;
-use velay_core::{Store, StoreRequest, World};
+use velay_core::{Auth, Store, StoreRequest, World};
+
+/// System: the test sign-in. Every request signs in at once with `{token: "test:<provider>"}`,
+/// so playtests cover signing in without an account.
+pub fn test_auth(world: &mut World) {
+    let auths: Vec<_> = world.view::<Auth>().iter().filter(|(_, a)| a.test && !a.requests.is_empty()).map(|(e, _)| e).collect();
+    for e in auths {
+        let Some(mut a) = world.get::<Auth>(e) else { continue };
+        let requests = std::mem::take(&mut a.requests);
+        for p in &requests {
+            a.status = format!("signed_in {p}");
+        }
+        world.insert(e, a);
+        for p in requests {
+            let data = json!({"provider": p, "ok": true, "credential": {"token": format!("test:{p}")}, "error": ""});
+            emit(world, "signed_in", Some(e), data);
+        }
+    }
+}
 
 /// System: answers the test store's requests. Purchases of listed products are owned at once
 /// (or cancelled when listed in `test_cancel`); unknown products fail with a reason.
@@ -18,13 +36,19 @@ pub fn test_store(world: &mut World) {
         let mut events = Vec::new();
         for r in requests {
             match r {
+                StoreRequest::Finish(t) => {
+                    s.pending.retain(|p| p.transaction != t);
+                    s.status = format!("finished {t}");
+                }
                 StoreRequest::Purchase(id) => {
                     let result = if !s.products.iter().any(|p| p.id == id) {
                         "failed"
                     } else if s.test_cancel.contains(&id) {
                         "cancelled"
                     } else {
-                        if !s.owns(&id) {
+                        // A consumable is granted (by the game's server), never owned.
+                        let consumable = s.products.iter().any(|p| p.id == id && p.kind == "consumable");
+                        if !consumable && !s.owns(&id) {
                             s.owned.push(id.clone());
                         }
                         "purchased"
@@ -33,6 +57,18 @@ pub fn test_store(world: &mut World) {
                     let mut data = json!({"product": id, "result": result, "store": "test"});
                     if result == "failed" {
                         data["reason"] = json!("no such product in Store.products");
+                    }
+                    // Every purchase has a transaction and a receipt, as real stores give; a
+                    // consumable waits for `Finish` like StoreKit's.
+                    if result == "purchased" {
+                        s.test_bought += 1;
+                        let transaction = format!("test-{}", s.test_bought);
+                        let receipt = format!("test:{id}:{transaction}");
+                        data["transaction"] = json!(transaction);
+                        data["receipt"] = json!(receipt);
+                        if s.products.iter().any(|p| p.id == id && p.kind == "consumable") {
+                            s.pending.push(velay_core::StorePending { transaction, product: id.clone(), receipt, store: "test".into() });
+                        }
                     }
                     events.push(("purchase", data));
                 }

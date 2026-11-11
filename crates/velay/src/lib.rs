@@ -50,7 +50,10 @@ COMMANDS
   new <dir> [--name N]        Create a project
   serve                       Run the dev server for the project (agents and viewers connect to it)
   mcp [--in-process]          MCP server on stdio for AI agents (starts the dev server if needed)
-  view [--session S|--branch B]  Watch a world live as agents change it
+  view [--session S|--branch B|--trunk]
+                              Watch the game live as agents build it: by default it follows the
+                              agent (the session or branch it works in); you can click and type in
+                              a running session (the agent runs one with sim.run)
   play                        Play the game in a window
   capture [--out F] [--session S|--branch B] [--width W] [--height H]
                               Render the world to a PNG
@@ -213,7 +216,16 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             let root = args.project_root()?;
             hub::remember(&root);
             let client = Client::for_project(&root, true)?;
-            let target = args.target();
+            // With no --session or --branch, the view follows the agent (its `focus`).
+            let target = if args.flag("session").is_none() && args.flag("branch").is_none() && !args.has("trunk") {
+                "focus".to_string()
+            } else {
+                args.target()
+            };
+            // Watching play, the person can play too: their input goes to the session.
+            let input = (target == "focus" || target.starts_with("session:"))
+                .then(|| Client::for_project(&root, false).ok())
+                .flatten();
             let updates = Arc::new(Mutex::new(Vec::new()));
             let feed = updates.clone();
             let mut stream = client.subscribe(&target)?;
@@ -232,7 +244,7 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             world.insert_resource(velay_core::AssetRoot(root.clone()));
             (game.setup)(&mut world);
             let title = format!("Velay — {}", project_name(&root));
-            window::run(game, title, Some(root), world, window::Mode::Watch { updates, target })
+            window::run(game, title, Some(root), world, window::Mode::Watch { updates, target, input })
         }
         "agent-proxy" => {
             // The reference credits proxy: Velay's API key stays here; turns are metered on the

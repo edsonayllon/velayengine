@@ -103,14 +103,14 @@ impl ModelData {
 
 /// Decodes a PNG or JPG file to RGBA8.
 pub(crate) fn load_image(path: &Path) -> Result<image::RgbaImage> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = velay_assets::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let img = image::load_from_memory(&bytes).with_context(|| format!("cannot decode image {}", path.display()))?;
     Ok(img.to_rgba8())
 }
 
 /// Loads a `.glb` or `.gltf` file. External buffers and images resolve next to the file.
 pub(crate) fn load_gltf(path: &Path) -> Result<ModelData> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = velay_assets::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     load_gltf_bytes(&bytes, path.parent()).with_context(|| format!("bad glTF {}", path.display()))
 }
 
@@ -121,7 +121,7 @@ fn read_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>> {
     }
     let decoded = uri.replace("%20", " ");
     let p = base.map(|b| b.join(&decoded)).unwrap_or_else(|| decoded.clone().into());
-    std::fs::read(&p).with_context(|| format!("cannot read {}", p.display()))
+    velay_assets::read(&p).with_context(|| format!("cannot read {}", p.display()))
 }
 
 /// Loads a glTF from memory. `base` is where relative URIs resolve.
@@ -589,4 +589,26 @@ fn subsurface(mat: &gltf::Material) -> f32 {
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
         .and_then(|v| v.get("subsurface").and_then(serde_json::Value::as_f64))
         .map_or(0.0, |x| (x as f32).clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod size_tests {
+    /// `velay_assets::image_size` reads sizes from headers (no decode, no `image` crate there);
+    /// it must agree with what the renderer decodes.
+    #[test]
+    fn header_sizes_match_encoded_images() {
+        let img = image::RgbaImage::from_pixel(37, 21, image::Rgba([200, 30, 30, 255]));
+        let dir = std::env::temp_dir().join(format!("velay_sizes_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in ["png", "jpg", "webp"] {
+            let p = dir.join(format!("a.{ext}"));
+            if ext == "jpg" {
+                image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().save(&p).unwrap();
+            } else {
+                img.save(&p).unwrap();
+            }
+            assert_eq!(velay_assets::image_size(&p), Some((37, 21)), "{ext}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

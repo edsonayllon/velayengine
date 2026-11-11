@@ -194,20 +194,49 @@ pub fn report() -> Value {
     devices.extend(sims);
     let rust = rust();
     let needs = exports(&android_tools, &apple_tools, &rust);
-    let blockers: Vec<String> = devices
+    let mut blockers: Vec<String> = devices
         .iter()
         .flat_map(|d| {
             let name = d["name"].as_str().unwrap_or("device").to_string();
             d["blockers"].as_array().into_iter().flatten().filter_map(move |b| Some(format!("{name}: {}", b.as_str()?)))
         })
         .collect();
+    let cache = build_cache();
+    if let Some(w) = cache["warning"].as_str() {
+        blockers.push(w.to_string());
+    }
     json!({
         "toolchains": {"android": android_tools, "apple": apple_tools, "rust": rust},
         "devices": devices,
         "exports_need": needs,
         "blockers": blockers,
+        "build_cache": cache,
         "proofs": crate::proof::summary(),
     })
+}
+
+/// Files in a `deps/` folder worth a note: hot builds link through a folder of just its
+/// libraries, so reloads stay fast, but the first build after each change to `deps/` lists it
+/// all (360,000 files take about a second), and the cache keeps growing on disk.
+const DEPS_FILES_WARN: usize = 50_000;
+
+/// The cargo build cache next to this executable: how many files its `deps/` holds, and a
+/// warning when that's enough to slow hot reload down.
+pub fn build_cache() -> Value {
+    let deps = std::env::current_exe().ok().and_then(|e| {
+        let dir = e.parent()?.to_path_buf();
+        [dir.join("deps"), dir.clone()].into_iter().find(|d| d.file_name().is_some_and(|n| n == "deps") && d.is_dir())
+    });
+    let Some(deps) = deps else { return json!({}) };
+    let files = std::fs::read_dir(&deps).map(|r| r.count()).unwrap_or(0);
+    let mut out = json!({"deps": deps.display().to_string(), "files": files});
+    if files > DEPS_FILES_WARN {
+        out["warning"] = json!(format!(
+            "the build cache's deps/ holds {files} files: the first hot reload after each build lists them all, and \
+             the cache keeps growing on disk; `cargo clean` (then one full build) clears it"
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

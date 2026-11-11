@@ -51,6 +51,50 @@ pub struct Session {
     pub(crate) net: Option<velay_net::LiveNet>,
     /// The session's `LocalSave` on disk (the project's `.velay/save.json`), opened with `net`.
     pub(crate) save: Option<velay_net::SaveFile>,
+    /// A person's device input for this session (`sim.input`, from a live view), delivered a
+    /// tick at a time so a click's down and up land once each.
+    pub(crate) feed: Option<InputFeed>,
+    /// A playtest's scripted server (`playtest.run {net}`), answered between ticks.
+    pub(crate) script_net: Option<velay_net::ScriptedNet>,
+}
+
+impl Session {
+    /// Steps `ticks` with the game's code; a playtest's scripted server answers between ticks.
+    pub(crate) fn advance(&mut self, ticks: u64) -> Result<()> {
+        if self.script_net.is_none() {
+            return self.code.clone().step(&mut self.schedule, &mut self.world, ticks);
+        }
+        let save = self.save.get_or_insert_with(|| velay_net::SaveFile::ephemeral("playtest-install"));
+        for _ in 0..ticks {
+            if let Some(net) = self.script_net.as_mut() {
+                velay_net::pump(&mut self.world, net);
+            }
+            save.pump(&mut self.world);
+            self.code.clone().step(&mut self.schedule, &mut self.world, 1)?;
+        }
+        Ok(())
+    }
+}
+
+/// Device input arriving from outside for a running session.
+#[derive(Default)]
+pub(crate) struct InputFeed {
+    pointers: velay_core::PointerQueue,
+    held: std::collections::BTreeSet<String>,
+    text: String,
+    screen: [f32; 2],
+}
+
+impl InputFeed {
+    fn next_tick(&mut self) -> Input {
+        Input {
+            held: self.held.clone(),
+            pointers: self.pointers.next_tick(),
+            screen: self.screen,
+            text: std::mem::take(&mut self.text),
+            ..Default::default()
+        }
+    }
 }
 
 /// A live session's shared state between the engine and the running game.
@@ -226,6 +270,13 @@ pub struct Engine {
     /// The person's side: what the agent said and asked, the sphere's state.
     pub(crate) ui: Mutex<crate::ui::UiState>,
     pub(crate) ui_changed: Condvar,
+    /// Sessions running in real time on the server (`sim.run`), each with its stop flag.
+    runners: Mutex<BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// This engine, once it is shared (`Arc`): `sim.run`'s thread holds it weakly.
+    me: std::sync::OnceLock<std::sync::Weak<Engine>>,
+    /// Where the agent is working: the session or branch it last stepped, edited, captured or
+    /// inspected (`session:play`), else `trunk`. A view of `focus` follows it.
+    focus: Mutex<String>,
 }
 
 /// What a request reads or renders: the trunk, a branch, or a play session.
@@ -367,6 +418,9 @@ impl Engine {
             started: Instant::now(),
             ui: Mutex::default(),
             ui_changed: Condvar::new(),
+            runners: Mutex::default(),
+            me: std::sync::OnceLock::new(),
+            focus: Mutex::new("trunk".into()),
         })
     }
 
@@ -427,6 +481,8 @@ impl Engine {
             live: Some(live.clone()),
             net: None,
             save: None,
+            feed: None,
+            script_net: None,
         };
         wr(&self.sessions)
             .insert(name.into(), Arc::new(SessionCell { generation: self.next_gen(), session: Mutex::new(session) }));
@@ -455,14 +511,106 @@ impl Engine {
     }
 
     /// Calls a method by name. Safe to call from many threads; a panic inside becomes an error.
+    /// [`Engine::call`] for hosts that share the engine (the dev server): it also answers
+    /// `sim.run`, which needs a thread of its own that outlives the request.
+    pub fn call_shared(self: &Arc<Self>, method: &str, params: Value) -> Result<Value> {
+        self.me.get_or_init(|| Arc::downgrade(self));
+        self.call(method, params)
+    }
+
+    /// Marks this engine as shared, so `sim.run` works through plain [`Engine::call`] too (the
+    /// studio and in-process MCP hold the engine in an `Arc` and call it directly).
+    pub fn shared(self) -> Arc<Engine> {
+        let e = Arc::new(self);
+        let _ = e.me.set(Arc::downgrade(&e));
+        e
+    }
+
+    /// `sim.run {session, running}`: steps a play session in real time on the server (at the
+    /// world's tick rate, the network pumped between ticks), so viewers (`velay view --session`)
+    /// and agents see the game as it plays while ops change it. `running: false` stops it.
+    fn sim_run(self: &Arc<Self>, p: Value) -> Result<Value> {
+        use std::sync::atomic::Ordering;
+        let name = p.get("session").and_then(Value::as_str).unwrap_or("play").to_string();
+        let running = p.get("running").and_then(Value::as_bool).unwrap_or(true);
+        let mut runners = lock(&self.runners);
+        if let Some(old) = runners.remove(&name) {
+            old.store(false, Ordering::Relaxed);
+        }
+        if !running {
+            return Ok(json!({"session": name, "running": false}));
+        }
+        self.session_or_start(&name)?;
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        runners.insert(name.clone(), flag.clone());
+        let weak = Arc::downgrade(self);
+        let session = name.clone();
+        std::thread::Builder::new().name(format!("velay-run-{name}")).spawn(move || {
+            let t0 = Instant::now();
+            let mut done = 0u64;
+            while flag.load(Ordering::Relaxed) {
+                let Some(engine) = weak.upgrade() else { break };
+                let hz = engine.project.as_ref().map(|p| p.config.tick_hz as f64).unwrap_or(60.0);
+                let due = (t0.elapsed().as_secs_f64() * hz) as u64;
+                // Catch up at most a quarter second at once, so a stall can't spiral.
+                let ticks = due.saturating_sub(done).min((hz / 4.0) as u64);
+                if ticks > 0 {
+                    if let Err(e) = engine.call("sim.step", json!({"session": session, "ticks": ticks, "__runner": true})) {
+                        log::warn!("sim.run {session} stopped: {e:#}");
+                        break;
+                    }
+                    done = due;
+                }
+                drop(engine);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        })?;
+        Ok(json!({"session": name, "running": true}))
+    }
+
+    /// Sessions running in real time.
+    fn running_sessions(&self) -> Vec<String> {
+        lock(&self.runners).keys().cloned().collect()
+    }
+
+    /// Where the agent is working (see [`Engine::focus`]).
+    pub fn focus(&self) -> String {
+        lock(&self.focus).clone()
+    }
+
+    /// Notes where an agent's call worked, for views that follow the agent.
+    fn note_focus(&self, method: &str, p: &Value) {
+        const WORK: [&str; 8] =
+            ["sim.step", "sim.reset", "sim.run", "world.apply_ops", "view.capture", "view.inspect", "view.record", "world.query"];
+        if !WORK.contains(&method) || p.get("__runner").is_some() {
+            return;
+        }
+        let target = match (p.get("session").and_then(Value::as_str), p.get("branch").and_then(Value::as_str)) {
+            (Some(s), _) => format!("session:{s}"),
+            (None, Some(b)) => format!("branch:{b}"),
+            // Editing the trunk moves the focus there; reading it doesn't.
+            _ if method == "world.apply_ops" => "trunk".into(),
+            _ => return,
+        };
+        let mut f = lock(&self.focus);
+        if *f != target {
+            *f = target;
+            drop(f);
+            self.changes.notify();
+        }
+    }
+
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let p = if params.is_null() { json!({}) } else { params };
         let t0 = Instant::now();
+        let focus_params = p.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(method, p)))
             .unwrap_or_else(|panic| Err(anyhow!("{method} panicked: {}", panic_message(&*panic))));
         self.stats.record(method, t0.elapsed(), r.is_ok());
         if let Err(e) = &r {
             self.log(format!("error in {method}: {e:#}"));
+        } else {
+            self.note_focus(method, &focus_params);
         }
         r
     }
@@ -471,6 +619,12 @@ impl Engine {
         match method {
             "world.apply_ops" => self.apply_ops(p),
             "world.query" => self.query(p),
+            "assets.info" => self.assets_info(p),
+            "sim.input" => self.sim_input(p),
+            "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
+                Some(me) => me.sim_run(p),
+                None => bail!("sim.run needs a shared engine (the dev server, the studio); this one runs inside a single call"),
+            },
             "world.schema" => self.schema(p),
             "world.undo" => self.undo(p),
             "world.log" => self.history(p),
@@ -916,7 +1070,7 @@ impl Engine {
         let systems: Vec<String> = schedule.names().into_iter().map(String::from).collect();
         let entities = world.entity_count();
         let session =
-            Session { world, schedule, source: from.unwrap_or("trunk").to_string(), code, last_step: None, live: None, net: None, save: None };
+            Session { world, schedule, source: from.unwrap_or("trunk").to_string(), code, last_step: None, live: None, net: None, save: None, feed: None, script_net: None };
         wr(&self.sessions)
             .insert(name.clone(), Arc::new(SessionCell { generation: self.next_gen(), session: Mutex::new(session) }));
         self.changes.notify();
@@ -930,6 +1084,83 @@ impl Engine {
         }
         self.sim_reset(json!({"session": name}))?;
         self.session_cell(name)
+    }
+
+    /// `assets.info`: a mesh's bounds and counts, or an image's size, so an agent sizes a model
+    /// before placing it.
+    fn assets_info(&self, p: Value) -> Result<Value> {
+        let path = p.get("path").and_then(Value::as_str).context("assets.info needs {path: \"assets/x.glb\"}")?;
+        let root = self.project.as_ref().map(|p| p.root.clone()).context("assets.info needs a project")?;
+        let full = root.join(path);
+        anyhow::ensure!(full.exists(), "no asset at {path} (paths are relative to the project folder)");
+        let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "glb" | "gltf") {
+            let mesh = velay_assets::load_mesh(&full).with_context(|| format!("reading {path}"))?;
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for v in &mesh.positions {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            let size: Vec<f64> = (0..3).map(|k| round3((hi[k] - lo[k]).max(0.0) as f64)).collect();
+            let mut r = json!({
+                "path": path, "kind": "mesh",
+                "bounds": {"min": lo.map(|x| round3(x as f64)), "max": hi.map(|x| round3(x as f64)), "size": size},
+                "vertices": mesh.positions.len(), "triangles": mesh.indices.len() / 3,
+                "note": "sizes are in metres at scale 1; the origin is where the Transform places it (min.y 0 sits on the ground)",
+            });
+            if let Some(h) = p.get("height").and_then(Value::as_f64)
+                && size[1] > 0.0
+            {
+                r["scale_for_height"] = json!(round3(h / size[1]));
+            }
+            return Ok(r);
+        }
+        let (w, h) = image::image_dimensions(&full).with_context(|| format!("{path} isn't a mesh (.glb/.gltf) or an image I can read"))?;
+        Ok(json!({"path": path, "kind": "image", "width": w, "height": h}))
+    }
+
+    /// `sim.input {session, events, held?, text?, screen?}`: a person's device input for a
+    /// session (a live view's clicks and keys), queued and delivered a tick at a time by the
+    /// session's next steps. `session: "focus"` means the session the agent is working in.
+    /// Events: `{type: "move"|"down"|"up"|"scroll"|"leave", x, y, dx?, dy?}` in pixels on
+    /// `screen`.
+    fn sim_input(&self, p: Value) -> Result<Value> {
+        let mut name = p.get("session").and_then(Value::as_str).unwrap_or("play").to_string();
+        if name == "focus" {
+            name = self.focus().strip_prefix("session:").map(String::from).context("the agent isn't working in a session")?;
+        }
+        let cell = self.session_cell(&name)?;
+        let mut s = lock(&cell.session);
+        let feed = s.feed.get_or_insert_with(Default::default);
+        use velay_core::PointerKind::Mouse;
+        for ev in p.get("events").and_then(Value::as_array).into_iter().flatten() {
+            let at = [ev["x"].as_f64().unwrap_or(0.0) as f32, ev["y"].as_f64().unwrap_or(0.0) as f32];
+            match ev["type"].as_str().unwrap_or("") {
+                "move" => feed.pointers.moved(0, Mouse, at),
+                "down" => feed.pointers.pressed(0, Mouse, at, true),
+                "up" => feed.pointers.pressed(0, Mouse, at, false),
+                "scroll" => feed.pointers.scrolled(
+                    0,
+                    Mouse,
+                    at,
+                    [ev["dx"].as_f64().unwrap_or(0.0) as f32, ev["dy"].as_f64().unwrap_or(0.0) as f32],
+                ),
+                "leave" => feed.pointers.cancel(0),
+                other => bail!("unknown input event {other:?} (move, down, up, scroll, leave)"),
+            }
+        }
+        if let Some(h) = p.get("held").and_then(Value::as_array) {
+            feed.held = h.iter().filter_map(Value::as_str).map(String::from).collect();
+        }
+        if let Some(t) = p.get("text").and_then(Value::as_str) {
+            feed.text.push_str(t);
+        }
+        if let Some([w, h]) = p.get("screen").and_then(|v| serde_json::from_value::<[f32; 2]>(v.clone()).ok()) {
+            feed.screen = [w, h];
+        }
+        Ok(json!({"session": name}))
     }
 
     fn sim_step(&self, p: Value) -> Result<Value> {
@@ -952,14 +1183,23 @@ impl Engine {
             let networked = s.live.is_none()
                 && (s.world.view::<velay_core::Net>().iter().next().is_some()
                     || s.world.view::<velay_core::LocalSave>().iter().next().is_some());
-            let stepped = if networked {
+            // A person's input from a live view goes in a tick at a time (unless this call
+            // brings its own).
+            let fed = s.feed.is_some() && p.get("input").is_none();
+            let stepped = if networked || fed {
                 let net = s.net.get_or_insert_with(Default::default);
                 let root = self.project.as_ref().map(|p| p.root.join(".velay/save.json"));
                 let save = s.save.get_or_insert_with(|| velay_net::SaveFile::at(root));
                 let mut r = Ok(());
                 for _ in 0..ticks {
-                    velay_net::pump(&mut s.world, net);
-                    save.pump(&mut s.world);
+                    if fed && let Some(f) = s.feed.as_mut() {
+                        let input = f.next_tick();
+                        s.world.insert_resource(input);
+                    }
+                    if networked {
+                        velay_net::pump(&mut s.world, net);
+                        save.pump(&mut s.world);
+                    }
                     r = s.code.clone().step(&mut s.schedule, &mut s.world, 1);
                     if r.is_err() {
                         break;
@@ -1221,7 +1461,14 @@ impl Engine {
         for ((_, b), w) in bguards.iter_mut().zip(new_branches) {
             b.log.world = w;
         }
-        for ((_, s), (w, sched)) in sguards.iter_mut().zip(new_sessions) {
+        let build = match &*code {
+            GameCode::Hot(h) => h.build,
+            GameCode::Static(_) => 0,
+        };
+        for ((_, s), (mut w, sched)) in sguards.iter_mut().zip(new_sessions) {
+            // The game hears that its code changed (on the next tick), so it can lay out again
+            // what it built once at start: running games pick up layout and style edits live.
+            velay_sim::emit_next(&mut w, "code_reloaded", None, json!({"build": build}));
             s.world = w;
             s.schedule = sched;
             s.code = code.clone();
@@ -1245,6 +1492,18 @@ impl Engine {
 
     /// The next feed message for a subscriber, or `None` when it is up to date.
     pub(crate) fn poll_feed(&self, target: &str, st: &mut FeedState) -> Option<Value> {
+        // `focus` follows the agent: when it moves to another session or branch, the feed
+        // starts over there with a snapshot.
+        let followed;
+        let target = if target == "focus" {
+            followed = self.focus();
+            if st.followed != followed {
+                *st = FeedState { followed: followed.clone(), ..Default::default() };
+            }
+            followed.as_str()
+        } else {
+            target
+        };
         let t = Target::parse(target);
         let epoch = self.epoch.load(Ordering::Relaxed);
         if let Some(s) = &t.session {
@@ -1318,6 +1577,7 @@ impl Engine {
             "trunk": {"entities": entities, "head": head, "hash": hash},
             "branches": rd(&self.branches).keys().collect::<Vec<_>>(),
             "sessions": self.session_rows(),
+            "running": self.running_sessions(),
             "uptime_s": self.started.elapsed().as_secs(),
         })
     }

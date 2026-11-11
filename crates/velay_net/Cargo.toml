@@ -11,8 +11,32 @@ serde_json.workspace = true
 log.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+velay_assets.workspace = true
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Crypto",
+    "Storage",
+    "Headers",
+    "Request",
+    "RequestInit",
+    "Response",
+    "WebSocket",
+    "MessageEvent",
+    "CloseEvent",
+    "Event",
+] }
+
 [dev-dependencies]
+velay_assets.workspace = true
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

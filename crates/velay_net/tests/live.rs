@@ -80,6 +80,9 @@ fn http_round_trip_keeps_status_and_body() {
             url: format!("http://127.0.0.1:{port}/echo"),
             headers: [("Authorization".to_string(), "Bearer t0k".to_string())].into(),
             body: "{\"x\":1}".into(),
+            save_to: String::new(),
+            sha256: String::new(),
+            unzip: false,
         },
     );
     pump_until(&mut w, e, &mut host, |i| !i.is_empty());
@@ -92,6 +95,9 @@ fn http_round_trip_keeps_status_and_body() {
             url: format!("http://127.0.0.1:{port}/nope"),
             headers: Default::default(),
             body: String::new(),
+            save_to: String::new(),
+            sha256: String::new(),
+            unzip: false,
         },
     );
     pump_until(&mut w, e, &mut host, |i| i.len() == 2);
@@ -102,7 +108,8 @@ fn http_round_trip_keeps_status_and_body() {
             id: "a".into(),
             status: 200,
             body: "{\"got\":{\"x\":1},\"auth\":\"bearer t0k\"}".into(),
-            error: String::new()
+            error: String::new(),
+            saved: String::new()
         }
     );
     assert!(matches!(&inbox[1], NetReply::Http { id, status: 404, body, .. } if id == "b" && body.contains("no such route")));
@@ -123,6 +130,9 @@ fn http_to_a_closed_port_fails_with_a_reason() {
             url: format!("http://127.0.0.1:{port}/"),
             headers: Default::default(),
             body: String::new(),
+            save_to: String::new(),
+            sha256: String::new(),
+            unzip: false,
         },
     );
     pump_until(&mut w, e, &mut host, |i| !i.is_empty());
@@ -208,4 +218,78 @@ fn scripted_host_answers_and_pushes() {
     assert!(net.is_open("s"));
     assert_eq!(net.inbox.len(), 2);
     assert!(pump(&mut w, &mut host).is_empty(), "nothing new: no op");
+}
+
+/// Serves `body` to every request on a fresh port, for `n` requests.
+fn serve_bytes(body: Vec<u8>, n: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..n {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            s.write_all(&body).unwrap();
+        }
+    });
+    port
+}
+
+#[test]
+fn downloads_save_check_and_unzip_into_the_user_folder() {
+    use sha2::Digest;
+    use std::io::Write as _;
+    let user = std::env::temp_dir().join(format!("velay_user_{}", std::process::id()));
+    velay_assets::set_user_root(user.clone());
+    // A bundle laid out like the game's assets.
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("cards/deco/Ah.txt", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(b"ace of hearts").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let sha: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let port = serve_bytes(bytes, 3);
+    let get = |id: &str, sha256: &str, unzip: bool, save_to: &str| NetRequest::Http {
+        id: id.into(),
+        method: "GET".into(),
+        url: format!("http://127.0.0.1:{port}/front.deco.zip"),
+        headers: Default::default(),
+        body: String::new(),
+        save_to: save_to.into(),
+        sha256: sha256.into(),
+        unzip,
+    };
+    let (mut w, e) = world();
+    let mut host = LiveNet::default();
+    queue(&mut w, e, get("ok", &sha, true, "user://cosmetics/front.deco.zip"));
+    queue(&mut w, e, get("bad", &"0".repeat(64), true, "user://cosmetics/other.zip"));
+    queue(&mut w, e, get("raw", "", false, "user://raw/front.deco.zip"));
+    pump_until(&mut w, e, &mut host, |i| i.len() == 3);
+    let inbox = w.get::<Net>(e).unwrap().inbox;
+    let by = |id: &str| inbox.iter().find(|r| matches!(r, NetReply::Http { id: x, .. } if x == id)).unwrap().clone();
+    match by("ok") {
+        NetReply::Http { status: 200, saved, error, .. } => {
+            assert_eq!(saved, "user://cosmetics/front.deco.zip", "{error}");
+            let unpacked = velay_assets::resolve(None, "user://cosmetics/cards/deco/Ah.txt");
+            assert_eq!(std::fs::read_to_string(unpacked).unwrap(), "ace of hearts");
+        }
+        other => panic!("{other:?}"),
+    }
+    match by("bad") {
+        NetReply::Http { saved, error, .. } => {
+            assert!(saved.is_empty() && error.contains("sha256 mismatch"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+    match by("raw") {
+        NetReply::Http { saved, .. } => assert!(velay_assets::resolve(None, &saved).is_file(), "kept as a file"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_dir_all(user).ok();
 }

@@ -62,6 +62,16 @@ pub fn emit(world: &mut World, kind: impl Into<String>, entity: Option<EntityId>
     world.resource_or_default::<Events>().events.push_back(Event { tick, kind: kind.into(), entity, name, data });
 }
 
+/// Appends an event from outside the simulation, between ticks (a store's reply, a code
+/// reload): stamped with the tick about to run, since `Schedule::step` advances `Time::tick`
+/// before its systems, so systems reading `Events::on_tick` see it on that tick. [`emit`] here
+/// would stamp the tick that already ran, and every `on_tick` reader would miss it.
+pub fn emit_next(world: &mut World, kind: impl Into<String>, entity: Option<EntityId>, data: Value) {
+    let tick = world.resource::<Time>().map(|t| t.tick + 1).unwrap_or(1);
+    let name = entity.and_then(|e| world.name(e)).map(String::from);
+    world.resource_or_default::<Events>().events.push_back(Event { tick, kind: kind.into(), entity, name, data });
+}
+
 /// Removes and returns every buffered event, oldest first.
 pub fn drain_events(world: &mut World) -> Vec<Event> {
     match world.resource_mut::<Events>() {
@@ -77,5 +87,27 @@ pub fn prune_events(world: &mut World) {
     let horizon = tick.saturating_sub(ev.keep_ticks);
     while ev.events.front().is_some_and(|e| e.tick < horizon) {
         ev.events.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_from_between_ticks_is_heard_on_the_next_tick() {
+        let mut w = World::new();
+        let mut s = velay_core::Schedule::new();
+        s.add("listen", |w: &mut World| {
+            let tick = w.resource::<Time>().map(|t| t.tick).unwrap_or(0);
+            let heard = w.resource::<Events>().is_some_and(|e| e.on_tick(tick, "reply").next().is_some());
+            if heard {
+                emit(w, "heard", None, Value::Null);
+            }
+        });
+        s.step(&mut w);
+        emit_next(&mut w, "reply", None, Value::Null);
+        s.step(&mut w);
+        assert!(w.resource::<Events>().unwrap().since(0).any(|e| e.kind == "heard"));
     }
 }

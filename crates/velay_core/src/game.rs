@@ -42,6 +42,10 @@ pub struct Input {
     /// exactly from a recorded session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<HeadPose>,
+    /// Text typed this tick (from the keyboard, an IME or a soft keyboard), in order. A focused
+    /// `UiTextField` takes it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 /// Where the head is and which way it faces, in world space.

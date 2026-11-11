@@ -165,6 +165,12 @@ pub(crate) fn check(world: &World, x: &Expect) -> (bool, Value, Option<String>) 
             };
             eq == (x.op == "==")
         }
+        // Text holds a part, or a list holds an item.
+        "contains" => match (&actual, &x.value) {
+            (Value::String(a), Value::String(b)) => a.contains(b.as_str()),
+            (Value::Array(a), v) => a.contains(v),
+            _ => return (false, actual, Some("contains needs text or a list".into())),
+        },
         "<" | "<=" | ">" | ">=" => match (num(&actual), num(&x.value)) {
             (Some(a), Some(b)) => match x.op.as_str() {
                 "<" => a < b,
@@ -174,7 +180,7 @@ pub(crate) fn check(world: &World, x: &Expect) -> (bool, Value, Option<String>) 
             },
             _ => return (false, actual, Some(format!("{} needs numbers", x.op))),
         },
-        other => return (false, actual, Some(format!("unknown op {other:?}; use < <= > >= == != exists absent"))),
+        other => return (false, actual, Some(format!("unknown op {other:?}; use < <= > >= == != contains exists absent"))),
     };
     (pass, actual, None)
 }
@@ -242,7 +248,7 @@ fn walk(s: &mut crate::engine::Session, w: &WalkTo, base: &Input) -> Result<(boo
             input.held.insert("run".into());
         }
         s.world.insert_resource(input);
-        s.code.clone().step(&mut s.schedule, &mut s.world, 1)?;
+        s.advance(1)?;
         used += 1;
     }
 }
@@ -411,6 +417,12 @@ impl Engine {
         }
         self.sim_reset(reset)?;
         let cell = self.session_cell(&session)?;
+        // `net`: the server, scripted as data, for a networked game's playtest.
+        if let Some(rules) = p.get("net") {
+            let rules: Vec<Value> = serde_json::from_value(rules.clone())
+                .context("net: [{http: \"url part\", status?, body?} | {send: \"text part\", reply: [message]} | {open: true}]")?;
+            lock(&cell.session).script_net = Some(scripted_server(rules));
+        }
         let start_hash = lock(&cell.session).world.hash();
         let root = self.project.as_ref().map(|p| p.root.clone());
         let (mut sim_ms, mut capture_ms) = (0.0, 0.0);
@@ -440,9 +452,7 @@ impl Engine {
                         let mut tick_input = input.clone();
                         tick_input.pointers.push(Pointer::at(1, PointerKind::Touch, phase, pos));
                         s.world.insert_resource(tick_input);
-                        s.code
-                            .clone()
-                            .step(&mut s.schedule, &mut s.world, 1)
+                        s.advance(1)
                             .with_context(|| format!("step {i} tap"))?;
                     }
                     events.extend(velay_sim::drain_events(&mut s.world));
@@ -470,12 +480,12 @@ impl Engine {
                 let mut any_seen = vec![false; timed.len()];
                 let mut always_broke: Vec<Option<(u64, Value)>> = vec![None; timed.len()];
                 if timed.is_empty() {
-                    let stepped = s.code.clone().step(&mut s.schedule, &mut s.world, step.ticks);
+                    let stepped = s.advance(step.ticks);
                     let tick = s.world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
                     stepped.with_context(|| format!("step {i} stopped at tick {tick}"))?;
                 } else {
                     for _ in 0..step.ticks {
-                        let stepped = s.code.clone().step(&mut s.schedule, &mut s.world, 1);
+                        let stepped = s.advance(1);
                         let tick = s.world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
                         stepped.with_context(|| format!("step {i} stopped at tick {tick}"))?;
                         for (k, x) in timed.iter().enumerate() {
@@ -613,7 +623,7 @@ impl Engine {
                 break;
             }
             let n = every.min(ticks - done);
-            s.code.clone().step(&mut s.schedule, &mut s.world, n).with_context(|| format!("stopped at tick {tick}"))?;
+            s.advance(n).with_context(|| format!("stopped at tick {tick}"))?;
             done += n;
         }
         self.changes.notify();
@@ -676,4 +686,56 @@ impl Engine {
             "images": [image_json(&png(&c.diff)?, json!({"kind": "diff", "note": "changed pixels in red"}))],
         }))
     }
+}
+
+
+/// A playtest's scripted server: rules matched in order against what the game sends.
+/// `{http: "part of the url", status?: 200, body?: json or text}` answers HTTP requests;
+/// `{send: "part of the text", reply: [json or text, ...]}` answers socket messages (`$cid` in a
+/// reply becomes the message's `cid`, as Nakama-style protocols echo it); sockets open unless a
+/// rule says `{open: false}`. Unmatched HTTP gets a 404 naming the URL, so a missing rule shows.
+pub(crate) fn scripted_server(rules: Vec<Value>) -> velay_net::ScriptedNet {
+    use velay_core::{NetReply, NetRequest};
+    let text_of = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    velay_net::ScriptedNet::new(move |r| match r {
+        NetRequest::Http { id, url, .. } => {
+            match rules.iter().find(|x| x["http"].as_str().is_some_and(|part| url.contains(part))) {
+                Some(rule) => vec![NetReply::Http {
+                    id: id.clone(),
+                    status: rule["status"].as_u64().unwrap_or(200) as u16,
+                    body: if rule["body"].is_null() { String::new() } else { text_of(&rule["body"]) },
+                    error: String::new(),
+                    saved: String::new(),
+                }],
+                None => vec![NetReply::Http {
+                    id: id.clone(),
+                    status: 404,
+                    body: String::new(),
+                    error: format!("no playtest net rule matches {url}"),
+                    saved: String::new(),
+                }],
+            }
+        }
+        NetRequest::Open { id, .. } => {
+            if rules.iter().any(|x| x["open"] == false) {
+                vec![NetReply::Closed { id: id.clone(), code: 0, reason: "refused by the playtest's net rules".into() }]
+            } else {
+                vec![NetReply::Opened { id: id.clone() }]
+            }
+        }
+        NetRequest::Send { id, text } => {
+            let cid = serde_json::from_str::<Value>(text).ok().and_then(|v| v["cid"].as_str().map(String::from)).unwrap_or_default();
+            rules
+                .iter()
+                .filter(|x| x["send"].as_str().is_some_and(|part| text.contains(part)))
+                .take(1)
+                .flat_map(|x| x["reply"].as_array().cloned().unwrap_or_default())
+                .map(|m| NetReply::Message { id: id.clone(), text: text_of(&m).replace("$cid", &cid) })
+                .collect()
+        }
+        NetRequest::Close { id } => vec![NetReply::Closed { id: id.clone(), code: 1000, reason: String::new() }],
+    })
 }

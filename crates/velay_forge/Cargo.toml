@@ -23,9 +23,13 @@ blake3.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp"] }
 base64.workspace = true
 rayon = "1.10"
-meshopt = "0.7"
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras"] }
 ureq = { version = "3", features = ["json"], optional = true }
+
+# Mesh simplification (C++), for building meshes. Native only: it doesn't compile for the web,
+# where players only animate what was built.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+meshopt = "0.7"
 
 [dev-dependencies]
 velay_render.workspace = true

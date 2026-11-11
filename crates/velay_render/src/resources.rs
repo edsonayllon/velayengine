@@ -7,7 +7,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+// The browser has no `std::time::Instant` (it panics); this is the same type natively.
+use web_time::Instant;
 use velay_core::mesh::MeshData;
 use velay_core::{MeshSource, Primitive};
 use wgpu::util::DeviceExt;
@@ -324,10 +326,7 @@ impl Resources {
     }
 
     pub fn resolve(&self, key: &str) -> PathBuf {
-        match &self.asset_root {
-            Some(root) => root.join(key),
-            None => PathBuf::from(key),
-        }
+        velay_assets::resolve(self.asset_root.as_deref(), key)
     }
 
     /// The model for a mesh source, loading or reloading it as needed. `None` means missing.
@@ -359,7 +358,7 @@ impl Resources {
             Some(slot) => slot.path.clone()?,
             None => self.resolve(key),
         };
-        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let stamp = velay_assets::file_stamp(&path);
         if let Some(slot) = self.assets.get_mut(key) {
             slot.checked = Some(now);
             if slot.stamp == stamp && (slot.id.is_some() || slot.error.is_some()) {
@@ -435,7 +434,7 @@ impl Resources {
             return slot.id.unwrap_or(WHITE);
         }
         let path = self.resolve(key);
-        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let stamp = velay_assets::file_stamp(&path);
         if let Some(slot) = self.texture_files.get_mut(key) {
             slot.checked = Some(now);
             if slot.stamp == stamp && (slot.id.is_some() || slot.error.is_some()) {

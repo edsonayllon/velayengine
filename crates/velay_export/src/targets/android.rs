@@ -69,6 +69,9 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
         let loader = openxr_loader(ctx)?;
         std::fs::copy(&loader, libdir.join("libopenxr_loader.so"))?;
     }
+    if google_sign_in(ctx) {
+        dex(ctx, &sdk, &stage)?;
+    }
     let apk = package(ctx, &sdk, &stage)?;
     Ok(ExportReport { target: ctx.target, artifact: apk, notes })
 }
@@ -221,6 +224,49 @@ fn sha256(file: &Path) -> Result<String> {
     Ok(out.split_whitespace().next().unwrap_or("").to_string())
 }
 
+/// The Java half of Google sign-in (`dev.velay.VelayAuth`), compiled into the APK when the game
+/// turns it on.
+pub const VELAY_AUTH_JAVA: &str = include_str!("VelayAuth.java");
+
+/// Whether this export signs in with Google (`export.sign_in` has `google`).
+fn google_sign_in(ctx: &Ctx) -> bool {
+    ctx.target == Target::Android && ctx.cfg.sign_in.iter().any(|p| p == "google")
+}
+
+/// Compiles [`VELAY_AUTH_JAVA`] against the newest platform's `android.jar` and dexes it to
+/// `stage/classes.dex`. Needs a JDK (`javac`).
+pub fn dex(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<()> {
+    let tools = newest_child(&sdk.join("build-tools")).context("no Android build-tools")?;
+    let platform = newest_child(&sdk.join("platforms")).context("no Android platform")?;
+    let android_jar = platform.join("android.jar");
+    let work = ctx.work.join("java");
+    util::remove(&work)?;
+    let src = work.join("dev/velay/VelayAuth.java");
+    util::write(&src, VELAY_AUTH_JAVA)?;
+    let classes = work.join("classes");
+    std::fs::create_dir_all(&classes)?;
+    util::run(
+        Command::new("javac")
+            .args(["-source", "17", "-target", "17", "-Xlint:-options", "-classpath"])
+            .arg(&android_jar)
+            .arg("-d")
+            .arg(&classes)
+            .arg(&src),
+        mins(2),
+    )
+    .context("Google sign-in needs a JDK (javac) to build its Java half")?;
+    util::run(
+        Command::new(tools.join("d8"))
+            .arg("--lib")
+            .arg(&android_jar)
+            .args(["--min-api", &ctx.cfg.min_os.android_api.to_string(), "--output"])
+            .arg(stage)
+            .arg(classes.join("dev/velay/VelayAuth.class")),
+        mins(2),
+    )?;
+    Ok(())
+}
+
 /// aapt2 (manifest + icon + assets) → zip in the native libs → zipalign → apksigner.
 fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
     let tools =
@@ -258,6 +304,10 @@ fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
     )?;
     // aapt2 doesn't take native libraries; add them uncompressed so they can load in place.
     util::run(Command::new("zip").args(["-q", "-r", "-0"]).arg(&unsigned).arg("lib").current_dir(stage), mins(5))?;
+    // The Java half of Google sign-in, when there is one.
+    if stage.join("classes.dex").exists() {
+        util::run(Command::new("zip").args(["-q"]).arg(&unsigned).arg("classes.dex").current_dir(stage), mins(1))?;
+    }
     let aligned = work.join("aligned.apk");
     util::run(
         Command::new(tools.join("zipalign")).args(["-f", "-P", "16", "4"]).arg(&unsigned).arg(&aligned),
@@ -357,7 +407,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
 {dev_net}{xr_head}    <application
         android:label="{name}"
         android:icon="@mipmap/ic_launcher"
-        android:hasCode="false"
+        android:hasCode="{has_code}"
         android:extractNativeLibs="false"
         android:appCategory="game"
         android:isGame="true">
@@ -379,6 +429,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
 </manifest>
 "#,
         dev_net = dev_permission(ctx.opts.dev),
+        has_code = google_sign_in(ctx),
         id = xml_escape(&c.app_id),
         build = c.build,
         version = xml_escape(&c.version),
@@ -400,6 +451,48 @@ mod manifest_tests {
 #[cfg(test)]
 mod loader_tests {
     use super::*;
+
+    fn ctx(sign_in: &[&str]) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("velay_android_ctx_{}_{}", std::process::id(), sign_in.len()));
+        let cfg = crate::ExportConfig { sign_in: sign_in.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        Ctx {
+            project: dir.clone(),
+            cfg,
+            target: Target::Android,
+            opts: Default::default(),
+            out: dir.join("out"),
+            engine: crate::engine_dir(),
+            work: dir.join("work"),
+        }
+    }
+
+    #[test]
+    fn google_sign_in_turns_on_the_apks_code() {
+        assert!(manifest(&ctx(&[]), false).contains(r#"android:hasCode="false""#));
+        assert!(manifest(&ctx(&["google"]), false).contains(r#"android:hasCode="true""#));
+    }
+
+    /// The Java half compiles against the real `android.jar` and dexes (when a JDK and the
+    /// Android SDK are installed).
+    #[test]
+    fn the_google_sign_in_class_compiles_and_dexes() {
+        let Some(sdk) = sdk_dir() else {
+            eprintln!("no Android SDK: skipping");
+            return;
+        };
+        if Command::new("javac").arg("-version").output().is_err() {
+            eprintln!("no JDK: skipping");
+            return;
+        }
+        let c = ctx(&["google"]);
+        let stage = c.out.join("apk");
+        std::fs::create_dir_all(&stage).unwrap();
+        dex(&c, &sdk, &stage).unwrap();
+        let dex = std::fs::read(stage.join("classes.dex")).unwrap();
+        assert!(dex.starts_with(b"dex\n"), "a dex file");
+        assert!(dex.windows(10).any(|w| w == b"VelayAuth;"), "with dev.velay.VelayAuth in it");
+        std::fs::remove_dir_all(&c.project).ok();
+    }
 
     #[test]
     fn an_unlinked_cxx_runtime_is_caught() {

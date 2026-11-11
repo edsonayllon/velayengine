@@ -105,10 +105,16 @@ pub fn ui_layout(world: &mut World, screen: [f32; 2]) -> Layout {
     let mut fonts = st.fonts.take().unwrap_or_else(|| Fonts::new(root.clone()));
     let mut sizes = std::mem::take(&mut st.image_sizes);
     let layout = velay_ui::layout_world(world, &mut fonts, screen[0], screen[1], &mut |path| {
-        *sizes.entry(path.to_string()).or_insert_with(|| {
-            let p = velay_assets::resolve(root.as_deref(), path);
-            image::image_dimensions(p).ok()
-        })
+        if let Some(s) = sizes.get(path) {
+            return *s;
+        }
+        let p = velay_assets::resolve(root.as_deref(), path);
+        let size = velay_assets::image_size(&p);
+        // Only a known size is kept: on the web a file still on its way is asked again.
+        if size.is_some() || velay_assets::file_stamp(&p).is_some() {
+            sizes.insert(path.to_string(), size);
+        }
+        size
     });
     let st = world.resource_or_default::<Pointers>();
     st.fonts = Some(fonts);
@@ -122,7 +128,7 @@ fn panel_layout(world: &mut World, panel: EntityId) -> Layout {
     let st = world.resource_or_default::<Pointers>();
     let mut fonts = st.fonts.take().unwrap_or_else(|| Fonts::new(root.clone()));
     let layout = velay_ui::layout_panel(world, panel, &mut fonts, &mut |path| {
-        image::image_dimensions(velay_assets::resolve(root.as_deref(), path)).ok()
+        velay_assets::image_size(&velay_assets::resolve(root.as_deref(), path))
     });
     world.resource_or_default::<Pointers>().fonts = Some(fonts);
     layout
@@ -438,5 +444,132 @@ fn scroll_into_view(world: &mut World, layout: &Layout, e: EntityId) {
             }
         }
         cur = pel.parent;
+    }
+}
+
+
+/// Edge memory for [`ui_text_fields`]: which editing keys were held last tick.
+#[derive(Default)]
+struct FieldKeys {
+    backspace: bool,
+    enter: bool,
+}
+
+/// System: text fields. Runs after `ui_pointers`: a `tap` on a field focuses it (and only it), a
+/// tap on anything else lets go; the focused field takes `Input.text`, Backspace and Enter, and
+/// shows its value (or placeholder) in its `UiText` with a caret.
+pub fn ui_text_fields(world: &mut World) {
+    use velay_core::UiTextField;
+    if world.view::<UiTextField>().is_empty() {
+        return;
+    }
+    let input = world.resource::<Input>().cloned().unwrap_or_default();
+    let tick = world.resource::<velay_core::Time>().map(|t| t.tick).unwrap_or(0);
+    let taps: Vec<Option<EntityId>> = world
+        .resource::<crate::Events>()
+        .map(|ev| ev.on_tick(tick, "tap").map(|e| e.entity).collect())
+        .unwrap_or_default();
+    let keys = world.resource_or_default::<FieldKeys>();
+    let (bs_was, enter_was) = (keys.backspace, keys.enter);
+    keys.backspace = input.held("key_backspace");
+    keys.enter = input.held("key_enter") || input.held("confirm");
+    let backspace = input.held("key_backspace") && !bs_was;
+    let enter = (input.held("key_enter") || input.held("confirm")) && !enter_was;
+
+    let mut events: Vec<(&'static str, EntityId, Value)> = Vec::new();
+    let fields: Vec<EntityId> = world.view::<UiTextField>().entities().to_vec();
+    if let Some(tapped) = taps.last() {
+        for &e in &fields {
+            let Some(mut f) = world.get::<UiTextField>(e) else { continue };
+            let focus = *tapped == Some(e);
+            if f.focused != focus {
+                f.focused = focus;
+                world.insert(e, f);
+            }
+        }
+    }
+    for &e in &fields {
+        let Some(mut f) = world.get::<UiTextField>(e) else { continue };
+        if f.focused {
+            let before = f.value.clone();
+            let typed = f.filtered(&input.text);
+            f.value.push_str(&typed);
+            if backspace {
+                f.value.pop();
+            }
+            if f.max_len > 0 {
+                f.value = f.value.chars().take(f.max_len as usize).collect();
+            }
+            if f.value != before {
+                events.push(("ui_text", e, json!({"value": f.value})));
+            }
+            if enter {
+                events.push(("ui_submit", e, json!({"action": f.submit_action, "value": f.value})));
+                f.focused = false;
+            }
+        }
+        // What the box shows: the value with a blinking caret while focused, else the placeholder.
+        let caret = if f.focused && (tick / 30).is_multiple_of(2) { "|" } else { "" };
+        let shown = if f.value.is_empty() && !f.focused { f.placeholder.clone() } else { format!("{}{caret}", f.value) };
+        if let Some(mut t) = world.get::<UiText>(e)
+            && t.text != shown
+        {
+            t.text = shown;
+            world.insert(e, t);
+        }
+        world.insert(e, f);
+    }
+    for (kind, e, data) in events {
+        emit(world, kind, Some(e), data);
+    }
+}
+
+#[cfg(test)]
+mod text_field_tests {
+    use super::*;
+    use velay_core::UiTextField;
+
+    #[test]
+    fn a_focused_field_types_filters_deletes_and_submits() {
+        let mut w = World::new();
+        crate::setup(&mut w);
+        let e = w.spawn();
+        w.insert(e, UiPanel { size: [200.0, 40.0], color: [1.0; 4], ..Default::default() });
+        w.insert(e, UiText::default());
+        w.insert(
+            e,
+            UiTextField {
+                placeholder: "CODE".into(),
+                max_len: 6,
+                filter: "upper_alnum".into(),
+                submit_action: "join".into(),
+                focused: true,
+                ..Default::default()
+            },
+        );
+        let mut s = crate::schedule();
+        let step = |w: &mut World, s: &mut velay_core::Schedule, text: &str, held: &[&str]| {
+            w.insert_resource(Input {
+                text: text.into(),
+                held: held.iter().map(|h| h.to_string()).collect(),
+                ..Default::default()
+            });
+            s.step(w);
+        };
+        step(&mut w, &mut s, "ab-c 12", &[]);
+        assert_eq!(w.get::<UiTextField>(e).unwrap().value, "ABC12", "filtered and uppercased");
+        step(&mut w, &mut s, "34", &[]);
+        assert_eq!(w.get::<UiTextField>(e).unwrap().value, "ABC123", "capped at six");
+        step(&mut w, &mut s, "", &["key_backspace"]);
+        step(&mut w, &mut s, "", &["key_backspace"]);
+        assert_eq!(w.get::<UiTextField>(e).unwrap().value, "ABC12", "one delete per press, not per tick held");
+        step(&mut w, &mut s, "", &[]);
+        step(&mut w, &mut s, "", &["key_enter"]);
+        let f = w.get::<UiTextField>(e).unwrap();
+        assert!(!f.focused, "Enter lets go");
+        assert_eq!(w.get::<UiText>(e).unwrap().text, "ABC12", "the box shows the value");
+        let ev = w.resource::<crate::Events>().unwrap();
+        let submit = ev.since(0).find(|x| x.kind == "ui_submit").expect("a submit");
+        assert_eq!(submit.data, json!({"action": "join", "value": "ABC12"}));
     }
 }

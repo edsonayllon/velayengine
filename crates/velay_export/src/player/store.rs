@@ -22,12 +22,22 @@ use velay_core::{CloudSave, EntityId, Op, Store, StoreProduct, StoreRequest, Wor
 pub enum StoreResult {
     /// The product list with localized titles and prices.
     Products { products: Vec<StoreProduct> },
-    /// A purchase finished: `purchased`, `pending` (Ask to Buy), `cancelled` or `failed`.
+    /// A purchase finished: `purchased`, `pending` (Ask to Buy), `cancelled` or `failed`. A
+    /// purchased one carries its `transaction` and `receipt` (StoreKit 2's JWS); a consumable
+    /// stays unfinished (`Store.pending`) until the game finishes it. The host also reports
+    /// unfinished purchases from earlier runs this way.
     Purchase {
         product: String,
         result: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transaction: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<String>,
+        /// Which store answered (`app_store`, `meta`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        store: String,
     },
     /// Everything the player owns (after a restore, at launch, or when a transaction updates).
     Owned { owned: Vec<String>, restored: bool },
@@ -55,6 +65,9 @@ pub trait StoreHost {
 #[derive(Default)]
 pub struct ChannelHost {
     out: Vec<Value>,
+    /// Sign-in through the same channel (`velay_core::Auth`).
+    providers: Vec<String>,
+    signed_in: Vec<super::auth::AuthResult>,
     results: Vec<StoreResult>,
     cloud_out: Option<BTreeMap<String, Value>>,
     cloud_in: Option<BTreeMap<String, Value>>,
@@ -67,8 +80,8 @@ impl ChannelHost {
     }
 
     /// Requests since the last call, as a JSON array of
-    /// `{type: "purchase", product} | {type: "restore"} | {type: "products", ids}` plus
-    /// `{type: "cloud", values}` when cloud save changed.
+    /// `{type: "purchase", product} | {type: "restore"} | {type: "products", ids} |
+    /// {type: "finish", transaction}` plus `{type: "cloud", values}` when cloud save changed.
     pub fn take_requests(&mut self) -> String {
         let mut out = std::mem::take(&mut self.out);
         if let Some(v) = self.cloud_out.take() {
@@ -92,6 +105,20 @@ impl ChannelHost {
             other => vec![other],
         };
         for item in items {
+            if item["type"] == "providers" {
+                self.providers =
+                    item["providers"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+                continue;
+            }
+            if item["type"] == "signed_in" {
+                self.signed_in.push(super::auth::AuthResult {
+                    provider: item["provider"].as_str().unwrap_or("").to_string(),
+                    ok: item["ok"] == true,
+                    credential: item["credential"].clone(),
+                    error: item["error"].as_str().unwrap_or("").to_string(),
+                });
+                continue;
+            }
             if item["type"] == "cloud" {
                 if let Ok(values) = serde_json::from_value(item["values"].clone()) {
                     self.cloud_in = Some(values);
@@ -112,6 +139,7 @@ impl StoreHost for ChannelHost {
             StoreRequest::Purchase(id) => json!({"type": "purchase", "product": id}),
             StoreRequest::Restore => json!({"type": "restore", "ids": products}),
             StoreRequest::Products => json!({"type": "products", "ids": products}),
+            StoreRequest::Finish(t) => json!({"type": "finish", "transaction": t}),
         });
     }
     fn poll(&mut self) -> Vec<StoreResult> {
@@ -125,6 +153,18 @@ impl StoreHost for ChannelHost {
     }
 }
 
+impl super::auth::AuthHost for ChannelHost {
+    fn providers(&self) -> Vec<String> {
+        self.providers.clone()
+    }
+    fn sign_in(&mut self, provider: &str) {
+        self.out.push(json!({"type": "sign_in", "provider": provider}));
+    }
+    fn poll(&mut self) -> Vec<super::auth::AuthResult> {
+        std::mem::take(&mut self.signed_in)
+    }
+}
+
 /// An event to emit: kind, entity and data.
 pub type StoreEvent = (String, Option<EntityId>, Value);
 
@@ -132,7 +172,9 @@ pub type StoreEvent = (String, Option<EntityId>, Value);
 #[derive(Default)]
 pub struct Services {
     cloud_seen: Option<BTreeMap<String, Value>>,
-    asked_products: bool,
+    /// The product ids last asked about (asked again when the game's list changes, e.g. after
+    /// its server's catalog arrives).
+    asked_products: Option<Vec<String>>,
 }
 
 /// Hands the game's store requests to `host` and turns what came back into ops on `world`.
@@ -143,9 +185,9 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
     let store = world.view::<Store>().iter().find(|(_, s)| !s.test).map(|(e, s)| (e, s.clone()));
     if let Some((e, s)) = &store {
         let ids: Vec<String> = s.products.iter().map(|p| p.id.clone()).collect();
-        // Localized prices come from the store, once at start.
-        if !st.asked_products {
-            st.asked_products = true;
+        // Localized prices come from the store: at start, and whenever the game's list changes.
+        if st.asked_products.as_ref() != Some(&ids) {
+            st.asked_products = Some(ids.clone());
             host.submit(&StoreRequest::Products, &ids);
         }
         if !s.requests.is_empty() {
@@ -160,6 +202,13 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
         let mut owned = s.owned.clone();
         let mut products = s.products.clone();
         let mut status = s.status.clone();
+        let mut pending = s.pending.clone();
+        // Finished ones leave the list as they go out.
+        for r in &s.requests {
+            if let StoreRequest::Finish(t) = r {
+                pending.retain(|p| &p.transaction != t);
+            }
+        }
         for r in results {
             match r {
                 StoreResult::Products { products: p } => {
@@ -174,15 +223,29 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                         }
                     }
                 }
-                StoreResult::Purchase { product, result, reason } => {
-                    if result == "purchased" && !owned.contains(&product) {
+                StoreResult::Purchase { product, result, reason, transaction, receipt, store } => {
+                    let consumable = products.iter().any(|p| p.id == product && p.kind == "consumable");
+                    if result == "purchased" && !consumable && !owned.contains(&product) {
                         owned.push(product.clone());
+                    }
+                    if result == "purchased"
+                        && consumable
+                        && let Some(t) = &transaction
+                        && !pending.iter().any(|p| &p.transaction == t)
+                    {
+                        pending.push(velay_core::StorePending {
+                            transaction: t.clone(),
+                            product: product.clone(),
+                            receipt: receipt.clone().unwrap_or_default(),
+                            store: store.clone(),
+                        });
                     }
                     status = format!("{result} {product}");
                     events.push((
                         "purchase".into(),
                         Some(e),
-                        json!({"product": product, "result": result, "reason": reason}),
+                        json!({"product": product, "result": result, "reason": reason, "transaction": transaction,
+                               "receipt": receipt, "store": store}),
                     ));
                 }
                 StoreResult::Owned { owned: o, restored } => {
@@ -202,11 +265,11 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                 }
             }
         }
-        if owned != s.owned || products != s.products || status != s.status {
+        if owned != s.owned || products != s.products || status != s.status || pending != s.pending {
             ops.push(Op::Patch {
                 entity: e.into(),
                 component: "Store".into(),
-                value: json!({"owned": owned, "products": products, "status": status}),
+                value: json!({"owned": owned, "products": products, "status": status, "pending": pending}),
             });
         }
     }
@@ -243,6 +306,37 @@ mod tests {
             .unwrap();
         w.set_json(e, "CloudSave", json!({"values": {"level": 3}})).unwrap();
         (w, e)
+    }
+
+    /// StoreKit's consumable: the receipt lands in `pending`, `finish` goes back to the host and
+    /// takes it off the list.
+    #[test]
+    fn consumables_carry_receipts_until_the_game_finishes_them() {
+        let mut w = World::new();
+        let e = w.spawn();
+        w.set_json(e, "Store", json!({"products": [{"id": "gems", "price": "$4.99", "kind": "consumable"}]})).unwrap();
+        let (mut host, mut st) = (ChannelHost::default(), Services::default());
+        host.push_json(
+            r#"{"type":"purchase","product":"gems","result":"purchased","transaction":"2000001","receipt":"eyJ.jws.sig","store":"app_store"}"#,
+        );
+        let (_, events) = pump(&mut w, &mut host, &mut st);
+        assert_eq!(events[0].2["receipt"], "eyJ.jws.sig");
+        let s = w.get::<Store>(e).unwrap();
+        assert!(s.owned.is_empty(), "consumables aren't owned");
+        assert_eq!(s.pending[0].transaction, "2000001");
+        assert_eq!(s.pending[0].store, "app_store");
+        // Reported again (unfinished at the next launch): still one.
+        host.push_json(r#"{"type":"purchase","product":"gems","result":"purchased","transaction":"2000001","receipt":"eyJ.jws.sig"}"#);
+        pump(&mut w, &mut host, &mut st);
+        assert_eq!(w.get::<Store>(e).unwrap().pending.len(), 1);
+        host.take_requests();
+        let mut s = w.get::<Store>(e).unwrap();
+        s.requests.push(StoreRequest::Finish("2000001".into()));
+        w.insert(e, s);
+        pump(&mut w, &mut host, &mut st);
+        let out: Value = serde_json::from_str(&host.take_requests()).unwrap();
+        assert_eq!(out[0], json!({"type": "finish", "transaction": "2000001"}));
+        assert!(w.get::<Store>(e).unwrap().pending.is_empty());
     }
 
     #[test]

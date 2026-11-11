@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 velay_core.workspace = true
+velay_assets.workspace = true
 rustc-hash.workspace = true
+glam.workspace = true
 serde.workspace = true
 log.workspace = true
 ab_glyph = "0.2.32"

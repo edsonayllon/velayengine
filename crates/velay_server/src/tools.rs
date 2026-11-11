@@ -76,6 +76,39 @@ fn builtin_json() -> Value {
             }))}
         },
         {
+            "name": "sim.run",
+            "description": "Run a play session in real time on the server (the network pumped between ticks), so it plays on \
+    while you change it: a person watching it with `velay view --session <name>` sees every op land in the running game. \
+    running:false stops it. sim.step still works on it meanwhile.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": "string", "description": "Default play"},
+                "running": {"type": "boolean", "description": "Default true"}
+            }}
+        },
+        {
+            "name": "sim.input",
+            "description": "A person's device input for a running session (a live view forwards its clicks and keys here), \
+    delivered a tick at a time. session:\"focus\" is the session the agent is working in. events: [{type: move|down|up|scroll|leave, \
+    x, y, dx?, dy?}] in pixels on screen; held: the actions held now; text: typed this frame.",
+            "inputSchema": {"type": "object", "properties": {
+                "session": {"type": "string"},
+                "events": {"type": "array", "items": {"type": "object"}},
+                "held": {"type": "array", "items": {"type": "string"}},
+                "text": {"type": "string"},
+                "screen": {"type": "array", "items": {"type": "number"}}
+            }}
+        },
+        {
+            "name": "assets.info",
+            "description": "What a project asset is before you place it: a mesh's bounds (min, max, size in metres at scale 1), \
+    vertex and triangle counts, and the scale that gives it a height you want; an image's pixel size. Imported and generated \
+    models arrive at any scale (a 5 m cloud, a 2.7 m rose), so measure first.",
+            "inputSchema": {"type": "object", "required": ["path"], "properties": {
+                "path": {"type": "string", "description": "Project path, e.g. assets/clouds/cumulus_a.glb or assets/cards/As.png"},
+                "height": {"type": "number", "description": "Optional: the height in metres you want; the reply says the uniform scale for it"}
+            }}
+        },
+        {
             "name": "world.schema",
             "description": "List component types (built-in and game-defined); pass component to get one component's JSON schema, op_schema:true for the op schema.",
             "inputSchema": {"type": "object", "properties": {"component": {"type": "string"}, "op_schema": {"type": "boolean"}}}
@@ -312,10 +345,12 @@ pointers: [{id, kind: mouse|touch|pen|xr_aim, phase: hover|down|held|up, pos: [x
     expect (component values at the end of the step; when: 'any' = held at some tick of the step, 'always' = at every tick), \
     events (what the step produced: [{kind, name?, data?: {field or /pointer: value}, count?, absent?}], e.g. {kind: 'tap', data: {face: '+z'}} \
     or {kind: 'ui_click', data: {action: 'play'}}), and the UI layout checks after every step (off_screen, clipped_by_screen, overflows_parent, \
-    overflows_width, small_glyphs, text_overlap, focus_ring_clipped), which are on by default: turning them off needs layout_reason. \
+    overflows_width, small_glyphs, missing_glyph, text_overlap, panel_overlap, focus_ring_clipped), which are on by default: turning them off needs layout_reason. \
     tap: {at: [x, y]} | {ui: element} | {entity: name}. walk_to: {to: [x, z] | [x, y, z] | entity, entity?, arrive? (0.5 m), max_ticks? (3600), run?} \
     steers the character in world space each tick (counts as an assertion). capture?: {cameras?, width?, height?}. \
-    file: 'tests/playtests/<name>.json' runs a saved playtest (playtest_fuzz writes them). Returns pass/fail per assertion with actual values, \
+    file: 'tests/playtests/<name>.json' runs a saved playtest (playtest_fuzz writes them). \
+    net: the server, scripted as data, for a networked game (a `Net` component) playtested offline and deterministically: \
+    [{http: 'url part', status?, body?} | {send: 'text part', reply: [message, ...]} ($cid in a reply becomes the message's cid) | {open: false}]. Returns pass/fail per assertion with actual values, \
     event counts, the final tick and hash (same script => same hash), timing and captures.",
             "inputSchema": {"type": "object", "properties": {
                 "session": {"type": "string", "description": "Session name (default 'playtest'); it is reset first and left running after"},
@@ -325,6 +360,7 @@ pointers: [{id, kind: mouse|touch|pen|xr_aim, phase: hover|down|held|up, pos: [x
                 "layout": {"type": "boolean", "description": "Layout checks after every step (default true)"},
                 "layout_reason": {"type": "string", "description": "Required with layout: false"},
                 "min_glyph_px": {"type": "number", "description": "Default 9"},
+                "net": {"type": "array", "items": {"type": "object"}, "description": "Scripted server replies (see above)"},
                 "steps": {"type": "array", "items": {"type": "object", "properties": {
                     "ticks": {"type": "integer"},
                     "input": input.clone(),

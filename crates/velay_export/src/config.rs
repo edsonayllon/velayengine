@@ -71,6 +71,13 @@ pub struct ExportConfig {
     pub meta_app_id: Option<String>,
     /// Minimum OS versions: iOS (`ios`), visionOS (`visionos`), macOS (`macos`), Android API (`android_api`).
     pub min_os: MinOs,
+    /// Sign-in (`velay_core::Auth`): `apple` (Sign in with Apple) and `game_center` on Apple
+    /// devices (each adds its entitlement, so the App ID needs the capability); `google` on
+    /// Android 14+ (needs `google_client_id`).
+    pub sign_in: Vec<String>,
+    /// The game server's OAuth web client id, for Google sign-in on Android (the ID token is
+    /// issued for it, so the server can verify it).
+    pub google_client_id: Option<String>,
 }
 
 /// Minimum OS versions each export targets.
@@ -106,6 +113,8 @@ impl Default for ExportConfig {
             steam_app_id: None,
             meta_app_id: None,
             min_os: MinOs::default(),
+            sign_in: Vec::new(),
+            google_client_id: None,
         }
     }
 }

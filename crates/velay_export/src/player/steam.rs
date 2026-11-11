@@ -1,4 +1,5 @@
-//! Steamworks (feature `steam`): client init, the overlay, and achievements.
+//! Steamworks (feature `steam`): client init, the overlay, achievements, and sign-in (a session
+//! ticket for the game's server).
 //!
 //! The game keeps running without Steam (no client running, no `steam_app_id`): Steam is an
 //! extra, never a crash. Callbacks are pumped on a background thread so the overlay and stats
@@ -64,6 +65,52 @@ impl Steam {
         let stats = self.client.user_stats();
         stats.achievement(achievement).set().map_err(|_| format!("unknown achievement {achievement:?}"))?;
         stats.store_stats().map_err(|_| "could not store stats".to_string())
+    }
+}
+
+impl Steam {
+    /// Sign-in with this Steam client, for the session (`velay_core::Auth`, provider `steam`).
+    pub fn auth(&self) -> SteamAuth {
+        SteamAuth { client: self.client.clone(), results: Vec::new() }
+    }
+}
+
+/// Steam sign-in: an auth session ticket, hex-encoded (what Nakama's `authenticate/steam` and
+/// Steam's `ISteamUserAuth/AuthenticateUserTicket` take).
+pub struct SteamAuth {
+    client: steamworks::Client,
+    results: Vec<super::auth::AuthResult>,
+}
+
+impl super::auth::AuthHost for SteamAuth {
+    fn providers(&self) -> Vec<String> {
+        vec!["steam".into()]
+    }
+
+    fn sign_in(&mut self, provider: &str) {
+        let result = if provider != "steam" {
+            super::auth::AuthResult {
+                provider: provider.into(),
+                ok: false,
+                credential: serde_json::Value::Null,
+                error: format!("{provider} sign-in isn't available under Steam"),
+            }
+        } else {
+            let identity = steamworks::networking_types::NetworkingIdentity::new();
+            let (_ticket, bytes) = self.client.user().authentication_session_ticket(identity);
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            super::auth::AuthResult {
+                provider: "steam".into(),
+                ok: !hex.is_empty(),
+                credential: serde_json::json!({"token": hex, "steam_id": self.client.user().steam_id().raw()}),
+                error: if hex.is_empty() { "Steam gave no ticket (is Steam signed in?)".into() } else { String::new() },
+            }
+        };
+        self.results.push(result);
+    }
+
+    fn poll(&mut self) -> Vec<super::auth::AuthResult> {
+        std::mem::take(&mut self.results)
     }
 }
 

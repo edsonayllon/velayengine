@@ -175,7 +175,7 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
             Some(d) => d.clone(),
             None => {
                 let path =
-                    enabled.asset_root.as_ref().map(|r| r.join(&s.asset)).unwrap_or_else(|| PathBuf::from(&s.asset));
+                    velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset);
                 match load_sound(&path) {
                     Ok(d) => {
                         st.cache.insert(s.asset.clone(), d.clone());

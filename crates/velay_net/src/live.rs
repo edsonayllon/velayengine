@@ -56,10 +56,15 @@ impl Drop for LiveNet {
 impl NetHost for LiveNet {
     fn submit(&mut self, request: NetRequest) {
         match request {
-            NetRequest::Http { id, method, url, headers, body } => {
+            NetRequest::Http { id, method, url, headers, body, save_to, sha256, unzip } => {
                 let (tx, agent) = (self.tx.clone(), self.agent.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(http(&agent, id, &method, &url, &headers, body));
+                    let reply = if save_to.is_empty() {
+                        http(&agent, id, &method, &url, &headers, body)
+                    } else {
+                        download(&agent, id, &url, &headers, &save_to, &sha256, unzip)
+                    };
+                    let _ = tx.send(reply);
                 });
             }
             NetRequest::Open { id, url } => {
@@ -104,7 +109,7 @@ fn http(
     headers: &BTreeMap<String, String>,
     body: String,
 ) -> NetReply {
-    let fail = |id: String, error: String| NetReply::Http { id, status: 0, body: String::new(), error };
+    let fail = |id: String, error: String| NetReply::Http { id, status: 0, body: String::new(), error, saved: String::new() };
     let mut req = match ureq::http::Request::builder().method(method.to_ascii_uppercase().as_str()).uri(url).body(body)
     {
         Ok(r) => r,
@@ -124,9 +129,91 @@ fn http(
             let mut text = String::new();
             let read = res.body_mut().as_reader().take(MAX_BODY).read_to_string(&mut text);
             let error = read.err().map(|e| format!("body unreadable: {e}")).unwrap_or_default();
-            NetReply::Http { id, status, body: text, error }
+            NetReply::Http { id, status, body: text, error, saved: String::new() }
         }
         Err(e) => fail(id, e.to_string()),
+    }
+}
+
+/// The largest download kept (a bigger one is an error).
+const MAX_DOWNLOAD: u64 = 512 << 20;
+
+/// A GET whose bytes go to a file (`save_to`, a `user://` key or a path), checked against
+/// `sha256` when given and unpacked when `unzip`; the reply carries the key, or why not.
+fn download(
+    agent: &ureq::Agent,
+    id: String,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    save_to: &str,
+    sha256: &str,
+    unzip: bool,
+) -> NetReply {
+    let reply = |status: u16, error: String, saved: &str| NetReply::Http {
+        id: id.clone(),
+        status,
+        body: String::new(),
+        error,
+        saved: saved.to_string(),
+    };
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let mut res = match req.call() {
+        Ok(r) => r,
+        Err(e) => return reply(0, e.to_string(), ""),
+    };
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        return reply(status, format!("{url} answered {status}"), "");
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = res.body_mut().as_reader().take(MAX_DOWNLOAD + 1).read_to_end(&mut bytes) {
+        return reply(status, format!("download cut off: {e}"), "");
+    }
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return reply(status, format!("larger than {} MB", MAX_DOWNLOAD >> 20), "");
+    }
+    if !sha256.is_empty() {
+        use sha2::Digest;
+        let got: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if !got.eq_ignore_ascii_case(sha256) {
+            return reply(status, format!("sha256 mismatch: expected {sha256}, got {got}"), "");
+        }
+    }
+    let path = velay_assets::resolve(None, save_to);
+    let written = (|| -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if !unzip {
+            let tmp = path.with_extension("part");
+            std::fs::write(&tmp, &bytes)?;
+            return std::fs::rename(tmp, &path);
+        }
+        let dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).map_err(std::io::Error::other)?;
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).map_err(std::io::Error::other)?;
+            // Only paths inside the folder: a bundle can't write elsewhere.
+            let Some(rel) = f.enclosed_name() else { continue };
+            let out = dir.join(rel);
+            if f.is_dir() {
+                std::fs::create_dir_all(&out)?;
+                continue;
+            }
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let mut w = std::fs::File::create(&out)?;
+            std::io::copy(&mut f, &mut w)?;
+        }
+        Ok(())
+    })();
+    match written {
+        Ok(()) => reply(status, String::new(), save_to),
+        Err(e) => reply(status, format!("couldn't save {}: {e}", path.display()), ""),
     }
 }
 

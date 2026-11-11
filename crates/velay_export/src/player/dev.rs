@@ -41,7 +41,7 @@ impl Dev {
     pub fn start(game: Game, world: &World) -> Option<Dev> {
         let addr = std::env::var("VELAY_DEV_ADDR").unwrap_or_else(|_| "0.0.0.0:7878".into());
         let start = || -> anyhow::Result<Dev> {
-            let engine = Arc::new(Engine::new(game, None)?);
+            let engine = Engine::new(game, None)?.shared();
             let link = engine.attach_live(SESSION, world)?;
             let server = velay_server::spawn_server(engine, &addr)?;
             let addr = server.addr.clone();

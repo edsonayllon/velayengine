@@ -195,10 +195,12 @@ fn corner(c: usize) -> Vec3 {
 /// Reduces a mesh to about `target_triangles`, keeping its silhouette (meshoptimizer's quadric
 /// simplifier). Returns the kept vertex indices (into the input) so callers can carry
 /// per-vertex data across.
+/// On the web (no meshoptimizer) the mesh is kept whole.
 pub fn decimate(mesh: &MeshData, target_triangles: usize) -> (MeshData, Vec<u32>) {
-    if mesh.triangle_count() <= target_triangles || target_triangles < 4 {
+    if cfg!(target_arch = "wasm32") || mesh.triangle_count() <= target_triangles || target_triangles < 4 {
         return (mesh.clone(), (0..mesh.positions.len() as u32).collect());
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let idx = meshopt::simplify_decoder(
         &mesh.indices,
         &mesh.positions,
@@ -209,6 +211,8 @@ pub fn decimate(mesh: &MeshData, target_triangles: usize) -> (MeshData, Vec<u32>
         meshopt::SimplifyOptions::None,
         None,
     );
+    #[cfg(target_arch = "wasm32")]
+    let idx = mesh.indices.clone();
     compact(mesh, &idx)
 }
 
@@ -226,10 +230,11 @@ pub fn decimate_regions(mesh: &MeshData, region: impl Fn(Vec3) -> usize, budgets
     }
     let mut all = Vec::new();
     for (idx, &budget) in lists.iter().zip(budgets) {
-        if idx.len() / 3 <= budget {
+        if idx.len() / 3 <= budget || cfg!(target_arch = "wasm32") {
             all.extend_from_slice(idx);
             continue;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let out = meshopt::simplify_decoder(
             idx,
             &mesh.positions,
@@ -238,6 +243,8 @@ pub fn decimate_regions(mesh: &MeshData, region: impl Fn(Vec3) -> usize, budgets
             meshopt::SimplifyOptions::LockBorder | meshopt::SimplifyOptions::Sparse,
             None,
         );
+        #[cfg(target_arch = "wasm32")]
+        let out: Vec<u32> = Vec::new();
         all.extend(out);
     }
     compact(mesh, &all)

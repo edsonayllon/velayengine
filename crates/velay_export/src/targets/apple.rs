@@ -114,6 +114,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         min_os,
         orientation: c.orientation,
         link_flags: default_link_flags(),
+        sign_in: c.sign_in.clone(),
     };
     let out = &ctx.out;
     let proj = out.join(format!("{product}.xcodeproj"));
@@ -122,7 +123,10 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         util::remove(&out.join(p))?;
     }
     bundle::stage_project(&ctx.project, &out.join(PROJECT_DIR))?;
-    util::write(&out.join("Host/App.swift"), xcode::app_swift(platform))?;
+    util::write(&out.join("Host/App.swift"), xcode::app_swift(platform, &c.sign_in))?;
+    if let Some(e) = xcode::entitlements(&c.sign_in) {
+        util::write(&out.join("Host/App.entitlements"), e)?;
+    }
     util::write(&out.join("Host/Velay-Bridging-Header.h"), xcode::BRIDGING_HEADER)?;
     let assets = out.join("Host/Assets.xcassets");
     for (rel, json) in xcode::asset_catalog(platform) {

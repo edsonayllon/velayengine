@@ -26,7 +26,10 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiButton>();
     w.register::<UiScroll>();
     w.register::<UiWorld>();
+    w.register::<UiPin>();
+    w.register::<UiTextField>();
     w.register::<Store>();
+    w.register::<Auth>();
     w.register::<CloudSave>();
     w.register::<Net>();
     w.register::<LocalSave>();
@@ -318,6 +321,11 @@ pub struct Material {
     /// so figures cast shadows on the painted ground. It casts no shadow of its own.
     #[serde(skip_serializing_if = "is_zero")]
     pub shadow_catcher: f32,
+    /// Texels whose alpha (texture alpha × `base_color` alpha) is below this are cut out, not
+    /// drawn: a playing card's rounded corners, a leaf card. 0 (default) keeps every texel; 0.5
+    /// suits most cut-outs. Picking cuts the same holes (shadows stay whole for now).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub alpha_cutoff: f32,
 }
 
 fn is_white(c: &[f32; 4]) -> bool {
@@ -335,6 +343,7 @@ impl Default for Material {
             shadow_catcher: 0.0,
             texture: None,
             tint: [1.0; 4],
+            alpha_cutoff: 0.0,
         }
     }
 }
@@ -1007,6 +1016,80 @@ impl Default for UiScroll {
     }
 }
 
+/// A box the player types into (a table code, a name). Put it on an entity with a `UiPanel` (the
+/// box) and a `UiText` (what it shows: the sim writes the value there, or the placeholder, with a
+/// caret while focused). A tap focuses it and a tap elsewhere lets go; typed text arrives through
+/// `Input.text`, Backspace (`key_backspace`) deletes, and Enter emits `ui_submit
+/// {action, value}`. Every change emits `ui_text {value}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiTextField {
+    pub value: String,
+    /// Shown, dimmed, while the value is empty.
+    pub placeholder: String,
+    /// The most characters it takes (0 = no limit).
+    pub max_len: u32,
+    /// `""` takes anything; `upper` uppercases letters; `alnum` keeps letters and digits;
+    /// `upper_alnum` both; `name` keeps letters, digits, spaces, `.`, `-` and `_`.
+    pub filter: String,
+    /// Sent with `ui_submit` when Enter is pressed.
+    pub submit_action: String,
+    /// Has the keyboard (written by the sim; at most one field at a time).
+    pub focused: bool,
+}
+component!(UiTextField, "UiTextField");
+
+impl UiTextField {
+    /// `s` with this field's filter applied.
+    pub fn filtered(&self, s: &str) -> String {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .filter(|c| match self.filter.as_str() {
+                "alnum" | "upper_alnum" => c.is_alphanumeric(),
+                "name" => c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'),
+                _ => true,
+            })
+            .map(|c| if self.filter.starts_with("upper") { c.to_ascii_uppercase() } else { c })
+            .collect()
+    }
+}
+
+/// Pins a screen UI element to a place in the world: a name plate over a seat, a label over a
+/// pile of chips. On a root UI element (one with no UI parent) it replaces the screen as the
+/// element's container with the point where the world position lands on screen (through the
+/// active camera), so the element's `anchor` and `offset` place it around that point (`center`
+/// centres it on the point). Behind the camera it is hidden. Layout, drawing, hit testing and
+/// `view.inspect` all use the same projection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiPin {
+    /// World position, or an offset from `entity`'s world position when it is set.
+    pub point: [f32; 3],
+    /// Follow this entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<EntityId>,
+    /// Slide the element back inside the screen (this many UI units from the edge) when its
+    /// point would put it partly off: a name plate for a seat at the screen's edge. Negative
+    /// (the default) lets it go off.
+    #[serde(default = "no_margin", skip_serializing_if = "is_no_margin")]
+    pub keep_on_screen: f32,
+}
+component!(UiPin, "UiPin");
+
+fn no_margin() -> f32 {
+    -1.0
+}
+
+impl Default for UiPin {
+    fn default() -> Self {
+        UiPin { point: [0.0; 3], entity: None, keep_on_screen: -1.0 }
+    }
+}
+
+fn is_no_margin(v: &f32) -> bool {
+    *v < 0.0
+}
+
 /// A UI panel standing in the world (XR menus, signs, in-world screens). Its UI children
 /// (`UiPanel`, `UiText`, `UiImage`, `UiButton`, `UiScroll` entities whose `Parent` is this
 /// entity) are laid out like a small screen of their own, 720 UI units tall, and drawn onto a
@@ -1060,6 +1143,24 @@ pub enum StoreRequest {
     Restore,
     /// Refresh the product list (titles and localized prices).
     Products,
+    /// Done with a purchase (by `StorePending.transaction`): the game's server has checked its
+    /// receipt and granted it. Until then the store keeps re-delivering it (a consumable's
+    /// Gems aren't lost if the app quits between paying and crediting).
+    Finish(String),
+}
+
+/// A purchase the game hasn't finished: what its server needs to check it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct StorePending {
+    /// The store's transaction id; [`StoreRequest::Finish`] takes it.
+    pub transaction: String,
+    pub product: String,
+    /// What a server verifies: StoreKit 2's signed transaction (JWS) on Apple, the purchase id
+    /// on Quest, `test:<product>:<transaction>` from the test store.
+    pub receipt: String,
+    /// Which store: `app_store`, `meta`, `test`.
+    pub store: String,
 }
 
 /// In-app purchases, as data. Put it on one entity (named `store` by convention). The game
@@ -1081,6 +1182,11 @@ pub struct Store {
     pub test: bool,
     /// Test store: purchases of these product ids are cancelled, as if the player backed out.
     pub test_cancel: Vec<String>,
+    /// Consumable purchases waiting for [`StoreRequest::Finish`] (written by the store). The
+    /// game sends each `receipt` to its server, which grants the purchase, then finishes it.
+    pub pending: Vec<StorePending>,
+    /// Test store: purchases so far (numbers its transactions, deterministically).
+    pub test_bought: u32,
 }
 component!(Store, "Store");
 
@@ -1090,6 +1196,30 @@ impl Store {
         self.owned.iter().any(|o| o == id)
     }
 }
+
+/// Platform sign-in, as data. Put it on one entity (named `auth` by convention). The host lists
+/// what this device can sign in with (`providers`: `apple` and `game_center` on Apple devices,
+/// `steam` under Steam); the game appends a provider to `requests` (a "Sign in with Apple"
+/// button); the host runs the platform's sign-in and emits `signed_in`
+/// `{provider, ok, credential, error}`. The credential is what the game's server checks: Apple's
+/// identity token `{token}`, Game Center's identity signature `{player_id, game_player_id,
+/// bundle_id, public_key_url, signature, salt, timestamp}`, Steam's session ticket `{token}`
+/// (hex). It is only in the event, never kept in the world. With `test: true` a deterministic
+/// provider answers inside the simulation (`{token: "test:<provider>"}`), so playtests cover it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Auth {
+    /// What this device can sign in with (written by the host; the test provider keeps what the
+    /// game listed).
+    pub providers: Vec<String>,
+    /// Sign-ins asked for, by provider (the game appends; the host clears).
+    pub requests: Vec<String>,
+    /// The last result: `signed_in apple`, `failed apple: <why>`.
+    pub status: String,
+    /// Answer with the built-in test provider (no account, deterministic credentials).
+    pub test: bool,
+}
+component!(Auth, "Auth");
 
 /// Small save data synced across the player's devices (iCloud key-value storage on Apple). The
 /// host writes remote changes in and pushes local ones out; without a cloud it simply stays in
@@ -1132,6 +1262,18 @@ pub enum NetRequest {
         headers: std::collections::BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         body: String,
+        /// Save the response's bytes to this key (`user://cosmetics/x.zip`) instead of returning
+        /// them as text: downloads, binary or large. The reply's `saved` names it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        save_to: String,
+        /// With `save_to`: the SHA-256 (hex) the bytes must have; a mismatch is an error and
+        /// nothing is kept.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sha256: String,
+        /// With `save_to`: unpack the zip beside it (its paths under the zip's folder) and
+        /// remove the zip.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unzip: bool,
     },
     /// Opens a WebSocket (`ws://` or `wss://`).
     Open { id: String, url: String },
@@ -1158,6 +1300,9 @@ pub enum NetReply {
         body: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         error: String,
+        /// The key the bytes were saved under (`save_to` requests), once saved and checked.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        saved: String,
     },
     /// A socket finished its handshake.
     Opened { id: String },

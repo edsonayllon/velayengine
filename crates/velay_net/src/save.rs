@@ -10,20 +10,36 @@ use velay_core::{LocalSave, Op, World};
 pub struct SaveFile {
     path: Option<PathBuf>,
     seen: Option<BTreeMap<String, Value>>,
+    /// A fixed install id instead of a random one (playtests: the same script, the same world).
+    fixed_id: Option<String>,
 }
 
 impl SaveFile {
     /// A save at `path` (`None` keeps the save in memory only, e.g. on a platform without a
     /// writable folder).
     pub fn at(path: Option<PathBuf>) -> SaveFile {
-        SaveFile { path, seen: None }
+        // The player's own content (`user://` keys: downloads) lives beside the save.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = path.as_deref().and_then(Path::parent) {
+            velay_assets::set_user_root(dir.join("user"));
+        }
+        SaveFile { path, seen: None, fixed_id: None }
+    }
+
+    /// A fresh install every time, kept in memory, with this install id: what a deterministic
+    /// playtest of a game with a `LocalSave` runs on.
+    pub fn ephemeral(install_id: &str) -> SaveFile {
+        SaveFile { path: None, seen: None, fixed_id: Some(install_id.into()) }
     }
 
     /// The save for game `name` in the platform's per-user data folder:
     /// `~/Library/Application Support/<name>/save.json` on Apple platforms,
     /// `$XDG_DATA_HOME/<name>` (or `~/.local/share/<name>`) on Linux, `%APPDATA%\\<name>` on
-    /// Windows.
+    /// Windows. In the browser, the page's `localStorage` under `velay.save.<name>`.
     pub fn for_game(name: &str) -> SaveFile {
+        #[cfg(target_arch = "wasm32")]
+        return SaveFile::at(Some(PathBuf::from(name)));
+        #[cfg(not(target_arch = "wasm32"))]
         SaveFile::at(data_dir().map(|d| d.join(name).join("save.json")))
     }
 
@@ -44,8 +60,9 @@ impl SaveFile {
                 // What the game set before the load (defaults) gives way to what was saved.
                 values.extend(disk);
             }
-            let install_id = match values.get(INSTALL_KEY).and_then(Value::as_str) {
-                Some(id) if !id.is_empty() => id.to_string(),
+            let install_id = match (values.get(INSTALL_KEY).and_then(Value::as_str), &self.fixed_id) {
+                (_, Some(fixed)) => fixed.clone(),
+                (Some(id), None) if !id.is_empty() => id.to_string(),
                 _ => new_id(),
             };
             values.insert(INSTALL_KEY.into(), json!(install_id));
@@ -78,7 +95,21 @@ impl SaveFile {
 /// Where the install id is kept in the file.
 const INSTALL_KEY: &str = "_install_id";
 
+/// 128 random bits as hex, from the browser's `crypto` (the clock can't be read in wasm).
+#[cfg(target_arch = "wasm32")]
+fn new_id() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = web_sys::window().and_then(|w| w.crypto().ok()).is_some_and(|c| c.get_random_values_with_u8_array(&mut bytes).is_ok());
+    if !filled {
+        for b in &mut bytes {
+            *b = (js_sys::Math::random() * 256.0) as u8;
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// 128 random bits as hex, from the OS-seeded hasher keys, the clock and the process id.
+#[cfg(not(target_arch = "wasm32"))]
 fn new_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut out = String::new();
@@ -92,7 +123,16 @@ fn new_id() -> String {
     out
 }
 
+/// The page's `localStorage`, where a web save lives.
+#[cfg(target_arch = "wasm32")]
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok()?
+}
+
 fn read(path: &Path) -> Option<BTreeMap<String, Value>> {
+    #[cfg(target_arch = "wasm32")]
+    let text = storage()?.get_item(&format!("velay.save.{}", path.display())).ok()??;
+    #[cfg(not(target_arch = "wasm32"))]
     let text = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str(&text) {
         Ok(v) => Some(v),
@@ -103,6 +143,17 @@ fn read(path: &Path) -> Option<BTreeMap<String, Value>> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn write(path: &Path, values: &BTreeMap<String, Value>) -> std::io::Result<()> {
+    let text = serde_json::to_string(values)?;
+    let key = format!("velay.save.{}", path.display());
+    storage()
+        .ok_or_else(|| std::io::Error::other("no localStorage"))?
+        .set_item(&key, &text)
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn write(path: &Path, values: &BTreeMap<String, Value>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -112,6 +163,7 @@ fn write(path: &Path, values: &BTreeMap<String, Value>) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn data_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(target_vendor = "apple") {

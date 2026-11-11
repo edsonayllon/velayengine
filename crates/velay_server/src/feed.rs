@@ -89,6 +89,8 @@ pub(crate) struct FeedState {
     pub seq: u64,
     /// Per-entity fingerprints last sent (sessions).
     pub prints: FxHashMap<EntityId, u64>,
+    /// For a `focus` feed: the target it was following, so a move starts with a snapshot.
+    pub followed: String,
 }
 
 fn snapshot_msg(target: &str, version: u64, world: &World) -> Value {

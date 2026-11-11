@@ -11,7 +11,9 @@ use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::path::PathBuf;
-use velay_core::{EntityId, Parent, UiAlign, UiAnchor, UiButton, UiImage, UiPanel, UiScroll, UiText, UiWorld, World};
+use velay_core::{
+    EntityId, Parent, UiAlign, UiAnchor, UiButton, UiImage, UiPanel, UiPin, UiScroll, UiText, UiWorld, World,
+};
 
 pub use ab_glyph;
 
@@ -78,9 +80,11 @@ impl Fonts {
             Some(r) => r.join(name),
             None => PathBuf::from(name),
         };
-        let loaded = std::fs::read(&path)
-            .map_err(|e| format!("{e}"))
-            .and_then(|bytes| FontArc::try_from_vec(bytes).map_err(|e| format!("{e}")));
+        let loaded = match velay_assets::read(&path) {
+            // On its way (the web): `sans` for now, asked again next time.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return 1,
+            r => r.map_err(|e| format!("{e}")).and_then(|bytes| FontArc::try_from_vec(bytes).map_err(|e| format!("{e}"))),
+        };
         let idx = match loaded {
             Ok(f) => {
                 self.fonts.push(f);
@@ -325,6 +329,48 @@ pub fn strip_screen_ui(world: &mut World) {
     }
 }
 
+/// Where a world point lands on a `w` x `h` screen through the world's active camera (pixels
+/// from the top-left), or `None` behind it or without a camera. The renderer's projection
+/// (right-handed, depth 0..1), so a pinned label sits exactly over what it labels.
+pub fn project_point(world: &World, point: glam::Vec3, w: f32, h: f32) -> Option<[f32; 2]> {
+    Projector::new(world, w, h)?.project(point)
+}
+
+struct Projector {
+    vp: glam::Mat4,
+    w: f32,
+    h: f32,
+}
+
+impl Projector {
+    fn new(world: &World, w: f32, h: f32) -> Option<Projector> {
+        let cams = world.view::<velay_core::Camera>();
+        let (e, cam) = cams.iter().find(|(_, c)| c.active)?;
+        let m = velay_core::global_transforms(world)
+            .get(&e)
+            .copied()
+            .unwrap_or_else(|| world.get::<velay_core::Transform>(e).unwrap_or_default().matrix());
+        let (_, rot, pos) = m.to_scale_rotation_translation();
+        let view = glam::Mat4::from_rotation_translation(rot, pos).inverse();
+        let proj = glam::camera::rh::proj::directx::perspective(
+            cam.fov_y_deg.to_radians(),
+            w.max(1.0) / h.max(1.0),
+            cam.near,
+            cam.far,
+        );
+        Some(Projector { vp: proj * view, w, h })
+    }
+
+    fn project(&self, p: glam::Vec3) -> Option<[f32; 2]> {
+        let c = self.vp * p.extend(1.0);
+        if c.w <= 1e-6 {
+            return None;
+        }
+        let n = c.truncate() / c.w;
+        Some([(n.x * 0.5 + 0.5) * self.w, (0.5 - n.y * 0.5) * self.h])
+    }
+}
+
 /// Screen UI (`root: None`, everything not inside a world-space panel) or one panel's UI.
 fn layout_tree(
     world: &World,
@@ -345,6 +391,30 @@ fn layout_tree(
     let parents = world.view::<Parent>();
     let unit = out.unit;
     let screen = [0.0, 0.0, w, h];
+
+    // Pinned roots: their container is the point their world position lands on (screen UI only).
+    let pins = world.view::<UiPin>();
+    let mut pinned: FxHashMap<EntityId, Option<[f32; 4]>> = FxHashMap::default();
+    // Pins that keep their element on screen, with the margin in pixels.
+    let mut kept: FxHashMap<EntityId, f32> = FxHashMap::default();
+    if root.is_none() && !pins.is_empty() {
+        let projector = Projector::new(world, w, h);
+        let globals = velay_core::global_transforms(world);
+        for (e, pin) in pins.iter() {
+            let base = match pin.entity {
+                Some(t) => globals
+                    .get(&t)
+                    .map(|m| m.w_axis.truncate())
+                    .or_else(|| world.get::<velay_core::Transform>(t).map(|t| t.translation)),
+                None => Some(glam::Vec3::ZERO),
+            };
+            let at = base.zip(projector.as_ref()).and_then(|(b, pr)| pr.project(b + glam::Vec3::from(pin.point)));
+            pinned.insert(e, at.map(|[x, y]| [x, y, 0.0, 0.0]));
+            if pin.keep_on_screen >= 0.0 {
+                kept.insert(e, pin.keep_on_screen * unit);
+            }
+        }
+    }
 
     // Every entity with any UI component, in id order (deterministic draw order).
     let mut ids: Vec<EntityId> =
@@ -400,12 +470,15 @@ fn layout_tree(
     // Rectangles, resolved parent first (memoized; parent chains are short). A scrolling parent
     // shifts its children by its offset and clips them to itself.
     let mut placed: FxHashMap<EntityId, Placed> = FxHashMap::default();
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         e: EntityId,
         depth: u32,
         parent_of: &dyn Fn(EntityId) -> Option<EntityId>,
         own: &dyn Fn(EntityId, [f32; 4]) -> ([f32; 4], f32, bool),
         scroll: &dyn Fn(EntityId) -> Option<[f32; 2]>,
+        pinned_of: &dyn Fn(EntityId) -> Option<Option<[f32; 4]>>,
+        kept_of: &dyn Fn(EntityId) -> Option<f32>,
         placed: &mut FxHashMap<EntityId, Placed>,
         screen: [f32; 4],
     ) -> Placed {
@@ -415,7 +488,7 @@ fn layout_tree(
         let parent = if depth < 32 { parent_of(e) } else { None };
         let (container, opacity, visible, clip) = match parent {
             Some(p) => {
-                let c = resolve(p, depth + 1, parent_of, own, scroll, placed, screen);
+                let c = resolve(p, depth + 1, parent_of, own, scroll, pinned_of, kept_of, placed, screen);
                 match scroll(p) {
                     Some([sx, sy]) => {
                         let clip = match c.clip {
@@ -427,9 +500,26 @@ fn layout_tree(
                     None => (c.rect, c.opacity, c.visible, c.clip),
                 }
             }
-            None => (screen, 1.0, true, None),
+            None => match pinned_of(e) {
+                Some(Some(at)) => (at, 1.0, true, None),
+                Some(None) => (screen, 1.0, false, None),
+                None => (screen, 1.0, true, None),
+            },
         };
-        let (rect, o, v) = own(e, container);
+        let (mut rect, o, v) = own(e, container);
+        if parent.is_none()
+            && let Some(m) = kept_of(e)
+        {
+            // Slide back inside the screen, keeping the margin (centred if it can't fit).
+            for k in 0..2 {
+                let (lo, hi) = (screen[k] + m, screen[k] + screen[k + 2] - m);
+                if rect[k + 2] > hi - lo {
+                    rect[k] = (lo + hi - rect[k + 2]) / 2.0;
+                } else {
+                    rect[k] = rect[k].clamp(lo, hi - rect[k + 2]);
+                }
+            }
+        }
         let me = Placed { rect, opacity: o * opacity, visible: v && visible, clip };
         placed.insert(e, me);
         me
@@ -439,8 +529,10 @@ fn layout_tree(
             [if s.horizontal { s.offset[0] * unit } else { 0.0 }, if s.vertical { s.offset[1] * unit } else { 0.0 }]
         })
     };
+    let pinned_of = |e: EntityId| pinned.get(&e).copied();
+    let kept_of = |e: EntityId| kept.get(&e).copied();
     for &e in &ids {
-        resolve(e, 0, &ui_parent, &own, &scroll_px, &mut placed, screen);
+        resolve(e, 0, &ui_parent, &own, &scroll_px, &pinned_of, &kept_of, &mut placed, screen);
     }
 
     // Draw order: roots by (z, id), then each element's children by (z, id), depth first.
@@ -553,7 +645,7 @@ impl Default for CheckOptions {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Issue {
     /// `off_screen`, `clipped_by_screen`, `overflows_parent`, `overflows_width`, `small_glyphs`,
-    /// `missing_glyph`, `text_overlap` or `focus_ring_clipped`.
+    /// `missing_glyph`, `text_overlap`, `panel_overlap` or `focus_ring_clipped`.
     pub kind: &'static str,
     pub entity: EntityId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -580,11 +672,16 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
     };
     let r = |v: f32| v.round() as i64;
     // Which box holds an element's text: its own panel/image, else its nearest UI ancestor panel.
+    let scrolls = world.view::<UiScroll>();
     let card = |el: &Element| -> Option<(EntityId, [f32; 4])> {
         if el.has_panel || el.has_image {
             return Some((el.entity, el.rect));
         }
         let p = layout.up(el.parent?, |a| panels.contains(a))?;
+        // A scrolling viewport's content runs past it by design (it's clipped and scrolled).
+        if scrolls.contains(p) {
+            return None;
+        }
         Some((p, layout.get(p)?.rect))
     };
     let inside = |a: [f32; 4], b: [f32; 4]| {
@@ -592,7 +689,8 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
     };
     let mut drawn_text: Vec<(EntityId, [f32; 4])> = Vec::new();
     for el in &layout.elements {
-        if !el.visible || el.opacity <= 0.0 {
+        // Hidden, transparent or scrolled wholly out of its viewport: nothing to look at.
+        if !el.drawn() {
             continue;
         }
         let e = el.entity;
@@ -736,6 +834,27 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
                 && layout.up(*b, |x| x == *a).is_none()
             {
                 issue("text_overlap", *a, Some(*b), format!("{}x{} px of text overlap", r(o[2]), r(o[3])));
+            }
+        }
+    }
+    // Opaque panels that share a parent (or are both on the screen itself) and a `z`, drawn
+    // over each other: two cards side by side that ran into each other on a narrower screen.
+    // Different `z`s are layers on purpose (a dialog over the table).
+    let opaque: Vec<&Element> = layout
+        .elements
+        .iter()
+        .filter(|el| el.drawn() && el.has_panel && panels.get(el.entity).is_some_and(|p| p.color[3] * el.opacity >= 0.5))
+        .collect();
+    for (i, a) in opaque.iter().enumerate() {
+        for b in &opaque[i + 1..] {
+            if a.parent != b.parent || a.z != b.z {
+                continue;
+            }
+            if let Some(o) = intersect(a.rect, b.rect)
+                && o[2] > 1.0
+                && o[3] > 1.0
+            {
+                issue("panel_overlap", a.entity, Some(b.entity), format!("{}x{} px of one panel over another", r(o[2]), r(o[3])));
             }
         }
     }
@@ -909,6 +1028,44 @@ mod tests {
     use velay_core::{Op, ops::apply_batch};
 
     #[test]
+    fn pinned_panels_follow_their_point_through_the_camera() {
+        let mut w = World::new();
+        let cam = w.spawn();
+        w.insert(cam, velay_core::Camera::default());
+        w.insert(cam, velay_core::Transform::default());
+        let chip = w.spawn();
+        w.insert(chip, velay_core::Transform { translation: glam::Vec3::new(0.0, 0.0, -5.0), ..Default::default() });
+        let plate = w.spawn();
+        w.insert(plate, UiPanel { anchor: UiAnchor::Center, size: [100.0, 40.0], ..Default::default() });
+        w.insert(plate, UiPin { entity: Some(chip), ..Default::default() });
+        let label = w.spawn();
+        w.insert(label, UiText { text: "9,700".into(), ..Default::default() });
+        w.insert(label, Parent { entity: plate });
+        let behind = w.spawn();
+        w.insert(behind, UiPanel { size: [10.0, 10.0], ..Default::default() });
+        w.insert(behind, UiPin { point: [0.0, 0.0, 5.0], ..Default::default() });
+
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let r = l.get(plate).unwrap().rect;
+        assert!((r[0] + r[2] / 2.0 - 640.0).abs() < 0.5 && (r[1] + r[3] / 2.0 - 360.0).abs() < 0.5, "centred: {r:?}");
+        assert_eq!(r[2], 100.0, "UI units at 720 px tall are pixels");
+        let t = l.get(label).unwrap().rect;
+        assert!(t[0] >= r[0] && t[0] + t[2] <= r[0] + r[2], "children lay out inside the pinned box");
+        assert!(!l.get(behind).unwrap().visible, "behind the camera: hidden");
+
+        // Up and to the right of the line of sight: up and right on screen.
+        w.insert(plate, UiPin { entity: Some(chip), point: [1.0, 1.0, 0.0], ..Default::default() });
+        let r = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None).get(plate).unwrap().rect;
+        assert!(r[0] + r[2] / 2.0 > 700.0 && r[1] + r[3] / 2.0 < 300.0, "{r:?}");
+        // Far off to the side: with keep_on_screen it slides back in, 10 units from the edge.
+        w.insert(plate, UiPin { entity: Some(chip), point: [40.0, 0.0, 0.0], keep_on_screen: 10.0 });
+        let r = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None).get(plate).unwrap().rect;
+        assert!((r[0] + r[2] - 1270.0).abs() < 0.5 && r[1] > 0.0, "kept on screen: {r:?}");
+        let p = project_point(&w, glam::Vec3::new(0.0, 0.0, -5.0), 1280.0, 720.0).unwrap();
+        assert!((p[0] - 640.0).abs() < 0.01 && (p[1] - 360.0).abs() < 0.01);
+    }
+
+    #[test]
     fn wraps_words_at_max_width() {
         let f = FontArc::try_from_slice(SANS).unwrap();
         let one = layout(&f, 20.0, "And the man gave names to all cattle", 0.0);
@@ -943,6 +1100,22 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_content_is_not_an_overflow() {
+        let mut w = World::new();
+        let sheet = w.spawn();
+        w.insert(sheet, UiPanel { size: [300.0, 100.0], color: [0.2, 0.2, 0.2, 1.0], ..Default::default() });
+        w.insert(sheet, UiScroll::default());
+        for i in 0..10 {
+            let row = w.spawn();
+            w.insert(row, UiText { text: format!("row {i}"), anchor: UiAnchor::TopLeft, offset: [10.0, 10.0 + i as f32 * 40.0], ..Default::default() });
+            w.insert(row, Parent { entity: sheet });
+        }
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let issues = check(&w, &l, &CheckOptions::default());
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
     fn checks_catch_the_bugs_people_found_by_eye() {
         let w = world(serde_json::json!([
             // A card whose label is wrapped at a width wider than the card itself.
@@ -972,6 +1145,16 @@ mod tests {
         assert!(has("off_screen", "gone"));
         assert!(has("overflows_width", "long"));
         assert!(has("missing_glyph", "erase"), "{issues:#?}");
+        // Two cards that ran into each other.
+        let cards = world(serde_json::json!([
+            {"op": "spawn", "name": "left", "components": {"UiPanel": {"anchor": "top_left", "offset": [40, 100], "size": [600, 300], "color": [0.2, 0.2, 0.2, 1]}}},
+            {"op": "spawn", "name": "right", "components": {"UiPanel": {"anchor": "top_right", "offset": [-40, 100], "size": [500, 300], "color": [0.2, 0.2, 0.2, 1]}}}
+        ]));
+        let narrow = layout_world(&cards, &mut Fonts::default(), 960.0, 720.0, &mut |_| None);
+        let found = check(&cards, &narrow, &CheckOptions::default());
+        assert!(found.iter().any(|i| i.kind == "panel_overlap"), "{found:#?}");
+        let wide = layout_world(&cards, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        assert!(check(&cards, &wide, &CheckOptions::default()).is_empty(), "side by side when there's room");
         // Fixing each one clears it.
         let fixed = world(serde_json::json!([
             {"op": "spawn", "name": "card", "components": {"UiPanel": {"anchor": "top_left", "offset": [20, 20], "size": [200, 80]}}},

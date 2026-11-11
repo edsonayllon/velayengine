@@ -18,14 +18,211 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 use velay_core::mesh::MeshData;
 
-/// The modification time of a file, or `None` when it doesn't exist (or the OS can't say).
+// The asset file layer. Every loader reads through [`read`] and [`file_stamp`]: files put in
+// memory ([`put`]) first, then the disk. In the browser there is no disk: a miss asks the host's
+// fetcher ([`set_fetcher`]) for the file and reports it missing until it arrives; it then gets
+// a stamp, so the loaders' usual change check picks it up (assets stream in after the first
+// frame instead of being downloaded up front).
+
+struct Stored {
+    bytes: Arc<Vec<u8>>,
+    /// When it was put, as a stamp the change checks compare.
+    stamp: SystemTime,
+}
+
+type Fetcher = Box<dyn Fn(&Path) + Send + Sync>;
+
+#[derive(Default)]
+struct Files {
+    stored: HashMap<PathBuf, Stored>,
+    /// Asked of the fetcher already (each path once).
+    asked: std::collections::HashSet<PathBuf>,
+    fetcher: Option<Fetcher>,
+    puts: u64,
+}
+
+fn files() -> &'static Mutex<Files> {
+    static FILES: OnceLock<Mutex<Files>> = OnceLock::new();
+    FILES.get_or_init(Default::default)
+}
+
+/// Keeps a file's bytes in memory under `path` (as [`resolve`] spells it), for every loader.
+/// The web player puts what it fetches here; tests and tools can too.
+pub fn put(path: impl Into<PathBuf>, bytes: Vec<u8>) {
+    let mut f = files().lock().unwrap_or_else(|e| e.into_inner());
+    f.puts += 1;
+    let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(f.puts);
+    f.stored.insert(path.into(), Stored { bytes: Arc::new(bytes), stamp });
+}
+
+/// Sets what a miss asks for the file (the web player fetches it over HTTP and [`put`]s it).
+/// Each path is asked once.
+pub fn set_fetcher(fetch: impl Fn(&Path) + Send + Sync + 'static) {
+    files().lock().unwrap_or_else(|e| e.into_inner()).fetcher = Some(Box::new(fetch));
+}
+
+/// Asks the fetcher for `path` once; true when there is a fetcher (the file may still come).
+fn ask(path: &Path) -> bool {
+    let mut f = files().lock().unwrap_or_else(|e| e.into_inner());
+    if f.fetcher.is_none() {
+        return false;
+    }
+    if f.asked.insert(path.to_path_buf())
+        && let Some(fetch) = &f.fetcher
+    {
+        fetch(path);
+    }
+    true
+}
+
+/// A file's bytes: from memory, else the disk (natively), else asked of the fetcher (an error
+/// of kind `WouldBlock` while it is on its way).
+pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+    if let Some(s) = files().lock().unwrap_or_else(|e| e.into_inner()).stored.get(path) {
+        return Ok(s.bytes.as_ref().clone());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let disk = std::fs::read(path);
+        if disk.is_ok() || !ask(path) {
+            return disk;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if !ask(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} isn't loaded", path.display())));
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("fetching {}", path.display())))
+}
+
+/// The modification time of a file (or when it was put in memory), or `None` when it doesn't
+/// exist yet (or the OS can't say).
 pub fn file_stamp(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    if let Some(s) = files().lock().unwrap_or_else(|e| e.into_inner()).stored.get(path) {
+        return Some(s.stamp);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) {
+        return Some(t);
+    }
+    ask(path);
+    None
+}
+
+static LISTING: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// The project's files (paths relative to the project, `assets/cards/topsy/Ah.png`), for
+/// [`list_dir`] where there is no disk to list (the web player loads the export's manifest).
+pub fn set_listing(files: Vec<String>) {
+    if let Ok(mut l) = LISTING.write() {
+        *l = files;
+    }
+}
+
+/// What's in a project folder (`assets/cards`): each entry's name and whether it's a folder,
+/// sorted. From the disk natively; from the export's listing on the web (or when the folder
+/// isn't on disk). Empty when the folder is unknown.
+pub fn list_dir(root: Option<&Path>, dir: &str) -> Vec<(String, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(r) = std::fs::read_dir(resolve(root, dir)) {
+        let mut out: Vec<(String, bool)> =
+            r.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir())).collect();
+        out.sort();
+        return out;
+    }
+    let _ = root;
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    let mut out = std::collections::BTreeMap::new();
+    for f in LISTING.read().map(|l| l.clone()).unwrap_or_default() {
+        if let Some(rest) = f.strip_prefix(&prefix) {
+            match rest.split_once('/') {
+                Some((folder, _)) => out.insert(folder.to_string(), true),
+                None => out.insert(rest.to_string(), false),
+            };
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// An image file's pixel size, read from its header.
+pub fn image_size(path: &Path) -> Option<(u32, u32)> {
+    let bytes = read(path).ok()?;
+    image_header_size(&bytes)
+}
+
+/// The pixel size in a PNG, JPEG or WebP header, without decoding the image.
+fn image_header_size(b: &[u8]) -> Option<(u32, u32)> {
+    let be32 = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let le16 = |i: usize| Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as u32);
+    if b.starts_with(b"\x89PNG") {
+        return Some((be32(16)?, be32(20)?));
+    }
+    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+        return match b.get(12..16)? {
+            b"VP8X" => {
+                let le24 = |i: usize| Some(u32::from_le_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, 0]));
+                Some((le24(24)? + 1, le24(27)? + 1))
+            }
+            b"VP8L" => {
+                let bits = u32::from_le_bytes(b.get(21..25)?.try_into().ok()?);
+                Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+            }
+            b"VP8 " => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
+            _ => None,
+        };
+    }
+    if b.starts_with(&[0xff, 0xd8]) {
+        // Walk the JPEG segments to a start-of-frame marker.
+        let mut i = 2;
+        while i + 9 < b.len() {
+            if b[i] != 0xff {
+                return None;
+            }
+            let marker = b[i + 1];
+            let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
+                let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
+                return Some((w, h));
+            }
+            i += 2 + len;
+        }
+    }
+    None
+}
+
+/// The prefix of a key in the player's own content folder (downloaded art, made at run time):
+/// `user://cosmetics/cards/suprematist/Ah.webp`.
+pub const USER: &str = "user://";
+
+static USER_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Sets the folder `user://` keys resolve in (the host sets it beside the game's save: the
+/// per-user data folder on a device, the project's `.velay/user` while developing).
+pub fn set_user_root(dir: PathBuf) {
+    if let Ok(mut r) = USER_ROOT.write() {
+        *r = Some(dir);
+    }
+}
+
+/// The folder `user://` keys resolve in, if one is set.
+pub fn user_root() -> Option<PathBuf> {
+    USER_ROOT.read().ok().and_then(|r| r.clone())
 }
 
 /// Resolves an asset key (`assets/forge/ground.glb`) against the project root, as the renderer
-/// does. Absolute keys and a missing root leave the key as is.
+/// does. A `user://` key resolves in [`user_root`] (or, before one is set, the project's
+/// `.velay/user`). Absolute keys and a missing root leave the key as is.
 pub fn resolve(root: Option<&Path>, key: &str) -> PathBuf {
+    if let Some(rest) = key.strip_prefix(USER) {
+        if let Some(u) = user_root() {
+            return u.join(rest);
+        }
+        return match root {
+            Some(r) => r.join(".velay/user").join(rest),
+            None => PathBuf::from(".velay/user").join(rest),
+        };
+    }
     match root {
         Some(r) => r.join(key),
         None => PathBuf::from(key),
@@ -67,7 +264,7 @@ pub fn load_mesh(path: &Path) -> Result<Arc<MeshData>> {
 
 /// Reads and parses a glTF file without the cache. Buffers with relative URIs resolve next to it.
 pub fn load_gltf_mesh(path: &Path) -> Result<MeshData> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = read(path).with_context(|| format!("cannot read {}", path.display()))?;
     mesh_from_gltf_bytes(&bytes, path.parent()).with_context(|| format!("bad glTF {}", path.display()))
 }
 
@@ -78,7 +275,7 @@ fn read_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>> {
     }
     let decoded = uri.replace("%20", " ");
     let p = base.map(|b| b.join(&decoded)).unwrap_or_else(|| decoded.clone().into());
-    std::fs::read(&p).with_context(|| format!("cannot read {}", p.display()))
+    read(&p).with_context(|| format!("cannot read {}", p.display()))
 }
 
 /// Rewrites what the `gltf` crate can't parse into plain glTF, and returns the input untouched
@@ -425,5 +622,40 @@ mod tests {
         assert_eq!(u32::from_le_bytes(fixed[8..12].try_into().unwrap()) as usize, fixed.len());
         // Files without the extension come back untouched (no copy).
         assert!(matches!(super::normalize_gltf(b"{}"), std::borrow::Cow::Borrowed(_)));
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn put_files_read_first_and_get_a_stamp() {
+        let p = PathBuf::from("no/such/dir/streamed.png");
+        assert!(file_stamp(&p).is_none());
+        // A 3 × 2 PNG header is enough for its size.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&3u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        put(&p, png.clone());
+        assert_eq!(read(&p).unwrap(), png);
+        assert!(file_stamp(&p).is_some(), "a put file has a stamp, so loaders see it arrive");
+        assert_eq!(image_size(&p), Some((3, 2)));
+    }
+
+    #[test]
+    fn a_listing_answers_for_folders_not_on_disk() {
+        set_listing(vec!["assets/zz_listed/a/1.png".into(), "assets/zz_listed/a/2.png".into(), "assets/zz_listed/b.png".into()]);
+        assert_eq!(list_dir(None, "assets/zz_listed"), vec![("a".to_string(), true), ("b.png".to_string(), false)]);
+        assert_eq!(list_dir(None, "assets/zz_listed/a/"), vec![("1.png".to_string(), false), ("2.png".to_string(), false)]);
+        assert!(list_dir(None, "assets/zz_nowhere").is_empty());
+    }
+
+    #[test]
+    fn image_sizes_come_from_headers() {
+        // JPEG: SOI, then SOF0 with height 5 and width 7.
+        let jpg = [0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x05, 0x00, 0x07, 0x03, 0, 0, 0, 0];
+        assert_eq!(image_header_size(&jpg), Some((7, 5)));
+        assert_eq!(image_header_size(b"nope"), None);
     }
 }

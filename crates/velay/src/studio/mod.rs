@@ -56,6 +56,8 @@ struct PlayRun {
     ticked: u64,
     pointers: velay_core::PointerQueue,
     keys: BTreeSet<winit::keyboard::KeyCode>,
+    /// Text typed since the last tick, for the game's text fields.
+    typed: String,
     screen: [f32; 2],
 }
 
@@ -165,7 +167,7 @@ impl Studio {
     /// reach this engine).
     pub fn open(root: &Path, game: Game) -> Result<Studio> {
         let project = Project::open(root).with_context(|| format!("{} is not a Velay project", root.display()))?;
-        let engine = Arc::new(Engine::new(game, Some(project.clone()))?);
+        let engine = Engine::new(game, Some(project.clone()))?.shared();
         let server = velay_server::spawn_server(engine.clone(), "127.0.0.1:0")?;
         project.write_server_info(&velay_server::project::ServerInfo {
             addr: server.addr.clone(),
@@ -1134,6 +1136,7 @@ impl Studio {
                         ticked: 0,
                         pointers: Default::default(),
                         keys: BTreeSet::new(),
+                        typed: String::new(),
                         screen: [0.0, 0.0],
                     });
                 }
@@ -1150,6 +1153,7 @@ impl Studio {
                 let mut input = crate::window::keyboard_input(&p.keys);
                 input.pointers = p.pointers.next_tick();
                 input.screen = p.screen;
+                input.text = std::mem::take(&mut p.typed);
                 if let Err(e) = self.engine.call("sim.step", json!({"session": "play", "ticks": 1, "input": input})) {
                     stopped = Some(format!("{e:#}"));
                     break;
@@ -1669,8 +1673,28 @@ fn shortcut(m: ModifiersState) -> bool {
 }
 
 /// The system clipboard. Opened per use: holding one open on Linux (X11) keeps a thread alive.
+#[cfg(not(target_os = "android"))]
 fn clipboard() -> Result<arboard::Clipboard> {
     arboard::Clipboard::new().context("opening the system clipboard")
+}
+
+/// The studio doesn't run on Android; this keeps the crate building there.
+#[cfg(target_os = "android")]
+fn clipboard() -> Result<NoClipboard> {
+    anyhow::bail!("no clipboard on Android")
+}
+
+#[cfg(target_os = "android")]
+struct NoClipboard;
+
+#[cfg(target_os = "android")]
+impl NoClipboard {
+    fn get_text(&mut self) -> Result<String> {
+        anyhow::bail!("no clipboard on Android")
+    }
+    fn set_text(&mut self, _text: String) -> Result<()> {
+        anyhow::bail!("no clipboard on Android")
+    }
 }
 
 struct App {
@@ -1759,6 +1783,9 @@ impl ApplicationHandler for App {
                 {
                     if down {
                         p.keys.insert(code);
+                        if let Some(t) = &event.text {
+                            p.typed.push_str(t);
+                        }
                     } else {
                         p.keys.remove(&code);
                     }

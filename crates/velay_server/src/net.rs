@@ -27,7 +27,7 @@ pub fn serve(engine: Engine, addr: &str) -> Result<()> {
         p.write_server_info(&ServerInfo { addr: local.clone(), pid: std::process::id() })?;
     }
     eprintln!("velay server listening on {local}");
-    accept_loop(Arc::new(engine), listener, Arc::new(AtomicBool::new(false)));
+    accept_loop(engine.shared(), listener, Arc::new(AtomicBool::new(false)));
     Ok(())
 }
 
@@ -114,7 +114,7 @@ fn serve_requests(engine: &Arc<Engine>, stream: TcpStream, writer: &Writer, clos
                 .spawn(move || push_updates(&engine, &writer, &target, &closed))?;
             continue;
         }
-        let reply = match engine.call(method, params) {
+        let reply = match engine.call_shared(method, params) {
             Ok(result) => json!({"id": id, "result": result}),
             Err(e) => json!({"id": id, "error": format!("{e:#}")}),
         };

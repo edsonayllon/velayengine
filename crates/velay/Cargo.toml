@@ -32,7 +32,10 @@ image.workspace = true
 base64.workspace = true
 log.workspace = true
 env_logger.workspace = true
-# Paste into and copy from the studio's text bar (text only, so no image support).
+
+# Paste into and copy from the studio's text bar (text only, so no image support). Not on
+# Android, where arboard doesn't build: a game that depends on `velay` still exports there.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3", default-features = false }
 
 # The menu bar (File ▸ New Window, ...). macOS only: there it's where people look for windows,

@@ -44,6 +44,10 @@ struct Api {
     purchase_array_size: unsafe extern "C" fn(Handle) -> usize,
     purchase_array_get: unsafe extern "C" fn(Handle, usize) -> Handle,
     purchase_sku: unsafe extern "C" fn(Handle) -> *const c_char,
+    /// Receipts and consumables (optional: older loaders lack them, and buying still works).
+    get_purchase: Option<unsafe extern "C" fn(Handle) -> Handle>,
+    purchase_str_id: Option<unsafe extern "C" fn(Handle) -> *const c_char>,
+    consume: Option<unsafe extern "C" fn(*const c_char) -> Request>,
 }
 
 impl Api {
@@ -78,7 +82,19 @@ impl Api {
                 unsafe { std::mem::transmute::<*mut c_void, _>(p) }
             }};
         }
+        macro_rules! opt {
+            ($n:literal) => {{
+                let s = CString::new($n).unwrap();
+                // SAFETY: lib is a live handle from dlopen; s is a valid C string.
+                let p = unsafe { dlsym(lib, s.as_ptr()) };
+                // SAFETY: when present, the SDK exports this symbol with the declared C signature.
+                (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, _>(p) })
+            }};
+        }
         Ok(Api {
+            get_purchase: opt!("ovr_Message_GetPurchase"),
+            purchase_str_id: opt!("ovr_Purchase_GetPurchaseStrID"),
+            consume: opt!("ovr_IAP_ConsumePurchase"),
             init_android: sym!("ovr_PlatformInitializeAndroid"),
             is_viewer_entitled: sym!("ovr_Entitlement_GetIsViewerEntitled"),
             products_by_sku: sym!("ovr_IAP_GetProductsBySKU"),
@@ -190,11 +206,28 @@ impl MetaStore {
             Some(match kind {
                 Pending::Entitlement => StoreResult::Entitlement { entitled: error.is_none(), reason: error },
                 Pending::Checkout(sku) => match error {
-                    None => StoreResult::Purchase { product: sku.clone(), result: "purchased".into(), reason: None },
+                    None => {
+                        // The purchase id is the receipt a server checks with Meta's API.
+                        let id = match (api.get_purchase, api.purchase_str_id) {
+                            (Some(get), Some(str_id)) => Some(text(str_id(get(msg)))).filter(|s| !s.is_empty()),
+                            _ => None,
+                        };
+                        StoreResult::Purchase {
+                            product: sku.clone(),
+                            result: "purchased".into(),
+                            reason: None,
+                            transaction: id.clone().map(|i| format!("{sku}|{i}")),
+                            receipt: id,
+                            store: "meta".into(),
+                        }
+                    }
                     Some(e) => StoreResult::Purchase {
                         product: sku.clone(),
                         result: if e.to_lowercase().contains("cancel") { "cancelled" } else { "failed" }.into(),
                         reason: Some(e),
+                        transaction: None,
+                        receipt: None,
+                        store: "meta".into(),
                     },
                 },
                 Pending::Products => {
@@ -241,6 +274,14 @@ impl StoreHost for MetaStore {
                     let Ok(sku) = CString::new(id.as_str()) else { return };
                     let r = (self.api.checkout)(sku.as_ptr());
                     self.pending.insert(r, Pending::Checkout(id.clone()));
+                }
+                StoreRequest::Finish(t) => {
+                    // Meta finishes a consumable by consuming its SKU (the transaction is
+                    // `sku|purchase id`).
+                    let sku = t.split('|').next().unwrap_or_default();
+                    if let (Some(consume), Ok(sku)) = (self.api.consume, CString::new(sku)) {
+                        consume(sku.as_ptr());
+                    }
                 }
                 StoreRequest::Restore => {
                     let r = (self.api.viewer_purchases)();

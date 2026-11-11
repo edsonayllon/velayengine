@@ -56,6 +56,128 @@ impl Default for Bob {
     }
 }
 
+/// How a [`Tween`] speeds up and slows down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Ease {
+    Linear,
+    /// Starts slow.
+    In,
+    /// Ends slow (the default: things land softly).
+    #[default]
+    Out,
+    /// Slow at both ends.
+    InOut,
+    /// Overshoots a little and settles (a card snapping into place).
+    BackOut,
+}
+
+impl Ease {
+    /// Progress 0..1 → eased progress.
+    pub fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Ease::Linear => t,
+            Ease::In => t * t * t,
+            Ease::Out => 1.0 - (1.0 - t).powi(3),
+            Ease::InOut => {
+                if t < 0.5 {
+                    4.0 * t * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                }
+            }
+            Ease::BackOut => {
+                let (c1, c3) = (1.70158, 2.70158);
+                1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+            }
+        }
+    }
+}
+
+/// Where a [`Tween`] started, captured on its first tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct TweenStart {
+    pub translation: [f32; 3],
+    /// Quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+/// Moves, turns and scales the entity to a target over time, eased, then stops: a card dealt to a
+/// seat, a chip pushed to the pot, a panel sliding in. Leave a target out to keep that part.
+/// Setting a new `Tween` (with `elapsed` 0) starts from wherever the entity is, so retargeting
+/// mid-flight is smooth. Emits `event` (when set) once it lands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Tween {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation: Option<[f32; 3]>,
+    /// Quaternion `[x, y, z, w]`; turns the short way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<[f32; 3]>,
+    /// How long the move takes.
+    pub seconds: f32,
+    /// Waits this long before moving.
+    pub delay: f32,
+    pub ease: Ease,
+    /// Lifts the path this many metres (local +Y) at its middle: a toss rather than a slide.
+    pub arc: f32,
+    /// The event emitted on landing ("" for none).
+    pub event: String,
+    /// Seconds since the tween was set (delay included).
+    pub elapsed: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<TweenStart>,
+    /// Landed.
+    pub done: bool,
+}
+impl Component for Tween {
+    const NAME: &'static str = "Tween";
+}
+impl Default for Tween {
+    fn default() -> Self {
+        Tween {
+            translation: None,
+            rotation: None,
+            scale: None,
+            seconds: 0.3,
+            delay: 0.0,
+            ease: Ease::Out,
+            arc: 0.0,
+            event: String::new(),
+            elapsed: 0.0,
+            start: None,
+            done: false,
+        }
+    }
+}
+
+impl Tween {
+    /// A move to `translation` over `seconds`.
+    pub fn to(translation: Vec3, seconds: f32) -> Tween {
+        Tween { translation: Some(translation.to_array()), seconds, ..Default::default() }
+    }
+
+    /// Where the tween puts a transform once it lands.
+    pub fn end(&self, t: &Transform) -> Transform {
+        let mut out = *t;
+        if let Some(p) = self.translation {
+            out.translation = Vec3::from_array(p);
+        }
+        if let Some(r) = self.rotation {
+            out.rotation = Quat::from_array(r).normalize();
+        }
+        if let Some(s) = self.scale {
+            out.scale = Vec3::from_array(s);
+        }
+        out
+    }
+}
+
 /// Keeps the entity at an offset from another entity, optionally smoothed (pets, carried items,
 /// a light that follows the player).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -241,12 +363,13 @@ pub fn timers(world: &mut World) {
     }
 }
 
-/// System: `Spin`, `Bob` and `Waypoints` — motion that drives the Transform directly. Runs before
+/// System: `Spin`, `Bob`, `Waypoints` and `Tween` — motion that drives the Transform directly. Runs before
 /// physics so kinematic bodies moved this way push dynamic ones in the same tick.
 pub fn animate(world: &mut World) {
     let dt = dt(world);
     let elapsed = world.resource::<Time>().map(|t| t.elapsed).unwrap_or(0.0);
     let mut events = Vec::new();
+    let mut landed: Vec<(EntityId, String)> = Vec::new();
     {
         let mut transforms = world.view_mut::<Transform>();
         let spins = world.view::<Spin>();
@@ -275,9 +398,52 @@ pub fn animate(world: &mut World) {
                 events.push((e, ev));
             }
         }
+
+        let mut tweens = world.view_mut::<Tween>();
+        for e in sorted(&tweens) {
+            let tw = tweens.get_mut(e).unwrap();
+            let Some(t) = transforms.get_mut(e) else { continue };
+            if tw.done {
+                continue;
+            }
+            let start = *tw.start.get_or_insert(TweenStart {
+                translation: t.translation.to_array(),
+                rotation: t.rotation.to_array(),
+                scale: t.scale.to_array(),
+            });
+            tw.elapsed += dt;
+            let raw = ((tw.elapsed - tw.delay) / tw.seconds.max(1e-4)).clamp(0.0, 1.0);
+            if tw.elapsed < tw.delay {
+                continue;
+            }
+            let k = tw.ease.apply(raw);
+            let (p0, r0, s0) =
+                (Vec3::from_array(start.translation), Quat::from_array(start.rotation), Vec3::from_array(start.scale));
+            if let Some(p) = tw.translation {
+                // The arc rides on linear progress so the lift peaks mid-flight whatever the ease.
+                let lift = tw.arc * 4.0 * raw * (1.0 - raw);
+                t.translation = p0.lerp(Vec3::from_array(p), k) + Vec3::Y * lift;
+            }
+            if let Some(r) = tw.rotation {
+                t.rotation = r0.slerp(Quat::from_array(r).normalize(), k).normalize();
+            }
+            if let Some(s) = tw.scale {
+                t.scale = s0.lerp(Vec3::from_array(s), k);
+            }
+            if raw >= 1.0 {
+                *t = tw.end(t);
+                tw.done = true;
+                if !tw.event.is_empty() {
+                    landed.push((e, tw.event.clone()));
+                }
+            }
+        }
     }
     for (e, (kind, index)) in events {
         emit(world, kind, Some(e), json!({"index": index}));
+    }
+    for (e, kind) in landed {
+        emit(world, kind, Some(e), serde_json::Value::Null);
     }
 }
 
@@ -389,5 +555,49 @@ pub fn follow(world: &mut World) {
         let goal = look_rotation(dir, Vec3::Y);
         let r = cur.rotation.slerp(goal, smooth_factor(l.smoothing, dt)).normalize();
         crate::util::set_world_tr(&mut transforms, &parents, e, cur.translation, r);
+    }
+}
+
+#[cfg(test)]
+mod tween_tests {
+    use super::*;
+
+    #[test]
+    fn a_tween_lands_exactly_after_its_delay_and_says_so() {
+        let mut w = World::new();
+        crate::setup(&mut w);
+        let e = w.spawn();
+        w.insert(e, Transform::default());
+        w.insert(
+            e,
+            Tween {
+                translation: Some([1.0, 0.0, 0.0]),
+                rotation: Some(Quat::from_rotation_y(1.0).to_array()),
+                seconds: 0.5,
+                delay: 0.25,
+                arc: 0.2,
+                event: "landed".into(),
+                ..Default::default()
+            },
+        );
+        let mut s = crate::schedule();
+        for _ in 0..15 {
+            s.step(&mut w);
+        }
+        assert_eq!(w.get::<Transform>(e).unwrap().translation, Vec3::ZERO, "still waiting out the delay");
+        for _ in 0..20 {
+            s.step(&mut w);
+        }
+        let mid = w.get::<Transform>(e).unwrap().translation;
+        assert!(mid.x > 0.0 && mid.x < 1.0 && mid.y > 0.05, "in flight, arcing: {mid}");
+        for _ in 0..20 {
+            s.step(&mut w);
+        }
+        let t = w.get::<Transform>(e).unwrap();
+        assert_eq!(t.translation, Vec3::X);
+        assert!(t.rotation.abs_diff_eq(Quat::from_rotation_y(1.0), 1e-5));
+        assert!(w.get::<Tween>(e).unwrap().done);
+        let ev = w.resource::<crate::Events>().unwrap();
+        assert_eq!(ev.since(0).filter(|e| e.kind == "landed").count(), 1, "one landing event");
     }
 }

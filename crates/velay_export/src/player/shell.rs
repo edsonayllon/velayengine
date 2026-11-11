@@ -5,7 +5,7 @@
 //! [`Running`] state arrives when the device and the project are ready: immediately on native
 //! (`pollster`), a few frames later on the web (`spawn_local`).
 
-use super::input::{InputState, Key, TouchPhase, key_from_winit};
+use super::input::{InputState, TouchPhase, key_from_winit, key_name};
 use super::{Bundle, Screen, Session};
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
@@ -48,6 +48,8 @@ struct App {
     input: InputState,
     /// The mouse position in pixels (winit reports buttons without one).
     cursor: (f32, f32),
+    /// Held modifiers (Cmd/Ctrl+R restarts a dev build).
+    mods: winit::keyboard::ModifiersState,
     error: Rc<RefCell<Option<anyhow::Error>>>,
 }
 
@@ -61,6 +63,7 @@ impl App {
             started: Rc::new(Cell::new(false)),
             input: InputState::default(),
             cursor: (0.0, 0.0),
+            mods: Default::default(),
             error: Rc::new(RefCell::new(None)),
         }
     }
@@ -206,11 +209,18 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 let down = event.state == ElementState::Pressed;
                 if let Some(k) = key_from_winit(code) {
                     self.input.key(k, down);
+                }
+                if let Some(n) = key_name(code) {
+                    self.input.key(super::input::Key::Named(n), down);
+                }
+                if down && let Some(t) = &event.text {
+                    self.input.type_text(t);
                 }
                 if down
                     && !event.repeat
@@ -225,7 +235,9 @@ impl ApplicationHandler for App {
                     match code {
                         #[cfg(not(target_arch = "wasm32"))]
                         KeyCode::Escape => el.exit(),
-                        KeyCode::KeyR => {
+                        // Restart is for developing (R alone belongs to the game).
+                        #[cfg(feature = "dev")]
+                        KeyCode::KeyR if self.mods.super_key() || self.mods.control_key() => {
                             if let Some(r) = self.running.borrow_mut().as_mut() {
                                 r.session.restart();
                             }
@@ -261,9 +273,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } => self.input.pointers.cancel(0),
             WindowEvent::Focused(false) => {
                 // Keys released while unfocused never arrive; drop them so nothing sticks.
-                for k in [Key::Up, Key::Down, Key::Left, Key::Right, Key::Jump, Key::Interact, Key::Run, Key::Confirm] {
-                    self.input.key(k, false);
-                }
+                self.input.release_keys();
             }
             _ => {}
         }

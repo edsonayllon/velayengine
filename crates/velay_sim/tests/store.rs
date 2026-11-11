@@ -57,3 +57,52 @@ fn the_unlock_buys_cancels_and_restores() {
     assert_eq!(ev[0].data["owned"], json!(["unlock"]));
     assert_eq!(w.resolve(&EntityRef::Name("store".into())).unwrap(), e);
 }
+
+/// A consumable (Gems): the purchase carries a transaction and a receipt for the game's
+/// server, and waits in `Store.pending` until the game finishes it.
+#[test]
+fn a_consumable_waits_with_its_receipt_until_finished() {
+    let mut w = World::new();
+    velay_sim::setup(&mut w);
+    w.insert_resource(Time::default());
+    w.insert_resource(Input::default());
+    let mut s = velay_sim::schedule();
+    let e = w.spawn();
+    w.set_json(e, "Store", json!({"test": true, "products": [{"id": "gems_500", "price": "$4.99", "kind": "consumable"}]}))
+        .unwrap();
+    let mut st = w.get::<Store>(e).unwrap();
+    st.requests.push(StoreRequest::Purchase("gems_500".into()));
+    w.insert(e, st);
+    s.step(&mut w);
+    let bought = drain_events(&mut w).into_iter().find(|ev| ev.kind == "purchase").expect("a purchase event");
+    assert_eq!(bought.data["transaction"], "test-1");
+    assert_eq!(bought.data["receipt"], "test:gems_500:test-1");
+    let st = w.get::<Store>(e).unwrap();
+    assert!(!st.owns("gems_500"), "a consumable isn't owned, it's granted");
+    assert_eq!(st.pending.len(), 1);
+    assert_eq!(st.pending[0].receipt, "test:gems_500:test-1");
+    // The server granted it: finish.
+    let mut st = w.get::<Store>(e).unwrap();
+    st.requests.push(StoreRequest::Finish("test-1".into()));
+    w.insert(e, st);
+    s.step(&mut w);
+    assert!(w.get::<Store>(e).unwrap().pending.is_empty());
+}
+
+/// The test sign-in answers at once, with a credential named for the provider.
+#[test]
+fn the_test_provider_signs_in() {
+    let mut w = World::new();
+    velay_sim::setup(&mut w);
+    w.insert_resource(Time::default());
+    w.insert_resource(Input::default());
+    let mut s = velay_sim::schedule();
+    let e = w.spawn();
+    w.set_json(e, "Auth", json!({"test": true, "providers": ["apple"], "requests": ["apple"]})).unwrap();
+    s.step(&mut w);
+    let ev = drain_events(&mut w).into_iter().find(|ev| ev.kind == "signed_in").expect("signed in");
+    assert_eq!(ev.data["credential"]["token"], "test:apple");
+    let a = w.get::<velay_core::Auth>(e).unwrap();
+    assert!(a.requests.is_empty());
+    assert_eq!(a.status, "signed_in apple");
+}

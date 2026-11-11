@@ -38,11 +38,11 @@ pub mod store;
 mod util;
 
 pub use audio::{AudioEnabled, AudioListener, AudioSource, enable_audio_output};
-pub use behaviours::{Bob, Follow, Lifetime, LookAt, PathMode, Spin, Timer, Waypoints};
+pub use behaviours::{Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, Timer, Tween, TweenStart, Waypoints};
 pub use camera::FollowCamera;
 pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};
 pub use debug::debug_report;
-pub use events::{Event, Events, drain_events, emit};
+pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity};
 pub use pick::{Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray};
 pub use pointer::{PointerTarget, Pointers, ui_layout};
@@ -61,6 +61,7 @@ pub fn setup(world: &mut World) {
     world.register::<CharacterState>();
     world.register::<FollowCamera>();
     world.register::<Spin>();
+    world.register::<Tween>();
     world.register::<Bob>();
     world.register::<Follow>();
     world.register::<LookAt>();
@@ -94,7 +95,9 @@ pub fn add_systems(schedule: &mut Schedule) {
     schedule
         .add("events.prune", events::prune_events)
         .add("ui.pointers", pointer::ui_pointers)
+        .add("ui.text_fields", pointer::ui_text_fields)
         .add("store.test", store::test_store)
+        .add("auth.test", store::test_auth)
         .add("sim.timers", behaviours::timers)
         .add("sim.animate", behaviours::animate)
         .add("physics.sync", physics::physics_sync)

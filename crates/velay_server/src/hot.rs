@@ -236,6 +236,43 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
 }
 
 /// The folder holding the rlibs this binary was linked from (`target/<profile>/deps`).
+/// A folder of links to just the libraries in `deps` (`.rlib`, `.rmeta`, and proc-macro
+/// dylibs), made again when `deps` changes. rustc finds the same candidates there as in
+/// `deps` itself, without listing the build's other files (objects, dep-info, test binaries) for
+/// every crate it resolves. Unix only (elsewhere hot builds search `deps` directly).
+fn library_links(deps: &Path, hot: &Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let stamp = std::fs::metadata(deps)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().to_string();
+        let dir = hot.join("libs");
+        let stamp_file = hot.join("libs.stamp");
+        if dir.is_dir() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp) {
+            return Ok(dir);
+        }
+        let fresh = hot.join(format!("libs.{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh);
+        std::fs::create_dir_all(&fresh)?;
+        for e in std::fs::read_dir(deps)?.flatten() {
+            let name = e.file_name();
+            let n = name.to_string_lossy();
+            let lib = n.starts_with("lib")
+                && (n.ends_with(".rlib") || n.ends_with(".rmeta") || n.ends_with(std::env::consts::DLL_SUFFIX));
+            if lib {
+                std::os::unix::fs::symlink(e.path(), fresh.join(&name))?;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::rename(&fresh, &dir)?;
+        std::fs::write(&stamp_file, stamp)?;
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = hot;
+        Ok(deps.to_path_buf())
+    }
+}
+
 fn deps_dir() -> Result<PathBuf> {
     if let Ok(d) = std::env::var("VELAY_DEPS_DIR") {
         return Ok(PathBuf::from(d));
@@ -270,6 +307,25 @@ fn deps_dir_for(exe: &Path) -> Result<PathBuf> {
 /// from share it. `None` for stripped or legacy-mangled binaries; the caller then tries
 /// candidates in turn.
 fn linked_rlib(candidates: &[PathBuf], krate: &str) -> Option<PathBuf> {
+    // The running executable never changes, so each crate's answer is found once per process:
+    // the scan reads the whole binary (hundreds of MB in a debug test build) and every
+    // candidate rlib, and repeating it made each warm reload seconds slower.
+    static FOUND: std::sync::Mutex<Option<std::collections::HashMap<String, Option<PathBuf>>>> =
+        std::sync::Mutex::new(None);
+    let key = format!("{krate}:{}", candidates.len());
+    if let Some(hit) = FOUND.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).cloned()))
+        && hit.as_ref().is_none_or(|p| p.exists())
+    {
+        return hit;
+    }
+    let found = scan_linked_rlib(candidates, krate);
+    if let Ok(mut m) = FOUND.lock() {
+        m.get_or_insert_with(Default::default).insert(key, found.clone());
+    }
+    found
+}
+
+fn scan_linked_rlib(candidates: &[PathBuf], krate: &str) -> Option<PathBuf> {
     let exe = std::fs::read(std::env::current_exe().ok()?).ok()?;
     let tail = format!("_{}{krate}", krate.len());
     let tail = tail.as_bytes();
@@ -593,13 +649,24 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
         bail!("no libvelay_core-*.rlib in {}; hot reload needs a development build of the engine", deps.display());
     }
 
+    // rustc lists its `-L dependency=` folder for every crate it resolves; a cache with hundreds
+    // of thousands of files made that the slowest part of a reload. Link against a folder of
+    // just the libraries in it instead.
+    let search = library_links(&deps, &hot).unwrap_or_else(|e| {
+        log::debug!("hot reload: no library links ({e:#}); searching {}", deps.display());
+        deps.clone()
+    });
     let mut last_err = None;
     for (attempt, core) in core_candidates.iter().take(6).enumerate() {
         let common = |cmd: &mut Command| {
             cmd.arg("--error-format=json")
                 .args(["-C", "opt-level=1", "-C", "debuginfo=0", "-C", "embed-bitcode=no"])
+                // The same `cfg!(debug_assertions)` as the server that loads it, so game code
+                // that branches on it (a dev server address, extra checks) behaves the same
+                // hot-reloaded as built in.
+                .args(["-C", if cfg!(debug_assertions) { "debug-assertions=on" } else { "debug-assertions=off" }])
                 .arg("-L")
-                .arg(format!("dependency={}", deps.display()))
+                .arg(format!("dependency={}", search.display()))
                 .arg("--extern")
                 .arg(format!("velay_core={}", core.display()));
             for (k, p) in &externs {

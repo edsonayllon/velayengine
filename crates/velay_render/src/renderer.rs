@@ -977,7 +977,8 @@ impl Renderer {
                     (m.base_color, m.metallic, m.roughness, e, m.unlit, m.alpha_cutoff, m.subsurface)
                 } else {
                     let m = &r.material;
-                    (m.base_color, m.metallic, m.roughness, m.emissive, m.unlit, part.material.alpha_cutoff, 0.0)
+                    let cutoff = m.alpha_cutoff.max(part.material.alpha_cutoff);
+                    (m.base_color, m.metallic, m.roughness, m.emissive, m.unlit, cutoff, 0.0)
                 };
                 let base_color = std::array::from_fn(|c| base_color[c] * tint[c]);
                 let pm = &part.material;
@@ -1161,7 +1162,7 @@ impl Renderer {
         // Non-blocking: lets finished staging chunks come back for reuse.
         let _ = device.poll(wgpu::PollType::Poll);
 
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let second_eye = self.stereo.as_ref().is_some_and(|s| s.drawn);
         // A stereo frame is one timed frame: it opens at the first eye and resolves at the second.
         let ends_frame = self.stereo.is_none() || second_eye;

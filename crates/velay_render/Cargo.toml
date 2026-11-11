@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# `Instant` that works in the browser too (std's panics in wasm).
+web-time = "1"
 velay_core.workspace = true
 velay_assets.workspace = true
 anyhow.workspace = true

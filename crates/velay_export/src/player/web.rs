@@ -21,8 +21,45 @@ async fn fetch_text(url: &str) -> Result<Option<String>> {
     Ok(text.as_string())
 }
 
-/// Loads `velay.json` and `world.json` from `base` (e.g. `"project/"`).
+/// GETs `url` as bytes; `None` when it isn't there.
+async fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
+    let window = web_sys::window()?;
+    let resp: web_sys::Response = JsFuture::from(window.fetch_with_str(url)).await.ok()?.dyn_into().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let buf = JsFuture::from(resp.array_buffer().ok()?).await.ok()?;
+    Some(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
+/// Streams the project's files: a loader that misses a file (`velay_assets::read`) has it
+/// fetched from `base` and put in memory, and picks it up on its next check.
+fn stream_assets(base: &str) {
+    let base = base.to_string();
+    velay_assets::set_fetcher(move |path| {
+        let key = path.to_string_lossy().trim_start_matches("./").to_string();
+        let url = format!("{base}{key}");
+        let path = path.to_path_buf();
+        wasm_bindgen_futures::spawn_local(async move {
+            match fetch_bytes(&url).await {
+                Some(bytes) => velay_assets::put(path, bytes),
+                None => log::warn!("{url} couldn't be fetched"),
+            }
+        });
+    });
+}
+
+/// Loads `velay.json` and `world.json` from `base` (e.g. `"project/"`), and streams the rest of
+/// the project's files from there as they're needed.
 pub async fn fetch_bundle(base: &str) -> Result<Bundle> {
+    stream_assets(base);
+    // The export's list of files, so games can list folders (there's no disk to read).
+    if let Ok(Some(text)) = fetch_text(&format!("{base}{}", crate::bundle::MANIFEST)).await
+        && let Ok(m) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        let files = m["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect());
+        velay_assets::set_listing(files.unwrap_or_default());
+    }
     let cfg = fetch_text(&format!("{base}velay.json"))
         .await?
         .ok_or_else(|| anyhow!("{base}velay.json is missing; serve the exported folder, not the project"))?;

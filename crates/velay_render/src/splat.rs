@@ -8,7 +8,9 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use rustc_hash::FxHashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+// The browser has no `std::time::Instant` (it panics); this is the same type natively.
+use web_time::Instant;
 use velay_core::EntityId;
 use wgpu::util::DeviceExt;
 
@@ -62,7 +64,7 @@ fn pack(pos: Vec3, rgb: [f32; 3], opacity: f32, scale: Vec3, rot: Quat) -> GpuSp
 
 /// Loads a `.ply` or `.spz` splat file.
 pub(crate) fn load(path: &Path) -> Result<SplatData> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = velay_assets::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "ply" => load_ply(&bytes),
@@ -426,7 +428,7 @@ impl Splats {
             return a.gpu.is_some();
         }
         let path = root.map(|r| r.join(key)).unwrap_or_else(|| PathBuf::from(key));
-        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let stamp = velay_assets::file_stamp(&path);
         if let Some(a) = self.assets.get_mut(key) {
             a.checked = now;
             if a.stamp == stamp {

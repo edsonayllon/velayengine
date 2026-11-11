@@ -22,7 +22,13 @@ use winit::window::{Window, WindowId};
 pub enum Mode {
     /// Mirror a world from the server: updates (a snapshot, then deltas) queued by the network
     /// thread are applied in order each frame.
-    Watch { updates: Arc<Mutex<Vec<Update>>>, target: String },
+    Watch {
+        updates: Arc<Mutex<Vec<Update>>>,
+        target: String,
+        /// Watching a running session (or the agent's focus): the person's clicks and keys go
+        /// to it through `sim.input`, so they can play while the agent builds.
+        input: Option<velay_server::Client>,
+    },
     /// Run the game from a saved world.
     Play { schedule: Schedule, initial: Box<World> },
 }
@@ -259,6 +265,10 @@ struct App {
     pacer: FramePacer,
     sim_t0: Instant,
     sim_accum: f64,
+    /// Text typed since the last tick (play mode), for the game's text fields.
+    typed: String,
+    /// Watch mode with input: pointer events and the held actions last sent to the session.
+    sent: (Vec<serde_json::Value>, Vec<String>),
     /// The game's network (play mode): replies land between ticks (see `velay_net`).
     net: velay_net::LiveNet,
     /// The game's `LocalSave` on disk: the project's `.velay/save.json` while developing.
@@ -298,6 +308,8 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
         pacer: FramePacer::new(Instant::now()),
         sim_t0: Instant::now(),
         sim_accum: 0.0,
+        typed: String::new(),
+        sent: Default::default(),
         net: Default::default(),
         save: velay_net::SaveFile::at(None),
         error: None,
@@ -311,6 +323,11 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
 }
 
 impl App {
+    /// Watching a session with its input: clicks and keys go to the game, not the camera.
+    fn forwards_input(&self) -> bool {
+        matches!(&self.mode, Mode::Watch { input: Some(_), .. })
+    }
+
     fn init_gfx(&mut self, el: &ActiveEventLoop) -> Result<()> {
         self.gfx = Some(Gfx::new(el, &self.title, self.asset_root.as_deref())?);
         self.menu = crate::menu::AppMenu::for_game();
@@ -319,7 +336,22 @@ impl App {
 
     fn update(&mut self) {
         match &mut self.mode {
-            Mode::Watch { updates, .. } => {
+            Mode::Watch { updates, target, input } => {
+                // The person's input since last frame, to the session being watched.
+                if let Some(client) = input {
+                    let held: Vec<String> = keyboard_input(&self.keys).held.into_iter().collect();
+                    let events = std::mem::take(&mut self.sent.0);
+                    if !events.is_empty() || held != self.sent.1 || !self.typed.is_empty() {
+                        let screen = self.gfx.as_ref().map(|g| g.size()).unwrap_or((0, 0));
+                        let session = target.strip_prefix("session:").unwrap_or("focus");
+                        let p = serde_json::json!({"session": session, "events": events, "held": held,
+                            "text": std::mem::take(&mut self.typed), "screen": [screen.0 as f32, screen.1 as f32]});
+                        if let Err(e) = client.call("sim.input", p) {
+                            log::debug!("input not delivered: {e:#}");
+                        }
+                        self.sent.1 = held;
+                    }
+                }
                 let batch = updates.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
                 for u in &batch {
                     if let Err(e) = u.apply(&mut self.world) {
@@ -339,6 +371,7 @@ impl App {
                     let mut input = keyboard_input(&self.keys);
                     input.pointers = self.pointers.next_tick();
                     input.screen = [screen.0 as f32, screen.1 as f32];
+                    input.text = std::mem::take(&mut self.typed);
                     self.world.insert_resource(input);
                     velay_net::pump(&mut self.world, &mut self.net);
                     self.save.pump(&mut self.world);
@@ -411,6 +444,33 @@ impl App {
 }
 
 /// WASD/arrows to `move_x`/`move_y`, Space to `jump`, E to `interact`, Shift to `run`.
+/// A key's own held action (`key_f`, `key_1`, `key_space`...): the same names exported players
+/// use (`velay_export::player::input::key_name`).
+fn key_name(code: KeyCode) -> Option<String> {
+    let name = format!("{code:?}");
+    let short = name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).filter(|s| s.len() == 1);
+    if let Some(c) = short {
+        return Some(format!("key_{}", c.to_ascii_lowercase()));
+    }
+    Some(
+        match code {
+            KeyCode::Space => "key_space",
+            KeyCode::Enter | KeyCode::NumpadEnter => "key_enter",
+            KeyCode::Escape => "key_escape",
+            KeyCode::Backspace => "key_backspace",
+            KeyCode::Tab => "key_tab",
+            KeyCode::ArrowUp => "key_up",
+            KeyCode::ArrowDown => "key_down",
+            KeyCode::ArrowLeft => "key_left",
+            KeyCode::ArrowRight => "key_right",
+            KeyCode::Minus | KeyCode::NumpadSubtract => "key_minus",
+            KeyCode::Equal | KeyCode::NumpadAdd => "key_plus",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
 pub(crate) fn keyboard_input(keys: &BTreeSet<KeyCode>) -> Input {
     let mut input = Input::default();
     let k = |c: KeyCode| keys.contains(&c);
@@ -435,6 +495,12 @@ pub(crate) fn keyboard_input(keys: &BTreeSet<KeyCode>) -> Input {
     ] {
         if k(code) {
             input.held.insert(action.into());
+        }
+    }
+    // Every key also as its own action (`key_f`), so a game can bind any key.
+    for code in keys {
+        if let Some(n) = key_name(*code) {
+            input.held.insert(n);
         }
     }
     input
@@ -478,10 +544,17 @@ impl ApplicationHandler for App {
                         }
                         ElementState::Pressed => {
                             self.keys.insert(code);
+                            if let Some(t) = &event.text {
+                                self.typed.push_str(t);
+                            }
                             match code {
                                 KeyCode::Escape => el.exit(),
                                 KeyCode::KeyC => self.orbit = None,
-                                KeyCode::KeyR if matches!(self.mode, Mode::Play { .. }) => {
+                                // Restart is Cmd/Ctrl+R: R alone belongs to the game.
+                                KeyCode::KeyR
+                                    if matches!(self.mode, Mode::Play { .. })
+                                        && (self.mods.super_key() || self.mods.control_key()) =>
+                                {
                                     // Restart: back to the saved world with a fresh schedule.
                                     if let Mode::Play { schedule, initial } = &mut self.mode {
                                         *schedule = (self.game.schedule)();
@@ -504,6 +577,11 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            // Watching a session with input: the left button is the game's pointer there.
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if self.forwards_input() => {
+                let kind = if state == ElementState::Pressed { "down" } else { "up" };
+                self.sent.0.push(serde_json::json!({"type": kind, "x": self.cursor.0, "y": self.cursor.1}));
+            }
             // In play mode the left button is the game's pointer; the right button still orbits.
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. }
                 if matches!(self.mode, Mode::Play { .. }) =>
@@ -525,6 +603,13 @@ impl ApplicationHandler for App {
                 if matches!(self.mode, Mode::Play { .. }) {
                     self.pointers.moved(0, velay_core::PointerKind::Mouse, [x as f32, y as f32]);
                 }
+                if self.forwards_input() {
+                    // One move per frame is enough: replace the last unsent one.
+                    if self.sent.0.last().is_some_and(|e| e["type"] == "move") {
+                        self.sent.0.pop();
+                    }
+                    self.sent.0.push(serde_json::json!({"type": "move", "x": x as f32, "y": y as f32}));
+                }
                 if let (Some(button), Some((lx, ly))) = (self.dragging, self.last_cursor) {
                     let (dx, dy) = ((x - lx) as f32, (y - ly) as f32);
                     let pan = button == MouseButton::Right || self.keys.contains(&KeyCode::ShiftLeft);
@@ -539,6 +624,13 @@ impl ApplicationHandler for App {
                     }
                 }
                 self.last_cursor = Some((x, y));
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.forwards_input() => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+                };
+                self.sent.0.push(serde_json::json!({"type": "scroll", "x": self.cursor.0, "y": self.cursor.1, "dx": -dx, "dy": -dy}));
             }
             WindowEvent::MouseWheel { delta, .. } if matches!(self.mode, Mode::Play { .. }) => {
                 let (dx, dy) = match delta {
