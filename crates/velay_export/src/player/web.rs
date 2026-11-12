@@ -82,6 +82,12 @@ pub fn show_error(msg: &str) {
     }
 }
 
+/// Whether the page asked for the free camera: `window.velayLook = true` (a preview page's
+/// Look switch). Read every frame, so the page can turn it on and off while the game runs.
+pub fn look_requested() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"velayLook".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 /// Shows the first problem that happens after the game has started (a panic, a GPU error) over
 /// the page. A phone has no console to read, and a frozen or half-drawn canvas says nothing.
 /// Later problems are only logged: they are usually consequences of the first.

@@ -23,6 +23,7 @@ pub mod dev;
 #[cfg(target_vendor = "apple")]
 pub mod embed;
 mod input;
+pub mod look;
 #[cfg(target_vendor = "apple")]
 pub mod metal_eye;
 #[cfg(not(target_os = "visionos"))]
