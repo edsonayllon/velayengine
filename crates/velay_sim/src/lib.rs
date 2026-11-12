@@ -37,7 +37,7 @@ pub mod pointer;
 pub mod store;
 mod util;
 
-pub use audio::{AudioEnabled, AudioListener, AudioSource, enable_audio_output};
+pub use audio::{AudioEnabled, AudioListener, AudioSource, allow_audio, audio_output, enable_audio_output};
 pub use behaviours::{Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, Timer, Tween, TweenStart, Waypoints};
 pub use camera::FollowCamera;
 pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};

@@ -1126,6 +1126,9 @@ impl Engine {
             world.insert_resource(velay_core::AssetRoot(p.root.clone()));
         }
         code.setup(&mut world)?;
+        // Sound, when this process plays it (the studio's Play): given here and not left to
+        // setup, which in hot-reloaded game code can't see that the host allowed it.
+        velay_sim::allow_audio(&mut world);
         let hz = self.project.as_ref().map(|p| p.config.tick_hz).unwrap_or(60.0);
         world.insert_resource(Time::with_hz(hz));
         world.insert_resource(Input::default());

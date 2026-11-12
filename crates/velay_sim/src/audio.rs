@@ -85,6 +85,24 @@ pub(crate) fn process_audio() -> Option<AudioEnabled> {
     PROCESS_AUDIO.lock().ok().and_then(|g| g.clone())
 }
 
+/// What [`enable_audio_output`] allowed, if it has been called in this process. A host that
+/// makes worlds for game code it loaded as a library gives them this itself
+/// ([`allow_audio`]): the library has its own copy of this crate, so its setup looks at a
+/// switch nobody flipped, and the game would be silent.
+pub fn audio_output() -> Option<AudioEnabled> {
+    process_audio()
+}
+
+/// Lets `world` play sound if this process allows it (see [`audio_output`]). Does nothing in a
+/// process that never enabled sound, so headless runs stay silent.
+pub fn allow_audio(world: &mut World) {
+    if world.resource::<AudioEnabled>().is_none()
+        && let Some(a) = process_audio()
+    {
+        world.insert_resource(a);
+    }
+}
+
 struct Playing {
     sound: StaticSoundHandle,
     // Kept alive for the sound's lifetime: dropping a track handle removes the track.
@@ -132,7 +150,10 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
     }
     if st.device.is_none() {
         match open_device() {
-            Ok(d) => st.device = Some(Mutex::new(d)),
+            Ok(d) => {
+                log::debug!("audio: sound device opened");
+                st.device = Some(Mutex::new(d));
+            }
             Err(e) => {
                 log::warn!("audio disabled: {e}");
                 st.failed = true;
@@ -214,6 +235,11 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
         } else {
             manager.play(data).ok().map(|sound| Playing { sound, track: None })
         };
+        // Said in the log, because whoever is building the game may not be able to hear it.
+        match &played {
+            Some(_) => log::debug!("audio: playing {} at volume {:.2}", s.asset, s.volume),
+            None => log::warn!("audio: {} did not start", s.asset),
+        }
         if let Some(p) = played {
             st.playing.entry(e).or_default().push(p);
         }

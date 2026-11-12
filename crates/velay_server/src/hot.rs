@@ -97,10 +97,21 @@ impl GameCode {
     /// A copy of `old` set up by this code: entities and components carried over through JSON,
     /// so component types the new code changed are re-parsed (with their serde defaults).
     /// The `Time` and `Input` resources are carried over too; other resources come from setup.
+    /// The project's folder ([`velay_core::AssetRoot`]) is there before setup runs, as it is
+    /// for a world a host makes: setup and the systems after it load fonts, pictures and data
+    /// from it, and a world without it finds none of them.
     pub fn migrate(&self, old: &World) -> Result<World> {
         let snap = old.snapshot();
         let mut w = World::new();
+        if let Some(root) = old.resource::<velay_core::AssetRoot>() {
+            w.insert_resource(root.clone());
+        }
         self.setup(&mut w)?;
+        // A world that could be heard still can: the new code's setup can't grant that itself
+        // (a library's copy of the sim never sees the host allow sound).
+        if let Some(audio) = old.resource::<velay_sim::AudioEnabled>() {
+            w.insert_resource(audio.clone());
+        }
         w.load_snapshot(&snap).context("the new game code can't read a component in this world")?;
         if let Some(t) = old.resource::<velay_core::Time>() {
             w.insert_resource(*t);
@@ -750,6 +761,25 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
 #[cfg(test)]
 mod deps_tests {
     use super::*;
+
+    /// A reloaded world is set up with the project's folder in place, as a new one is: setup
+    /// (and every system after it) reads fonts, pictures and data from there.
+    #[test]
+    fn a_migrated_world_is_set_up_with_its_project_folder() {
+        struct SawRoot(bool);
+        fn setup(w: &mut World) {
+            let saw = w.resource::<velay_core::AssetRoot>().is_some();
+            w.insert_resource(SawRoot(saw));
+        }
+        let code = GameCode::Static(Game { name: "test", setup, schedule: Schedule::new });
+        let mut old = World::new();
+        old.insert_resource(velay_core::AssetRoot("/somewhere/project".into()));
+        old.insert_resource(velay_sim::AudioEnabled { asset_root: None });
+        let new = code.migrate(&old).unwrap();
+        assert!(new.resource::<velay_sim::AudioEnabled>().is_some(), "a world that could be heard still can");
+        assert!(new.resource::<SawRoot>().is_some_and(|s| s.0), "setup ran without the project's folder");
+        assert_eq!(new.resource::<velay_core::AssetRoot>().map(|r| r.0.clone()), Some("/somewhere/project".into()));
+    }
 
     #[test]
     fn an_app_bundle_finds_the_libraries_its_build_recorded() {
