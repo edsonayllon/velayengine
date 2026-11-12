@@ -2,6 +2,7 @@
 //! in the page (a blank canvas helps nobody).
 
 use super::Bundle;
+use velay_render::wgpu;
 use anyhow::{Result, anyhow};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -79,6 +80,35 @@ pub fn show_error(msg: &str) {
             let _ = body.append_child(&div);
         }
     }
+}
+
+/// Shows the first problem that happens after the game has started (a panic, a GPU error) over
+/// the page. A phone has no console to read, and a frozen or half-drawn canvas says nothing.
+/// Later problems are only logged: they are usually consequences of the first.
+fn show_first_problem(msg: &str) {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        web_sys::console::error_1(&msg.into());
+    } else {
+        show_error(msg);
+    }
+}
+
+/// Panics go to the console (with the stack) and onto the page.
+pub fn init_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        console_error_panic_hook::hook(info);
+        show_first_problem(&format!("The game stopped: {info}"));
+    }));
+}
+
+/// Shows GPU errors nothing else catches (a shader this browser rejects, an invalid pipeline)
+/// on the page: the frame is drawn without whatever failed, which otherwise looks like a
+/// missing object with no reason given.
+pub fn show_gpu_errors(device: &wgpu::Device) {
+    device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+        show_first_problem(&format!("The GPU refused part of the frame: {e}"));
+    }));
 }
 
 /// Routes `log` to the browser console.

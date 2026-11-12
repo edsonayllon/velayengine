@@ -404,6 +404,8 @@ impl Screen {
             })
             .await
             .context("could not open the GPU device")?;
+        #[cfg(target_arch = "wasm32")]
+        web::show_gpu_errors(&device);
         let gpu = Gpu { instance, adapter, device, queue };
         let mut config = surface
             .get_default_config(&gpu.adapter, width.max(1), height.max(1))
@@ -457,7 +459,7 @@ impl Screen {
 pub fn main(game: Game) {
     #[cfg(target_arch = "wasm32")]
     {
-        console_error_panic_hook::set_once();
+        web::init_panic_hook();
         web::init_logging();
         shell::run_web(game);
     }
