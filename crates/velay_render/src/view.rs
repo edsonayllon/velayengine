@@ -53,6 +53,13 @@ impl View {
         })
     }
 
+    /// The middle of everything drawable in `world`: what the framing view looks at, and what
+    /// a free camera should turn around.
+    pub fn center_of(world: &World) -> Vec3 {
+        let (lo, hi) = crate::renderer::world_bounds(world);
+        (lo + hi) * 0.5
+    }
+
     /// An eye's view from its asymmetric frustum, as OpenXR and CompositorServices give it:
     /// tangents of the left, right, up and down edges (left and down negative). It is a symmetric
     /// frustum with the lens shifted, which is exact when the target's aspect matches the

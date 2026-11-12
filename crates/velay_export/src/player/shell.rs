@@ -6,6 +6,7 @@
 //! (`pollster`), a few frames later on the web (`spawn_local`).
 
 use super::input::{InputState, TouchPhase, key_from_winit, key_name};
+use super::look::{Fingers, Look};
 use super::{Bundle, Screen, Session};
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
@@ -53,6 +54,12 @@ struct App {
     error: Rc<RefCell<Option<anyhow::Error>>>,
     /// The last tick whose host requests (`velay_core::HostRequest`) were answered.
     host_tick: u64,
+    /// The free camera, once the person has moved it while looking around (`look`).
+    look: Option<Look>,
+    /// Touches turning the free camera.
+    fingers: Fingers,
+    /// Whether the left mouse button is held while looking around, and where it last was.
+    look_drag: Option<(f32, f32)>,
 }
 
 impl App {
@@ -68,6 +75,36 @@ impl App {
             mods: Default::default(),
             error: Rc::new(RefCell::new(None)),
             host_tick: 0,
+            look: None,
+            fingers: Fingers::default(),
+            look_drag: None,
+        }
+    }
+
+    /// Whether the host asked for the free camera instead of play (`super::look`). Only a web
+    /// page can ask so far.
+    fn looking(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            super::web::look_requested()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    /// Moves the free camera with `turn`, starting it from the game's own view on first use.
+    /// `turn` also gets the pixels per point, so gestures feel the same on dense screens.
+    fn turn_look(&mut self, turn: impl FnOnce(&mut Look, &mut Fingers, f32)) {
+        let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32);
+        if self.look.is_none() {
+            let running = self.running.borrow();
+            let Some(r) = running.as_ref() else { return };
+            self.look = Some(Look::for_world(&r.session.world));
+        }
+        if let Some(look) = &mut self.look {
+            turn(look, &mut self.fingers, scale);
         }
     }
 
@@ -75,15 +112,17 @@ impl App {
         if let Some(w) = &self.window {
             return Ok(w.clone());
         }
-        #[allow(unused_mut)]
-        let mut attrs = Window::default_attributes()
-            .with_title("Velay")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+        let attrs = Window::default_attributes().with_title("Velay");
+        // On the web the page lays the canvas out (the export's page fills the viewport with
+        // it). A size given here would become the canvas's CSS size: a phone would show the
+        // top-left corner of a 1280x720 picture.
         #[cfg(target_arch = "wasm32")]
-        {
+        let attrs = {
             use winit::platform::web::WindowAttributesExtWebSys;
-            attrs = attrs.with_append(true);
-        }
+            attrs.with_append(true)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
         let w = Arc::new(el.create_window(attrs)?);
         self.window = Some(w.clone());
         Ok(w)
@@ -133,7 +172,13 @@ impl App {
             }
         }
         self.host_tick = tick;
-        let view = r.session.view();
+        // Leaving the free camera gives the game's own camera back.
+        if self.look.is_some() && !self.looking() {
+            self.look = None;
+            self.fingers.clear();
+            self.look_drag = None;
+        }
+        let view = self.look.as_ref().map_or_else(|| r.session.view(), Look::view);
         r.screen.render(&r.session.world, &view);
         r.session.rendered(&mut r.screen.renderer);
     }
@@ -267,6 +312,39 @@ impl ApplicationHandler for App {
                         _ => {}
                     }
                 }
+            }
+            // Looking around: touches and the mouse turn the free camera and never reach the game.
+            WindowEvent::Touch(t) if self.looking() => match t.phase {
+                winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved => {
+                    let (x, y) = (t.location.x as f32, t.location.y as f32);
+                    self.turn_look(|look, fingers, scale| fingers.moved(look, t.id, x, y, scale));
+                }
+                winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => self.fingers.lifted(t.id),
+            },
+            WindowEvent::CursorMoved { position, .. } if self.looking() => {
+                let now = (position.x as f32, position.y as f32);
+                self.cursor = now;
+                if let Some(last) = self.look_drag {
+                    self.look_drag = Some(now);
+                    let pan = self.mods.shift_key();
+                    self.turn_look(|look, _, scale| {
+                        let (dx, dy) = ((now.0 - last.0) / scale, (now.1 - last.1) / scale);
+                        if pan { look.pan(dx, dy) } else { look.orbit(dx, dy) }
+                    });
+                }
+            }
+            WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } if self.looking() => {
+                self.look_drag = (state == ElementState::Pressed).then_some(self.cursor);
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.looking() => {
+                let lines = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
+                };
+                self.turn_look(|look, _, _| look.zoom(1.0 + (lines * 0.08).clamp(-0.5, 0.5)));
+            }
+            WindowEvent::PinchGesture { delta, .. } if self.looking() => {
+                self.turn_look(|look, _, _| look.zoom(1.0 + delta as f32));
             }
             WindowEvent::Touch(t) => {
                 let phase = match t.phase {

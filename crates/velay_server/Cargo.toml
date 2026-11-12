@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 velay_core.workspace = true
 velay_render.workspace = true
-velay_forge.workspace = true
+velay_forge = { workspace = true, features = ["providers"] }
 velay_platform.workspace = true
 velay_sim.workspace = true
 velay_ui.workspace = true

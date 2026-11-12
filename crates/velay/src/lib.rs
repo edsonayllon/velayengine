@@ -72,6 +72,11 @@ COMMANDS
   verify                      run every package's tests here and record what passed
   proofs [--plan]             recorded runs (item, target, level); --plan rewrites the status
                               table in plan.md from them and features.json (see VELAY_DOCS)
+  web [--addr A] [--release] [--no-build]
+                              Live web preview: exports the game for the web, then serves it with
+                              the project's files read live, so the page reloads as agents build
+                              (default 127.0.0.1:8080; on a phone, open the address in Safari or
+                              the Claude app's preview)
   export <target> [--release] [--out DIR] [--smoke]
                               Package the game (macos, windows, linux, web, ios, ios-sim, android,
                               quest, visionos, visionos-sim, steam); `velay export --help` for more
@@ -147,7 +152,7 @@ impl Args {
 }
 
 fn is_switch(name: &str) -> bool {
-    matches!(name, "in-process" | "help" | "release" | "generate-only" | "smoke" | "dark" | "hover")
+    matches!(name, "in-process" | "help" | "release" | "generate-only" | "smoke" | "dark" | "hover" | "no-build")
 }
 
 /// Runs the Velay command line for `game`. Call this from your game's `main`.
@@ -424,6 +429,7 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             Ok(())
         }
         "export" => export(&args),
+        "web" => web(&args),
         "verify" => {
             let r = velay_export::proof::verify_host()?;
             println!("{}", serde_json::to_string_pretty(&r)?);
@@ -483,6 +489,39 @@ fn export(args: &Args) -> Result<()> {
         println!("  - {n}");
     }
     Ok(())
+}
+
+/// `velay web`: a web export served with the project read live (`velay_export::live`).
+fn web(args: &Args) -> Result<()> {
+    let root = std::fs::canonicalize(args.project_root()?)?;
+    let dist = match args.flag("out") {
+        Some(o) => PathBuf::from(o).join("web"),
+        None => root.join("dist/web"),
+    };
+    if args.has("no-build") {
+        if !dist.join("index.html").exists() {
+            bail!("no web build in {}; run `velay web` without --no-build first", dist.display());
+        }
+    } else {
+        let opts = velay_export::ExportOptions {
+            release: args.has("release"),
+            out: args.flag("out").map(PathBuf::from),
+            generate_only: false,
+            smoke: false,
+            jobs: args.flag("jobs").and_then(|j| j.parse().ok()),
+            dev: false,
+            on_running: None,
+        };
+        velay_export::export(&root, velay_export::Target::Web, opts)?;
+    }
+    let addr = args.flag("addr").unwrap_or("127.0.0.1:8080");
+    let listener = std::net::TcpListener::bind(addr)
+        .with_context(|| format!("can't listen on {addr}; pass --addr with a free port (e.g. 127.0.0.1:8081)"))?;
+    let port = listener.local_addr()?.port();
+    println!("live web preview of {} on http://localhost:{port}", project_name(&root));
+    println!("  - it reloads when the world, the assets or the build change; Ctrl+C stops it");
+    println!("  - changes to the game's Rust code need `velay web` again (it rebuilds the wasm)");
+    velay_export::live::Live { dist, project: root }.serve(listener)
 }
 
 fn project_name(root: &Path) -> String {

@@ -89,6 +89,19 @@ for `--release`. Output: `index.html`, `velay_game.js`, `velay_game_bg.wasm`, `p
 Serve over HTTP (`python3 -m http.server -d dist/web`) and open in a WebGPU browser. Sound
 files are not loaded on the web yet (no file system; needs fetch-based loading in `velay_sim`).
 
+**Live preview (`velay web`).** Exports for the web, then serves the build with the project's
+`velay.json`, `world.json` and `assets/` read live from the project folder (never `.velay/` or
+hidden files). The page polls `/__velay/version` once a second and reloads when the world, an
+asset or the build changes, so it shows what agents build without re-exporting. The reload starts
+the game again from the saved trunk world. Rust changes need `velay web` again, which rebuilds the
+wasm (`--no-build` serves the last build). It listens on `127.0.0.1:8080` by default; `--addr
+0.0.0.0:8080` serves phones on the same network. In a cloud Claude Code session, the agent runs
+`velay web` and reports the port, so the Claude app can show the game in its preview.
+
+A cloud container has no GPU. For `view.capture` (and the GPU tests) there, install Mesa's
+software Vulkan driver, lavapipe (`apt-get install -y mesa-vulkan-drivers`). wgpu then finds a CPU adapter, and
+a 640×360 capture takes about a second.
+
 ### iOS / iOS simulator
 Prerequisites: Xcode with the iOS SDK, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
 Output: `dist/ios*/<Product>.xcodeproj` with `Host/App.swift` (UIKit app, scene delegate, a

@@ -15,7 +15,7 @@ velay_render.workspace = true
 velay_server.workspace = true
 velay_mcp.workspace = true
 velay_sim.workspace = true
-velay_forge.workspace = true
+velay_forge = { workspace = true, features = ["providers"] }
 velay_std.workspace = true
 velay_platform.workspace = true
 velay_export.workspace = true

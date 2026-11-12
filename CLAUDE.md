@@ -23,6 +23,9 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   Turn it on once per clone with `git config core.hooksPath .githooks`. When it blocks, reword;
   never bypass it with `--no-verify`.
 - Try the loop by hand: `velay new /tmp/p && cd /tmp/p && velay call world.apply_ops '{"ops":[...]}' && velay capture --out a.png`.
+- `velay web` exports for the web and serves it live (port 8080): the page reloads as the world
+  changes. In a cloud session, run it and report the port so the person sees the game in the
+  Claude app; there, `apt-get install -y mesa-vulkan-drivers` gives `velay capture` a CPU GPU.
 - `velay view` opens a live window on the project's server. `velay play` runs the game.
 - `velay studio` is the person's side (the game, the sphere, voice or chat, history on Tab); it runs
   the engine itself and launches the person's own `claude` as the agent. `velay studio --capture f.png`
