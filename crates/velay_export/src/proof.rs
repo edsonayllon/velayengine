@@ -132,6 +132,17 @@ pub fn parse_cargo_test(text: &str) -> Vec<TestRun> {
     out
 }
 
+/// The command that tests `package`. The engine's `velay` is tested with its voice on macOS:
+/// testing it rebuilds `target/debug/velay`, the binary the hub, the studio and Claude Code's
+/// hooks run, and a build without the voice would leave the studio speaking in the system's.
+fn test_command(package: &str, in_engine: bool) -> String {
+    if in_engine && package == "velay" && cfg!(target_os = "macos") {
+        "cargo test -p velay --features voice".into()
+    } else {
+        format!("cargo test -p {package}")
+    }
+}
+
 /// Runs every workspace package's tests on this machine and records a host-level result for each
 /// test binary. Returns `{passed, failed, binaries, failures: [..]}`.
 pub fn verify_host() -> anyhow::Result<Value> {
@@ -151,7 +162,7 @@ pub fn verify_host() -> anyhow::Result<Value> {
         )?;
         let meta: Value = serde_json::from_str(&meta).context("cargo metadata isn't JSON")?;
         for package in meta["packages"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()) {
-            runs.push((dir.clone(), package.to_string(), format!("cargo test -p {package}")));
+            runs.push((dir.clone(), package.to_string(), test_command(package, dir == engine)));
         }
     }
     // The dev-build endpoint test only exists with the player's dev feature.
@@ -371,6 +382,16 @@ mod tests {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+
+    #[test]
+    fn testing_the_engine_keeps_the_studio_voice() {
+        let velay =
+            if cfg!(target_os = "macos") { "cargo test -p velay --features voice" } else { "cargo test -p velay" };
+        assert_eq!(test_command("velay", true), velay);
+        // A game's own package named `velay` isn't the engine's, and other packages have no voice.
+        assert_eq!(test_command("velay", false), "cargo test -p velay");
+        assert_eq!(test_command("velay_core", true), "cargo test -p velay_core");
+    }
 
     #[test]
     fn cargo_test_output_becomes_one_result_per_binary() {

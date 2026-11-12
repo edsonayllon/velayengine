@@ -6,8 +6,13 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
 
 ## Commands
 
-- `cargo build -p velay` builds the CLI at `target/debug/velay`.
+- `cargo build -p velay --features voice` builds the CLI at `target/debug/velay`. Always build it
+  with `--features voice` on this Mac: the hub, the studio and Claude Code's hooks run that binary,
+  and one built without the feature has no voice of its own, so the studio speaks in the system's
+  robot voice (`say`).
 - `cargo test --workspace` runs every test. GPU tests skip themselves when no adapter exists.
+  Testing `velay` rebuilds `target/debug/velay` without the voice: run
+  `cargo build -p velay --features voice` afterwards.
 - `cargo clippy --workspace --all-targets` must stay warning-free.
 - Games checked out beside this repo that depend on these crates by path are proving games; after
   an engine change, run `cargo test` in each. `velay verify` finds them on its own.
