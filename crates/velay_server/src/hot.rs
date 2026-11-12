@@ -21,13 +21,30 @@
 //!
 //! Libraries are never unloaded: old worlds' component vtables and old closures may still point
 //! into them, and the cost is a few MB per reload in a dev session.
+//!
+//! **Built once.** A finished library is kept in the project (`.velay/hot/b_<id>/`) with a
+//! record of everything it was built from: the compiler flags, each engine library it links (by
+//! path, size and time), and every file the compiler read (its sources and whatever they
+//! `include_str!`, by size, time and a hash of the contents). A build whose record still holds
+//! is loaded as it is, so opening an unchanged game costs a few file checks and a `dlopen`, not
+//! a compile. Each library has a path of its own for as long as it exists, because `dlopen`
+//! hands back the library already loaded for a path it knows: one path is one build, for good.
+//! [`crate::tidy::prune_hot`] keeps the newest few.
+//!
+//! **The engine rebuilt underneath.** A server left running while the engine is rebuilt can no
+//! longer build game code: the libraries in `deps/` are newer builds than the ones its binary
+//! was linked from, with the same names and the same type ids, and a game compiled against them
+//! would share types with this binary in name only. [`build`] sees that an engine library is
+//! newer than the running executable and refuses, saying so, before it compiles or loads
+//! anything.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 use velay_core::{Game, Schedule, World};
 
 type SetupFn = fn(&mut World) -> Result<(), String>;
@@ -42,6 +59,8 @@ pub(crate) struct HotGame {
     step: StepFn,
     /// The build number this library came from.
     pub build: u64,
+    /// The kept build it was loaded from (its folder's id): the same id is the same library.
+    id: String,
 }
 
 /// The code a world runs: compiled into the server binary, or loaded from a hot-reload build.
@@ -64,6 +83,15 @@ impl GameCode {
         match self {
             GameCode::Static(_) => None,
             GameCode::Hot(h) => Some(h.build),
+        }
+    }
+
+    /// The kept build this code was loaded from, if it is reloaded code. Two codes with the same
+    /// id are one library: swapping one for the other changes nothing.
+    pub fn kept_id(&self) -> Option<&str> {
+        match self {
+            GameCode::Static(_) => None,
+            GameCode::Hot(h) => Some(&h.id),
         }
     }
 
@@ -138,18 +166,83 @@ pub(crate) fn abi_string() -> String {
     )
 }
 
-/// Build bookkeeping kept by the engine between calls.
-#[derive(Default)]
+/// Build bookkeeping kept by the engine between calls. Never held locked while a build runs
+/// (a build takes [`HotState::turn`] instead), so `engine.status` and `perf.stats` answer during one.
 pub(crate) struct HotState {
     builds: u64,
     /// The `velay_core` rlib proven to match this binary.
     core_rlib: Option<PathBuf>,
     /// The newest successful build, loaded and checked but not yet active.
-    pub pending: Option<std::sync::Arc<GameCode>>,
-    /// Wall time of the last build, in ms.
+    pub pending: Option<Arc<GameCode>>,
+    /// Wall time of the last build, in ms: a compile, or the checks and the load when a kept
+    /// library was reused.
     pub last_build_ms: Option<f64>,
     /// Wall time of the last reload (build + swap), in ms.
     pub last_reload_ms: Option<f64>,
+    /// How the last library came to be: `"built"` by the compiler, or `"reused"` from a kept build.
+    pub last_code: Option<&'static str>,
+    /// A build is under way that takes a while: no library kept for this binary was found, so
+    /// its libraries are being looked up and, most likely, the compiler run.
+    building: bool,
+    /// The engine was found rebuilt since this server started, and what was said about it.
+    /// That never mends while the process lives, so later builds are refused without looking.
+    engine_changed: Option<String>,
+    /// One build at a time.
+    turn: Arc<Mutex<()>>,
+    /// When this engine started, and how long after that each milestone of opening was reached.
+    started: Instant,
+    marks: Vec<(String, f64)>,
+}
+
+impl Default for HotState {
+    fn default() -> Self {
+        // The executable is looked at now, while the file is still the one this process runs.
+        running_exe();
+        HotState {
+            builds: 0,
+            core_rlib: None,
+            pending: None,
+            last_build_ms: None,
+            last_reload_ms: None,
+            last_code: None,
+            building: false,
+            engine_changed: None,
+            turn: Arc::default(),
+            started: Instant::now(),
+            marks: Vec::new(),
+        }
+    }
+}
+
+impl HotState {
+    /// The milestones of opening reached so far, for `perf.stats`: `{"window_ms": .., "live_ms": ..}`.
+    pub fn opening(&self) -> Value {
+        Value::Object(self.marks.iter().map(|(k, ms)| (format!("{k}_ms"), json!(crate::stats::round3(*ms)))).collect())
+    }
+}
+
+fn locked(m: &Mutex<HotState>) -> MutexGuard<'_, HotState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl crate::engine::Engine {
+    /// Records that a milestone of opening was reached now, as ms since this engine started;
+    /// `perf.stats` reports it under `open` as `<milestone>_ms`. The first time counts. The
+    /// studio marks `window` (its first frame drawn) and `live` (the first frame of the game
+    /// with its code running).
+    pub fn mark(&self, milestone: &str) {
+        let mut hot = locked(&self.hot);
+        if !hot.marks.iter().any(|(k, _)| k == milestone) {
+            let ms = hot.started.elapsed().as_secs_f64() * 1000.0;
+            hot.marks.push((milestone.to_string(), ms));
+        }
+    }
+
+    /// Whether game code is being built right now, which takes a while. Checking and loading
+    /// the library kept from last time doesn't count: that is over in a moment.
+    pub fn code_building(&self) -> bool {
+        locked(&self.hot).building
+    }
 }
 
 /// One compiler message.
@@ -166,8 +259,11 @@ pub(crate) struct Diagnostic {
 
 /// What `code.build` produced.
 pub(crate) enum BuildOutcome {
-    Built { code: GameCode, warnings: Vec<Diagnostic>, ms: f64 },
-    Failed { errors: Vec<Diagnostic>, warnings: Vec<Diagnostic>, ms: f64 },
+    /// A library, loaded and checked. `reused`: it was a kept build, and nothing was compiled.
+    Built { code: GameCode, warnings: Vec<Diagnostic>, ms: f64, reused: bool },
+    /// No library. `engine_changed`: nothing was compiled, because the engine was rebuilt after
+    /// this server started (the one error says so).
+    Failed { errors: Vec<Diagnostic>, warnings: Vec<Diagnostic>, ms: f64, engine_changed: bool },
 }
 
 impl BuildOutcome {
@@ -190,14 +286,20 @@ impl BuildOutcome {
                 .collect()
         };
         match self {
-            BuildOutcome::Built { code, warnings, ms } => json!({
-                "ok": true, "build": code.build(), "ms": crate::stats::round3(*ms),
+            BuildOutcome::Built { code, warnings, ms, reused } => json!({
+                "ok": true, "build": code.build(), "ms": crate::stats::round3(*ms), "reused": reused,
                 "warnings": list(warnings), "warning_count": warnings.len(),
             }),
-            BuildOutcome::Failed { errors, warnings, ms } => json!({
-                "ok": false, "ms": crate::stats::round3(*ms),
-                "errors": list(errors), "error_count": errors.len(), "warning_count": warnings.len(),
-            }),
+            BuildOutcome::Failed { errors, warnings, ms, engine_changed } => {
+                let mut v = json!({
+                    "ok": false, "ms": crate::stats::round3(*ms),
+                    "errors": list(errors), "error_count": errors.len(), "warning_count": warnings.len(),
+                });
+                if *engine_changed {
+                    v["engine_changed"] = json!(true);
+                }
+                v
+            }
         }
     }
 }
@@ -250,7 +352,6 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
     Ok(Manifest { name, edition, deps, version })
 }
 
-/// The folder holding the rlibs this binary was linked from (`target/<profile>/deps`).
 /// A folder of links to just the libraries in `deps` (`.rlib`, `.rmeta`, and proc-macro
 /// dylibs), made again when `deps` changes. rustc finds the same candidates there as in
 /// `deps` itself, without listing the build's other files (objects, dep-info, test binaries) for
@@ -293,6 +394,7 @@ pub fn engine_target_dir() -> Option<PathBuf> {
     Some(deps_dir().ok()?.parent()?.parent()?.to_path_buf())
 }
 
+/// The folder holding the rlibs this binary was linked from (`target/<profile>/deps`).
 fn deps_dir() -> Result<PathBuf> {
     if let Ok(d) = std::env::var("VELAY_DEPS_DIR") {
         return Ok(PathBuf::from(d));
@@ -321,32 +423,59 @@ fn deps_dir_for(exe: &Path) -> Result<PathBuf> {
     Ok(deps)
 }
 
+/// The executable this process runs, as it stood when the engine started. Cargo replaces the
+/// file on a rebuild while the process keeps running the old one, so it is looked at once,
+/// early, and never again.
+struct Exe {
+    /// Its path, size and time: names this exact binary in a kept build's record.
+    key: String,
+    modified: Option<SystemTime>,
+}
+
+fn running_exe() -> &'static Exe {
+    static EXE: std::sync::OnceLock<Exe> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        let path = std::env::current_exe().unwrap_or_default();
+        let meta = std::fs::metadata(&path).ok();
+        let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        let key = format!("{} {} {}", path.display(), meta.map_or(0, |m| m.len()), modified.map_or(0, nanos));
+        Exe { key, modified }
+    })
+}
+
+fn nanos(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+}
+
 /// Finds which of `candidates` this executable was linked from, by symbol names. In Rust's v0
 /// mangling every item carries its crate's disambiguator (`Cs<disambiguator>_10velay_core`),
 /// which is derived from the crate's identity, so the executable and the rlib it was linked
 /// from share it. `None` for stripped or legacy-mangled binaries; the caller then tries
-/// candidates in turn.
-fn linked_rlib(candidates: &[PathBuf], krate: &str) -> Option<PathBuf> {
+/// candidates in turn. `exe` holds the executable's bytes once they've been read, so a build
+/// that asks about ten crates reads it once.
+fn linked_rlib(candidates: &[PathBuf], krate: &str, exe: &mut Option<Vec<u8>>) -> Option<PathBuf> {
     // The running executable never changes, so each crate's answer is found once per process:
     // the scan reads the whole binary (hundreds of MB in a debug test build) and every
     // candidate rlib, and repeating it made each warm reload seconds slower.
-    static FOUND: std::sync::Mutex<Option<std::collections::HashMap<String, Option<PathBuf>>>> =
-        std::sync::Mutex::new(None);
-    let key = format!("{krate}:{}", candidates.len());
+    static FOUND: Mutex<Option<std::collections::HashMap<String, Option<PathBuf>>>> = Mutex::new(None);
+    let folder = candidates.first().and_then(|c| c.parent()).unwrap_or(Path::new(""));
+    let key = format!("{}:{krate}:{}", folder.display(), candidates.len());
     if let Some(hit) = FOUND.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).cloned()))
         && hit.as_ref().is_none_or(|p| p.exists())
     {
         return hit;
     }
-    let found = scan_linked_rlib(candidates, krate);
+    if exe.is_none() {
+        *exe = Some(std::env::current_exe().and_then(std::fs::read).unwrap_or_default());
+    }
+    let found = scan_linked_rlib(exe.as_deref().unwrap_or_default(), candidates, krate);
     if let Ok(mut m) = FOUND.lock() {
         m.get_or_insert_with(Default::default).insert(key, found.clone());
     }
     found
 }
 
-fn scan_linked_rlib(candidates: &[PathBuf], krate: &str) -> Option<PathBuf> {
-    let exe = std::fs::read(std::env::current_exe().ok()?).ok()?;
+fn scan_linked_rlib(exe: &[u8], candidates: &[PathBuf], krate: &str) -> Option<PathBuf> {
     let tail = format!("_{}{krate}", krate.len());
     let tail = tail.as_bytes();
     let mut counts: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
@@ -373,27 +502,223 @@ fn scan_linked_rlib(candidates: &[PathBuf], krate: &str) -> Option<PathBuf> {
     candidates.iter().find(|p| std::fs::read(p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))).cloned()
 }
 
-/// rlibs named `lib<krate>-*.rlib` in `deps`, best guess first: built no later than the running
-/// executable, newest first.
-fn rlib_candidates(deps: &Path, krate: &str) -> Vec<PathBuf> {
-    let exe_time = std::env::current_exe().ok().and_then(|e| e.metadata().ok()?.modified().ok());
-    let prefix = format!("lib{krate}-");
-    let mut found: Vec<(bool, std::time::SystemTime, PathBuf)> = std::fs::read_dir(deps)
+/// Every `lib<crate>-<hash>.rlib` in `listed` (the folder of links, or `deps` itself), by crate:
+/// each one's path in `deps` and when it was written. One listing serves every crate the game
+/// links. `deps` can hold hundreds of thousands of files, and listing it once per crate was
+/// most of the time a hot build took.
+fn rlibs(listed: &Path, deps: &Path) -> std::collections::HashMap<String, Vec<(SystemTime, PathBuf)>> {
+    let mut found: std::collections::HashMap<String, Vec<(SystemTime, PathBuf)>> = Default::default();
+    for e in std::fs::read_dir(listed).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(krate) = name.strip_prefix("lib").and_then(|n| n.strip_suffix(".rlib")).and_then(|n| n.rsplit_once('-'))
+        else {
+            continue;
+        };
+        let path = deps.join(&name);
+        if let Ok(t) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            found.entry(krate.0.to_string()).or_default().push((t, path));
+        }
+    }
+    found
+}
+
+/// A crate's rlibs, best guess first: built no later than the running executable, newest first.
+fn rlib_candidates(found: &std::collections::HashMap<String, Vec<(SystemTime, PathBuf)>>, krate: &str) -> Vec<PathBuf> {
+    let exe_time = running_exe().modified;
+    let mut found: Vec<(bool, SystemTime, PathBuf)> = found
+        .get(krate)
+        .into_iter()
+        .flatten()
+        .map(|(t, p)| (exe_time.is_some_and(|x| *t > x), *t, p.clone()))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    found.into_iter().map(|f| f.2).collect()
+}
+
+/// The engine library among `libs` that was written after `exe` was, if there is one: the
+/// engine was rebuilt after this process started (or after its binary was made), and what is
+/// in `deps` is no longer what the process is made of. Only the engine's own crates count
+/// (`velay*`): they are what changes underneath a running server, and they hold the types a
+/// game shares with it.
+fn rebuilt_since(libs: &[(String, PathBuf)], exe: Option<SystemTime>) -> Option<&Path> {
+    let exe = exe?;
+    libs.iter()
+        .filter(|(krate, _)| krate.starts_with("velay"))
+        .find(|(_, p)| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t > exe))
+        .map(|(_, p)| p.as_path())
+}
+
+// ----- kept builds -----
+
+/// The record beside a kept library (`.velay/hot/b_<id>/build.json`).
+pub(crate) const RECORD: &str = "build.json";
+
+/// An engine library a kept build links, as it stood then.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Lib {
+    name: String,
+    path: PathBuf,
+    len: u64,
+    modified: u64,
+}
+
+impl Lib {
+    fn of(name: &str, path: &Path) -> Lib {
+        let (len, modified) = stamp(path).unwrap_or_default();
+        Lib { name: name.to_string(), path: path.to_path_buf(), len, modified }
+    }
+
+    fn holds(&self) -> bool {
+        stamp(&self.path) == Some((self.len, self.modified))
+    }
+}
+
+/// A file the compiler read for a kept build, as it stood then.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Source {
+    path: PathBuf,
+    len: u64,
+    modified: u64,
+    hash: String,
+}
+
+impl Source {
+    fn of(path: PathBuf) -> Option<Source> {
+        let (len, modified) = stamp(&path)?;
+        let hash = content_hash(&path)?;
+        Some(Source { path, len, modified, hash })
+    }
+
+    /// Unchanged: the same size and time, or (a checkout, a save that changed nothing) the same
+    /// contents.
+    fn holds(&self) -> bool {
+        match stamp(&self.path) {
+            Some((len, modified)) if len == self.len => {
+                modified == self.modified || content_hash(&self.path).as_ref() == Some(&self.hash)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A file's size and modification time (ns).
+fn stamp(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), nanos(m.modified().ok()?)))
+}
+
+/// A hash of a file's contents. Not cryptographic: it only tells a file that changed from one
+/// that was saved again unchanged, on this machine.
+fn content_hash(path: &Path) -> Option<String> {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(&std::fs::read(path).ok()?);
+    Some(format!("{:016x}", h.finish()))
+}
+
+/// Everything a kept library was built from. While all of it holds, the library is what a
+/// build would produce, and is loaded instead.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Record {
+    /// The compiler flags and everything else [`flags`] covers.
+    flags: String,
+    /// `velay_core` and every other crate it links, in the order they're given to the compiler.
+    libs: Vec<Lib>,
+    /// The manifest and every file the compiler read.
+    sources: Vec<Source>,
+    /// The engine binaries known to be linked from `libs` ([`Exe::key`]): for one of them, the
+    /// record holding is enough, with no search for its libraries.
+    exes: Vec<String>,
+    /// The library's file name, in the record's folder.
+    dylib: String,
+}
+
+struct Kept {
+    dir: PathBuf,
+    record: Record,
+}
+
+impl Kept {
+    fn id(&self) -> String {
+        let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        name.strip_prefix("b_").unwrap_or(&name).to_string()
+    }
+
+    fn save(&self) -> Result<()> {
+        Ok(std::fs::write(self.dir.join(RECORD), serde_json::to_vec(&self.record)?)?)
+    }
+
+    /// Loads the kept library, and notes that this binary used it now (so it stays among the
+    /// newest few, and the next open by this binary needs no search).
+    fn load(&mut self, build: u64) -> Result<HotGame> {
+        let game = load(&self.dir.join(&self.record.dylib), build, &self.id())?;
+        let exe = &running_exe().key;
+        if !self.record.exes.contains(exe) {
+            self.record.exes.push(exe.clone());
+        }
+        // Best effort: unsaved, it is found again the slower way.
+        let _ = self.save();
+        Ok(game)
+    }
+}
+
+/// The finished builds kept in a project's hot folder.
+fn kept_builds(hot: &Path) -> Vec<Kept> {
+    std::fs::read_dir(hot)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with(&prefix) && name.ends_with(".rlib")) {
-                return None;
-            }
-            let t = e.metadata().ok()?.modified().ok()?;
-            let after_exe = exe_time.is_some_and(|x| t > x);
-            Some((after_exe, t, e.path()))
+            let dir = e.path();
+            let record = serde_json::from_slice(&std::fs::read(dir.join(RECORD)).ok()?).ok()?;
+            Some(Kept { dir, record })
         })
-        .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    found.into_iter().map(|f| f.2).collect()
+        .collect()
+}
+
+/// What a library depends on besides its sources and the libraries it links: the options the
+/// compiler is given, what the manifest tells it, and the shim's text.
+fn flags(m: &Manifest) -> String {
+    use std::hash::Hasher;
+    let mut shim = std::hash::DefaultHasher::new();
+    shim.write(SHIM.as_bytes());
+    format!(
+        "1 {} {} {} [{}] opt-level=1 debug-assertions={} shim={:016x}",
+        m.name,
+        m.edition,
+        m.version,
+        m.deps.join(","),
+        cfg!(debug_assertions),
+        shim.finish()
+    )
+}
+
+/// The manifest and every file the compiler read, from the dep-info it wrote (`<crate>.d`: the
+/// sources and whatever they `include_str!`). Without one, every file under `src/`. `None` if
+/// one of them can't be read, or was written after `before` (it changed while the compiler
+/// ran, so nobody knows which version went in): such a build is used but not kept.
+fn sources(dep_info: &Path, crate_dir: &Path, before: SystemTime) -> Option<Vec<Source>> {
+    let mut paths = vec![crate_dir.join("Cargo.toml")];
+    let listed = std::fs::read_to_string(dep_info).ok().and_then(|text| {
+        let line = text.lines().find(|l| !l.starts_with('#') && l.contains(": "))?;
+        let files = line.split_once(": ")?.1.replace("\\ ", "\0");
+        Some(files.split_whitespace().map(|f| crate_dir.join(f.replace('\0', " "))).collect::<Vec<_>>())
+    });
+    match listed {
+        Some(files) => paths.extend(files),
+        None => {
+            fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    if e.path().is_dir() { walk(&e.path(), out) } else { out.push(e.path()) }
+                }
+            }
+            walk(&crate_dir.join("src"), &mut paths);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    let before = nanos(before);
+    paths.into_iter().map(|p| Source::of(p).filter(|s| s.modified < before)).collect()
 }
 
 /// The rustc to use: `$VELAY_RUSTC`, `$RUSTC`, the one next to `$CARGO`, then `~/.cargo/bin`, then
@@ -572,9 +897,9 @@ fn last_dl_error() -> String {
 
 /// Loads a built library and checks it shares this server's ABI. Never unloaded (see module docs).
 #[cfg(unix)]
-fn load(path: &Path, build: u64) -> Result<HotGame> {
+fn load(path: &Path, build: u64, id: &str) -> Result<HotGame> {
     let c = CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: loading a library we just compiled from the project's game crate; its symbols are
+    // SAFETY: loading a library this engine compiled from the project's game crate; its symbols are
     // looked up by the exact names and Rust signatures the generated shim defines, and its
     // shared types were compiled from the same velay_core rlib (checked by the ABI string
     // before any other entry point is called).
@@ -603,18 +928,34 @@ fn load(path: &Path, build: u64) -> Result<HotGame> {
             schedule: std::mem::transmute::<*mut c_void, ScheduleFn>(sym("velay_hot_schedule")?),
             step: std::mem::transmute::<*mut c_void, StepFn>(sym("velay_hot_step")?),
             build,
+            id: id.to_string(),
         })
     }
 }
 
 #[cfg(not(unix))]
-fn load(_path: &Path, _build: u64) -> Result<HotGame> {
+fn load(_path: &Path, _build: u64, _id: &str) -> Result<HotGame> {
     bail!("game-code hot reload is supported on macOS and Linux; restart the server to pick up changes")
 }
 
-/// Compiles the project's game crate into a library and loads it (without activating it).
-pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState) -> Result<BuildOutcome> {
+/// Gets the project's game crate as a loaded library (without activating it): a kept build if
+/// nothing it was built from has changed, else a fresh compile. One at a time per engine.
+pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &Mutex<HotState>) -> Result<BuildOutcome> {
+    let turn = locked(state).turn.clone();
+    let _one = turn.lock().unwrap_or_else(|e| e.into_inner());
+    let outcome = build_one(project_root, crate_dir, state);
+    let mut s = locked(state);
+    s.building = false;
+    if let Ok(BuildOutcome::Built { ms, reused, .. }) = &outcome {
+        s.last_build_ms = Some(*ms);
+        s.last_code = Some(if *reused { "reused" } else { "built" });
+    }
+    outcome
+}
+
+fn build_one(project_root: &Path, crate_dir: &Path, state: &Mutex<HotState>) -> Result<BuildOutcome> {
     let t0 = Instant::now();
+    let ms = || t0.elapsed().as_secs_f64() * 1000.0;
     let lib_rs = crate_dir.join("src/lib.rs");
     if !lib_rs.exists() {
         bail!(
@@ -624,27 +965,61 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
         );
     }
     let manifest = read_manifest(&crate_dir.join("Cargo.toml"))?;
-    let deps = deps_dir()?;
     let hot = project_root.join(".velay/hot");
-    state.builds += 1;
-    let build = state.builds;
-    let out = hot.join(format!("b{}_{build}", std::process::id()));
-    std::fs::create_dir_all(&out)?;
-    // Older builds' files can go: loaded libraries stay mapped after their files are deleted.
-    if let Ok(rd) = std::fs::read_dir(&hot) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p != out && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('b')) {
-                let _ = std::fs::remove_dir_all(p);
-            }
+    std::fs::create_dir_all(&hot)?;
+    let build = {
+        let mut s = locked(state);
+        s.builds += 1;
+        s.builds
+    };
+    let exe = running_exe();
+    let reused = |code: HotGame| BuildOutcome::Built { code: GameCode::Hot(code), warnings: Vec::new(), ms: ms(), reused: true };
+
+    // Kept builds of this code as it stands. One made for this very binary, whose libraries
+    // haven't changed since, is loaded with nothing more to look up.
+    let flags = flags(&manifest);
+    let mut kept = kept_builds(&hot);
+    kept.retain(|k| k.record.flags == flags && k.record.sources.iter().all(Source::holds));
+    if let Some(k) = kept.iter_mut().find(|k| k.record.exes.contains(&exe.key) && k.record.libs.iter().all(Lib::holds)) {
+        match k.load(build) {
+            Ok(code) => return Ok(reused(code)),
+            Err(e) => log::debug!("hot reload: the kept build in {} can't be loaded ({e:#})", k.dir.display()),
         }
     }
 
+    let refused = |message: String| {
+        let error = Diagnostic {
+            level: "error".into(),
+            file: None,
+            line: None,
+            column: None,
+            code: None,
+            rendered: message.clone(),
+            message,
+        };
+        BuildOutcome::Failed { errors: vec![error], warnings: Vec::new(), ms: ms(), engine_changed: true }
+    };
+    if let Some(said) = locked(state).engine_changed.clone() {
+        return Ok(refused(said));
+    }
+    // From here on it's a build: the libraries this binary was linked from are looked up, and
+    // unless another binary left a library built against the same ones, the compiler runs.
+    locked(state).building = true;
+    let deps = deps_dir()?;
+    // rustc lists its `-L dependency=` folder for every crate it resolves; a cache with hundreds
+    // of thousands of files made that the slowest part of a reload. Link against a folder of
+    // just the libraries in it instead.
+    let search = library_links(&deps, &hot).unwrap_or_else(|e| {
+        log::debug!("hot reload: no library links ({e:#}); searching {}", deps.display());
+        deps.clone()
+    });
+    let found = rlibs(&search, &deps);
+    let mut exe_bytes = None;
     let mut externs: Vec<(String, PathBuf)> = Vec::new();
     for dep in manifest.deps.iter().filter(|d| d.replace('-', "_") != "velay_core") {
         let k = dep.replace('-', "_");
-        let candidates = rlib_candidates(&deps, &k);
-        let linked = linked_rlib(&candidates, &k);
+        let candidates = rlib_candidates(&found, &k);
+        let linked = linked_rlib(&candidates, &k, &mut exe_bytes);
         let found = linked.or_else(|| candidates.into_iter().next()).with_context(|| {
             format!(
                 "the game crate depends on {dep}, but this server wasn't built with it (no lib{k}-*.rlib in {}); \
@@ -654,30 +1029,72 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
         })?;
         externs.push((k, found));
     }
-    let core_candidates = match &state.core_rlib {
-        Some(p) if p.exists() => vec![p.clone()],
+    let proven = locked(state).core_rlib.clone();
+    let core_candidates = match proven {
+        Some(p) if p.exists() => vec![p],
         _ => {
-            let mut c = rlib_candidates(&deps, "velay_core");
-            if let Some(linked) = linked_rlib(&c, "velay_core") {
+            let mut c = rlib_candidates(&found, "velay_core");
+            if let Some(linked) = linked_rlib(&c, "velay_core", &mut exe_bytes) {
                 c.retain(|p| *p != linked);
                 c.insert(0, linked);
             }
             c
         }
     };
-    if core_candidates.is_empty() {
+    drop(exe_bytes);
+    log::debug!("hot reload: this binary's libraries found in {:.0} ms", ms());
+    let Some(first) = core_candidates.first() else {
         bail!("no libvelay_core-*.rlib in {}; hot reload needs a development build of the engine", deps.display());
+    };
+
+    // The engine rebuilt since this binary was made: nothing built against what's in `deps`
+    // now would match the process. Say so before compiling or loading anything.
+    let mut libs = vec![("velay_core".to_string(), first.clone())];
+    libs.extend(externs.iter().cloned());
+    if let Some(newer) = rebuilt_since(&libs, exe.modified) {
+        let message = format!(
+            "the engine was rebuilt after this server started ({} is newer than the running binary), so game \
+             code can no longer be built to match it here: restart the server (close the studio and open the \
+             game again)",
+            newer.file_name().unwrap_or_default().to_string_lossy()
+        );
+        locked(state).engine_changed = Some(message.clone());
+        return Ok(refused(message));
     }
 
-    // rustc lists its `-L dependency=` folder for every crate it resolves; a cache with hundreds
-    // of thousands of files made that the slowest part of a reload. Link against a folder of
-    // just the libraries in it instead.
-    let search = library_links(&deps, &hot).unwrap_or_else(|e| {
-        log::debug!("hot reload: no library links ({e:#}); searching {}", deps.display());
-        deps.clone()
-    });
     let mut last_err = None;
-    for (attempt, core) in core_candidates.iter().take(6).enumerate() {
+    for core in core_candidates.iter().take(6) {
+        libs[0].1 = core.clone();
+        // Only the best guess was checked above; the others must be no newer either.
+        if rebuilt_since(&libs[..1], exe.modified).is_some() {
+            continue;
+        }
+        let linked: Vec<Lib> = libs.iter().map(|(k, p)| Lib::of(k, p)).collect();
+        // Kept by another binary linked from the same libraries (the stock engine and a test,
+        // say): the same library serves this one.
+        if let Some(k) = kept.iter_mut().find(|k| k.record.libs == linked) {
+            match k.load(build) {
+                Ok(code) => {
+                    locked(state).core_rlib = Some(core.clone());
+                    return Ok(reused(code));
+                }
+                Err(e) => log::debug!("hot reload: the kept build in {} can't be loaded ({e:#})", k.dir.display()),
+            }
+        }
+
+        // A folder and a library name no build has had before: `dlopen` returns the library
+        // already loaded for a path it knows, so a path is never used for a second build.
+        let id = {
+            use std::hash::Hasher;
+            let mut h = std::hash::DefaultHasher::new();
+            h.write_u32(std::process::id());
+            h.write_u64(nanos(SystemTime::now()));
+            h.write_u64(build);
+            format!("{:016x}", h.finish())
+        };
+        let out = hot.join(format!("b_{id}"));
+        std::fs::create_dir_all(&out)?;
+        let before = SystemTime::now();
         let common = |cmd: &mut Command| {
             cmd.arg("--error-format=json")
                 .args(["-C", "opt-level=1", "-C", "debuginfo=0", "-C", "embed-bitcode=no"])
@@ -686,14 +1103,13 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
                 // hot-reloaded as built in.
                 .args(["-C", if cfg!(debug_assertions) { "debug-assertions=on" } else { "debug-assertions=off" }])
                 .arg("-L")
-                .arg(format!("dependency={}", search.display()))
-                .arg("--extern")
-                .arg(format!("velay_core={}", core.display()));
-            for (k, p) in &externs {
+                .arg(format!("dependency={}", search.display()));
+            for (k, p) in &libs {
                 cmd.arg("--extern").arg(format!("{k}={}", p.display()));
             }
         };
-        // 1. The game crate itself, as an rlib (incremental, so big game crates rebuild fast).
+        // 1. The game crate itself, as an rlib (incremental, so big game crates rebuild fast),
+        // with the list of every file the compiler read.
         let mut cmd = Command::new(rustc());
         // What cargo tells a crate about itself at compile time: game code reads its version
         // (`env!("CARGO_PKG_VERSION")`) and its folder, and without them it doesn't compile.
@@ -709,6 +1125,7 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
         cmd.current_dir(crate_dir)
             .args(["--crate-name", &manifest.name, "--crate-type", "rlib", "--edition", &manifest.edition])
             .arg(&lib_rs)
+            .arg("--emit=dep-info,link")
             .arg("-C")
             .arg(format!("incremental={}", hot.join("incr").display()))
             .args(["-C", "metadata=velay_hot_game"])
@@ -716,26 +1133,30 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
             .arg(&out);
         common(&mut cmd);
         let (ok, stderr) = run_capped(cmd, Duration::from_secs(300))?;
+        log::debug!("hot reload: game crate compiled by {:.0} ms", ms());
         let (errors, warnings) = parse_diagnostics(&stderr, project_root);
         if !ok {
-            return Ok(BuildOutcome::Failed { errors, warnings, ms: t0.elapsed().as_secs_f64() * 1000.0 });
+            let _ = std::fs::remove_dir_all(&out);
+            return Ok(BuildOutcome::Failed { errors, warnings, ms: ms(), engine_changed: false });
         }
         // 2. The shim: a dylib exporting panic-safe entry points.
         let shim = out.join("shim.rs");
         std::fs::write(&shim, SHIM.replace("__GAME_CRATE__", &manifest.name))?;
-        // A fresh name per attempt: dlopen returns the already-loaded library for a known path.
-        let dylib = out.join(format!("libvelay_game_{build}_{attempt}.{}", std::env::consts::DLL_EXTENSION));
+        let rlib = out.join(format!("lib{}.rlib", manifest.name));
+        let dylib_name = format!("libvelay_game_{id}.{}", std::env::consts::DLL_EXTENSION);
+        let dylib = out.join(&dylib_name);
         let mut cmd = Command::new(rustc());
-        cmd.args(["--crate-name", &format!("velay_hot_shim_{build}"), "--crate-type", "cdylib", "--edition", "2024"])
+        cmd.args(["--crate-name", &format!("velay_hot_shim_{id}"), "--crate-type", "cdylib", "--edition", "2024"])
             .arg(&shim)
             .arg("--extern")
-            .arg(format!("{}={}", manifest.name, out.join(format!("lib{}.rlib", manifest.name)).display()))
+            .arg(format!("{}={}", manifest.name, rlib.display()))
             .arg("-L")
             .arg(format!("dependency={}", out.display()))
             .arg("-o")
             .arg(&dylib);
         common(&mut cmd);
         let (ok, stderr) = run_capped(cmd, Duration::from_secs(300))?;
+        log::debug!("hot reload: library linked by {:.0} ms", ms());
         if !ok {
             let (mut errors, w2) = parse_diagnostics(&stderr, project_root);
             if errors.iter().any(|e| e.message.contains("GAME")) {
@@ -754,17 +1175,34 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
             }
             let mut warnings = warnings;
             warnings.extend(w2);
-            return Ok(BuildOutcome::Failed { errors, warnings, ms: t0.elapsed().as_secs_f64() * 1000.0 });
+            let _ = std::fs::remove_dir_all(&out);
+            return Ok(BuildOutcome::Failed { errors, warnings, ms: ms(), engine_changed: false });
         }
-        match load(&dylib, build) {
+        match load(&dylib, build, &id) {
             Ok(h) => {
-                state.core_rlib = Some(core.clone());
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                state.last_build_ms = Some(ms);
-                return Ok(BuildOutcome::Built { code: GameCode::Hot(h), warnings, ms });
+                locked(state).core_rlib = Some(core.clone());
+                // Keep it, with what it was built from, unless a source changed under the
+                // compiler. Only the library stays: the rlib and the shim were steps to it.
+                let dep_info = out.join(format!("{}.d", manifest.name));
+                if let Some(sources) = sources(&dep_info, crate_dir, before) {
+                    let record = Record { flags: flags.clone(), libs: linked, sources, exes: vec![exe.key.clone()], dylib: dylib_name };
+                    if let Err(e) = (Kept { dir: out.clone(), record }).save() {
+                        log::debug!("hot reload: build {id} isn't kept ({e:#})");
+                    }
+                }
+                for spent in [&rlib, &shim, &dep_info] {
+                    let _ = std::fs::remove_file(spent);
+                }
+                // Older builds' files can go: loaded libraries stay mapped after their files
+                // are deleted.
+                crate::tidy::prune_hot(&hot, crate::tidy::KEEP_HOT, Some(&out));
+                return Ok(BuildOutcome::Built { code: GameCode::Hot(h), warnings, ms: ms(), reused: false });
             }
             // Another velay_core build in deps/: try the next candidate.
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&out);
+                last_err = Some(e);
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("no matching velay_core build found")).context(

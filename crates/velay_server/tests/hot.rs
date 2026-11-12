@@ -69,8 +69,13 @@ fn x_of(e: &Engine, session: &str) -> f64 {
     r["entities"][0]["components"]["Transform"]["translation"][0].as_f64().unwrap()
 }
 
+/// One test compiles at a time: each times its builds, and two compilers at once on a busy
+/// machine make those times mean nothing.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn build_reload_keep_session_report_errors() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("velay_hot_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let project = Project::create(&dir, "hot").unwrap();
@@ -145,4 +150,108 @@ fn build_reload_keep_session_report_errors() {
         st["last_build_ms"]
     );
     assert!(warm.as_secs_f64() < 5.0, "reload took {warm:?}");
+}
+
+/// A project in a folder of its own with the little game crate in `game/`. Returns the project's
+/// folder and the crate's `src/lib.rs`.
+fn hot_project(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("velay_hot_test_{}_{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    Project::create(&dir, name).unwrap();
+    let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../velay_core");
+    std::fs::create_dir_all(dir.join("game/src")).unwrap();
+    std::fs::write(dir.join("game/Cargo.toml"), CARGO_TOML.replace("__CORE__", &core.display().to_string())).unwrap();
+    let lib = dir.join("game/src/lib.rs");
+    (dir, lib)
+}
+
+/// The finished builds kept in a project (`.velay/hot/b_*` with a record).
+fn kept(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir.join(".velay/hot"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("build.json").is_file())
+        .count()
+}
+
+/// A game is compiled once. Opening it again, or asking for a reload when nothing it was built
+/// from has changed, loads the kept library; a change to its source compiles it again; going
+/// back to the earlier source finds the earlier library.
+#[test]
+fn an_unchanged_game_is_built_once_and_a_changed_one_again() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, lib) = hot_project("kept");
+    std::fs::write(&lib, game_source(1.0, false, "")).unwrap();
+    let open = || Engine::new(Game::empty(), Some(Project::open(&dir).unwrap())).unwrap();
+    let moved = |e: &Engine| {
+        e.call("sim.reset", json!({"session": "play"})).unwrap();
+        e.call("sim.step", json!({"session": "play", "ticks": 10})).unwrap();
+        x_of(e, "play")
+    };
+
+    let first = open();
+    first
+        .call(
+            "world.apply_ops",
+            json!({"ops": [{"op": "spawn", "name": "mover", "components": {"Transform": {}, "Speed": {"x": 1.0}}}]}),
+        )
+        .unwrap();
+    first.flush().unwrap();
+    let r = first.call("code.reload", json!({})).unwrap();
+    assert_eq!((&r["ok"], &r["reused"]), (&json!(true), &json!(false)), "{r:#}");
+    assert_eq!(first.call("perf.stats", json!({})).unwrap()["last_code"], "built");
+    assert_eq!(kept(&dir), 1);
+    assert_eq!(moved(&first), 10.0);
+    // Asked again with nothing changed: the library that is running stays, and so does every
+    // session (nothing is migrated).
+    let r = first.call("code.reload", json!({})).unwrap();
+    assert_eq!((&r["ok"], &r["unchanged"]), (&json!(true), &json!(true)), "{r:#}");
+    first.call("sim.step", json!({"session": "play", "ticks": 10})).unwrap();
+    assert_eq!(x_of(&first, "play"), 20.0, "the session carried on");
+
+    // The project opened again (another engine): nothing is compiled, and the game is the same.
+    let again = open();
+    let t0 = Instant::now();
+    let r = again.call("code.reload", json!({})).unwrap();
+    let reuse = t0.elapsed();
+    assert_eq!((&r["ok"], &r["reused"]), (&json!(true), &json!(true)), "{r:#}");
+    assert_eq!(again.game_name(), "hot_game");
+    assert_eq!(moved(&again), 10.0);
+    let st = again.call("perf.stats", json!({})).unwrap();
+    assert_eq!(st["last_code"], "reused");
+    eprintln!("hot reload: kept library loaded in {:.0} ms (build {} ms)", reuse.as_secs_f64() * 1000.0, st["last_build_ms"]);
+    assert!(reuse.as_secs_f64() < 1.0, "loading a kept library took {reuse:?}");
+    assert_eq!(kept(&dir), 1);
+
+    // Saved again without a change (a checkout, an editor's save): still the same build.
+    std::fs::write(&lib, game_source(1.0, false, "")).unwrap();
+    assert_eq!(open().call("code.reload", json!({})).unwrap()["reused"], true);
+
+    // A change to the source is compiled, and the new code runs.
+    std::fs::write(&lib, game_source(2.0, false, "")).unwrap();
+    let changed = open();
+    let r = changed.call("code.reload", json!({})).unwrap();
+    assert_eq!((&r["ok"], &r["reused"]), (&json!(true), &json!(false)), "{r:#}");
+    assert_eq!(moved(&changed), 20.0);
+    assert_eq!(kept(&dir), 2);
+
+    // Back to the source as it was: its library is still there.
+    std::fs::write(&lib, game_source(1.0, false, "")).unwrap();
+    let back = open();
+    let r = back.call("code.reload", json!({})).unwrap();
+    assert_eq!((&r["ok"], &r["reused"]), (&json!(true), &json!(true)), "{r:#}");
+    assert_eq!(moved(&back), 10.0);
+
+    // A build that fails keeps nothing, and the folder never holds more than a few libraries.
+    for mult in [3.0, 4.0] {
+        std::fs::write(&lib, game_source(mult, false, "")).unwrap();
+        assert_eq!(open().call("code.reload", json!({})).unwrap()["ok"], true);
+    }
+    std::fs::write(&lib, game_source(6.0, false, "let oops: u32 = \"not a number\";")).unwrap();
+    assert_eq!(open().call("code.reload", json!({})).unwrap()["ok"], false);
+    assert_eq!(kept(&dir), velay_server::tidy::KEEP_HOT);
+    let folders = std::fs::read_dir(dir.join(".velay/hot")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("b_"));
+    assert_eq!(folders.count(), velay_server::tidy::KEEP_HOT, "nothing unfinished is left behind");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -365,6 +365,7 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 fold: args.flag("fold").and_then(|f| f.parse::<f32>().ok()),
                 mind: args.has("mind"),
                 selected: args.has("selected"),
+                code: args.flag("code").map(String::from),
             });
             studio::run(&root, game, capture)
         }

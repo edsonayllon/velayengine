@@ -493,3 +493,121 @@ fn an_agent_in_the_terminal_shows_in_the_sphere_and_the_view_follows_it() {
         assert!(picture.is_file(), "the hub's picture is redrawn after an outside agent's turn");
     }
 }
+
+/// A world with a game crate of its own in `game/` (its code deals a card each tick), and the
+/// picture a studio drew of it last time.
+fn world_with_code(name: &str, source: &str) -> std::path::PathBuf {
+    let root = project(name, true);
+    std::fs::create_dir_all(root.join("game/src")).unwrap();
+    std::fs::write(
+        root.join("game/Cargo.toml"),
+        "[package]\nname = \"dealer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nvelay_core = \"*\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("game/src/lib.rs"), source).unwrap();
+    image::RgbaImage::from_pixel(64, 80, image::Rgba([200, 60, 60, 255])).save(root.join(".velay/picture.png")).unwrap();
+    root
+}
+
+const DEALER: &str = r#"use velay_core::{Game, Schedule, UiPanel, World};
+
+fn deal(w: &mut World) {
+    if w.find("dealt").is_none() {
+        let e = w.spawn();
+        w.set_name(e, Some("dealt".into())).unwrap();
+        w.insert(e, UiPanel { size: [80.0, 112.0], ..Default::default() });
+    }
+}
+
+fn schedule() -> Schedule {
+    let mut s = Schedule::new();
+    s.add("deal", deal);
+    s
+}
+
+pub const GAME: Game = Game { name: "dealer", setup: |_| {}, schedule };
+"#;
+
+/// The picture standing in for the game in a frame, and how solid it is.
+fn cover(world: &velay_core::World) -> Option<f32> {
+    world.view::<velay_core::UiImage>().iter().find(|(_, i)| i.texture.ends_with(".velay/picture.png")).map(|(_, i)| i.opacity)
+}
+
+/// One test builds game code at a time (each is a compiler run, and they time out together).
+static ONE_BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A game with code of its own opens at once: its last picture stands where the game will be,
+/// with a line saying it's loading, while the code is built off the window's thread. The live
+/// game then takes the picture's place, and the next time the world opens nothing is built.
+#[test]
+fn the_worlds_picture_stands_in_while_its_code_loads() {
+    let _one = ONE_BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    let root = world_with_code("loading", DEALER);
+    let picture = std::fs::read(root.join(".velay/picture.png")).unwrap();
+    let mut s = Studio::open(&root, velay_core::Game::empty()).unwrap();
+    s.load_code(false);
+    // At once, before any code is in: the picture, not the world without its code.
+    s.update();
+    let (world, _) = s.frame_world(1280, 720);
+    assert_eq!(cover(&world), Some(1.0), "the picture stands in for the game");
+    assert!(world.find("tower").is_none(), "the world without its code isn't shown as the game");
+    let st = s.overlay_state();
+    assert!(st.waiting && matches!(st.sphere, Sphere::Working));
+    assert!(matches!(st.note.as_deref(), Some("Loading the game" | "Building the game")), "{:?}", st.note);
+    assert_eq!(std::fs::read(root.join(".velay/picture.png")).unwrap(), picture, "and it isn't redrawn without the code");
+
+    wait(&mut s, 240, "the game's code to load", |s| !s.overlay_state().waiting);
+    // The live game, with the picture fading off it, then the game alone.
+    s.update();
+    let (world, _) = s.frame_world(1280, 720);
+    assert!(world.find("dealt").is_some() && world.find("tower").is_some(), "the game as its code draws it");
+    assert!(cover(&world).is_some_and(|o| o > 0.0), "the picture gives way, it isn't cut");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(cover(&s.frame_world(1280, 720).0), None);
+    let st = s.overlay_state();
+    assert!(st.note.is_none() && matches!(st.sphere, Sphere::Idle), "{:?} {:?}", st.note, st.sphere);
+    let perf = s.engine.call("perf.stats", json!({})).unwrap();
+    assert_eq!(perf["last_code"], "built", "{perf:#}");
+    drop(s);
+
+    // Opened again with nothing changed: the kept library is loaded, and nothing is compiled.
+    let mut s = Studio::open(&root, velay_core::Game::empty()).unwrap();
+    let t0 = std::time::Instant::now();
+    s.load_code(true);
+    let loaded = t0.elapsed();
+    s.update();
+    let (world, _) = s.frame_world(1280, 720);
+    assert!(world.find("dealt").is_some() && cover(&world).is_none());
+    assert_eq!(s.engine.call("perf.stats", json!({})).unwrap()["last_code"], "reused");
+    assert!(loaded.as_secs_f64() < 1.0, "loading the kept library took {loaded:?}");
+}
+
+/// A game whose code doesn't build still opens: its picture stays, the loading line gives way
+/// to a plain one, and when the source is fixed the game comes in without anyone asking.
+#[test]
+fn a_game_whose_code_doesnt_build_keeps_its_picture_and_says_so() {
+    let _one = ONE_BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    let root = world_with_code("broken", &DEALER.replace("is_none()", "is_none("));
+    let picture = std::fs::read(root.join(".velay/picture.png")).unwrap();
+    let mut s = Studio::open(&root, velay_core::Game::empty()).unwrap();
+    s.load_code(true);
+    s.update();
+    let st = s.overlay_state();
+    assert!(st.waiting, "there is still no game to show");
+    assert_eq!(st.note.as_deref(), Some("The game's code doesn't build yet"));
+    assert!(matches!(st.sphere, Sphere::Idle), "nothing is being worked on any more: {:?}", st.sphere);
+    assert_eq!(cover(&s.frame_world(1280, 720).0), Some(1.0), "the picture stays");
+    assert_eq!(std::fs::read(root.join(".velay/picture.png")).unwrap(), picture);
+    // Play says the same, and what to do.
+    s.toggle_play();
+    wait(&mut s, 240, "Play to give up", |s| s.overlay_state().subtitle.is_some());
+    let said = s.overlay_state().subtitle.unwrap().0;
+    assert_eq!(said, "I couldn't start the game: its code doesn't build yet. Ask me to fix it.");
+    assert!(!s.playing());
+
+    // Fixed (by an agent, or in an editor): the studio builds it and the game takes its place.
+    std::fs::write(root.join("game/src/lib.rs"), DEALER).unwrap();
+    wait(&mut s, 240, "the fixed code to load", |s| !s.overlay_state().waiting);
+    s.update();
+    assert!(s.frame_world(1280, 720).0.find("dealt").is_some());
+}

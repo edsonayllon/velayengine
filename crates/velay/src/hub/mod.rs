@@ -11,9 +11,12 @@
 //! the normal renderer, rebuilt every frame from the hub's state (it is a few dozen entities).
 //! Projects come from folders saved in `$VELAY_HOME/hub.json` (scanned two levels deep) and from
 //! the projects most recently opened with `velay play`, `view`, `studio` or `new`. A world opens
-//! in the studio as a child process: projects with their own binary (a `Cargo.toml` with
-//! `src/main.rs` at the project root) run through `cargo run`, so their Rust systems are in; the
-//! rest run on the stock engine.
+//! in the studio as a child process, on this engine's own binary: the window is up at once, and
+//! a game with code of its own has it loaded into the studio while its last picture stands in
+//! (`velay studio` keeps the built library, so an unchanged game isn't built again). Only a
+//! project whose code can't be loaded that way (its own binary, a `Cargo.toml` with
+//! `src/main.rs`, and no game crate the engine can build) still runs through `cargo run`, which
+//! shows nothing until the binary is built.
 //!
 //! Each world is one window. It opens in the hub's place, the hub hides once its first frame is
 //! on screen (until then the tile says it's opening, which may be a build), and the hub comes
@@ -192,6 +195,8 @@ pub struct Entry {
     /// Its picture, once made ([`pictures`]).
     pub picture: Option<Picture>,
     /// The project's own game binary (its `Cargo.toml`), run in place of the stock engine.
+    /// `None` when the studio can load the game's code itself ([`hot_loads`]): that opens at
+    /// once, where `cargo run` shows nothing until it has built and linked the binary.
     pub manifest: Option<PathBuf>,
 }
 
@@ -200,9 +205,9 @@ impl Entry {
         let project = Project::open(root).ok()?;
         Some(Entry {
             root: root.to_path_buf(),
-            name: project.config.name,
             picture: pictures::cached(root),
-            manifest: own_binary(root).or_else(|| own_binary(root.parent()?)),
+            manifest: if hot_loads(&project) { None } else { own_binary(root).or_else(|| own_binary(root.parent()?)) },
+            name: project.config.name,
         })
     }
 
@@ -236,6 +241,17 @@ impl Entry {
         cmd.arg("studio").arg("--project").arg(&self.root).current_dir(&self.root);
         Ok(cmd)
     }
+}
+
+/// Whether the studio, on this engine's binary, can build and load the project's game code
+/// while it runs: the project has a game crate (`velay.json` `game_crate`, or `game/`) that is a
+/// library, and this is a development build of the engine on a system that can load one.
+fn hot_loads(project: &Project) -> bool {
+    let code = project.game_crate_dir();
+    cfg!(unix)
+        && code.join("Cargo.toml").is_file()
+        && code.join("src/lib.rs").is_file()
+        && velay_server::engine_target_dir().is_some()
 }
 
 /// The `Cargo.toml` of a crate at `dir` that builds a binary (`src/main.rs` or a `[[bin]]`).
@@ -1865,6 +1881,45 @@ mod tests {
         let args: Vec<String> = e.command().unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..3], ["run", "--quiet", "--manifest-path"]);
         assert!(args.ends_with(&["studio".into(), "--project".into(), tmp.to_string_lossy().into_owned()]));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// A game whose code the studio can load opens on the engine's own binary, so its window is
+    /// up at once; `cargo run`, which shows nothing until the game's binary is built, is only
+    /// for a game that has no other way to get its code in.
+    #[test]
+    fn a_world_whose_code_the_studio_loads_opens_on_the_engine_at_once() {
+        let tmp = std::env::temp_dir().join(format!("velay_hub_hot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // The crate holds the world in a subfolder, builds a binary, and is also a library the
+        // world names as its game crate.
+        let world = tmp.join("project");
+        project(&world, "Hot");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"hot\"\n").unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(tmp.join("src/lib.rs"), "").unwrap();
+        assert_eq!(Entry::read(&world).unwrap().manifest, Some(tmp.join("Cargo.toml")), "not named yet: cargo run");
+        let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(world.join("velay.json")).unwrap()).unwrap();
+        cfg["game_crate"] = "..".into();
+        std::fs::write(world.join("velay.json"), cfg.to_string()).unwrap();
+        let e = Entry::read(&world).unwrap();
+        assert_eq!(e.manifest, None);
+        let cmd = e.command().unwrap();
+        assert_eq!(cmd.get_program(), std::env::current_exe().unwrap().as_os_str(), "the engine's own binary");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["studio", "--project", &world.to_string_lossy()]);
+        // The usual place for a world's code, `game/`, is found without being named.
+        let plain = tmp.join("plain");
+        project(&plain, "Plain");
+        std::fs::write(plain.join("Cargo.toml"), "[package]\nname = \"plain\"\n").unwrap();
+        std::fs::create_dir_all(plain.join("src")).unwrap();
+        std::fs::write(plain.join("src/main.rs"), "fn main() {}").unwrap();
+        assert!(Entry::read(&plain).unwrap().manifest.is_some());
+        std::fs::create_dir_all(plain.join("game/src")).unwrap();
+        std::fs::write(plain.join("game/Cargo.toml"), "[package]\nname = \"plain_game\"\n").unwrap();
+        std::fs::write(plain.join("game/src/lib.rs"), "").unwrap();
+        assert_eq!(Entry::read(&plain).unwrap().manifest, None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

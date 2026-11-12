@@ -123,6 +123,92 @@ fn picture_is_current(root: &Path, build: &str) -> bool {
         && std::fs::read_to_string(root.join(PICTURE_BUILD)).is_ok_and(|b| b == build)
 }
 
+/// Where the cover stands among what's drawn on the screen: over anything of the game's, under
+/// everything of the studio's.
+const COVER_Z: i32 = 70;
+
+/// Why the game's code couldn't be loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trouble {
+    /// It doesn't compile.
+    Broken,
+    /// Velay itself was rebuilt while this studio was open: code built now would no longer match
+    /// the studio that would load it, so the engine refuses to build any.
+    EngineChanged,
+}
+
+impl Trouble {
+    /// The quiet line that stays while this is so.
+    fn note(self) -> &'static str {
+        match self {
+            Trouble::Broken => "The game's code doesn't build yet",
+            Trouble::EngineChanged => "Velay was updated. Close this window and open the game again.",
+        }
+    }
+
+    /// Why Play can't start the game, after "I couldn't start the game: ".
+    fn stops_play(self) -> &'static str {
+        match self {
+            Trouble::Broken => "its code doesn't build yet. Ask me to fix it.",
+            Trouble::EngineChanged => {
+                "Velay was updated while this window was open. Close it and open the game again."
+            }
+        }
+    }
+}
+
+/// Where the game's own code stands, shared with the threads that build and load it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CodeLoad {
+    /// The game's code is still to come: what the studio could draw is the world without it,
+    /// which isn't the game. Until the code is in, the world's last picture stands in its place.
+    waiting: bool,
+    /// The code is being loaded for the first time since the studio opened.
+    loading: bool,
+    /// That load is a build (the compiler is running), not a kept library being loaded.
+    building: bool,
+    /// Why the last try didn't make it.
+    trouble: Option<Trouble>,
+}
+
+/// Builds the game's code (or finds the library kept from last time) and swaps it in, and notes
+/// how that went where the window's thread reads it.
+fn reload_code(engine: &Engine, code: &std::sync::Mutex<CodeLoad>) -> Result<(), Trouble> {
+    let outcome = match engine.call("code.reload", json!({})) {
+        Ok(v) if v["ok"] == true => Ok(()),
+        Ok(v) if v["engine_changed"] == true => Err(Trouble::EngineChanged),
+        _ => Err(Trouble::Broken),
+    };
+    let mut c = code.lock().unwrap_or_else(|e| e.into_inner());
+    (c.loading, c.building, c.trouble) = (false, false, outcome.err());
+    if outcome.is_ok() {
+        c.waiting = false;
+    }
+    outcome
+}
+
+/// What stands where the game will be while its code loads: the studio's ground over the whole
+/// window and, on it, the world's last picture, as tall as the window. Once the game is live
+/// both fade out together (`opacity`), so the game arrives through the picture, not in a cut.
+fn spawn_cover(world: &mut World, picture: Option<&Path>, opacity: f32) {
+    use crate::look::{Theme, alpha, hex, spawn_ui};
+    let ground = alpha(hex(Theme::DARK.dawn[1], 1.0), opacity);
+    spawn_ui(world, None, velay_core::UiPanel { size: [0.0, 0.0], color: ground, z: COVER_Z, ..Default::default() });
+    if let Some(picture) = picture {
+        spawn_ui(
+            world,
+            None,
+            velay_core::UiImage {
+                texture: picture.display().to_string(),
+                size: [0.0, 720.0],
+                opacity,
+                z: COVER_Z + 1,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 /// The game being played in the studio's window: a session stepped in real time on the
 /// person's own clicks and keys.
 struct PlayRun {
@@ -133,6 +219,11 @@ struct PlayRun {
     /// Text typed since the last tick, for the game's text fields.
     typed: String,
     screen: [f32; 2],
+    /// What the window says about itself, sent with each tick's input.
+    host: velay_core::HostState,
+    /// What the game asked of its host (a page to open, full screen, a buzz), until the window
+    /// takes them.
+    requests: Vec<velay_core::HostRequest>,
 }
 
 /// A demonstration being played: a session stepped in real time.
@@ -191,6 +282,15 @@ pub struct Studio {
     code_checked: Instant,
     /// A background build and load is under way.
     code_loading: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the game's code is in yet, and if not, why.
+    code: Arc<std::sync::Mutex<CodeLoad>>,
+    /// The cover (the world's picture, standing in for the game) has been on screen, and when
+    /// the live game began to replace it.
+    covered: bool,
+    uncovered_at: Option<Instant>,
+    /// Which milestones of opening have been reported to the engine: the first frame on screen,
+    /// and the first frame of the live game.
+    reached: [bool; 2],
     /// This binary has the game's code compiled in (it was started as the game's own binary,
     /// not the stock engine).
     built_in_game: bool,
@@ -322,6 +422,10 @@ impl Studio {
             code_dir: project.game_crate_dir(),
             code_checked: Instant::now(),
             code_loading: Arc::default(),
+            code: Arc::default(),
+            covered: false,
+            uncovered_at: None,
+            reached: [false; 2],
             built_in_game: game.name != Game::empty().name,
             play_start: None,
             listen: pref_on("listen"),
@@ -777,14 +881,16 @@ impl Studio {
         // has been loaded over it.
         let current = self.built_in_code_is_current();
         let code_lock = self.code_lock.clone();
+        let code = self.code.clone();
         let _ = self.engine.call("ui.status", json!({"note": "Starting the game"}));
         std::thread::spawn(move || {
             let started = (|| {
                 if has_code && !current {
+                    // After the load at opening, if that is still under way; with nothing changed
+                    // since, this finds the library already running and costs nothing.
                     let _one = code_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let built = engine.call("code.reload", json!({}))?;
-                    if built["ok"] != true {
-                        anyhow::bail!("its code doesn't build yet. Ask me to fix it.");
+                    if let Err(why) = reload_code(&engine, &code) {
+                        anyhow::bail!("{}", why.stops_play());
                     }
                 }
                 // The game being played is heard, as in `velay play`: worlds set up from here on
@@ -838,37 +944,70 @@ impl Studio {
         let engine = self.engine.clone();
         let code_lock = self.code_lock.clone();
         let loading = self.code_loading.clone();
+        let code = self.code.clone();
         loading.store(true, std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             let _one = code_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = engine.call("ui.status", json!({"note": updating}));
-            let built = engine.call("code.reload", json!({}));
-            let note = match built {
-                Ok(v) if v["ok"] == true => "",
-                _ => "The game's code doesn't build yet",
-            };
+            let note = reload_code(&engine, &code).map_or_else(Trouble::note, |()| "");
             let _ = engine.call("ui.status", json!({"note": note}));
             loading.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
 
-    /// Builds and loads the world's game code, if it has any, so the preview shows the game as
-    /// its code draws it from the moment the world opens. Off the window's thread unless `wait`.
-    /// A build that fails is left for Play to report; until then the preview is the world as saved.
+    /// Loads the world's game code, if it has any: the library kept from the last time it was
+    /// built, or a fresh build when its source (or the engine) has changed since. Off the
+    /// window's thread unless `wait`, so the window is up at once. Until the code is in, the
+    /// world's last picture stands where the game will be and a quiet line says it's loading
+    /// (the world without its code isn't the game, and would show as something else). A build
+    /// that fails leaves the picture up and says the code doesn't build yet; when the source
+    /// next changes it's tried again ([`Studio::follow_code`]).
     pub fn load_code(&self, wait: bool) {
         if !self.has_code() || self.built_in_code_is_current() {
             return;
         }
+        *self.code.lock().unwrap_or_else(|e| e.into_inner()) =
+            CodeLoad { waiting: true, loading: true, building: false, trouble: None };
         let engine = self.engine.clone();
         let code_lock = self.code_lock.clone();
+        let code = self.code.clone();
         let load = move || {
             let _one = code_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = engine.call("code.reload", json!({}));
+            let _ = reload_code(&engine, &code);
         };
         if wait {
             load();
         } else {
             std::thread::spawn(load);
+        }
+    }
+
+    /// Where the game's code stands, with whether the load under way has turned out to be a
+    /// build (the engine says when the compiler starts).
+    fn code_load(&self) -> CodeLoad {
+        let mut c = self.code.lock().unwrap_or_else(|e| e.into_inner());
+        if c.loading && !c.building {
+            c.building = self.engine.code_building();
+        }
+        *c
+    }
+
+    /// Whether the picture stands in for the game on this frame: its code isn't in yet, and
+    /// nothing is running that the person should be watching instead.
+    fn covering(&self) -> bool {
+        self.code_load().waiting && self.play.is_none() && self.demo.is_none()
+    }
+
+    /// The window drew a frame (or had it ready, while hidden): tells the engine when the first
+    /// one was, and when the first of the live game was (`perf.stats` reports both under `open`).
+    pub(crate) fn frame_shown(&mut self) {
+        if !self.reached[0] {
+            self.reached[0] = true;
+            self.engine.mark("window");
+        }
+        if !self.reached[1] && !self.code_load().waiting {
+            self.reached[1] = true;
+            self.engine.mark("live");
         }
     }
 
@@ -931,6 +1070,33 @@ impl Studio {
                 Some(d) => p.pointers.pressed(0, velay_core::PointerKind::Mouse, [pos.0, pos.1], d),
                 None => p.pointers.moved(0, velay_core::PointerKind::Mouse, [pos.0, pos.1]),
             }
+        }
+    }
+
+    /// The player's wheel (`fingers` false) or two fingers on a trackpad, in pixels, and a
+    /// trackpad pinch as a change of scale: see `velay_core::Pointer`'s `scroll`, `pan` and `pinch`.
+    pub fn play_scroll(&mut self, pos: (f32, f32), by: [f32; 2], fingers: bool, pinch: f32) {
+        if let Some(p) = &mut self.play {
+            let (mouse, at) = (velay_core::PointerKind::Mouse, [pos.0, pos.1]);
+            if pinch != 0.0 {
+                p.pointers.pinched(0, mouse, at, pinch);
+            } else if fingers {
+                p.pointers.panned(0, mouse, at, by);
+            } else {
+                p.pointers.scrolled(0, mouse, at, by);
+            }
+        }
+    }
+
+    /// As the game's host: tells the running game what the window knows about itself, and hands
+    /// over what the game has asked of it since the last frame.
+    pub(crate) fn play_host(&mut self, host: velay_core::HostState) -> Vec<velay_core::HostRequest> {
+        match &mut self.play {
+            Some(p) => {
+                p.host = host;
+                std::mem::take(&mut p.requests)
+            }
+            None => Vec::new(),
         }
     }
 
@@ -1169,6 +1335,12 @@ impl Studio {
     /// (they'd fight the hub's name band), unless the game is all screen UI and there's no scene
     /// without it. The hub can't draw this itself: it doesn't run the game's own code.
     fn write_picture(&mut self) {
+        // Not before the game's code is in: without it the picture would be of some other world,
+        // and it would replace the one standing in for the game right now.
+        if self.code_load().waiting {
+            self.picture_due = true;
+            return;
+        }
         self.picture_due = false;
         self.refresh_preview();
         let ui = !velay_ui::has_scene(&self.built_world());
@@ -1427,6 +1599,8 @@ impl Studio {
                         keys: BTreeSet::new(),
                         typed: String::new(),
                         screen: [0.0, 0.0],
+                        host: Default::default(),
+                        requests: Vec::new(),
                     });
                 }
                 Err(why) => self.fail(format!("I couldn't start the game: {why}")),
@@ -1445,9 +1619,20 @@ impl Studio {
                 input.pointers = p.pointers.next_tick();
                 input.screen = p.screen;
                 input.text = std::mem::take(&mut p.typed);
-                if let Err(e) = self.engine.call("sim.step", json!({"session": "play", "ticks": 1, "input": input})) {
-                    stopped = Some(format!("{e:#}"));
-                    break;
+                input.host = p.host;
+                match self.engine.call("sim.step", json!({"session": "play", "ticks": 1, "input": input})) {
+                    // The tick's events say what the game asked of its host.
+                    Ok(stepped) => p.requests.extend(
+                        stepped["events"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| velay_core::HostRequest::from_event(e["kind"].as_str()?, &e["data"])),
+                    ),
+                    Err(e) => {
+                        stopped = Some(format!("{e:#}"));
+                        break;
+                    }
                 }
                 p.ticked += 1;
                 steps += 1;
@@ -1551,12 +1736,30 @@ impl Studio {
         if self.hearing && matches!(sphere, Sphere::Idle) {
             sphere = Sphere::Listening;
         }
+        // Loading the game is work, and the sphere shows work the way it always does. A line
+        // says which work, and stays if it couldn't be done.
+        let code = self.code_load();
+        if code.waiting && code.loading && matches!(sphere, Sphere::Idle) {
+            sphere = Sphere::Working;
+        }
+        let code_note = match code {
+            CodeLoad { waiting: true, loading: true, building, .. } => {
+                Some(if building { "Building the game" } else { "Loading the game" })
+            }
+            CodeLoad { waiting: true, trouble, .. } => trouble.map(Trouble::note),
+            // With the game up, a build that fails is said once as it happens (the game carries
+            // on as it was). That Velay itself changed stays said: nothing built from here on
+            // will load until the window is opened again.
+            CodeLoad { trouble: Some(Trouble::EngineChanged), .. } => Some(Trouble::EngineChanged.note()),
+            _ => None,
+        };
         // Until the agent has a note of its own, the note is the person's words, in quotes.
         // Failing both, what an agent outside the studio says it is doing.
         let note = ui
             .note
             .clone()
             .or_else(|| self.taking_in.as_ref().map(|t| format!("“{t}”")))
+            .or_else(|| code_note.map(String::from))
             .or_else(|| ui.doing.clone());
         drop(ui);
         let subtitle = self.subtitle.as_ref().and_then(|(s, at)| {
@@ -1582,6 +1785,7 @@ impl Studio {
             mind_open: self.mind_open,
             tucked: self.tucked,
             playing: self.play.is_some(),
+            waiting: code.waiting,
             listen: self.listen,
             speak: self.speak,
             hands: {
@@ -1606,7 +1810,25 @@ impl Studio {
 
     /// The frame: the game (or demo) world with the overlay spawned into it, and its view.
     pub fn frame_world(&mut self, w: u32, h: u32) -> (World, View) {
-        let mut world = self.base_world();
+        // Until the game's code is in, the world's last picture stands where the game will be
+        // (on the studio's ground if it has none yet). Once it's in, the game is drawn and the
+        // picture fades off it.
+        let waiting = self.covering();
+        let cover = if waiting {
+            (self.covered, self.uncovered_at) = (true, None);
+            Some(1.0)
+        } else if self.covered {
+            let since = self.uncovered_at.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
+            self.covered = since < crate::look::PANEL;
+            self.covered.then(|| 1.0 - crate::look::ease_out(since / crate::look::PANEL))
+        } else {
+            None
+        };
+        let mut world = if waiting { World::new() } else { self.base_world() };
+        if let Some(opacity) = cover {
+            let picture = self.root.join(".velay/picture.png");
+            spawn_cover(&mut world, picture.is_file().then_some(picture.as_path()), opacity);
+        }
         let mut view = View::for_world(&world);
         // With the history open, the game is centred in the space to the right of the panel.
         if self.history_open {
@@ -2011,6 +2233,8 @@ struct App {
     mods: ModifiersState,
     last: Option<(World, View)>,
     error: Option<anyhow::Error>,
+    /// The game being played asked for the full screen: the window gives it back when Play ends.
+    game_fullscreen: bool,
 }
 
 impl App {
@@ -2031,8 +2255,23 @@ impl App {
         }
         self.studio.update();
         self.studio.set_play_screen(w as f32, h as f32);
+        // The studio's window is the playing game's host.
+        for request in self.studio.play_host(crate::window::host_state(Some(&g.window))) {
+            if let velay_core::HostRequest::Fullscreen(on) = request {
+                self.game_fullscreen = on;
+            }
+            crate::window::answer(request, Some(&g.window));
+        }
+        if self.game_fullscreen && !self.studio.playing() {
+            self.game_fullscreen = false;
+            crate::window::set_fullscreen(&g.window, false);
+        }
         let (world, view) = self.studio.frame_world(w, h);
         let drawn = g.draw(&world, &view);
+        // Hidden counts: the frame was ready, and nobody was kept waiting for it.
+        if !matches!(drawn, crate::window::Drawn::Retry) {
+            self.studio.frame_shown();
+        }
         self.pacer.drawn(drawn, Instant::now());
         self.last = Some((world, view));
     }
@@ -2166,6 +2405,14 @@ impl ApplicationHandler for App {
                 self.studio.play_pointer(self.cursor, None);
             }
             WindowEvent::CursorLeft { .. } => (self.inside, self.moved) = (false, true),
+            // While the game runs, the wheel and the trackpad are the player's.
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (by, fingers) = crate::window::wheel(delta);
+                self.studio.play_scroll(self.cursor, by, fingers, 0.0);
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                self.studio.play_scroll(self.cursor, [0.0; 2], true, delta as f32);
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 if let (Some(g), Some((world, view))) = (&self.gfx, &self.last) {
                     let (w, h) = g.size();
@@ -2213,6 +2460,10 @@ pub struct Capture {
     pub mind: bool,
     /// Draw the typed text selected (⌘A).
     pub selected: bool,
+    /// Draw the game's code as still to come, with the world's picture standing in for it:
+    /// `loading` (a kept library), `building` (the compiler), `failed` (it doesn't build) or
+    /// `updated` (Velay was rebuilt while the studio was open).
+    pub code: Option<String>,
 }
 
 /// `velay studio [DIR]`: opens the studio on a project (or draws one frame with `capture`).
@@ -2240,7 +2491,21 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
             studio.engine.call("ui.ask", json!({"question": question, "choices": parts.collect::<Vec<_>>()}))?;
         }
         studio.history_open = c.history;
-        studio.load_code(true);
+        match c.code.as_deref() {
+            None => studio.load_code(true),
+            Some(state) => {
+                *studio.code.lock().unwrap_or_else(|e| e.into_inner()) = CodeLoad {
+                    waiting: true,
+                    loading: matches!(state, "loading" | "building"),
+                    building: state == "building",
+                    trouble: match state {
+                        "failed" => Some(Trouble::Broken),
+                        "updated" => Some(Trouble::EngineChanged),
+                        _ => None,
+                    },
+                }
+            }
+        }
         studio.update();
         // A still frame shows what was said once it has arrived, not partway up from the sphere.
         if let Some((_, at)) = &mut studio.subtitle {
@@ -2276,6 +2541,7 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
         mods: ModifiersState::empty(),
         last: None,
         error: None,
+        game_fullscreen: false,
     };
     event_loop.run_app(&mut app)?;
     match app.error {

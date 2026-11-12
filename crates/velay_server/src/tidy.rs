@@ -8,6 +8,10 @@
 //! with different features), anything a hot build links to (`.velay/hot/libs`), and anything
 //! touched in the last minutes (a build in progress). What goes: older builds of each library,
 //! and incremental caches nobody has used for a week.
+//!
+//! A project's own hot builds (`.velay/hot/b_*`) are kept the same way by [`prune_hot`]: the
+//! newest few finished game libraries stay, because an unchanged game loads one instead of
+//! compiling, and the rest go.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +23,11 @@ pub const KEEP: usize = 4;
 const FRESH: Duration = Duration::from_secs(600);
 /// Incremental caches unused this long are dropped.
 const STALE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Finished game libraries kept in a project's hot folder: the one in use, and the ones before
+/// it (going back to code as it was, or opening the project with another build of the engine,
+/// loads one of those without compiling).
+pub const KEEP_HOT: usize = 3;
 
 /// What a tidy removed (or would remove, dry).
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
@@ -69,6 +78,41 @@ pub fn tidy_target(target: &Path, protect: &HashSet<PathBuf>, dry: bool) -> Repo
     for profile in profiles {
         report += prune_deps(&profile.join("deps"), KEEP, protect, dry);
         report += prune_incremental(&profile.join("incremental"), dry);
+    }
+    report
+}
+
+/// Keeps a project's hot-build folder (`.velay/hot`) from growing. The newest `keep` finished
+/// builds stay, newest by when each was last loaded (a finished build has a record, which every
+/// load rewrites), and `using` always does. Older ones go; so does a folder with no record that
+/// nobody has touched for minutes (a build that failed or was cut off, or one from before builds
+/// were kept). A library that is still loaded somewhere stays mapped after its file is gone.
+pub fn prune_hot(hot: &Path, keep: usize, using: Option<&Path>) -> Report {
+    let now = SystemTime::now();
+    let age = |p: &Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
+    let mut finished = Vec::new();
+    let mut report = Report::default();
+    let mut remove = |dir: &Path| {
+        let r = folder_size(dir);
+        if std::fs::remove_dir_all(dir).is_ok() {
+            report += r;
+        }
+    };
+    for e in std::fs::read_dir(hot).into_iter().flatten().flatten() {
+        let dir = e.path();
+        let build = dir.is_dir() && e.file_name().to_string_lossy().starts_with('b');
+        if !build || using == Some(dir.as_path()) {
+            continue;
+        }
+        match age(&dir.join(crate::hot::RECORD)) {
+            Some(used) => finished.push((used, dir)),
+            None if age(&dir).is_none_or(|a| a >= FRESH) => remove(&dir),
+            None => {}
+        }
+    }
+    finished.sort();
+    for (_, dir) in finished.into_iter().skip(keep.saturating_sub(using.is_some() as usize)) {
+        remove(&dir);
     }
     report
 }
@@ -182,5 +226,43 @@ mod tests {
         assert_eq!(r, Report { files: 2, bytes: 200 });
         assert!(made[0].exists() && !made[1].exists() && !made[2].exists() && made[6].exists());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_project_keeps_its_newest_few_game_libraries() {
+        let hot = std::env::temp_dir().join(format!("velay_tidy_hot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hot);
+        let now = SystemTime::now();
+        let aged = |p: &Path, secs: u64| {
+            // A folder can't be opened for writing; setting its time needs only that it's ours.
+            let f = std::fs::File::options().read(true).write(!p.is_dir()).open(p).unwrap();
+            f.set_modified(now - Duration::from_secs(secs)).unwrap()
+        };
+        // Five finished builds, b_0 loaded longest ago.
+        for i in 0..5u64 {
+            let dir = hot.join(format!("b_{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("lib.dylib"), vec![0u8; 100]).unwrap();
+            std::fs::write(dir.join(crate::hot::RECORD), b"{}").unwrap();
+            aged(&dir.join(crate::hot::RECORD), 3600 * (5 - i));
+        }
+        // A build cut off long ago, one from before builds were kept, and one under way now.
+        for (name, secs) in [("b_cut", 3600), ("b123_1", 3600), ("b_now", 0)] {
+            std::fs::create_dir_all(hot.join(name)).unwrap();
+            aged(&hot.join(name), secs);
+        }
+        // What isn't a build is never touched.
+        std::fs::create_dir_all(hot.join("incr")).unwrap();
+        std::fs::create_dir_all(hot.join("libs")).unwrap();
+        aged(&hot.join("libs"), 3600);
+
+        let r = prune_hot(&hot, 3, Some(&hot.join("b_1")));
+        let left = |name: &str| hot.join(name).exists();
+        assert!(left("b_1"), "the build in use stays, however old");
+        assert!(left("b_4") && left("b_3") && !left("b_2") && !left("b_0"), "then the newest, three in all");
+        assert!(!left("b_cut") && !left("b123_1") && left("b_now"), "unfinished ones go once they're stale");
+        assert!(left("incr") && left("libs"));
+        assert_eq!(r.files, 4, "two builds of a library and a record each");
+        std::fs::remove_dir_all(hot).ok();
     }
 }

@@ -1465,13 +1465,18 @@ impl Engine {
 
     fn code_build(&self, _p: Value) -> Result<Value> {
         let project = self.project.as_ref().context("code.build needs a project (start the server with --project)")?;
-        let mut hot = lock(&self.hot);
-        let outcome = crate::hot::build(&project.root, &project.game_crate_dir(), &mut hot)?;
+        // The build takes its own turn and locks the bookkeeping only in passing, so status and
+        // perf.stats answer while the compiler runs.
+        let outcome = crate::hot::build(&project.root, &project.game_crate_dir(), &self.hot)?;
         let report = outcome.report();
         match outcome {
-            BuildOutcome::Built { code, .. } => {
-                self.log(format!("code.build: build {} ok", code.build().unwrap_or(0)));
-                hot.pending = Some(Arc::new(code));
+            BuildOutcome::Built { code, reused, .. } => {
+                let how = if reused { "kept library reused" } else { "built" };
+                self.log(format!("code.build: build {} ok ({how})", code.build().unwrap_or(0)));
+                lock(&self.hot).pending = Some(Arc::new(code));
+            }
+            BuildOutcome::Failed { engine_changed: true, .. } => {
+                self.log("code.build refused: the engine was rebuilt after this server started")
             }
             BuildOutcome::Failed { errors, .. } => self.log(format!("code.build failed with {} errors", errors.len())),
         }
@@ -1491,13 +1496,25 @@ impl Engine {
             .pending
             .take()
             .context("nothing to reload: run code_build first (it failed or never ran)")?;
+        // The library that is already running (nothing it was built from has changed): there is
+        // nothing to swap, and every world and session carries on untouched.
+        let running = rd(&self.code).clone();
+        if code.kept_id().is_some() && code.kept_id() == running.kept_id() {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            lock(&self.hot).last_reload_ms = Some(ms);
+            return Ok(json!({
+                "ok": true, "build": running.build(), "game": running.name(), "reload_ms": round3(ms),
+                "build_ms": report.get("ms"), "reused": true, "unchanged": true,
+            }));
+        }
         let migrated = self.activate(code.clone())?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         lock(&self.hot).last_reload_ms = Some(ms);
         self.log(format!("code.reload: build {} active ({ms:.0} ms)", code.build().unwrap_or(0)));
         Ok(json!({
             "ok": true, "build": code.build(), "game": code.name(), "reload_ms": round3(ms),
-            "build_ms": report.get("ms"), "warning_count": report.get("warning_count"), "migrated": migrated,
+            "build_ms": report.get("ms"), "reused": report.get("reused"),
+            "warning_count": report.get("warning_count"), "migrated": migrated,
         }))
     }
 
@@ -1666,6 +1683,11 @@ impl Engine {
             "last_capture_ms": lock(&self.last_capture_ms).map(round3),
             "last_build_ms": hot.last_build_ms.map(round3),
             "last_reload_ms": hot.last_reload_ms.map(round3),
+            // Whether the last library was "built" by the compiler or "reused" from a kept build,
+            // and how long after the engine started the studio's window showed its first frame
+            // (`window_ms`) and the game with its code running (`live_ms`).
+            "last_code": hot.last_code,
+            "open": hot.opening(),
             "sessions": self.session_rows(),
             "trunk_ops_in_memory": rd(&self.trunk).entries.len(),
             "uptime_s": self.started.elapsed().as_secs(),

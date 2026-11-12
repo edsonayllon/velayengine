@@ -253,13 +253,16 @@ fn builtin_json() -> Value {
         {
             "name": "code.build",
             "description": "Compile the project's Rust game crate (game/ : Cargo.toml + src/lib.rs exporting `pub const GAME: velay_core::Game`). \
-    Returns ok, or compiler errors as [{file, line, column, message, code, rendered}]. Does not swap the running code; code_reload does.",
+    Returns ok, or compiler errors as [{file, line, column, message, code, rendered}]. Does not swap the running code; code_reload does. \
+    reused:true means nothing it was built from has changed and the library kept from the last build was loaded instead of compiling. \
+    engine_changed:true means the engine was rebuilt after this server started, so nothing can be built here until the server (the studio) is restarted.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "code.reload",
             "description": "Build (unless build:false) and hot-swap the game code while the server runs. Worlds and play sessions keep their \
-    entities, tick and input; sessions get the new systems. Returns compiler errors like code_build if the build fails.",
+    entities, tick and input; sessions get the new systems. Returns compiler errors like code_build if the build fails. \
+    unchanged:true means the code that is running is already this build, so nothing was swapped.",
             "inputSchema": {"type": "object", "properties": {"build": {"type": "boolean"}}}
         },
         {
@@ -270,6 +273,8 @@ fn builtin_json() -> Value {
         {
             "name": "perf.stats",
             "description": "Per-method latency percentiles (p50/p90/p99/max ms), session sim speed, capture and build times. \
+    last_code: whether the game code was last 'built' or 'reused' from a kept build (last_build_ms is then the load). open: ms from the engine \
+    starting to the studio's first frame (window_ms) and to the first frame of the game with its code running (live_ms). \
     frames: for a running dev build (session 'device'), its last ~600 frames as drawn on the device: fps, interval_ms (frame to frame, \
     what the player sees), cpu_ms, gpu_ms and gpu_stages (each {p50, p95, max}); gpu_timing false means the GPU can't time passes.",
             "inputSchema": {"type": "object", "properties": {}}

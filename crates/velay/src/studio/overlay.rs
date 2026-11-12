@@ -74,6 +74,9 @@ pub struct State {
     pub input: String,
     /// The game is running in the window: clicks and keys are the player's.
     pub playing: bool,
+    /// The game's code isn't in yet (it's loading, or couldn't be): its picture stands in for
+    /// it, and Play isn't the next step until there is a game to play.
+    pub waiting: bool,
     /// The microphone is on, which is hands-free: the bar steps aside and the sphere takes the
     /// foot of the screen. The microphone and a draft are never on screen together.
     pub listen: bool,
@@ -1087,7 +1090,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     // playing is the person's next step; once they're typing or being asked something, that
     // takes the fill and Play waits in glass.
     if st.has_game || st.playing {
-        let primary = !st.playing && st.input.trim().is_empty() && st.question.is_none();
+        let primary = !st.playing && !st.waiting && st.input.trim().is_empty() && st.question.is_none();
         let rect = [cx - 44.0, EDGE, 88.0, BUTTON];
         look::rest_shadow(b.world, &T, rect, BUTTON * 0.5, 119);
         b.button(None, rect, if st.playing { "Stop" } else { "Play" }, primary, 120, Action::TogglePlay);
@@ -1486,6 +1489,7 @@ mod tests {
             banner: None,
             timelapse: None,
             playing: false,
+            waiting: false,
             listen: false,
             speak: true,
             hands: 0.0,
@@ -1799,6 +1803,11 @@ mod tests {
             };
             assert_eq!(filled(&st), want, "{:?} game={} input={:?}", st.mode, st.has_game, st.input);
         }
+        // While the game's code is still loading there is no game to play yet: Play is there
+        // (pressing it starts the game as soon as it can) but it isn't the next step.
+        let mut st = state(Mode::Voice, true);
+        st.waiting = true;
+        assert_eq!(filled(&st), vec![]);
         // The setup sheet: the first thing still to decide, then the way on.
         let row = |grant| SetupRow {
             title: "Microphone".into(),
