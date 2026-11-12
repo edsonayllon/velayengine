@@ -341,3 +341,232 @@ fn a_slider_follows_the_pointer_along_its_track() {
     sched.step(&mut w);
     assert_eq!(w.get::<UiSlider>(track).unwrap().value, 1.0, "past the end stays at the end");
 }
+
+fn focused(w: &World) -> Option<String> {
+    w.view::<UiButton>().iter().find(|(_, b)| b.focused).and_then(|(e, _)| w.name(e).map(String::from))
+}
+
+/// A dialog over the menu: a panel with two buttons, `yes` above `no`.
+fn dialog(w: &mut World, scoped: bool) -> EntityId {
+    let mut panel = json!({"UiPanel": {"anchor": "center", "size": [400, 300], "color": [0.1, 0.1, 0.1, 1], "z": 10}});
+    if scoped {
+        panel["UiFocusScope"] = json!({});
+    }
+    let d = spawn(w, "dialog", panel);
+    for (i, name) in ["yes", "no"].iter().enumerate() {
+        spawn(
+            w,
+            name,
+            json!({
+                "UiPanel": {"anchor": "top", "offset": [0, 40 + 80 * i], "size": [200, 60], "color": [0.3, 0.3, 0.3, 1]},
+                "UiButton": {"action": name},
+                "Parent": {"entity": d}
+            }),
+        );
+    }
+    d
+}
+
+#[test]
+fn a_requested_button_takes_focus_on_the_next_tick() {
+    let (mut w, mut s) = new_world();
+    menu(&mut w);
+    let wanted = id(&w, "levels");
+    velay_sim::request_focus(&mut w, wanted);
+    assert_eq!(focused(&w), None, "not before a tick");
+    // No input at all: the request alone is enough.
+    let ev = tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("levels"));
+    assert_eq!(ev.iter().find(|e| e.kind == "ui_focus").unwrap().name.as_deref(), Some("levels"));
+    // It is taken once: navigation moves on from there and nothing pulls focus back.
+    tick(&mut w, &mut s, vec![], &["ui_down"]);
+    assert_eq!(focused(&w).as_deref(), Some("settings"));
+    tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("settings"));
+}
+
+#[test]
+fn a_request_for_a_button_that_is_gone_hidden_or_disabled_is_ignored() {
+    let (mut w, mut s) = new_world();
+    menu(&mut w);
+    let wanted = id(&w, "play");
+    velay_sim::request_focus(&mut w, wanted);
+    tick(&mut w, &mut s, vec![], &[]);
+
+    let levels = id(&w, "levels");
+    w.set_json(levels, "UiButton", json!({"action": "levels", "enabled": false})).unwrap();
+    velay_sim::request_focus(&mut w, levels);
+    let ev = tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("play"), "disabled");
+    assert!(!kinds(&ev).contains(&"ui_focus"));
+
+    let settings = id(&w, "settings");
+    w.set_json(
+        settings,
+        "UiPanel",
+        json!({"anchor": "top", "offset": [0, 260], "size": [300, 60], "color": [0.2, 0.2, 0.2, 1], "visible": false}),
+    )
+    .unwrap();
+    velay_sim::request_focus(&mut w, settings);
+    tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("play"), "hidden");
+
+    w.despawn(settings);
+    velay_sim::request_focus(&mut w, settings);
+    tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("play"), "gone");
+
+    // A confirm on the tick a request lands clicks nothing: the player pressed for what they saw.
+    w.set_json(levels, "UiButton", json!({"action": "levels"})).unwrap();
+    velay_sim::request_focus(&mut w, levels);
+    let ev = tick(&mut w, &mut s, vec![], &["ui_confirm"]);
+    assert_eq!(focused(&w).as_deref(), Some("levels"));
+    assert!(!kinds(&ev).contains(&"ui_click"));
+}
+
+#[test]
+fn a_focus_scope_keeps_navigation_inside_the_dialog() {
+    let (mut w, mut s) = new_world();
+    menu(&mut w);
+    let wanted = id(&w, "levels");
+    velay_sim::request_focus(&mut w, wanted);
+    tick(&mut w, &mut s, vec![], &[]);
+
+    // The dialog comes up over the focused menu: focus moves in with no input from the player.
+    let d = dialog(&mut w, true);
+    let ev = tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("yes"), "focus elsewhere moves in, to the first button");
+    assert_eq!(ev.iter().find(|e| e.kind == "ui_focus").unwrap().name.as_deref(), Some("yes"));
+
+    // Navigation stays among the dialog's buttons, whichever way it is pushed.
+    for dir in ["ui_down", "ui_down", "ui_left", "ui_right", "ui_down"] {
+        tick(&mut w, &mut s, vec![], &[dir]);
+        tick(&mut w, &mut s, vec![], &[]);
+        assert_eq!(focused(&w).as_deref(), Some("no"), "after {dir}");
+    }
+    tick(&mut w, &mut s, vec![], &["ui_up"]);
+    tick(&mut w, &mut s, vec![], &[]);
+    tick(&mut w, &mut s, vec![], &["ui_up"]);
+    assert_eq!(focused(&w).as_deref(), Some("yes"), "up from the top stays at the top, not out to the menu");
+
+    // A request for a button outside is pulled back in.
+    let wanted = id(&w, "play");
+    velay_sim::request_focus(&mut w, wanted);
+    tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("yes"));
+
+    // Pointers are unaffected: the menu behind still clicks where the dialog doesn't cover it.
+    let ev = tap_at(&mut w, &mut s, [640.0, 130.0]);
+    assert_eq!(ev.iter().find(|e| e.kind == "ui_click").unwrap().name.as_deref(), Some("play"));
+
+    // Hidden, the scope lets go: navigation reaches the menu again.
+    w.set_json(d, "UiPanel", json!({"anchor": "center", "size": [400, 300], "visible": false})).unwrap();
+    tick(&mut w, &mut s, vec![], &[]);
+    tick(&mut w, &mut s, vec![], &["ui_down"]);
+    assert!(["play", "levels", "settings"].contains(&focused(&w).unwrap().as_str()), "{:?}", focused(&w));
+}
+
+#[test]
+fn the_topmost_scope_wins_and_one_without_buttons_holds_no_focus() {
+    let (mut w, mut s) = new_world();
+    menu(&mut w);
+    dialog(&mut w, true);
+    let wanted = id(&w, "no");
+    velay_sim::request_focus(&mut w, wanted);
+    tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("no"), "a request inside the scope is honoured");
+
+    // A second dialog on top, with one button.
+    let top = spawn(
+        &mut w,
+        "alert",
+        json!({"UiPanel": {"anchor": "center", "size": [300, 200], "color": [0, 0, 0, 1], "z": 20}, "UiFocusScope": {}}),
+    );
+    spawn(
+        &mut w,
+        "ok",
+        json!({"UiPanel": {"anchor": "center", "size": [100, 50], "color": [1, 1, 1, 1]}, "UiButton": {"action": "ok"}, "Parent": {"entity": top}}),
+    );
+    tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w).as_deref(), Some("ok"));
+    tick(&mut w, &mut s, vec![], &["ui_up"]);
+    assert_eq!(focused(&w).as_deref(), Some("ok"), "nowhere else to go");
+
+    // A scope with nothing to focus (a toast) leaves nothing focused, so confirm clicks nothing.
+    let ok = id(&w, "ok");
+    w.despawn(ok);
+    let wanted = id(&w, "yes");
+    velay_sim::request_focus(&mut w, wanted);
+    let ev = tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(focused(&w), None);
+    assert!(!kinds(&ev).contains(&"ui_focus"));
+    tick(&mut w, &mut s, vec![], &[]);
+    let ev = tick(&mut w, &mut s, vec![], &["ui_confirm"]);
+    assert!(!kinds(&ev).contains(&"ui_click"));
+}
+
+#[test]
+fn a_focused_slider_steps_with_left_and_right() {
+    use velay_core::UiSlider;
+    let (mut w, mut s) = new_world();
+    menu(&mut w);
+    // A settings row (a focusable button) with the slider's track inside it, below the menu.
+    let row = spawn(
+        &mut w,
+        "volume_row",
+        json!({"UiPanel": {"anchor": "top", "offset": [0, 340], "size": [300, 60], "color": [0.2, 0.2, 0.2, 1]}, "UiButton": {"action": ""}}),
+    );
+    let track = spawn(
+        &mut w,
+        "track",
+        json!({
+            "UiPanel": {"anchor": "right", "size": [150, 20], "color": [1, 1, 1, 1]},
+            "UiSlider": {"value": 0.5, "action": "volume"},
+            "Parent": {"entity": row}
+        }),
+    );
+    let value = |w: &World| w.get::<UiSlider>(track).unwrap().value;
+    velay_sim::request_focus(&mut w, row);
+    tick(&mut w, &mut s, vec![], &[]);
+
+    let ev = tick(&mut w, &mut s, vec![], &["ui_right"]);
+    assert!((value(&w) - 0.6).abs() < 1e-5, "{}", value(&w));
+    let slid = ev.iter().find(|e| e.kind == "ui_slide").expect("ui_slide, as a drag sends");
+    assert_eq!((slid.name.as_deref(), &slid.data["action"]), (Some("track"), &json!("volume")));
+    assert!((slid.data["value"].as_f64().unwrap() - 0.6).abs() < 1e-5);
+    assert_eq!(focused(&w).as_deref(), Some("volume_row"), "focus stays on the row");
+
+    // Held: no repeat. Pressed again, left: back down, and on to the end, where it stops quietly.
+    tick(&mut w, &mut s, vec![], &["ui_right"]);
+    assert!((value(&w) - 0.6).abs() < 1e-5);
+    for _ in 0..8 {
+        tick(&mut w, &mut s, vec![], &[]);
+        tick(&mut w, &mut s, vec![], &["ui_left"]);
+    }
+    assert_eq!(value(&w), 0.0);
+    tick(&mut w, &mut s, vec![], &[]);
+    let ev = tick(&mut w, &mut s, vec![], &["ui_left"]);
+    assert!(!kinds(&ev).contains(&"ui_slide"), "nothing changed at the end");
+
+    // Up and down still move focus off the row; there left and right navigate as ever.
+    tick(&mut w, &mut s, vec![], &[]);
+    tick(&mut w, &mut s, vec![], &["ui_up"]);
+    assert_eq!(focused(&w).as_deref(), Some("settings"));
+
+    // A button that is itself the slider steps too.
+    w.set_json(track, "UiButton", json!({"action": "volume:slide"})).unwrap();
+    velay_sim::request_focus(&mut w, track);
+    tick(&mut w, &mut s, vec![], &[]);
+    tick(&mut w, &mut s, vec![], &["ui_right"]);
+    assert!((value(&w) - 0.1).abs() < 1e-5);
+}
+
+#[test]
+fn a_trackpads_pan_scrolls_a_viewport_as_the_wheel_does() {
+    let (mut w, mut s) = new_world();
+    level_grid(&mut w);
+    let mut pan = Pointer::at(0, PointerKind::Mouse, PointerPhase::Hover, [300.0, 300.0]);
+    pan.pan = [0.0, 120.0];
+    tick(&mut w, &mut s, vec![pan], &[]);
+    assert_eq!(offset(&w), [0.0, 120.0]);
+}

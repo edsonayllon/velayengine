@@ -11,11 +11,22 @@
 //! - `tap`: a press and release on the same target without dragging, with the full hit: for the
 //!   world `{point, normal, uv, triangle, face}`, so a tap on a cube face names the cell;
 //! - `ui_click` on the button: `{action, via: "pointer" | "pad"}`;
-//! - `ui_focus` on the newly focused button.
+//! - `ui_focus` on the newly focused button;
+//! - `ui_slide` on a slider whose value changed: `{action, value}`.
 //!
 //! Navigation actions, edge-triggered: `ui_up`, `ui_down`, `ui_left`, `ui_right` move focus to
 //! the nearest focusable button in that direction; `ui_confirm` clicks the focused one. Moving
 //! focus scrolls its viewport so the button is in view.
+//!
+//! A focused button that is a `UiSlider`, or has one inside it (a settings row with its track),
+//! takes `ui_left` and `ui_right` for itself: each press moves the slider a tenth of its track
+//! ([`SLIDER_STEP`]) and emits `ui_slide`, as a drag does. `ui_up` and `ui_down` still move on.
+//!
+//! The game steers focus two ways. [`request_focus`] puts it on a button on the next tick.
+//! A `UiFocusScope` on a dialog keeps it inside: while one is on show, navigation moves only
+//! among the buttons under the topmost of them, and focus found elsewhere moves to the
+//! dialog's first button (or to none, if it has no button to take it). A `ui_confirm` on the
+//! tick focus was moved for the player clicks nothing: they pressed for what they saw.
 
 use crate::events::emit;
 use crate::pick::{Hit, Ray, camera_ray, raycast, raycast_panels};
@@ -23,13 +34,17 @@ use glam::Vec3;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use velay_core::{EntityId, Input, PointerKind, PointerPhase, UiButton, UiImage, UiPanel, UiScroll, UiText, World};
+use velay_core::{
+    EntityId, Input, PointerKind, PointerPhase, UiButton, UiFocusScope, UiImage, UiPanel, UiScroll, UiText, World,
+};
 use velay_ui::{Fonts, Layout};
 
 /// A drag must move this many pixels before it scrolls instead of tapping.
 const DRAG_SLOP: f32 = 8.0;
 const NAV: [(&str, [f32; 2]); 4] =
     [("ui_up", [0.0, -1.0]), ("ui_down", [0.0, 1.0]), ("ui_left", [-1.0, 0.0]), ("ui_right", [1.0, 0.0])];
+/// How far one `ui_left` or `ui_right` moves a focused slider, as a share of its track.
+pub const SLIDER_STEP: f32 = 0.1;
 
 /// What a pointer is over.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -98,6 +113,28 @@ pub struct Pointers {
     pub over: BTreeMap<u32, PointerTarget>,
     fonts: Option<Fonts>,
     image_sizes: BTreeMap<String, Option<(u32, u32)>>,
+    /// What focus being inside the topmost `UiFocusScope` was last checked against (see
+    /// [`scope_key`]): until it moves, the answer stands and a tick with no input lays nothing out.
+    scope_checked: Option<[u64; 6]>,
+}
+
+/// Everything that decides whether focus sits inside the topmost focus scope: the scopes, what
+/// is on show and under what (panels, text, pictures, parents) and the focused button. `None`
+/// when there is nothing to check (no scope, or no focus to move).
+fn scope_key(world: &World) -> Option<[u64; 6]> {
+    let scopes = world.view::<UiFocusScope>();
+    if scopes.is_empty() {
+        return None;
+    }
+    let focused = world.view::<UiButton>().iter().find(|(_, b)| b.focused).map(|(e, _)| e)?;
+    Some([
+        scopes.stamp(),
+        world.view::<UiPanel>().stamp(),
+        world.view::<UiText>().stamp(),
+        world.view::<UiImage>().stamp(),
+        world.view::<velay_core::Parent>().stamp(),
+        focused.0,
+    ])
 }
 
 /// A button the game wants focused, taken by `ui.pointers` on its next run.
@@ -231,10 +268,22 @@ fn scroll_by(world: &mut World, layout: &Layout, e: EntityId, delta: [f32; 2]) {
 /// System: pointers, buttons, focus and scrolling for this tick.
 /// Sets slider `s` from a pointer at `at` (layout pixels) along its track, and emits
 /// `ui_slide` when the value changes.
-fn slide(world: &mut World, layout: &Layout, s: EntityId, at: [f32; 2], events: &mut Vec<(&'static str, Option<EntityId>, Value)>) {
-    let (Some(el), Some(mut sl)) = (layout.get(s), world.get::<velay_core::UiSlider>(s)) else { return };
+fn slide(
+    world: &mut World,
+    layout: &Layout,
+    s: EntityId,
+    at: [f32; 2],
+    events: &mut Vec<(&'static str, Option<EntityId>, Value)>,
+) {
+    let Some(el) = layout.get(s) else { return };
     let r = el.rect;
-    let v = ((at[0] - r[0]) / r[2].max(1.0)).clamp(0.0, 1.0);
+    slide_to(world, s, (at[0] - r[0]) / r[2].max(1.0), events);
+}
+
+/// Sets slider `s` to `value` (kept within 0...1), and emits `ui_slide` when that changes it.
+fn slide_to(world: &mut World, s: EntityId, value: f32, events: &mut Vec<(&'static str, Option<EntityId>, Value)>) {
+    let Some(mut sl) = world.get::<velay_core::UiSlider>(s) else { return };
+    let v = value.clamp(0.0, 1.0);
     if (v - sl.value).abs() > 1e-4 {
         sl.value = v;
         events.push(("ui_slide", Some(s), json!({"action": sl.action, "value": v})));
@@ -253,7 +302,18 @@ pub fn ui_pointers(world: &mut World) {
         || !world.view::<velay_core::UiSlider>().is_empty();
     let has_presses = !world.resource_or_default::<Pointers>().presses.is_empty();
     let stale = world.view::<UiButton>().values().iter().any(|b| b.hovered || b.pressed);
-    if input.pointers.is_empty() && nav.is_none() && !confirm && !has_presses && !stale {
+    let request = world.resource_mut::<FocusRequest>().and_then(|r| r.0.take());
+    // A dialog that came up over the focused button takes focus without waiting for input.
+    let scope_due =
+        scope_key(world).is_some_and(|k| world.resource::<Pointers>().and_then(|p| p.scope_checked) != Some(k));
+    if input.pointers.is_empty()
+        && nav.is_none()
+        && !confirm
+        && !has_presses
+        && !stale
+        && request.is_none()
+        && !scope_due
+    {
         let st = world.resource_or_default::<Pointers>();
         st.over.clear();
         st.prev_held = input.held.clone();
@@ -286,13 +346,14 @@ pub fn ui_pointers(world: &mut World) {
             v["pos"] = json!(p.pos);
             v
         };
-        // The wheel scrolls whatever viewport is under the pointer.
-        if p.scroll != [0.0, 0.0]
+        // The wheel, or two fingers on a trackpad, scrolls whatever viewport is under the pointer.
+        let scrolled = p.scrolled();
+        if scrolled != [0.0, 0.0]
             && let Some(PointerTarget::Ui { entity, .. }) = &target
             && let Some(s) = scroll_of(world, &layouts[&space], *entity)
         {
             let unit = layouts[&space].unit;
-            scrolls.push((space, s, [p.scroll[0] / unit, p.scroll[1] / unit]));
+            scrolls.push((space, s, [scrolled[0] / unit, scrolled[1] / unit]));
         }
         match p.phase {
             PointerPhase::Hover => {}
@@ -314,7 +375,10 @@ pub fn ui_pointers(world: &mut World) {
                 if let Some(s) = slider {
                     slide(world, &layouts[&space], s, at, &mut events);
                 }
-                presses.insert(p.id, Press { target: target.clone(), space, start: at, last: at, scroll, dragged: false, slider });
+                presses.insert(
+                    p.id,
+                    Press { target: target.clone(), space, start: at, last: at, scroll, dragged: false, slider },
+                );
             }
             PointerPhase::Held => {
                 if let Some(press) = presses.get_mut(&p.id)
@@ -381,27 +445,45 @@ pub fn ui_pointers(world: &mut World) {
     }
     let layout = layouts.remove(&None).unwrap_or_default();
 
-    // Pad and keyboard focus.
-    if nav.is_some() || confirm {
-        let focused = world.view::<UiButton>().iter().find(|(_, b)| b.focused).map(|(e, _)| e);
-        if confirm && let Some(f) = focused {
-            let action = world.get::<UiButton>(f).map(|b| b.action).unwrap_or_default();
-            events.push(("ui_click", Some(f), json!({"action": action, "via": "pad"})));
-        }
-        if let Some(dir) = nav {
-            let next = next_focus(world, &layout, focused, dir);
-            if let Some(n) = next
-                && Some(n) != focused
-            {
-                {
-                    let mut buttons = world.view_mut::<UiButton>();
-                    for (e, b) in buttons.iter_mut() {
-                        b.focused = e == n;
-                    }
-                }
-                events.push(("ui_focus", Some(n), json!({})));
-                scroll_into_view(world, &layout, n);
-            }
+    // Pad and keyboard focus. First where the game wants it: a button it asked for, and inside
+    // the topmost dialog that keeps it.
+    let mut focused = world.view::<UiButton>().iter().find(|(_, b)| b.focused).map(|(e, _)| e);
+    let scope = focus_scope(world, &layout);
+    let before = focused;
+    if let Some(r) = request
+        && layout.get(r).is_some_and(|el| el.visible && el.opacity > 0.0)
+        && world.get::<UiButton>(r).is_some_and(|b| b.enabled)
+    {
+        focused = Some(r);
+    }
+    if let (Some(s), Some(f)) = (scope, focused)
+        && layout.up(f, |a| a == s).is_none()
+    {
+        focused = next_focus(world, &layout, None, [0.0, 1.0], scope);
+    }
+    let steered = focused != before;
+    if steered {
+        set_focus(world, &layout, focused, &mut events);
+    }
+    if confirm
+        && !steered
+        && let Some(f) = focused
+    {
+        let action = world.get::<UiButton>(f).map(|b| b.action).unwrap_or_default();
+        events.push(("ui_click", Some(f), json!({"action": action, "via": "pad"})));
+    }
+    if let Some(dir) = nav {
+        let slider = if dir[0] != 0.0 { focused.and_then(|f| slider_under(world, &layout, f)) } else { None };
+        if let Some(s) = slider {
+            // Left and right are the slider's while it has focus.
+            let value = world.get::<velay_core::UiSlider>(s).map(|sl| sl.value).unwrap_or(0.0);
+            // Kept to four places, so ten steps down from the top land on 0 and not just above it.
+            let stepped = ((value + dir[0] * SLIDER_STEP) * 1e4).round() / 1e4;
+            slide_to(world, s, stepped, &mut events);
+        } else if let Some(n) = next_focus(world, &layout, focused, dir, scope)
+            && Some(n) != focused
+        {
+            set_focus(world, &layout, Some(n), &mut events);
         }
     }
 
@@ -420,15 +502,75 @@ pub fn ui_pointers(world: &mut World) {
     for (kind, e, data) in events {
         emit(world, kind, e, data);
     }
+    // Read after this tick's own writes, so only a change from outside asks for another look.
+    let checked = scope_key(world);
     let st = world.resource_or_default::<Pointers>();
     st.presses = presses;
     st.over = over;
     st.prev_held = input.held.clone();
+    st.scope_checked = checked;
+}
+
+/// The topmost element on show that keeps focus inside it (`UiFocusScope`), if any.
+fn focus_scope(world: &World, layout: &Layout) -> Option<EntityId> {
+    let scopes = world.view::<UiFocusScope>();
+    if scopes.is_empty() {
+        return None;
+    }
+    layout
+        .elements
+        .iter()
+        .rev()
+        .find(|el| el.visible && el.opacity > 0.0 && scopes.contains(el.entity))
+        .map(|el| el.entity)
+}
+
+/// The slider a focused button stands for: itself, or the first one on show inside it.
+fn slider_under(world: &World, layout: &Layout, button: EntityId) -> Option<EntityId> {
+    let sliders = world.view::<velay_core::UiSlider>();
+    if sliders.is_empty() {
+        return None;
+    }
+    if sliders.contains(button) {
+        return Some(button);
+    }
+    layout
+        .elements
+        .iter()
+        .find(|el| sliders.contains(el.entity) && el.visible && layout.up(el.entity, |a| a == button).is_some())
+        .map(|el| el.entity)
+}
+
+/// Puts pad and keyboard focus on `to` alone (or on nothing), announces it and brings it into
+/// view.
+fn set_focus(
+    world: &mut World,
+    layout: &Layout,
+    to: Option<EntityId>,
+    events: &mut Vec<(&'static str, Option<EntityId>, Value)>,
+) {
+    {
+        let mut buttons = world.view_mut::<UiButton>();
+        for (e, b) in buttons.iter_mut() {
+            b.focused = Some(e) == to;
+        }
+    }
+    if let Some(n) = to {
+        events.push(("ui_focus", Some(n), json!({})));
+        scroll_into_view(world, layout, n);
+    }
 }
 
 /// The focusable button nearest `from` in direction `dir` (or the top-left-most one when nothing
-/// has focus). Nearness weighs sideways offset double, so focus moves along rows and columns.
-fn next_focus(world: &World, layout: &Layout, from: Option<EntityId>, dir: [f32; 2]) -> Option<EntityId> {
+/// has focus), among those under `scope` when there is one. Nearness weighs sideways offset
+/// double, so focus moves along rows and columns.
+fn next_focus(
+    world: &World,
+    layout: &Layout,
+    from: Option<EntityId>,
+    dir: [f32; 2],
+    scope: Option<EntityId>,
+) -> Option<EntityId> {
     let buttons = world.view::<UiButton>();
     let center = |e: EntityId| layout.get(e).map(|el| [el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5]);
     // Inside a scroll viewport, buttons scrolled out of view still take focus (that is how a pad
@@ -438,6 +580,7 @@ fn next_focus(world: &World, layout: &Layout, from: Option<EntityId>, dir: [f32;
         .iter()
         .filter(|el| el.visible && el.opacity > 0.0)
         .filter(|el| buttons.get(el.entity).is_some_and(|b| b.enabled && b.focusable))
+        .filter(|el| scope.is_none_or(|s| layout.up(el.entity, |a| a == s).is_some()))
         .filter_map(|el| center(el.entity).map(|c| (el.entity, c)))
         .collect();
     let Some(from) = from.and_then(|f| center(f).map(|c| (f, c))) else {
@@ -488,7 +631,6 @@ fn scroll_into_view(world: &mut World, layout: &Layout, e: EntityId) {
         cur = pel.parent;
     }
 }
-
 
 /// Edge memory for [`ui_text_fields`]: which editing keys were held last tick.
 #[derive(Default)]
@@ -552,7 +694,8 @@ pub fn ui_text_fields(world: &mut World) {
         }
         // What the box shows: the value with a blinking caret while focused, else the placeholder.
         let caret = if f.focused && (tick / 30).is_multiple_of(2) { "|" } else { "" };
-        let shown = if f.value.is_empty() && !f.focused { f.placeholder.clone() } else { format!("{}{caret}", f.value) };
+        let shown =
+            if f.value.is_empty() && !f.focused { f.placeholder.clone() } else { format!("{}{caret}", f.value) };
         if let Some(mut t) = world.get::<UiText>(e)
             && t.text != shown
         {

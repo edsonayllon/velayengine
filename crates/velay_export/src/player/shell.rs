@@ -51,6 +51,8 @@ struct App {
     /// Held modifiers (Cmd/Ctrl+R restarts a dev build).
     mods: winit::keyboard::ModifiersState,
     error: Rc<RefCell<Option<anyhow::Error>>>,
+    /// The last tick whose host requests (`velay_core::HostRequest`) were answered.
+    host_tick: u64,
 }
 
 impl App {
@@ -65,6 +67,7 @@ impl App {
             cursor: (0.0, 0.0),
             mods: Default::default(),
             error: Rc::new(RefCell::new(None)),
+            host_tick: 0,
         }
     }
 
@@ -109,8 +112,27 @@ impl App {
             r.splash = None;
             r.session.reset_clock();
         }
+        self.input.host.fullscreen = window.fullscreen().is_some();
         let input = &mut self.input;
         r.session.advance_with(|| input.next_tick());
+        // What the game asked of its host on the ticks just run. This shell answers
+        // `fullscreen`; opening a page and buzzing a pad are each platform's own to add.
+        let tick = r.session.world.resource::<velay_core::Time>().map_or(0, |t| t.tick);
+        if tick < self.host_tick {
+            // The game was restarted: its ticks count from the start again.
+            self.host_tick = 0;
+        }
+        if let Some(events) = r.session.world.resource::<velay_sim::Events>() {
+            for e in events.since(self.host_tick + 1) {
+                if let Some(velay_core::HostRequest::Fullscreen(on)) =
+                    velay_core::HostRequest::from_event(&e.kind, &e.data)
+                    && window.fullscreen().is_some() != on
+                {
+                    window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+                }
+            }
+        }
+        self.host_tick = tick;
         let view = r.session.view();
         r.screen.render(&r.session.world, &view);
         r.session.rendered(&mut r.screen.renderer);
@@ -262,13 +284,18 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => {
                 self.input.mouse_button(self.cursor.0, self.cursor.1, state == ElementState::Pressed);
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
-                    winit::event::MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
-                };
-                // Wheel down (negative y) shows content further down.
-                self.input.wheel(self.cursor.0, self.cursor.1, -dx, -dy);
+            // Wheel down (negative y) shows content further down. A wheel scrolls by the line;
+            // by the pixel is two fingers on a trackpad, which the game hears as a pan.
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                winit::event::MouseScrollDelta::LineDelta(x, y) => {
+                    self.input.wheel(self.cursor.0, self.cursor.1, -x * 40.0, -y * 40.0);
+                }
+                winit::event::MouseScrollDelta::PixelDelta(p) => {
+                    self.input.pan(self.cursor.0, self.cursor.1, -p.x as f32, -p.y as f32);
+                }
+            },
+            WindowEvent::PinchGesture { delta, .. } => {
+                self.input.pinch(self.cursor.0, self.cursor.1, delta as f32);
             }
             WindowEvent::CursorLeft { .. } => self.input.pointers.cancel(0),
             WindowEvent::Focused(false) => {

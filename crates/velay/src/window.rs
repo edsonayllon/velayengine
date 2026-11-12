@@ -3,13 +3,22 @@
 //!   person can watch agents work;
 //! - **play**: runs the game itself, with keyboard input, from the project's saved world. This is
 //!   the runtime that exported games ship.
+//!
+//! The window is also the game's host: each tick's input carries what it knows about itself
+//! ([`host_state`]: full screen, the local time zone), and after each tick it answers what the
+//! game asked of it (`velay_core::HostRequest`: open a page, go full screen, buzz the pad).
+//! The studio's Play does the same through these functions.
+//!
+//! A trackpad is told from a wheel by how it scrolls ([`wheel`]): by the pixel is two fingers
+//! (a pointer's `pan`), by the line is a wheel's notches (its `scroll`). A pinch is its own
+//! gesture (`pinch`).
 
 use anyhow::Result;
 use glam::{Quat, Vec3};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use velay_core::{Game, Input, Schedule, Time, World};
+use velay_core::{Game, HostRequest, Input, Schedule, Time, World};
 use velay_render::{Gpu, Renderer, View, wgpu};
 use velay_server::Update;
 use winit::application::ApplicationHandler;
@@ -71,8 +80,114 @@ pub(crate) fn show_hub() {
 /// Parses a [`HUB_FRAME`] value: `x,y,w,h`.
 pub(crate) fn parse_frame(s: &str) -> Option<(i32, i32, u32, u32)> {
     let mut it = s.split(',').map(str::trim);
-    let frame = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+    let frame =
+        (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
     (it.next().is_none() && frame.2 > 0 && frame.3 > 0).then_some(frame)
+}
+
+/// What the game in `world` asked of its host on the tick it just ran, in order.
+pub(crate) fn host_requests(world: &World) -> Vec<HostRequest> {
+    let Some(events) = world.resource::<velay_sim::Events>() else { return Vec::new() };
+    let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
+    let mut out: Vec<HostRequest> = events
+        .events
+        .iter()
+        .rev()
+        .take_while(|e| e.tick >= tick)
+        .filter(|e| e.tick == tick)
+        .filter_map(|e| HostRequest::from_event(&e.kind, &e.data))
+        .collect();
+    out.reverse();
+    out
+}
+
+/// Does what the game asked, as far as this host can. `window` is the one the game is shown in.
+pub(crate) fn answer(request: HostRequest, window: Option<&Window>) {
+    match request {
+        HostRequest::OpenUrl(url) => open_url(&url),
+        HostRequest::Fullscreen(on) => {
+            if let Some(w) = window {
+                set_fullscreen(w, on);
+            }
+        }
+        HostRequest::Rumble { strength, seconds } => {
+            #[cfg(not(target_os = "android"))]
+            crate::pad::rumble(strength, seconds);
+            #[cfg(target_os = "android")]
+            let _ = (strength, seconds);
+        }
+    }
+}
+
+/// Fills the screen with `window` (on its own monitor, without changing the display's mode), or
+/// makes it a window again.
+pub(crate) fn set_fullscreen(window: &Window, on: bool) {
+    if window.fullscreen().is_some() != on {
+        window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+    }
+}
+
+/// What this host tells the game with each tick's input.
+pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
+    velay_core::HostState {
+        fullscreen: window.is_some_and(|w| w.fullscreen().is_some()),
+        utc_offset_minutes: utc_offset_minutes(),
+    }
+}
+
+/// Minutes the system's clock is ahead of UTC now. Asked of the system at most once a minute,
+/// so a daylight-saving change during a long session still arrives.
+pub(crate) fn utc_offset_minutes() -> i32 {
+    static LAST: Mutex<Option<(Instant, i32)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, minutes)) if at.elapsed() < Duration::from_secs(60) => minutes,
+        _ => {
+            let minutes = chrono::Local::now().offset().local_minus_utc() / 60;
+            *last = Some((Instant::now(), minutes));
+            minutes
+        }
+    }
+}
+
+/// Opens `url` in the player's browser. Anything but a web address is ignored and logged.
+pub(crate) fn open_url(url: &str) {
+    if !velay_core::is_web_url(url) {
+        log::warn!("open_url ignored: {url:?} is not an http or https address");
+        return;
+    }
+    // The address is one argument to the system's opener, never a shell's command line.
+    #[cfg(target_os = "macos")]
+    let opener = Some(("open", vec![url]));
+    #[cfg(target_os = "windows")]
+    let opener = Some(("rundll32", vec!["url.dll,FileProtocolHandler", url]));
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    let opener = Some(("xdg-open", vec![url]));
+    #[cfg(not(any(unix, target_os = "windows")))]
+    let opener: Option<(&str, Vec<&str>)> = None;
+    #[cfg(target_os = "android")]
+    let opener: Option<(&str, Vec<&str>)> = None;
+    let Some((program, args)) = opener else {
+        log::warn!("open_url: this platform has no browser to open {url:?} in");
+        return;
+    };
+    use std::process::{Command, Stdio};
+    match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        // Waited for off the window's thread, so the opener never lingers as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => log::warn!("open_url: couldn't run {program}: {e}"),
+    }
+}
+
+/// A scroll event as the game's pointer takes it: the delta in pixels with `Pointer::scroll`'s
+/// sign (+y scrolls content up), and whether it came by the pixel (two fingers on a trackpad:
+/// `Pointer::pan`) rather than by the line (a wheel's notches, 40 pixels each:
+/// `Pointer::scroll`).
+pub(crate) fn wheel(delta: MouseScrollDelta) -> ([f32; 2], bool) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => ([-x * 40.0, -y * 40.0], false),
+        MouseScrollDelta::PixelDelta(p) => ([-p.x as f32, -p.y as f32], true),
+    }
 }
 
 /// What became of a frame handed to [`Gfx::draw`].
@@ -362,6 +477,8 @@ impl App {
             }
             Mode::Play { schedule, .. } => {
                 let screen = self.gfx.as_ref().map(|g| g.size()).unwrap_or((0, 0));
+                let window = self.gfx.as_ref().map(|g| &*g.window);
+                let host = host_state(window);
                 let dt = self.world.resource::<Time>().map(|t| t.dt as f64).unwrap_or(1.0 / 60.0);
                 let now = self.sim_t0.elapsed().as_secs_f64();
                 // Fixed-step simulation decoupled from the frame rate; cap catch-up to avoid spirals.
@@ -374,10 +491,14 @@ impl App {
                     input.pointers = self.pointers.next_tick();
                     input.screen = [screen.0 as f32, screen.1 as f32];
                     input.text = std::mem::take(&mut self.typed);
+                    input.host = host;
                     self.world.insert_resource(input);
                     velay_net::pump(&mut self.world, &mut self.net);
                     self.save.pump(&mut self.world);
                     schedule.step(&mut self.world);
+                    for request in host_requests(&self.world) {
+                        answer(request, window);
+                    }
                     self.sim_accum += dt;
                     steps += 1;
                 }
@@ -650,14 +771,20 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
                 };
-                self.sent.0.push(serde_json::json!({"type": "scroll", "x": self.cursor.0, "y": self.cursor.1, "dx": -dx, "dy": -dy}));
+                self.sent.0.push(
+                    serde_json::json!({"type": "scroll", "x": self.cursor.0, "y": self.cursor.1, "dx": -dx, "dy": -dy}),
+                );
             }
             WindowEvent::MouseWheel { delta, .. } if matches!(self.mode, Mode::Play { .. }) => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
-                };
-                self.pointers.scrolled(0, velay_core::PointerKind::Mouse, [self.cursor.0, self.cursor.1], [-dx, -dy]);
+                let (at, (by, fingers)) = ([self.cursor.0, self.cursor.1], wheel(delta));
+                if fingers {
+                    self.pointers.panned(0, velay_core::PointerKind::Mouse, at, by);
+                } else {
+                    self.pointers.scrolled(0, velay_core::PointerKind::Mouse, at, by);
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } if matches!(self.mode, Mode::Play { .. }) => {
+                self.pointers.pinched(0, velay_core::PointerKind::Mouse, [self.cursor.0, self.cursor.1], delta as f32);
             }
             WindowEvent::CursorLeft { .. } => self.pointers.cancel(0),
             WindowEvent::MouseWheel { delta, .. } => {
@@ -715,6 +842,40 @@ mod tests {
             }
         }
         frames
+    }
+
+    #[test]
+    fn host_requests_are_read_from_the_ticks_events() {
+        use serde_json::json;
+        // Only the tick that just ran is answered, in the order the game asked.
+        let mut w = World::new();
+        velay_sim::setup(&mut w);
+        w.insert_resource(Time::default());
+        let mut s = velay_sim::schedule();
+        s.step(&mut w);
+        velay_sim::emit(&mut w, "fullscreen", None, json!({"on": true}));
+        s.step(&mut w);
+        velay_sim::emit(&mut w, "rumble", None, json!({"strength": 1.0, "seconds": 0.5}));
+        velay_sim::emit(&mut w, "tap", None, json!({}));
+        velay_sim::emit(&mut w, "open_url", None, json!({"url": "https://example.com"}));
+        assert_eq!(
+            host_requests(&w),
+            [HostRequest::Rumble { strength: 1.0, seconds: 0.5 }, HostRequest::OpenUrl("https://example.com".into())]
+        );
+    }
+
+    #[test]
+    fn a_trackpad_scrolls_by_the_pixel_and_a_wheel_by_the_line() {
+        let fingers = wheel(MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(6.0, -14.0)));
+        assert_eq!(fingers, ([-6.0, 14.0], true));
+        assert_eq!(wheel(MouseScrollDelta::LineDelta(0.0, 1.0)), ([0.0, -40.0], false), "one notch up");
+    }
+
+    #[test]
+    fn the_local_time_zone_is_a_whole_plausible_offset() {
+        let minutes = utc_offset_minutes();
+        assert!((-12 * 60..=14 * 60).contains(&minutes), "{minutes}");
+        assert_eq!(utc_offset_minutes(), minutes, "asked again within the minute: the same answer");
     }
 
     #[test]

@@ -7,6 +7,9 @@
 //!   tap or hold on the right half to jump. Every touch is also a pointer, so games pick and
 //!   press UI with it.
 //! - Mouse: a pointer (left button presses, the wheel scrolls).
+//! - Trackpad: two fingers pan and a pinch is its own gesture, both apart from the wheel
+//!   (`Pointer::pan`, `Pointer::pinch`), where the platform tells them apart.
+//! - The host's own facts (full screen, the time zone) ride along in [`InputState::host`].
 //! - Arrows/WASD and Enter also drive UI focus: `ui_up/down/left/right` and `ui_confirm`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +82,9 @@ pub struct InputState {
     pub screen: (f32, f32),
     /// Text typed since the last tick.
     typed: String,
+    /// What the host says about itself (full screen, the local time zone), sent with every
+    /// tick. The platform's shell keeps it current; what it doesn't know stays at its default.
+    pub host: velay_core::HostState,
 }
 
 impl InputState {
@@ -147,6 +153,17 @@ impl InputState {
         self.pointers.scrolled(0, PointerKind::Mouse, [x, y], [dx, dy]);
     }
 
+    /// Two fingers slid on a trackpad by `dx`,`dy` pixels at `x`,`y` (same sign as
+    /// [`InputState::wheel`]).
+    pub fn pan(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.pointers.panned(0, PointerKind::Mouse, [x, y], [dx, dy]);
+    }
+
+    /// A trackpad pinch at `x`,`y`: `delta` is the change of scale (positive spreading).
+    pub fn pinch(&mut self, x: f32, y: f32, delta: f32) {
+        self.pointers.pinched(0, PointerKind::Mouse, [x, y], delta);
+    }
+
     /// The input for the next fixed tick: [`InputState::current`] plus the pointers, each
     /// pointer edge delivered on exactly one tick.
     pub fn next_tick(&mut self) -> Input {
@@ -154,6 +171,7 @@ impl InputState {
         input.pointers = self.pointers.next_tick();
         input.screen = [self.screen.0, self.screen.1];
         input.text = std::mem::take(&mut self.typed);
+        input.host = self.host;
         input
     }
 
@@ -290,6 +308,24 @@ mod tests {
         assert!(i.held("jump"));
         s.key(Key::Jump, false);
         assert!(!s.current().held("jump"));
+    }
+
+    #[test]
+    fn a_trackpad_and_the_hosts_facts_reach_the_tick() {
+        let mut s = InputState::new(1000.0, 500.0);
+        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120 };
+        s.mouse_moved(10.0, 20.0);
+        s.wheel(10.0, 20.0, 0.0, 40.0);
+        s.pan(10.0, 20.0, 3.0, -5.0);
+        s.pinch(10.0, 20.0, 0.25);
+        let i = s.next_tick();
+        let p = i.pointer(0).unwrap();
+        assert_eq!((p.scroll, p.pan, p.pinch), ([0.0, 40.0], [3.0, -5.0], 0.25));
+        assert_eq!(i.host, velay_core::HostState { fullscreen: true, utc_offset_minutes: 120 });
+        // The gestures are taken once; the host's facts stay.
+        let i = s.next_tick();
+        assert_eq!((i.pointer(0).unwrap().pan, i.pointer(0).unwrap().pinch), ([0.0, 0.0], 0.0));
+        assert!(i.host.fullscreen);
     }
 
     #[test]

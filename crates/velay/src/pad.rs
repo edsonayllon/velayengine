@@ -11,10 +11,18 @@
 //! left stick's click is `run`.
 //!
 //! While a pad is connected, `pad_connected` is held, with its family when the name tells it:
-//! `pad_family_xbox`, `pad_family_playstation` or `pad_family_nintendo` (button prompts).
+//! `pad_family_xbox`, `pad_family_playstation`, `pad_family_nintendo` or `pad_family_steamdeck`
+//! (button prompts). On a Steam Deck every pad is the Deck's family, whatever its name: Steam
+//! Input presents the Deck's own controls as a generic pad, and its prompts are the ones the
+//! player is looking at ([`is_steam_deck`]).
 //! The first pad that has anything pressed or pushed is the one read.
+//!
+//! A game's `rumble {strength, seconds}` event buzzes that pad ([`rumble`]) through `gilrs`'s
+//! force feedback. `gilrs` has none on macOS, so there the request does nothing; nor does it
+//! without a pad, or on a pad without motors.
 
-use gilrs::{Axis, Button, Gilrs};
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
+use gilrs::{Axis, Button, GamepadId, Gilrs};
 use velay_core::Input;
 
 /// A stick inside this much of its centre is at rest.
@@ -26,7 +34,16 @@ const NAV_THRESHOLD: f32 = 0.5;
 /// support (the game then simply never sees a pad).
 pub struct Pads {
     gilrs: Option<Gilrs>,
+    /// The pad last read: the one a rumble buzzes.
+    in_use: Option<GamepadId>,
+    /// The buzz under way. Dropping it stops the motors, so it is kept until the next one.
+    buzz: Option<Effect>,
+    /// Running on a Steam Deck (worked out once).
+    steam_deck: bool,
 }
+
+/// The longest one `rumble` request may buzz, so a bad value can't leave the motors running.
+const MAX_RUMBLE_SECONDS: f32 = 5.0;
 
 impl Default for Pads {
     fn default() -> Self {
@@ -34,11 +51,36 @@ impl Default for Pads {
     }
 }
 
-fn family(name: &str) -> Option<&'static str> {
+/// Whether this is a Steam Deck (or anything else on SteamOS), from what Steam sets there (the
+/// `SteamDeck` and `SteamOS` environment variables) and the system's `/etc/os-release`.
+pub fn is_steam_deck(deck_env: &str, steamos_env: &str, os_release: &str) -> bool {
+    deck_env == "1"
+        || steamos_env == "1"
+        || os_release.lines().map(str::trim).any(|l| l == "ID=steamos" || l == "ID=\"steamos\"")
+}
+
+fn on_steam_deck() -> bool {
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let release = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/etc/os-release").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    is_steam_deck(&env("SteamDeck"), &env("SteamOS"), &release)
+}
+
+fn family(name: &str, steam_deck: bool) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
-    if n.contains("xbox") || n.contains("xinput") || n.contains("x-box") {
+    if steam_deck || n.contains("steam deck") || n.contains("steamdeck") {
+        Some("pad_family_steamdeck")
+    } else if n.contains("xbox") || n.contains("xinput") || n.contains("x-box") {
         Some("pad_family_xbox")
-    } else if n.contains("playstation") || n.contains("dualsense") || n.contains("dualshock") || n.contains("ps4") || n.contains("ps5") {
+    } else if n.contains("playstation")
+        || n.contains("dualsense")
+        || n.contains("dualshock")
+        || n.contains("ps4")
+        || n.contains("ps5")
+    {
         Some("pad_family_playstation")
     } else if n.contains("nintendo") || n.contains("switch") || n.contains("joy-con") || n.contains("pro controller") {
         Some("pad_family_nintendo")
@@ -56,7 +98,35 @@ impl Pads {
                 None
             }
         };
-        Pads { gilrs }
+        Pads { gilrs, in_use: None, buzz: None, steam_deck: on_steam_deck() }
+    }
+
+    /// Buzzes the pad in use at `strength` (0...1) for `seconds`, replacing any buzz under way;
+    /// a strength or time of 0 just stops that one. Nothing happens without a pad, on a pad
+    /// with no motors, or where the platform has no force feedback.
+    pub fn rumble(&mut self, strength: f32, seconds: f32) {
+        self.buzz = None;
+        let (Some(g), Some(id)) = (self.gilrs.as_mut(), self.in_use) else { return };
+        let Some((magnitude, ms)) = rumble_effect(strength, seconds) else { return };
+        if !g.connected_gamepad(id).is_some_and(|p| p.is_ff_supported()) {
+            return;
+        }
+        let length = Ticks::from_ms(ms);
+        let motor = |kind| BaseEffect {
+            kind,
+            scheduling: Replay { play_for: length, ..Default::default() },
+            envelope: Default::default(),
+        };
+        let effect = EffectBuilder::new()
+            .add_effect(motor(BaseEffectType::Strong { magnitude }))
+            .add_effect(motor(BaseEffectType::Weak { magnitude }))
+            .repeat(Repeat::For(length))
+            .gamepads(&[id])
+            .finish(g);
+        match effect.and_then(|e| e.play().map(|()| e)) {
+            Ok(e) => self.buzz = Some(e),
+            Err(e) => log::debug!("rumble unavailable: {e}"),
+        }
     }
 
     /// Adds the pads' state to `input`.
@@ -78,10 +148,11 @@ impl Pads {
             }
             chosen.get_or_insert(id);
         }
+        self.in_use = chosen;
         let Some(id) = chosen else { return };
         let pad = g.gamepad(id);
         input.held.insert("pad_connected".into());
-        if let Some(f) = family(pad.name()) {
+        if let Some(f) = family(pad.name(), self.steam_deck) {
             input.held.insert(f.into());
         }
         for (button, name) in [
@@ -160,15 +231,67 @@ pub fn apply(input: &mut Input) {
     PADS.with(|p| p.borrow_mut().get_or_insert_with(Pads::new).apply(input));
 }
 
+/// Buzzes the pad in use (see [`Pads::rumble`]); call it on the window's thread.
+pub fn rumble(strength: f32, seconds: f32) {
+    PADS.with(|p| p.borrow_mut().get_or_insert_with(Pads::new).rumble(strength, seconds));
+}
+
+/// A rumble request as the motors take it: the magnitude out of `u16::MAX` and the length in
+/// milliseconds, or `None` when it asks for no buzz at all.
+fn rumble_effect(strength: f32, seconds: f32) -> Option<(u16, u32)> {
+    // NaN is not positive either.
+    let positive = |v: f32| v > 0.0;
+    if !positive(strength) || !positive(seconds) {
+        return None;
+    }
+    let magnitude = (strength.min(1.0) * u16::MAX as f32).round() as u16;
+    let ms = (seconds.min(MAX_RUMBLE_SECONDS) * 1000.0).round() as u32;
+    (magnitude > 0 && ms > 0).then_some((magnitude, ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn families_are_read_from_the_pad_name() {
-        assert_eq!(family("Xbox Wireless Controller"), Some("pad_family_xbox"));
-        assert_eq!(family("DualSense Wireless Controller"), Some("pad_family_playstation"));
-        assert_eq!(family("Nintendo Switch Pro Controller"), Some("pad_family_nintendo"));
-        assert_eq!(family("Generic USB Joystick"), None);
+        assert_eq!(family("Xbox Wireless Controller", false), Some("pad_family_xbox"));
+        assert_eq!(family("DualSense Wireless Controller", false), Some("pad_family_playstation"));
+        assert_eq!(family("Nintendo Switch Pro Controller", false), Some("pad_family_nintendo"));
+        assert_eq!(family("Valve Steam Deck Controller", false), Some("pad_family_steamdeck"));
+        assert_eq!(family("Generic USB Joystick", false), None);
+    }
+
+    #[test]
+    fn on_a_steam_deck_every_pad_is_the_decks() {
+        // Steam Input shows the Deck's own controls as a generic Xbox pad.
+        assert_eq!(family("Microsoft X-Box 360 pad", true), Some("pad_family_steamdeck"));
+        assert_eq!(family("DualSense Wireless Controller", true), Some("pad_family_steamdeck"));
+
+        assert!(is_steam_deck("1", "", ""));
+        assert!(is_steam_deck("", "1", ""));
+        assert!(is_steam_deck("", "", "NAME=\"SteamOS\"\nID=steamos\nID_LIKE=arch\n"));
+        assert!(is_steam_deck("", "", "  ID=\"steamos\"  \n"));
+        assert!(!is_steam_deck("", "", "NAME=\"Arch Linux\"\nID=arch\n"));
+        assert!(!is_steam_deck("0", "", "ID_LIKE=steamos\n"), "only the system's own id counts");
+    }
+
+    #[test]
+    fn a_rumble_is_capped_and_an_empty_one_is_no_buzz() {
+        assert_eq!(rumble_effect(1.0, 0.25), Some((u16::MAX, 250)));
+        assert_eq!(rumble_effect(0.5, 0.1), Some((32768, 100)));
+        assert_eq!(rumble_effect(7.0, 600.0), Some((u16::MAX, 5000)), "too strong and too long are capped");
+        for (strength, seconds) in [(0.0, 1.0), (1.0, 0.0), (-1.0, 1.0), (1.0, -1.0), (f32::NAN, 1.0), (1.0, f32::NAN)]
+        {
+            assert_eq!(rumble_effect(strength, seconds), None, "{strength} for {seconds}s");
+        }
+    }
+
+    #[test]
+    fn a_rumble_with_no_pad_in_use_does_nothing() {
+        // No pad was ever read, so there is nothing to buzz: it must return quietly.
+        let mut pads = Pads { gilrs: None, in_use: None, buzz: None, steam_deck: false };
+        pads.rumble(1.0, 0.2);
+        assert!(pads.buzz.is_none());
     }
 }

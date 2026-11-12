@@ -33,6 +33,9 @@ image.workspace = true
 base64.workspace = true
 log.workspace = true
 env_logger.workspace = true
+# The local time zone (minutes ahead of UTC) the host hands a game with its input, so dates show
+# in the player's own time. Only the clock: no formatting, no parsing.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # Paste into and copy from the studio's text bar (text only, so no image support). Not on
 # Android, where arboard doesn't build: a game that depends on `velay` still exports there.

@@ -46,6 +46,86 @@ pub struct Input {
     /// `UiTextField` takes it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// What the host says about itself this tick (full screen, the local time zone).
+    #[serde(skip_serializing_if = "HostState::is_unset")]
+    pub host: HostState,
+}
+
+/// Facts about whatever is hosting the game (the play window, the studio, an exported player)
+/// that the game may show or act on. They arrive with the tick's input, like the screen size:
+/// the simulation never asks the system anything itself, and a recorded session replays them.
+/// A host that doesn't know a fact leaves its default.
+///
+/// The other direction is events the game emits and the host answers after the tick. A host
+/// that can't do one simply doesn't; none of them can fail the game.
+/// - `open_url {url}`: opens the page in the player's browser. Only `http://` and `https://`
+///   addresses are opened; anything else is ignored and logged.
+/// - `fullscreen {on}`: fills the screen, or returns to a window. [`HostState::fullscreen`]
+///   follows on a later tick.
+/// - `rumble {strength, seconds}`: buzzes the gamepad in use (`strength` 0...1). Nothing
+///   happens without a pad or a motor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct HostState {
+    /// The game fills the screen, whether it asked (`fullscreen` event) or the player used the
+    /// system's own control.
+    pub fullscreen: bool,
+    /// Minutes the player's clock is ahead of UTC (negative west of Greenwich), daylight saving
+    /// included, so a game can show dates in local time. 0 when the host doesn't say.
+    pub utc_offset_minutes: i32,
+}
+
+impl HostState {
+    /// Whether nothing is set (the default), so recorded input can leave it out.
+    pub fn is_unset(&self) -> bool {
+        *self == HostState::default()
+    }
+}
+
+/// Something a game asked of its host, read from an event of the tick ([`HostState`] lists the
+/// events). Hosts answer after the tick; one that can't simply doesn't.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostRequest {
+    /// `open_url {url}`. Hosts open it only if [`is_web_url`] says it is a web address.
+    OpenUrl(String),
+    /// `fullscreen {on}`.
+    Fullscreen(bool),
+    /// `rumble {strength, seconds}`: `strength` 0...1 (1 when left out), for `seconds` (a
+    /// tenth when left out).
+    Rumble { strength: f32, seconds: f32 },
+}
+
+impl HostRequest {
+    /// Reads an event as a host request, if it is one. A request missing what it asks for (an
+    /// `open_url` with no `url`, a `fullscreen` with no `on`) asks for nothing.
+    pub fn from_event(kind: &str, data: &serde_json::Value) -> Option<HostRequest> {
+        match kind {
+            "open_url" => Some(HostRequest::OpenUrl(data["url"].as_str()?.to_string())),
+            "fullscreen" => Some(HostRequest::Fullscreen(data["on"].as_bool()?)),
+            "rumble" => Some(HostRequest::Rumble {
+                strength: data["strength"].as_f64().unwrap_or(1.0) as f32,
+                seconds: data["seconds"].as_f64().unwrap_or(0.1) as f32,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `url` is a web address a host may open for a game: `http://` or `https://` and a
+/// host name, in its encoded form (ASCII only), with nothing in it a browser or a command line
+/// could read as something else (spaces, quotes, control characters).
+pub fn is_web_url(url: &str) -> bool {
+    let scheme = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    let rest = if scheme.starts_with("https://") {
+        &url[8..]
+    } else if scheme.starts_with("http://") {
+        &url[7..]
+    } else {
+        return false;
+    };
+    url.len() <= 2048
+        && rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
+        && url.bytes().all(|c| c.is_ascii_graphic() && !matches!(c, b'"' | b'\'' | b'`' | b'\\' | b'<' | b'>'))
 }
 
 /// Where the head is and which way it faces, in world space.
@@ -140,8 +220,29 @@ pub struct Pointer {
     /// World-space aim ray for [`PointerKind::XrAim`]; picking uses it instead of `pos`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ray: Option<PointerRay>,
-    /// Wheel or two-finger scroll this tick, in pixels (+y scrolls content up, as on a trackpad).
+    /// A mouse wheel's scroll this tick, in pixels (+y scrolls content up; one notch is 40).
+    /// Where the platform can't tell a trackpad from a wheel, a trackpad's scroll arrives here
+    /// too.
     pub scroll: [f32; 2],
+    /// Two fingers sliding on a trackpad (or any surface that scrolls by the pixel) this tick,
+    /// in pixels, with `scroll`'s sign: +y scrolls content up, which is the fingers moving up.
+    /// Kept apart from `scroll` so a game can give the two different jobs (pan turns, the wheel
+    /// zooms); UI viewports scroll by both ([`Pointer::scrolled`]). The system's momentum after
+    /// the fingers lift is included.
+    #[serde(skip_serializing_if = "is_zero2")]
+    pub pan: [f32; 2],
+    /// A trackpad pinch this tick, as a change of scale: what is pinched grows by `1 + pinch`
+    /// (positive as the fingers spread, negative as they close, 0 for no pinch).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pinch: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_zero2(v: &[f32; 2]) -> bool {
+    *v == [0.0, 0.0]
 }
 
 impl Pointer {
@@ -153,6 +254,12 @@ impl Pointer {
     /// Whether the pointer is pressed this tick (`down` or `held`).
     pub fn pressed(&self) -> bool {
         matches!(self.phase, PointerPhase::Down | PointerPhase::Held)
+    }
+
+    /// How far content under the pointer scrolls this tick, whichever device asked: the wheel's
+    /// `scroll` plus a trackpad's `pan`.
+    pub fn scrolled(&self) -> [f32; 2] {
+        [self.scroll[0] + self.pan[0], self.scroll[1] + self.pan[1]]
     }
 }
 
@@ -178,6 +285,8 @@ struct Queued {
     /// Edges not yet delivered, with the position each happened at.
     edges: std::collections::VecDeque<(PointerPhase, [f32; 2])>,
     scroll: [f32; 2],
+    pan: [f32; 2],
+    pinch: f32,
     ray: Option<PointerRay>,
 }
 
@@ -189,6 +298,8 @@ impl PointerQueue {
             pressed: false,
             edges: Default::default(),
             scroll: [0.0; 2],
+            pan: [0.0; 2],
+            pinch: 0.0,
             ray: None,
         });
         q.kind = kind;
@@ -210,10 +321,24 @@ impl PointerQueue {
         }
     }
 
-    /// Wheel or trackpad scroll, in pixels, accumulated until the next tick.
+    /// A wheel's scroll, in pixels, accumulated until the next tick ([`Pointer::scroll`]).
     pub fn scrolled(&mut self, id: u32, kind: PointerKind, pos: [f32; 2], delta: [f32; 2]) {
         let q = self.entry(id, kind, pos);
         q.scroll = [q.scroll[0] + delta[0], q.scroll[1] + delta[1]];
+    }
+
+    /// A trackpad's two-finger pan, in pixels, accumulated until the next tick
+    /// ([`Pointer::pan`]).
+    pub fn panned(&mut self, id: u32, kind: PointerKind, pos: [f32; 2], delta: [f32; 2]) {
+        let q = self.entry(id, kind, pos);
+        q.pan = [q.pan[0] + delta[0], q.pan[1] + delta[1]];
+    }
+
+    /// A trackpad pinch: `delta` is the change of scale ([`Pointer::pinch`]). Several in one
+    /// tick compound, as the scales they stand for multiply.
+    pub fn pinched(&mut self, id: u32, kind: PointerKind, pos: [f32; 2], delta: f32) {
+        let q = self.entry(id, kind, pos);
+        q.pinch = (1.0 + q.pinch) * (1.0 + delta) - 1.0;
     }
 
     /// An XR aim pose this frame (world space).
@@ -246,7 +371,16 @@ impl PointerQueue {
                 ended.push(id);
                 continue;
             }
-            out.push(Pointer { id, kind: q.kind, phase, pos, ray: q.ray, scroll: std::mem::take(&mut q.scroll) });
+            out.push(Pointer {
+                id,
+                kind: q.kind,
+                phase,
+                pos,
+                ray: q.ray,
+                scroll: std::mem::take(&mut q.scroll),
+                pan: std::mem::take(&mut q.pan),
+                pinch: std::mem::take(&mut q.pinch),
+            });
         }
         for id in ended {
             self.pointers.remove(&id);
@@ -292,5 +426,79 @@ mod tests {
         q.scrolled(0, PointerKind::Mouse, [9.0, 5.0], [0.0, 30.0]);
         assert_eq!(q.next_tick()[0].scroll, [0.0, 30.0]);
         assert_eq!(q.next_tick()[0], Pointer::at(0, PointerKind::Mouse, PointerPhase::Hover, [9.0, 5.0]));
+    }
+
+    #[test]
+    fn a_trackpads_pan_and_pinch_stay_apart_from_the_wheel() {
+        let mut q = PointerQueue::default();
+        let at = [9.0, 5.0];
+        q.scrolled(0, PointerKind::Mouse, at, [0.0, 40.0]);
+        q.panned(0, PointerKind::Mouse, at, [3.0, -2.0]);
+        q.panned(0, PointerKind::Mouse, at, [1.0, -1.0]);
+        q.pinched(0, PointerKind::Mouse, at, 0.1);
+        q.pinched(0, PointerKind::Mouse, at, 0.1);
+        let p = q.next_tick().remove(0);
+        assert_eq!((p.scroll, p.pan), ([0.0, 40.0], [4.0, -3.0]));
+        assert!((p.pinch - 0.21).abs() < 1e-6, "two pinches compound: {}", p.pinch);
+        assert_eq!(p.scrolled(), [4.0, 37.0], "content scrolls by both");
+        // Each is taken once, and a pointer without them serializes as before.
+        let rest = q.next_tick().remove(0);
+        assert_eq!((rest.pan, rest.pinch), ([0.0, 0.0], 0.0));
+        let json = serde_json::to_value(&rest).unwrap();
+        assert!(json.get("pan").is_none() && json.get("pinch").is_none(), "{json}");
+    }
+
+    #[test]
+    fn only_web_addresses_are_opened() {
+        for ok in
+            ["https://example.com", "http://example.com/a?b=c&d=%20e#f", "HTTPS://Example.com/", "http://[::1]:8080/"]
+        {
+            assert!(is_web_url(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "mailto:someone@example.com",
+            "steam://run/1",
+            "https://",
+            "https:///path",
+            "https://-rf",
+            "https://example.com/a b",
+            "https://example.com/\n--flag",
+            "https://example.com/\"quoted\"",
+            " https://example.com",
+            "https://exämple.com/\u{202e}",
+        ] {
+            assert!(!is_web_url(bad), "{bad:?}");
+        }
+        assert!(!is_web_url(&format!("https://example.com/{}", "a".repeat(3000))), "too long to be an address");
+    }
+
+    #[test]
+    fn host_requests_are_read_from_events() {
+        use serde_json::json;
+        let read = HostRequest::from_event;
+        assert_eq!(
+            read("open_url", &json!({"url": "https://example.com"})),
+            Some(HostRequest::OpenUrl("https://example.com".into()))
+        );
+        assert_eq!(read("fullscreen", &json!({"on": true})), Some(HostRequest::Fullscreen(true)));
+        assert_eq!(
+            read("rumble", &json!({"strength": 0.5, "seconds": 0.25})),
+            Some(HostRequest::Rumble { strength: 0.5, seconds: 0.25 })
+        );
+        assert_eq!(read("fullscreen", &json!({})), None, "a request missing its value asks for nothing");
+        assert_eq!(read("ui_click", &json!({"url": "https://example.com"})), None);
+    }
+
+    #[test]
+    fn host_facts_ride_with_the_input_and_are_left_out_when_unset() {
+        let json = serde_json::to_value(Input::default()).unwrap();
+        assert!(json.get("host").is_none(), "{json}");
+        let input: Input = serde_json::from_value(serde_json::json!({"host": {"utc_offset_minutes": -300}})).unwrap();
+        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300 });
+        assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);
     }
 }
