@@ -100,6 +100,17 @@ pub struct Pointers {
     image_sizes: BTreeMap<String, Option<(u32, u32)>>,
 }
 
+/// A button the game wants focused, taken by `ui.pointers` on its next run.
+#[derive(Default)]
+pub struct FocusRequest(pub Option<EntityId>);
+
+/// Asks for pad and keyboard focus to move to `button` (a screen rebuilt under the player puts
+/// focus back where it was; a dialog opens on its first button). Taken on the next tick; a
+/// button that is gone, hidden or disabled by then is ignored.
+pub fn request_focus(world: &mut World, button: EntityId) {
+    world.insert_resource(FocusRequest(Some(button)));
+}
+
 /// Lays out the world's UI for hit testing on a `screen`-sized view.
 pub fn ui_layout(world: &mut World, screen: [f32; 2]) -> Layout {
     let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());

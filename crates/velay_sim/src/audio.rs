@@ -124,6 +124,8 @@ struct AudioState {
     playing: BTreeMap<EntityId, Vec<Playing>>,
     autoplayed: std::collections::BTreeSet<EntityId>,
     last_event_tick: u64,
+    /// Sounds that started this tick (source and file), reported as `sound` events.
+    started: Vec<(EntityId, String, f32)>,
     /// How many of `last_event_tick`'s events were already heard: game systems run after this
     /// one and can add more to that tick.
     seen_on_last_tick: usize,
@@ -141,6 +143,12 @@ pub fn audio(world: &mut World) {
     }
     let mut st = world.take_resource::<AudioState>().unwrap_or_default();
     run(world, &mut st, &enabled);
+    // Each sound that really started is an event, so a session's report says what was heard:
+    // an agent building a game can't listen to it. Only where sound is on, so headless runs
+    // report none.
+    for (e, asset, volume) in std::mem::take(&mut st.started) {
+        crate::events::emit(world, "sound", Some(e), serde_json::json!({"asset": asset, "volume": volume}));
+    }
     world.insert_resource(st);
 }
 
@@ -241,6 +249,7 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
             None => log::warn!("audio: {} did not start", s.asset),
         }
         if let Some(p) = played {
+            st.started.push((e, s.asset.clone(), s.volume));
             st.playing.entry(e).or_default().push(p);
         }
     }

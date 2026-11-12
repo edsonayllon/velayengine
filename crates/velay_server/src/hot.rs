@@ -218,6 +218,8 @@ struct Manifest {
     name: String,
     edition: String,
     deps: Vec<String>,
+    /// `[package] version`, "0.0.0" when the manifest has none.
+    version: String,
 }
 
 /// Reads `[package] name/edition` and `[dependencies]` keys from a Cargo.toml.
@@ -225,6 +227,7 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
     let text = std::fs::read_to_string(path).with_context(|| format!("no {}", path.display()))?;
     let mut section = String::new();
     let (mut name, mut edition, mut deps) = (None, "2024".to_string(), Vec::new());
+    let mut version = "0.0.0".to_string();
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
@@ -236,6 +239,7 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
         match section.as_str() {
             "package" if k == "name" => name = Some(v.to_string()),
             "package" if k == "edition" => edition = v.to_string(),
+            "package" if k == "version" => version = v.to_string(),
             "dependencies" => deps.push(k.split('.').next().unwrap_or(k).trim().to_string()),
             s if s.starts_with("dependencies.") => deps.push(s["dependencies.".len()..].to_string()),
             _ => {}
@@ -243,7 +247,7 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
     }
     deps.dedup();
     let name = name.context("Cargo.toml has no [package] name")?.replace('-', "_");
-    Ok(Manifest { name, edition, deps })
+    Ok(Manifest { name, edition, deps, version })
 }
 
 /// The folder holding the rlibs this binary was linked from (`target/<profile>/deps`).
@@ -691,6 +695,17 @@ pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &mut HotState)
         };
         // 1. The game crate itself, as an rlib (incremental, so big game crates rebuild fast).
         let mut cmd = Command::new(rustc());
+        // What cargo tells a crate about itself at compile time: game code reads its version
+        // (`env!("CARGO_PKG_VERSION")`) and its folder, and without them it doesn't compile.
+        let mut parts = manifest.version.split(['.', '-', '+']);
+        let mut part = || parts.next().unwrap_or("0").to_string();
+        cmd.env("CARGO_PKG_NAME", &manifest.name)
+            .env("CARGO_CRATE_NAME", &manifest.name)
+            .env("CARGO_PKG_VERSION", &manifest.version)
+            .env("CARGO_PKG_VERSION_MAJOR", part())
+            .env("CARGO_PKG_VERSION_MINOR", part())
+            .env("CARGO_PKG_VERSION_PATCH", part())
+            .env("CARGO_MANIFEST_DIR", crate_dir);
         cmd.current_dir(crate_dir)
             .args(["--crate-name", &manifest.name, "--crate-type", "rlib", "--edition", &manifest.edition])
             .arg(&lib_rs)

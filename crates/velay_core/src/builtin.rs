@@ -26,6 +26,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiImage>();
     w.register::<UiButton>();
     w.register::<UiScroll>();
+    w.register::<UiFocusScope>();
     w.register::<UiWorld>();
     w.register::<UiPin>();
     w.register::<UiTextField>();
@@ -998,6 +999,10 @@ pub struct UiText {
     /// Draw order: higher draws on top. Children draw above their parent.
     pub z: i32,
     pub visible: bool,
+    /// Turns the text about the centre of its block, in degrees clockwise (a stamp, a heading
+    /// set at a jaunty angle). Only how it's drawn: layout and hit testing keep the unturned box.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rotation: f32,
 }
 component!(UiText, "UiText");
 
@@ -1019,6 +1024,7 @@ impl Default for UiText {
             shadow: 0.0,
             z: 0,
             visible: true,
+            rotation: 0.0,
         }
     }
 }
@@ -1104,6 +1110,10 @@ pub struct UiPanel {
     /// effect. Text and pictures on the panel are laid over as usual.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub blend: String,
+    /// Turns the panel about its centre, in degrees clockwise, with its own text and picture.
+    /// Only how it's drawn: layout, its children and hit testing keep the unturned box.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rotation: f32,
     /// Lets the fill run like wet paint, 0..1 (0 = a clean edge): the outline wanders in broad
     /// lobes and frays into overlapping, feathered layers, as a wash dries on paper. The paint
     /// keeps to the panel's box, so the body is drawn inset by up to 14% of the shorter side
@@ -1195,6 +1205,7 @@ impl Default for UiPanel {
             sketch: 0.0,
             border_dash: [0.0; 2],
             blend: String::new(),
+            rotation: 0.0,
             bleed: 0.0,
             grain: 0.0,
             cloud: 0.0,
@@ -1328,6 +1339,14 @@ impl Default for UiButton {
         }
     }
 }
+
+/// Keeps pad and keyboard focus inside this element while it is on show: a dialog over a
+/// screen. While any visible element has one, navigation moves only among the buttons under
+/// the topmost of them, and focus that is elsewhere moves in. Pointers are unaffected.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiFocusScope {}
+component!(UiFocusScope, "UiFocusScope");
 
 /// Makes a `UiPanel` a scrolling viewport: its UI children are shifted by `offset` and clipped
 /// to the panel. Dragging inside it, the wheel, or moving focus to a child out of view scrolls

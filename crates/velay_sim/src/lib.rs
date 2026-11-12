@@ -45,7 +45,7 @@ pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity};
 pub use pick::{Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray};
-pub use pointer::{PointerTarget, Pointers, ui_layout};
+pub use pointer::{FocusRequest, PointerTarget, Pointers, request_focus, ui_layout};
 pub use rapier3d;
 
 use velay_core::{Schedule, World};
@@ -90,7 +90,7 @@ pub fn setup(world: &mut World) {
 /// 7. `physics.step` — rapier step, write-back, trigger events
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
 /// 9. `sim.cameras` — `FollowCamera`
-/// 10. `audio` — start and position sounds (no-op headless)
+/// 10. `audio` — start and position sounds (no-op headless); runs after the game's own systems
 pub fn add_systems(schedule: &mut Schedule) {
     schedule
         .add("events.prune", events::prune_events)
@@ -105,7 +105,11 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("physics.step", physics::physics_step)
         .add("sim.follow", behaviours::follow)
         .add("sim.cameras", camera::follow_cameras)
-        .add("audio", audio::audio);
+        // Last of all, after whatever the game adds: a sound asked for by an event this tick
+        // starts this tick. Run earlier, it would hear the event a tick late, and never at all
+        // where events are taken between ticks (a session stepped one tick at a time, as the
+        // studio plays a game).
+        .add_last("audio", audio::audio);
 }
 
 /// A schedule with only the sim systems, for `Game::schedule`.

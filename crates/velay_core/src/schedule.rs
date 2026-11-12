@@ -11,16 +11,26 @@ pub struct System {
 #[derive(Default)]
 pub struct Schedule {
     systems: Vec<System>,
+    /// Systems that run after every other, whenever they were added ([`Schedule::add_last`]).
+    last: Vec<System>,
 }
 
 impl Schedule {
     pub const fn new() -> Self {
-        Schedule { systems: Vec::new() }
+        Schedule { systems: Vec::new(), last: Vec::new() }
     }
 
     /// Adds a system to the end of the schedule. Systems run in the order they were added.
     pub fn add(&mut self, name: impl Into<String>, f: impl FnMut(&mut World) + Send + Sync + 'static) -> &mut Self {
         self.systems.push(System { name: name.into(), run: Box::new(f) });
+        self
+    }
+
+    /// Adds a system that runs after all the ordinary ones each tick, however many a game adds
+    /// later: for what reacts to the whole tick (sound that answers this tick's events). Among
+    /// themselves, these run in the order they were added.
+    pub fn add_last(&mut self, name: impl Into<String>, f: impl FnMut(&mut World) + Send + Sync + 'static) -> &mut Self {
+        self.last.push(System { name: name.into(), run: Box::new(f) });
         self
     }
 
@@ -51,13 +61,14 @@ impl Schedule {
 
     /// Removes the named system; returns whether it was there. Lets a game replace a standard one.
     pub fn remove(&mut self, name: &str) -> bool {
-        let n = self.systems.len();
+        let n = self.systems.len() + self.last.len();
         self.systems.retain(|s| s.name != name);
-        self.systems.len() != n
+        self.last.retain(|s| s.name != name);
+        self.systems.len() + self.last.len() != n
     }
 
     pub fn names(&self) -> Vec<&str> {
-        self.systems.iter().map(|s| s.name.as_str()).collect()
+        self.systems.iter().chain(&self.last).map(|s| s.name.as_str()).collect()
     }
 
     /// Advances time by one fixed tick and runs every system.
@@ -65,7 +76,7 @@ impl Schedule {
         let t = world.resource_or_default::<Time>();
         t.tick += 1;
         t.elapsed += t.dt as f64;
-        for s in &mut self.systems {
+        for s in self.systems.iter_mut().chain(&mut self.last) {
             (s.run)(world);
         }
         world.bump_version();
