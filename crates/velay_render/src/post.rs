@@ -59,6 +59,17 @@ pub(crate) struct PostParams {
     pub grade: velay_core::Grade,
     /// Keep the scene's alpha in the final image (mixed reality).
     pub passthrough: bool,
+    /// Lay the image over what the target already holds, by the scene's alpha (a UI backdrop
+    /// drawn behind the world). Needs `passthrough`.
+    pub over: bool,
+}
+
+/// How a pass meets what its target holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Mix {
+    Replace,
+    Add,
+    Over,
 }
 
 /// White-balance gains for a temperature and tint, normalized to keep luminance.
@@ -98,7 +109,7 @@ pub(crate) struct PostFx {
     shader: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
-    pipelines: FxHashMap<(&'static str, wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    pipelines: FxHashMap<(&'static str, wgpu::TextureFormat, Mix), wgpu::RenderPipeline>,
     sized: Option<Sized>,
 }
 
@@ -166,19 +177,24 @@ impl PostFx {
         device: &wgpu::Device,
         entry: &'static str,
         format: wgpu::TextureFormat,
-        additive: bool,
+        mix: Mix,
     ) -> wgpu::RenderPipeline {
         self.pipelines
-            .entry((entry, format, additive))
+            .entry((entry, format, mix))
             .or_insert_with(|| {
-                let blend = additive.then_some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent::REPLACE,
-                });
+                let blend = match mix {
+                    Mix::Replace => None,
+                    Mix::Add => Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    }),
+                    // The scene was drawn over clear, so its colour is already weighted by its alpha.
+                    Mix::Over => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                };
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&self.pipeline_layout),
@@ -365,9 +381,9 @@ impl PostFx {
         };
 
         if bloom > 0.0 {
-            let first = self.pipeline(device, "fs_down_first", WORK_FORMAT, false);
-            let down = self.pipeline(device, "fs_down", WORK_FORMAT, false);
-            let up = self.pipeline(device, "fs_up", WORK_FORMAT, true);
+            let first = self.pipeline(device, "fs_down_first", WORK_FORMAT, Mix::Replace);
+            let down = self.pipeline(device, "fs_down", WORK_FORMAT, Mix::Replace);
+            let up = self.pipeline(device, "fs_up", WORK_FORMAT, Mix::Add);
             let s = self.sized.as_ref().unwrap();
             for i in 0..levels as usize {
                 fullscreen(enc, &s.bloom_mips[i], if i == 0 { &first } else { &down }, &s.down[i], false, "bloom");
@@ -377,12 +393,12 @@ impl PostFx {
             }
         }
         if painterly > 0.0 {
-            let composite = self.pipeline(device, "fs_composite", WORK_FORMAT, false);
-            let tensor = self.pipeline(device, "fs_tensor", WORK_FORMAT, false);
-            let blur_h = self.pipeline(device, "fs_blur_h", WORK_FORMAT, false);
-            let blur_v = self.pipeline(device, "fs_blur_v", WORK_FORMAT, false);
-            let kuwahara = self.pipeline(device, "fs_kuwahara", WORK_FORMAT, false);
-            let finish = self.pipeline(device, "fs_finish", format, false);
+            let composite = self.pipeline(device, "fs_composite", WORK_FORMAT, Mix::Replace);
+            let tensor = self.pipeline(device, "fs_tensor", WORK_FORMAT, Mix::Replace);
+            let blur_h = self.pipeline(device, "fs_blur_h", WORK_FORMAT, Mix::Replace);
+            let blur_v = self.pipeline(device, "fs_blur_v", WORK_FORMAT, Mix::Replace);
+            let kuwahara = self.pipeline(device, "fs_kuwahara", WORK_FORMAT, Mix::Replace);
+            let finish = self.pipeline(device, "fs_finish", format, Mix::Replace);
             let s = self.sized.as_ref().unwrap();
             fullscreen(enc, &s.ldr, &composite, &s.composite, false, "tonemap");
             fullscreen(enc, &s.tensor[0], &tensor, &s.tensor_bg, false, "painterly");
@@ -391,9 +407,10 @@ impl PostFx {
             fullscreen(enc, &s.filtered, &kuwahara, &s.kuwahara, false, "painterly");
             fullscreen(enc, target, &finish, &s.finish, false, "painterly");
         } else {
-            let composite = self.pipeline(device, "fs_composite", format, false);
+            let over = p.over && p.passthrough;
+            let composite = self.pipeline(device, "fs_composite", format, if over { Mix::Over } else { Mix::Replace });
             let s = self.sized.as_ref().unwrap();
-            fullscreen(enc, target, &composite, &s.composite, false, "tonemap");
+            fullscreen(enc, target, &composite, &s.composite, over, "tonemap");
         }
     }
 }

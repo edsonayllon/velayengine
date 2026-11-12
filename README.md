@@ -76,7 +76,7 @@ becomes engine work.
 | Crate | What it does |
 |---|---|
 | `velay_core` | World, components, ops, op log, branches, schedule |
-| `velay_render` | wgpu renderer: PBR, cascaded shadows, skinning, glTF, splats, bloom, painterly post |
+| `velay_render` | wgpu renderer: PBR, cascaded shadows, ray-traced shadows and occlusion (on GPUs with ray queries), skinning, glTF, splats, bloom, painterly post |
 | `velay_sim` | Physics (rapier), character controller, cameras, behaviours, triggers, audio |
 | `velay_forge` | Procedural modeling, textures, humanoids, motion, generation providers |
 | `velay_std` | The standard game every project runs (sim + animation + locomotion) |

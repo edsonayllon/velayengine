@@ -611,15 +611,33 @@ impl Engine {
     /// tool ran) or `idle` (the turn ended).
     fn agent_state(&self, p: Value) -> Result<Value> {
         let state = p["state"].as_str().unwrap_or("");
+        // What it is doing, when it says: kept until it says something else or goes idle.
+        let doing = p["doing"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(|d| d.chars().take(120).collect());
         match state {
-            "working" => *lock(&self.agent_until) = Some(Instant::now() + AGENT_HOLD),
+            "working" => {
+                *lock(&self.agent_until) = Some(Instant::now() + AGENT_HOLD);
+                if let Some(d) = doing {
+                    self.set_doing(Some(d));
+                }
+            }
             "idle" => {
                 *lock(&self.agent_until) = None;
                 *lock(&self.agent_seen) = None;
+                self.set_doing(None);
             }
             other => bail!("ui.agent state is \"working\" or \"idle\", not {other:?}"),
         }
-        Ok(json!({"state": state}))
+        Ok(json!({"state": state, "doing": lock(&self.ui).doing}))
+    }
+
+    /// Sets what the outside agent is doing, waking the views that show it when it changed.
+    fn set_doing(&self, doing: Option<String>) {
+        let mut ui = lock(&self.ui);
+        if ui.doing != doing {
+            ui.doing = doing;
+            drop(ui);
+            self.ui_changed.notify_all();
+        }
     }
 
     /// Notes where an agent's call worked, for views that follow the agent.
@@ -1363,7 +1381,7 @@ impl Engine {
                         let m = velay_core::global_transforms(world).get(&e).copied().unwrap_or_default();
                         let (_, rot, pos) = m.to_scale_rotation_translation();
                         let fov = world.get::<velay_core::Camera>(e).map(|c| c.fov_y_deg).unwrap_or(50.0);
-                        View { eye: pos, rotation: rot, fov_y_deg: fov, near: 0.05, far: 1000.0, shift: [0.0; 2] }
+                        View { eye: pos, rotation: rot, fov_y_deg: fov, near: 0.05, far: 1000.0, shift: [0.0; 2], frame: [0.0; 4] }
                     }
                 })
             })

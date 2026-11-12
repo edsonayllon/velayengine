@@ -96,6 +96,11 @@ pub struct UiState {
     pub questions: BTreeMap<u64, Question>,
     pub sphere: Sphere,
     pub note: Option<String>,
+    /// What an agent working outside the studio is doing right now, in a few plain words
+    /// ("Changing the game's code: garden"), from `ui.agent`. Shown where the note is when
+    /// there is no note, and said aloud in a pause when it is news (see the studio); not kept
+    /// in the feed, since it changes with every tool.
+    pub doing: Option<String>,
     pub demos: VecDeque<Demo>,
     /// Speech on (default): `ui.say` is spoken. Off: lines go to the history as text.
     pub speech: bool,
@@ -110,6 +115,7 @@ impl Default for UiState {
             questions: BTreeMap::new(),
             sphere: Sphere::Idle,
             note: None,
+            doing: None,
             demos: VecDeque::new(),
             speech: true,
             started: Instant::now(),
@@ -192,7 +198,7 @@ impl Engine {
                 if let Some(sp) = p.get("speech").and_then(Value::as_bool) {
                     ui.speech = sp;
                 }
-                let r = json!({"state": ui.sphere, "note": ui.note, "speech": ui.speech,
+                let r = json!({"state": ui.sphere, "note": ui.note, "doing": ui.doing, "speech": ui.speech,
                     "open_questions": ui.open().count()});
                 drop(ui);
                 self.ui_changed.notify_all();

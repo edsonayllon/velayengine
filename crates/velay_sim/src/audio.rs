@@ -31,6 +31,10 @@ pub struct AudioSource {
     pub autoplay: bool,
     /// Also play whenever an event of this kind happens on this entity (e.g. `trigger_enter`).
     pub play_on_event: String,
+    /// Playback speed, 1 = as recorded: 2 plays an octave up in half the time, 0.5 an octave
+    /// down. A few percent either way, chosen per play, keeps a sound that repeats often (a
+    /// footstep, a hammer blow) from sounding like a loop.
+    pub pitch: f32,
 }
 impl Component for AudioSource {
     const NAME: &'static str = "AudioSource";
@@ -46,6 +50,7 @@ impl Default for AudioSource {
             max_distance: 30.0,
             autoplay: true,
             play_on_event: String::new(),
+            pitch: 1.0,
         }
     }
 }
@@ -189,6 +194,9 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
             }
         };
         let mut data = data.volume(volume_db(s.volume));
+        if s.pitch != 1.0 && s.pitch > 0.0 {
+            data = data.playback_rate(s.pitch.clamp(0.25, 4.0) as f64);
+        }
         if s.looping {
             data = data.loop_region(..);
         }

@@ -89,6 +89,15 @@ impl HubConfig {
         }
     }
 
+    /// Import: adds `dir` to the scanned folders and brings back any world in it that was taken
+    /// off the hub. Choosing a folder means "show me its worlds", so a world taken off and then
+    /// imported again appears even when its folder was already being scanned.
+    pub fn import(&mut self, dir: &Path) {
+        let dir = absolute(dir);
+        self.hidden.retain(|h| !h.starts_with(&dir));
+        self.add_folder(&dir);
+    }
+
     /// Moves `root` to the front of the recent list (and back onto the hub, if it was taken off).
     pub fn touch_recent(&mut self, root: &Path) {
         let root = absolute(root);
@@ -148,8 +157,21 @@ pub fn rename_world(root: &Path, name: &str) -> Result<()> {
     std::fs::write(&path, serde_json::to_string_pretty(&cfg)? + "\n").with_context(|| format!("writing {}", path.display()))
 }
 
+/// Whether `root` is under a temporary folder (`/tmp`, `/private/tmp`, or the system's own).
+fn is_scratch(root: &Path) -> bool {
+    let root = absolute(root);
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.canonicalize().unwrap_or(tmp);
+    root.starts_with(&tmp) || root.starts_with("/tmp") || root.starts_with("/private/tmp")
+}
+
 /// Records `root` as recently opened, so the hub lists it. Best effort: a failure only logs.
 pub fn remember(root: &Path) {
+    // A project in the system's temporary folder is an agent's or a test's scratch work, not
+    // something the person made: it would only clutter their hub (and vanish at the next restart).
+    if is_scratch(root) {
+        return;
+    }
     let mut cfg = HubConfig::load();
     cfg.touch_recent(root);
     if let Err(e) = cfg.save() {
@@ -176,15 +198,11 @@ pub struct Entry {
 impl Entry {
     fn read(root: &Path) -> Option<Entry> {
         let project = Project::open(root).ok()?;
-        let manifest = root.join("Cargo.toml");
-        let own_binary = manifest.exists()
-            && (root.join("src/main.rs").exists()
-                || std::fs::read_to_string(&manifest).is_ok_and(|m| m.contains("[[bin]]")));
         Some(Entry {
             root: root.to_path_buf(),
             name: project.config.name,
             picture: pictures::cached(root),
-            manifest: own_binary.then_some(manifest),
+            manifest: own_binary(root).or_else(|| own_binary(root.parent()?)),
         })
     }
 
@@ -203,7 +221,14 @@ impl Entry {
                         c.env("PATH", joined);
                     }
                 }
-                c.args(["run", "--quiet", "--manifest-path"]).arg(manifest).arg("--");
+                c.args(["run", "--quiet", "--manifest-path"]).arg(manifest);
+                // The game's own binary is the studio the person gets, so it's built with what
+                // this hub was: without the voice feature it would speak in the system's voice
+                // instead of Velay's, and couldn't listen.
+                if cfg!(feature = "voice") {
+                    c.args(["--features", "velay/voice"]);
+                }
+                c.arg("--");
                 c
             }
             None => Command::new(std::env::current_exe().context("finding the velay binary")?),
@@ -211,6 +236,18 @@ impl Entry {
         cmd.arg("studio").arg("--project").arg(&self.root).current_dir(&self.root);
         Ok(cmd)
     }
+}
+
+/// The `Cargo.toml` of a crate at `dir` that builds a binary (`src/main.rs` or a `[[bin]]`).
+/// [`Entry::read`] checks the project folder and then its parent, because a game's crate often
+/// keeps its world in a subfolder (`Cargo.toml` and `src/` at the root, `velay.json` in
+/// `project/`); opened on the stock engine, such a world has none of the game's systems.
+fn own_binary(dir: &Path) -> Option<PathBuf> {
+    let manifest = dir.join("Cargo.toml");
+    let builds_binary = manifest.is_file()
+        && (dir.join("src/main.rs").is_file()
+            || std::fs::read_to_string(&manifest).is_ok_and(|m| m.contains("[[bin]]")));
+    builds_binary.then_some(manifest)
 }
 
 /// `$CARGO`, else `cargo` on the PATH, else rustup's `~/.cargo/bin/cargo` (a hub started from a
@@ -1225,7 +1262,7 @@ impl HubApp {
         {
             self.picking = None;
             if let Some(dir) = chosen {
-                self.cfg.add_folder(&dir);
+                self.cfg.import(&dir);
                 if let Err(e) = self.cfg.save() {
                     log::warn!("could not save the hub's folders: {e:#}");
                 }
@@ -1668,7 +1705,7 @@ pub fn run(game: Game, folders: &[PathBuf], capture: Option<Capture>) -> Result<
     if !folders.is_empty() {
         for f in folders {
             anyhow::ensure!(f.is_dir(), "{} is not a folder", f.display());
-            cfg.add_folder(f);
+            cfg.import(f);
         }
         cfg.save()?;
     }
@@ -1828,6 +1865,26 @@ mod tests {
         let args: Vec<String> = e.command().unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..3], ["run", "--quiet", "--manifest-path"]);
         assert!(args.ends_with(&["studio".into(), "--project".into(), tmp.to_string_lossy().into_owned()]));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_world_in_a_subfolder_of_its_crate_runs_the_crates_binary() {
+        let tmp = std::env::temp_dir().join(format!("velay_hub_sub_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let world = tmp.join("project");
+        project(&world, "Nested");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"nested\"\n").unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "fn main() {}").unwrap();
+        let e = Entry::read(&world).unwrap();
+        assert_eq!(e.manifest, Some(tmp.join("Cargo.toml")), "the crate one level up is the game's binary");
+        // The studio still opens the world's folder, not the crate's.
+        let args: Vec<String> = e.command().unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.ends_with(&["studio".into(), "--project".into(), world.to_string_lossy().into_owned()]));
+        // A parent crate that builds no binary (a workspace, a library) leaves the stock engine.
+        std::fs::remove_file(tmp.join("src/main.rs")).unwrap();
+        assert_eq!(Entry::read(&world).unwrap().manifest, None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -2032,6 +2089,29 @@ mod tests {
         cfg.hide(&tmp.join("games/beta"));
         cfg.touch_recent(&tmp.join("games/beta"));
         assert_eq!(names(&cfg), ["Beta", "Gamma", "Alpha"]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn importing_a_folder_again_brings_back_the_worlds_taken_off_from_it() {
+        let tmp = std::env::temp_dir().join(format!("velay_hub_reimport_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // A game's repository, with its world one level down, already imported once.
+        project(&tmp.join("game/project"), "Alpha");
+        project(&tmp.join("other/beta"), "Beta");
+        let mut cfg = HubConfig::default();
+        cfg.import(&tmp.join("game"));
+        cfg.import(&tmp.join("other"));
+        let names = |cfg: &HubConfig| -> Vec<String> { discover(cfg).into_iter().map(|e| e.name).collect() };
+        assert_eq!(names(&cfg), ["Alpha", "Beta"]);
+
+        cfg.hide(&tmp.join("game/project"));
+        cfg.hide(&tmp.join("other/beta"));
+        assert!(names(&cfg).is_empty());
+        // The folder is still scanned, so importing it again must not be a no-op.
+        cfg.import(&tmp.join("game"));
+        assert_eq!(names(&cfg), ["Alpha"], "only worlds inside the imported folder come back");
+        assert_eq!(cfg.folders.len(), 2, "a folder is listed once");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

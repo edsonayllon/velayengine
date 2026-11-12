@@ -25,7 +25,7 @@ const POS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 /// The lane of [`InstanceData`] that carries the entity id (`figure.w`), and the same place in
 /// 32-bit words as id.wgsl reads it (`ID_WORD`, `INSTANCE_WORDS`).
-const _: () = assert!(std::mem::size_of::<InstanceData>() == 28 * 4);
+const _: () = assert!(std::mem::size_of::<InstanceData>() == 36 * 4);
 
 /// Stores an entity in an instance's spare lane. Only the low 32 bits fit: ids count up from 1,
 /// so this is exact until a world has spawned 4 billion entities; past that, ids alias.
@@ -285,7 +285,7 @@ impl Renderer {
     ) -> Result<IdBuffer> {
         let (width, height) = (width.max(1), height.max(1));
         let _ = gpu.device.poll(wgpu::PollType::Poll);
-        self.gather(gpu, world);
+        self.gather(gpu, world, None);
         let aspect = width as f32 / height as f32;
         let view_proj = view.proj_matrix(aspect) * view.view_matrix();
         self.cull(&shadow::frustum_planes(view_proj), None, None);

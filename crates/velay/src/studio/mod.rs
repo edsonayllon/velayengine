@@ -50,6 +50,78 @@ const GLOW_S: f32 = 1.6;
 const PREVIEW: &str = "preview";
 /// The session the hub's picture of the world is drawn from.
 const PICTURE_SESSION: &str = "hub_picture";
+/// Beside `.velay/picture.png`: the build that drew it ([`this_build`]).
+const PICTURE_BUILD: &str = ".velay/picture.build";
+
+/// This binary, as the path and modified time of its executable. A world's systems are code, so
+/// its picture is only as current as the build that drew it: a world first opened on the stock
+/// engine (a game whose crate the hub didn't find, say) has none of the game's systems, and its
+/// picture shows an empty world until a build with them draws it again. A rebuild redraws too.
+fn this_build() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let at = std::fs::metadata(&exe)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{} {at}", exe.display())
+}
+
+/// Whether the world at `root` has a picture, drawn by `build`. One drawn by an older studio has
+/// no stamp, so it's redrawn once.
+/// When the game crate's source last changed: the newest of its `Cargo.toml` and every file
+/// under `src/`. `None` when there is no crate.
+fn newest_source(crate_dir: &Path) -> Option<std::time::SystemTime> {
+    changed_sources(crate_dir, None).0
+}
+
+/// The newest change to the game crate's sources, and the names of the source files changed
+/// after `since` (`garden` for `src/garden.rs`), so the studio can say what is being updated.
+fn changed_sources(crate_dir: &Path, since: Option<std::time::SystemTime>) -> (Option<std::time::SystemTime>, Vec<String>) {
+    fn walk(dir: &Path, since: Option<std::time::SystemTime>, newest: &mut Option<std::time::SystemTime>, changed: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk(&path, since, newest, changed);
+            } else if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                *newest = (*newest).max(Some(t));
+                if since.is_some_and(|s| t > s)
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    changed.push(stem.to_string());
+                }
+            }
+        }
+    }
+    let mut newest = std::fs::metadata(crate_dir.join("Cargo.toml")).and_then(|m| m.modified()).ok();
+    let mut changed = Vec::new();
+    walk(&crate_dir.join("src"), since, &mut newest, &mut changed);
+    changed.sort();
+    (newest, changed)
+}
+
+/// The studio's line while it rebuilds the game after its code changed: which parts changed,
+/// by their file names, so the person watching knows what is being worked on.
+fn updating_note(changed: &[String]) -> String {
+    // `lib` and `mod` are a crate's own plumbing, not a part of the game anyone would name.
+    let parts: Vec<&str> = changed.iter().map(String::as_str).filter(|p| !matches!(*p, "lib" | "mod" | "main")).collect();
+    match parts.as_slice() {
+        [] => "Updating the game".into(),
+        [one] => format!("Updating the game: {}", one.replace('_', " ")),
+        [first, rest @ ..] if rest.len() <= 2 => {
+            format!("Updating the game: {}", std::iter::once(first).chain(rest).map(|p| p.replace('_', " ")).collect::<Vec<_>>().join(", "))
+        }
+        [first, second, rest @ ..] => {
+            format!("Updating the game: {}, {} and {} more", first.replace('_', " "), second.replace('_', " "), rest.len())
+        }
+    }
+}
+
+fn picture_is_current(root: &Path, build: &str) -> bool {
+    root.join(".velay/picture.png").is_file()
+        && std::fs::read_to_string(root.join(PICTURE_BUILD)).is_ok_and(|b| b == build)
+}
 
 /// The game being played in the studio's window: a session stepped in real time on the
 /// person's own clicks and keys.
@@ -109,6 +181,19 @@ pub struct Studio {
     /// Held while this studio builds and loads game code, so the load at opening and the one
     /// Play does never run together (the second would find nothing to load).
     code_lock: Arc<std::sync::Mutex<()>>,
+    /// The game crate's folder (`velay.json` `game_crate`, `game/` by default).
+    code_dir: PathBuf,
+    /// The newest change to the game's source that has been (or is being) built, and when the
+    /// source was last looked at. The studio builds and loads the code again whenever a source
+    /// file changes, so the person sees the game follow the code whoever is writing it (an agent
+    /// outside the studio, or a person in an editor) without anyone asking for a reload.
+    code_seen: Option<std::time::SystemTime>,
+    code_checked: Instant,
+    /// A background build and load is under way.
+    code_loading: Arc<std::sync::atomic::AtomicBool>,
+    /// This binary has the game's code compiled in (it was started as the game's own binary,
+    /// not the stock engine).
+    built_in_game: bool,
     /// The game is being built and started on another thread; its outcome arrives here.
     play_start: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// The microphone is on, which is hands-free. Off by default, and never on unasked.
@@ -155,6 +240,8 @@ pub struct Studio {
     /// A progress note to say aloud once Velay is quiet: notes never cut off a reply, and one
     /// that has been replaced by the time there's a pause is never said.
     note_to_say: Option<String>,
+    /// The outside agent's last `doing` line taken in, so each is offered to the voice once.
+    doing_heard: Option<String>,
     /// Notes the studio set itself (the voice's download, the microphone's): shown, never said.
     own_notes: Vec<String>,
     pub history_open: bool,
@@ -216,6 +303,7 @@ impl Studio {
             subtitle: None,
             speaking: None,
             note_to_say: None,
+            doing_heard: None,
             own_notes: Vec::new(),
             history_open: false,
             rows: Vec::new(),
@@ -230,6 +318,11 @@ impl Studio {
             preview_key: None,
             preview_ok: false,
             code_lock: Arc::default(),
+            code_seen: newest_source(&project.game_crate_dir()),
+            code_dir: project.game_crate_dir(),
+            code_checked: Instant::now(),
+            code_loading: Arc::default(),
+            built_in_game: game.name != Game::empty().name,
             play_start: None,
             listen: pref_on("listen"),
             speak: pref_on("speak"),
@@ -678,18 +771,26 @@ impl Studio {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let engine = self.engine.clone();
+        let root = self.root.clone();
         let has_code = self.has_code();
+        // Nothing to build when the code in this binary is what's on disk and no newer build
+        // has been loaded over it.
+        let current = self.built_in_code_is_current();
         let code_lock = self.code_lock.clone();
         let _ = self.engine.call("ui.status", json!({"note": "Starting the game"}));
         std::thread::spawn(move || {
             let started = (|| {
-                if has_code {
+                if has_code && !current {
                     let _one = code_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let built = engine.call("code.reload", json!({}))?;
                     if built["ok"] != true {
                         anyhow::bail!("its code doesn't build yet. Ask me to fix it.");
                     }
                 }
+                // The game being played is heard, as in `velay play`: worlds set up from here on
+                // may open the sound device. Until Play, the studio's own worlds stay silent (a
+                // preview shouldn't start a game's music).
+                velay_sim::enable_audio_output(Some(root));
                 engine.call("sim.reset", json!({"session": "play"}))?;
                 Ok(())
             })();
@@ -699,14 +800,63 @@ impl Studio {
     }
 
     fn has_code(&self) -> bool {
-        self.root.join("game/Cargo.toml").is_file()
+        self.code_dir.join("Cargo.toml").is_file()
+    }
+
+    /// Whether the code compiled into this binary is the game's code as it stands: the binary
+    /// is the game's own and was built after the source last changed. Building the same code
+    /// again as a library would only make the person wait (it was most of the time a game took
+    /// to open); the source changing later is what [`Studio::follow_code`] is for.
+    fn built_in_code_is_current(&self) -> bool {
+        if !self.built_in_game {
+            return false;
+        }
+        let built = std::env::current_exe().and_then(std::fs::metadata).and_then(|m| m.modified()).ok();
+        match (built, self.code_seen) {
+            (Some(built), Some(changed)) => built >= changed,
+            _ => false,
+        }
+    }
+
+    /// Builds and loads the game's code again when its source has changed since the last build.
+    /// Looked at twice a second; the build runs off the window's thread, and a build that fails
+    /// leaves the game as it was (`code.reload` swaps code in only when it compiles).
+    fn follow_code(&mut self) {
+        if self.code_checked.elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        self.code_checked = Instant::now();
+        if !self.has_code() || self.code_loading.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let (newest, changed) = changed_sources(&self.code_dir, self.code_seen);
+        if newest <= self.code_seen {
+            return;
+        }
+        self.code_seen = newest;
+        let updating = updating_note(&changed);
+        let engine = self.engine.clone();
+        let code_lock = self.code_lock.clone();
+        let loading = self.code_loading.clone();
+        loading.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let _one = code_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = engine.call("ui.status", json!({"note": updating}));
+            let built = engine.call("code.reload", json!({}));
+            let note = match built {
+                Ok(v) if v["ok"] == true => "",
+                _ => "The game's code doesn't build yet",
+            };
+            let _ = engine.call("ui.status", json!({"note": note}));
+            loading.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 
     /// Builds and loads the world's game code, if it has any, so the preview shows the game as
     /// its code draws it from the moment the world opens. Off the window's thread unless `wait`.
     /// A build that fails is left for Play to report; until then the preview is the world as saved.
     pub fn load_code(&self, wait: bool) {
-        if !self.has_code() {
+        if !self.has_code() || self.built_in_code_is_current() {
             return;
         }
         let engine = self.engine.clone();
@@ -876,7 +1026,12 @@ impl Studio {
             return;
         }
         let Some(note) = self.note_to_say.take() else { return };
-        if self.engine.ui_state().note.as_deref() != Some(note.as_str()) {
+        // Stale by now (the note moved on, or the outside agent is doing something else).
+        let current = {
+            let ui = self.engine.ui_state();
+            ui.note.as_deref() == Some(note.as_str()) || ui.doing.as_deref() == Some(note.as_str())
+        };
+        if !current {
             return;
         }
         #[cfg(feature = "voice")]
@@ -1036,14 +1191,17 @@ impl Studio {
         }
         if let Some(src) = self.capture_to(picture, "picture.png") {
             let _ = std::fs::create_dir_all(self.root.join(".velay"));
-            let _ = std::fs::rename(&src, self.root.join(".velay/picture.png"));
+            if std::fs::rename(&src, self.root.join(".velay/picture.png")).is_ok() {
+                let _ = std::fs::write(self.root.join(PICTURE_BUILD), this_build());
+            }
         }
     }
 
     /// Whether a due picture is worth drawing now: always after an outside agent's turn; at
-    /// opening only when the world has none yet (drawing costs a capture).
+    /// opening only when the world has none yet, or one drawn by another build (drawing costs a
+    /// capture).
     fn has_picture_due_reason(&mut self) -> bool {
-        if self.root.join(".velay/picture.png").is_file() && !self.picture_after_turn {
+        if picture_is_current(&self.root, &this_build()) && !self.picture_after_turn {
             self.picture_due = false;
             return false;
         }
@@ -1072,6 +1230,7 @@ impl Studio {
 
     pub fn update(&mut self) {
         self.follow_remote_agent();
+        self.follow_code();
         // Opened without a picture, or an outside agent's turn ended: redraw it once the world
         // is still (no turn of the studio's own agent in progress).
         if self.picture_due && !self.busy && !self.remote && self.has_picture_due_reason() {
@@ -1178,6 +1337,21 @@ impl Studio {
             }
         }
         self.own_notes.clear();
+        // What an agent outside the studio says it is doing ("Changing the game's code: garden")
+        // is said the same way as a note: once each, in a pause, and only the newest. A note
+        // waiting to be said goes first.
+        let doing = self.engine.ui_state().doing.clone();
+        if doing != self.doing_heard {
+            self.doing_heard = doing.clone();
+            if let Some(d) = doing
+                && speech
+                && self.speaks()
+                && self.note_to_say.is_none()
+                && crate::agent_hook::worth_saying(&d)
+            {
+                self.note_to_say = Some(d);
+            }
+        }
         if self.speaks() {
             self.say_note();
         }
@@ -1266,6 +1440,8 @@ impl Studio {
             let mut steps = 0;
             while p.ticked < due && steps < 8 {
                 let mut input = crate::window::keyboard_input(&p.keys);
+                #[cfg(not(target_os = "android"))]
+                crate::pad::apply(&mut input);
                 input.pointers = p.pointers.next_tick();
                 input.screen = p.screen;
                 input.text = std::mem::take(&mut p.typed);
@@ -1376,7 +1552,12 @@ impl Studio {
             sphere = Sphere::Listening;
         }
         // Until the agent has a note of its own, the note is the person's words, in quotes.
-        let note = ui.note.clone().or_else(|| self.taking_in.as_ref().map(|t| format!("“{t}”")));
+        // Failing both, what an agent outside the studio says it is doing.
+        let note = ui
+            .note
+            .clone()
+            .or_else(|| self.taking_in.as_ref().map(|t| format!("“{t}”")))
+            .or_else(|| ui.doing.clone());
         drop(ui);
         let subtitle = self.subtitle.as_ref().and_then(|(s, at)| {
             let age = at.elapsed().as_secs_f32();
@@ -1429,7 +1610,7 @@ impl Studio {
         let mut view = View::for_world(&world);
         // With the history open, the game is centred in the space to the right of the panel.
         if self.history_open {
-            view.shift[0] = overlay::PANEL_W * h as f32 / 720.0 / w.max(1) as f32;
+            view.shift[0] += overlay::PANEL_W * h as f32 / 720.0 / w.max(1) as f32;
         }
         let st = self.overlay_state();
         self.actions = overlay::build(&mut world, &st, w as f32, h as f32);
@@ -1491,7 +1672,8 @@ impl Studio {
                 // Pointing at the game: whatever is under the cursor rides along with the words.
                 // Undo the lens shift: the ray goes through the point as the unshifted camera saw it.
                 let x0 = x - view.shift[0] * w as f32 * 0.5;
-                let ray = velay_sim::screen_ray(view.eye, view.rotation, view.fov_y_deg, [x0, y], [w as f32, h as f32]);
+                let y0 = y + view.shift[1] * h as f32 * 0.5;
+                let ray = velay_sim::screen_ray(view.eye, view.rotation, view.fov_y_deg, [x0, y0], [w as f32, h as f32]);
                 self.pointing = velay_sim::raycast(world, ray, f32::MAX).map(|hit| {
                     self.glow.insert(hit.entity, Instant::now());
                     (hit.entity, hit.name.clone().unwrap_or_else(|| format!("entity {}", hit.entity)), hit.point)
@@ -2105,6 +2287,23 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_drawn_by_another_build_is_redrawn() {
+        let root = std::env::temp_dir().join(format!("velay_studio_picture_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".velay")).unwrap();
+        let build = this_build();
+        assert!(!build.starts_with(' ') && !build.ends_with(" 0"), "the build names its executable and its time");
+        assert!(!picture_is_current(&root, &build), "no picture yet");
+        // A picture from before builds were stamped: the stock engine's empty world, say.
+        std::fs::write(root.join(".velay/picture.png"), b"png").unwrap();
+        assert!(!picture_is_current(&root, &build));
+        std::fs::write(root.join(PICTURE_BUILD), &build).unwrap();
+        assert!(picture_is_current(&root, &build), "drawn by this build: kept, no capture");
+        assert!(!picture_is_current(&root, "/elsewhere/velay 1"), "another binary, or a rebuild, redraws it");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn credits_are_never_a_silent_default_and_a_missing_agent_is_a_question() {

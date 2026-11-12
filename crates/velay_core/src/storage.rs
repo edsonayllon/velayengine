@@ -11,13 +11,20 @@ pub struct SparseSet<T> {
     dense: Vec<T>,
     entities: Vec<EntityId>,
     sparse: FxHashMap<EntityId, u32>,
+    /// See [`SparseSet::stamp`].
+    stamp: u64,
 }
 
 impl<T> Default for SparseSet<T> {
     fn default() -> Self {
-        SparseSet { dense: Vec::new(), entities: Vec::new(), sparse: FxHashMap::default() }
+        SparseSet { dense: Vec::new(), entities: Vec::new(), sparse: FxHashMap::default(), stamp: 0 }
     }
 }
+
+/// The next stamp any storage takes when it is written. One counter for the whole process, so
+/// a stamp names one state of one storage: two storages (in different worlds, or a world and
+/// its clone) share a stamp only while one is an untouched copy of the other.
+static NEXT_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl<T> SparseSet<T> {
     pub fn len(&self) -> usize {
@@ -36,12 +43,26 @@ impl<T> SparseSet<T> {
         self.sparse.get(&e).map(|&i| &self.dense[i as usize])
     }
 
+    /// A number that changes whenever the storage may have: every insert, remove and mutable
+    /// access takes a new one (0 for a storage never written). Equal stamps mean equal
+    /// contents, so whoever derives something costly from a storage (a laid-out UI) can keep it
+    /// until the stamp moves. It is not part of the world's data: never saved, never hashed.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    fn touch(&mut self) {
+        self.stamp = NEXT_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn get_mut(&mut self, e: EntityId) -> Option<&mut T> {
+        self.touch();
         self.sparse.get(&e).map(|&i| &mut self.dense[i as usize])
     }
 
     /// Inserts or replaces, returning the previous value.
     pub fn insert(&mut self, e: EntityId, value: T) -> Option<T> {
+        self.touch();
         if let Some(&i) = self.sparse.get(&e) {
             return Some(std::mem::replace(&mut self.dense[i as usize], value));
         }
@@ -53,6 +74,7 @@ impl<T> SparseSet<T> {
 
     pub fn remove(&mut self, e: EntityId) -> Option<T> {
         let i = self.sparse.remove(&e)? as usize;
+        self.touch();
         let last = self.dense.len() - 1;
         if i != last {
             let moved = self.entities[last];
@@ -72,6 +94,7 @@ impl<T> SparseSet<T> {
     }
 
     pub fn values_mut(&mut self) -> &mut [T] {
+        self.touch();
         &mut self.dense
     }
 
@@ -80,6 +103,7 @@ impl<T> SparseSet<T> {
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
+        self.touch();
         self.entities.iter().copied().zip(self.dense.iter_mut())
     }
 }

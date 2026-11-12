@@ -238,6 +238,22 @@ pub fn key_name(code: winit::keyboard::KeyCode) -> Option<&'static str> {
         K::ArrowRight => "key_right",
         K::Minus | K::NumpadSubtract => "key_minus",
         K::Equal | K::NumpadAdd => "key_plus",
+        K::Delete => "key_delete",
+        // Modifiers are keys too (either side holds the plain name), as in the dev window.
+        K::ShiftLeft | K::ShiftRight => "key_shift",
+        K::ControlLeft | K::ControlRight => "key_ctrl",
+        K::AltLeft | K::AltRight => "key_alt",
+        K::SuperLeft | K::SuperRight => "key_cmd",
+        K::Numpad0 => "key_kp_0",
+        K::Numpad1 => "key_kp_1",
+        K::Numpad2 => "key_kp_2",
+        K::Numpad3 => "key_kp_3",
+        K::Numpad4 => "key_kp_4",
+        K::Numpad5 => "key_kp_5",
+        K::Numpad6 => "key_kp_6",
+        K::Numpad7 => "key_kp_7",
+        K::Numpad8 => "key_kp_8",
+        K::Numpad9 => "key_kp_9",
         _ => return None,
     })
 }

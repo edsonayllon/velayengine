@@ -42,8 +42,11 @@ struct Frame {
     sky_params: vec4f,     // x 1 if there is a band, y sun disc size (0 = none)
     clip_plane: vec4f,     // discard where dot(xyz, p) + w < 0 (the mirrored view); 0 = none
     water: vec4f,          // x reflection strength, y ripple, z seconds, w 1 in the mirrored view
-    viewport: vec4f,       // xy target size in pixels
-    counts: vec4u,         // x light count, y shadow map size
+    viewport: vec4f,       // xy target size in pixels, z 1 if traced light comes from the
+                           // trace pass's texture (else, in the mirrored view, from the pixel)
+    rt: vec4f,             // traced light: x 1 if the sun's shadow is traced, y tangent of the
+                           // sun's angular radius, z occlusion strength (0 = off), w its reach
+    counts: vec4u,         // x light count, y shadow map size, z shadow rays, w occlusion rays
     lights: array<Light, MAX_LIGHTS>,
     figures: array<Figure, MAX_FIGURES>,
 }
@@ -229,7 +232,14 @@ fn sample_cascade(c: u32, world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
     return pcf(uv, ndc.z, c);
 }
 
-fn sun_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
+// The sun's shadow at a point: the shadow maps times the traced share (`traced`: `rt_light().x`,
+// 1 where the frame doesn't trace). When shadows are traced the maps hold only what rays can't
+// hit: skinned, morphing and cut-out casters.
+fn sun_shadow(world_pos: vec3f, n: vec3f, nl: f32, traced: f32) -> f32 {
+    return map_shadow(world_pos, n, nl) * traced;
+}
+
+fn map_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
     if (frame.sun_color.w < 0.5) {
         return 1.0;
     }
@@ -255,6 +265,62 @@ fn sun_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
         s = mix(next, s, f);
     }
     return s;
+}
+
+// ----- veined stone (Material::veins) -----
+
+fn hash3(p: vec3f) -> f32 {
+    var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yxz + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+// Smooth value noise, 0..1.
+fn noise3(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(mix(hash3(i), hash3(i + vec3f(1.0, 0.0, 0.0)), u.x),
+            mix(hash3(i + vec3f(0.0, 1.0, 0.0)), hash3(i + vec3f(1.0, 1.0, 0.0)), u.x), u.y),
+        mix(mix(hash3(i + vec3f(0.0, 0.0, 1.0)), hash3(i + vec3f(1.0, 0.0, 1.0)), u.x),
+            mix(hash3(i + vec3f(0.0, 1.0, 1.0)), hash3(i + vec3f(1.0, 1.0, 1.0)), u.x), u.y),
+        u.z);
+}
+
+fn fbm3(p: vec3f) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var q = p;
+    for (var k = 0; k < 4; k++) {
+        sum += amp * noise3(q);
+        q = q * 2.03 + vec3f(17.1, 3.7, 9.2);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// One family of veins: sheets through the stone, bent by `warp`, cut by the surface into lines.
+// 1 on a vein, falling to 0 within `width` of it (in units of the family's own spacing).
+fn vein_lines(across: f32, warp: f32, width: f32) -> f32 {
+    let d = abs(fract(across + warp) - 0.5) * 2.0; // 0 at each sheet, 1 midway between
+    return 1.0 - smoothstep(0.0, width, d);
+}
+
+// `base` with veins through it at `p` (a point in the solid pattern, in vein spacings): a few
+// strong wandering veins, a finer fainter set across them, and a slight clouding of the stone.
+fn veined(base: vec3f, p: vec3f, veins: vec4f) -> vec3f {
+    let warp = fbm3(p * 1.3) * 1.6;
+    let main = vein_lines(dot(p, vec3f(0.55, 0.38, 0.27)), warp, 0.07);
+    let fine = vein_lines(dot(p, vec3f(-0.9, 0.7, 1.6)), fbm3(p * 2.9 + 40.0) * 1.2, 0.05);
+    // Veins fade in and out along their length, as they do in real stone.
+    let presence = smoothstep(0.35, 0.6, noise3(p * 0.9 + 11.0));
+    let line = max(main * mix(0.45, 1.0, presence), fine * 0.35 * presence);
+    let cloud = fbm3(p * 0.7 + 5.0) - 0.5;
+    // Around a vein the stone is stained a little way out.
+    let stain = vein_lines(dot(p, vec3f(0.55, 0.38, 0.27)), warp, 0.35) * 0.12;
+    let stone = base * (1.0 + cloud * 0.10 * veins.a);
+    return mix(stone, veins.rgb, clamp((line + stain) * veins.a, 0.0, 1.0));
 }
 
 // A surface channel for lookdev sheets (`Renderer::debug`), written as display values that the
@@ -313,10 +379,22 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     }
 
     let albedo = inst.base_color * tex;
+    // Below full opacity the surface is an even stipple: each pixel is kept or left out by a
+    // fixed screen pattern, and multisampling blends the result.
+    let left_out = inst.veins_shape.y;
+    if (left_out > 0.0) {
+        let dither = fract(52.9829189 * fract(dot(floor(i.clip.xy), vec2f(0.06711056, 0.00583715))));
+        if (dither < left_out) {
+            discard;
+        }
+    }
     if (albedo.a < inst.params.w || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
         discard;
     }
-    let base = albedo.rgb;
+    var base = albedo.rgb;
+    if (inst.veins.a > 0.0) {
+        base = veined(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
+    }
     let emissive = inst.emissive_metallic.rgb * emissive_tex_c;
     let occlusion = orm.r;
     let metallic = inst.emissive_metallic.w * orm.b;
@@ -332,11 +410,13 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     let painted = inst.params.y > 1.5;
 
     let sss = inst.figure.x;
+    // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
+    let traced = rt_light(i.world_pos, n, i.clip.xy);
     var color = vec3f(0.0);
     if (frame.sun_dir.w > 0.5 && painted) {
         let l = -frame.sun_dir.xyz;
         let ndl = dot(n, l);
-        let t = max(ndl, 0.0) * select(0.0, sun_shadow(i.world_pos, n, max(ndl, 0.0)), ndl > 0.0);
+        let t = max(ndl, 0.0) * select(0.0, sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x), ndl > 0.0);
         let tone = 0.5 * smoothstep(0.08, 0.12, t) + 0.42 * smoothstep(0.40, 0.44, t);
         color += base * frame.sun_color.rgb * tone * (1.0 / PI) * 1.6;
     } else if (frame.sun_dir.w > 0.5) {
@@ -344,7 +424,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         let ndl = dot(n, l);
         if (ndl > 0.0 || (sss > 0.0 && ndl > -0.6)) {
             let lit = brdf(n, v, l, base, metallic, rough) + scatter(n, l, base, sss);
-            color += lit * frame.sun_color.rgb * sun_shadow(i.world_pos, n, max(ndl, 0.0));
+            color += lit * frame.sun_color.rgb * sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x);
         }
     }
     let slot = u32(inst.figure.y);
@@ -383,7 +463,8 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     let spec_sky = textureSampleLevel(env_cube, env_sampler, r, rough * (ENV_LEVELS - 1.0)).rgb;
     let spec_env = mix(spec_sky, hemi, rough * rough * (1.0 - frame.ambient.w));
     // Baked occlusion darkens only the ambient: direct light has its own shadows.
-    color += (base * (1.0 - metallic) * hemi * (1.0 - fr) + spec_env * fr) * amb * occlusion;
+    // Traced occlusion does the same for what stands near the surface.
+    color += (base * (1.0 - metallic) * hemi * (1.0 - fr) + spec_env * fr) * amb * occlusion * traced.y;
     color += emissive;
 
     let fog = frame.ground.w;
@@ -453,7 +534,7 @@ fn fs_catcher(i: VsOut) -> @location(0) vec4f {
     if (nl <= 0.0) {
         discard;
     }
-    let shade = 1.0 - sun_shadow(i.world_pos, n, nl);
+    let shade = 1.0 - sun_shadow(i.world_pos, n, nl, rt_sun_only(i.world_pos, n, i.clip.xy));
     let a = shade * instances[i.inst].base_color.a * smoothstep(0.0, 0.25, nl);
     return vec4f(0.0, 0.0, 0.0, a);
 }

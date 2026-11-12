@@ -20,6 +20,10 @@ struct Quad {
     // Mode 4 is an orb: y liveliness, z time in seconds, w swirl.
     @location(4) params: vec4f, // x mode (0 panel, 1 image, 2 glyph, 3 glyph shadow), y corner radius, z border, w blur (glyph shadows) or wash (panels)
     @location(5) radii: vec4f,  // per-corner radii in pixels (top left, top right, bottom right, bottom left); x < 0 uses params.y
+    // A hand-drawn outline and dashes (panels and the textures on them): x how far the edge
+    // wavers in pixels (the quad arrives grown by that much), y the waver's wavelength, z a dash
+    // and w its gap along the outline. The waver's seed is uv.x on a panel, color2.y on a texture.
+    @location(6) extra: vec4f,
 }
 
 struct VsOut {
@@ -31,6 +35,10 @@ struct VsOut {
     @location(4) @interpolate(flat) color2: vec4f,
     @location(5) @interpolate(flat) params: vec4f,
     @location(6) @interpolate(flat) radii: vec4f,
+    @location(7) @interpolate(flat) extra: vec4f,
+    @location(8) @interpolate(flat) seed: f32,
+    // A panel's blend: 0 over, 1 multiply, 2 add (its uv.y).
+    @location(9) @interpolate(flat) blend: f32,
 }
 
 @vertex
@@ -48,7 +56,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
     o.pos = vec4f(px.x / ui.screen.x * 2.0 - 1.0, 1.0 - px.y / ui.screen.y * 2.0, 0.0, 1.0);
     o.uv = mix(q.uv.xy, q.uv.zw, corner);
     o.local = (corner - 0.5) * q.rect.zw;
-    o.half_size = q.rect.zw * 0.5;
+    // The shape is the quad less the room it was given for a wavering outline.
+    o.half_size = q.rect.zw * 0.5 - q.extra.x;
+    o.extra = q.extra;
+    o.seed = select(q.uv.x, q.color2.y, q.params.x > 0.5);
+    o.blend = select(q.uv.y, 0.0, q.params.x > 0.5);
     o.color = q.color;
     o.color2 = q.color2;
     o.params = q.params;
@@ -78,6 +90,23 @@ fn shape(i: VsOut) -> f32 {
         return rounded_box4(i.local, i.half_size, i.radii);
     }
     return rounded_box(i.local, i.half_size, i.params.y);
+}
+
+// How far along the box's outline the point nearest `p` is, in pixels, clockwise from the top
+// left, and the outline's whole length. Corners are measured as if square: close enough to space
+// dashes by.
+fn outline_at(p: vec2f, h: vec2f) -> vec2f {
+    let total = 4.0 * (h.x + h.y);
+    let dx = h.x - abs(p.x);
+    let dy = h.y - abs(p.y);
+    var s = 0.0;
+    if (dy < dx) {
+        // Nearest the top or bottom edge.
+        s = select(2.0 * h.x + 2.0 * h.y + (h.x - p.x), p.x + h.x, p.y < 0.0);
+    } else {
+        s = select(4.0 * h.x + 2.0 * h.y + (h.y - p.y), 2.0 * h.x + (p.y + h.y), p.x > 0.0);
+    }
+    return vec2f(s, total);
 }
 
 fn to_srgb(c: vec3f) -> vec3f {
@@ -213,8 +242,17 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         let o = orb(p, i.color.rgb, i.color2.rgb, i.params.y, i.params.z, i.params.w, i.color2.a);
         return out(vec4f(o.rgb, o.a * i.color.a));
     }
+    // A hand-drawn outline: the edge strays from the ruled shape, slowly, the same every frame.
+    var sketch_d = 0.0;
+    var pen = 1.0;
+    if (i.extra.x > 0.0) {
+        let q = i.local / i.extra.y + vec2f(i.seed * 0.37, i.seed * 0.113);
+        sketch_d = i.extra.x * 2.6 * (fbm(q) - 0.5);
+        // The pen's weight breathes along the line.
+        pen = 1.0 + 0.5 * (vnoise(q * 2.3 + 31.0) - 0.5);
+    }
     if (mode < 0.5) {
-        var d = shape(i);
+        var d = shape(i) + sketch_d;
         let amount = i.params.w;
         if (amount > 0.0) {
             // A brushed edge: the outline wavers with the blotches.
@@ -226,16 +264,43 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         if (amount > 0.0) {
             c = vec4f(wash(c.rgb, d, i.half_size, i.pos.xy, amount), c.a);
         }
-        let border = i.params.z;
+        let border = i.params.z * pen;
         if (border > 0.0) {
             let inner = clamp(0.5 - (d + border), 0.0, 1.0);
-            c = mix(i.color2, i.color, inner);
+            var line = 1.0 - inner;
+            if (i.extra.z > 0.0) {
+                // Dashes: whole periods around the outline, so the pattern closes.
+                let o = outline_at(i.local, i.half_size);
+                let period = o.y / max(round(o.y / (i.extra.z + i.extra.w)), 1.0);
+                let duty = i.extra.z / (i.extra.z + i.extra.w);
+                let t = fract(o.x / period + i.seed * 0.0173);
+                // Soft ends, about a pixel.
+                let edge = 1.0 / period;
+                line *= smoothstep(0.0, edge, t) * (1.0 - smoothstep(duty, duty + edge, t));
+            }
+            // Where the line isn't, the fill shows; a clear fill leaves only the line.
+            let fill_a = c.a * (1.0 - line);
+            let a = i.color2.a * line + fill_a;
+            c = vec4f((i.color2.rgb * i.color2.a * line + c.rgb * fill_a) / max(a, 1e-5), a);
+        }
+        if (i.blend > 0.5) {
+            // Multiply and add work on encoded values, as paint programs do: white (multiply)
+            // or black (add) where the panel isn't, so the target is left alone there.
+            var rgb = c.rgb;
+            if (ui.encode_srgb > 0.5) {
+                rgb = to_srgb(rgb);
+            }
+            let a = c.a * fill;
+            if (i.blend < 1.5) {
+                return vec4f(mix(vec3f(1.0), rgb, a), a);
+            }
+            return vec4f(rgb * a, a);
         }
         return out(vec4f(c.rgb, c.a * fill));
     }
     if (mode < 1.5) {
         let s = textureSampleGrad(tex, samp, i.uv, dx, dy);
-        let d = shape(i);
+        let d = shape(i) + sketch_d;
         let fill = clamp(0.5 - d, 0.0, 1.0);
         return out(vec4f(s.rgb * i.color.rgb, s.a * i.color.a * fill));
     }

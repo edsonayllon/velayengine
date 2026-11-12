@@ -10,6 +10,8 @@ mod hub;
 pub mod look;
 mod menu;
 pub mod on_target;
+#[cfg(not(target_os = "android"))]
+pub mod pad;
 pub mod studio;
 mod window;
 

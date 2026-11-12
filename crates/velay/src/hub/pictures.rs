@@ -315,6 +315,13 @@ mod tests {
         let m = scene.spawn();
         scene.insert(m, MeshRenderer::default());
         assert!(velay_ui::has_scene(&scene), "with a scene under it, the game's words come off");
+        // A scene the game hides (3D waiting behind its opening menu) is no scene yet.
+        let mut menu = cards.clone();
+        let hidden = menu.spawn();
+        menu.insert(hidden, MeshRenderer { visible: false, ..Default::default() });
+        let face = menu.spawn();
+        menu.insert(face, velay_core::UiWorld { visible: false, ..Default::default() });
+        assert!(!velay_ui::has_scene(&menu), "a menu over hidden 3D keeps its UI in the picture");
         // Background art the game tags `decor` (a fan of cards over the stage) is the picture.
         let art = scene.spawn();
         scene.insert(art, velay_core::UiImage::default());

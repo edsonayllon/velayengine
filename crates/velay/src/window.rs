@@ -235,7 +235,7 @@ impl Orbit {
     fn view(&self) -> View {
         let rot = Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0);
         let eye = self.target + rot * Vec3::new(0.0, 0.0, self.distance);
-        View { eye, rotation: rot, fov_y_deg: 50.0, near: 0.05, far: 2000.0, shift: [0.0; 2] }
+        View { eye, rotation: rot, fov_y_deg: 50.0, near: 0.05, far: 2000.0, shift: [0.0; 2], frame: [0.0; 4] }
     }
 
     fn from_view(v: &View, focus: f32) -> Orbit {
@@ -369,6 +369,8 @@ impl App {
                 while self.sim_accum + dt <= now && steps < MAX_CATCH_UP_STEPS {
                     // Each tick gets its own pointers, so a click's down and up land once each.
                     let mut input = keyboard_input(&self.keys);
+                    #[cfg(not(target_os = "android"))]
+                    crate::pad::apply(&mut input);
                     input.pointers = self.pointers.next_tick();
                     input.screen = [screen.0 as f32, screen.1 as f32];
                     input.text = std::mem::take(&mut self.typed);
@@ -465,6 +467,23 @@ fn key_name(code: KeyCode) -> Option<String> {
             KeyCode::ArrowRight => "key_right",
             KeyCode::Minus | KeyCode::NumpadSubtract => "key_minus",
             KeyCode::Equal | KeyCode::NumpadAdd => "key_plus",
+            KeyCode::Delete => "key_delete",
+            // Modifiers are keys too, so a game can tell Shift+arrow from an arrow and Cmd+Z
+            // from Z. Either side holds the plain name.
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => "key_shift",
+            KeyCode::ControlLeft | KeyCode::ControlRight => "key_ctrl",
+            KeyCode::AltLeft | KeyCode::AltRight => "key_alt",
+            KeyCode::SuperLeft | KeyCode::SuperRight => "key_cmd",
+            KeyCode::Numpad0 => "key_kp_0",
+            KeyCode::Numpad1 => "key_kp_1",
+            KeyCode::Numpad2 => "key_kp_2",
+            KeyCode::Numpad3 => "key_kp_3",
+            KeyCode::Numpad4 => "key_kp_4",
+            KeyCode::Numpad5 => "key_kp_5",
+            KeyCode::Numpad6 => "key_kp_6",
+            KeyCode::Numpad7 => "key_kp_7",
+            KeyCode::Numpad8 => "key_kp_8",
+            KeyCode::Numpad9 => "key_kp_9",
             _ => return None,
         }
         .into(),
@@ -482,6 +501,7 @@ pub(crate) fn keyboard_input(keys: &BTreeSet<KeyCode>) -> Input {
         (KeyCode::Space, "jump"),
         (KeyCode::KeyE, "interact"),
         (KeyCode::ShiftLeft, "run"),
+        (KeyCode::ShiftRight, "run"),
         (KeyCode::Enter, "confirm"),
         (KeyCode::Enter, "ui_confirm"),
         (KeyCode::ArrowUp, "ui_up"),

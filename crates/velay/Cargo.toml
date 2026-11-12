@@ -38,6 +38,8 @@ env_logger.workspace = true
 # Android, where arboard doesn't build: a game that depends on `velay` still exports there.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3", default-features = false }
+# Gamepads in the window and the studio (exported players read pads through their platform).
+gilrs = "0.11"
 
 # The menu bar (File ▸ New Window, ...). macOS only: there it's where people look for windows,
 # and elsewhere it would pull in GTK; other platforms keep the keyboard shortcuts.

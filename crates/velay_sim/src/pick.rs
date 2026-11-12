@@ -68,7 +68,11 @@ pub fn camera_ray(world: &World, pos: [f32; 2], screen: [f32; 2]) -> Option<Ray>
     let (e, cam) = cams.iter().find(|(_, c)| c.active)?;
     let m = global_transforms(world).get(&e).copied().unwrap_or(Mat4::IDENTITY);
     let (_, rot, pos3) = m.to_scale_rotation_translation();
-    Some(screen_ray(pos3, rot, cam.fov_y_deg, pos, screen))
+    // The lens for this screen (a framed camera's depends on its shape), then the lens shift
+    // undone: the ray goes through the point as the unshifted lens saw it.
+    let (fov, shift) = cam.lens(screen[0].max(1.0) / screen[1].max(1.0));
+    let pos = [pos[0] - shift[0] * screen[0].max(1.0) * 0.5, pos[1] + shift[1] * screen[1].max(1.0) * 0.5];
+    Some(screen_ray(pos3, rot, fov.to_degrees(), pos, screen))
 }
 
 /// The nearest visible mesh along `ray` within `max_distance`. Ties go to the lower entity id, so

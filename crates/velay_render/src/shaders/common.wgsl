@@ -16,6 +16,10 @@ struct Instance {
     // x subsurface (0..1, skin), y figure-light slot + 1 (0 = none), z normal-map strength
     // (0 = no normal map: the tangent is not read)
     figure: vec4f,
+    // Veins through the material (Material::veins): rgb their colour, a their strength (0 = none)
+    veins: vec4f,
+    // x the veins' spacing in metres, y how much of the surface is left out (1 - Material::opacity)
+    veins_shape: vec4f,
 }
 
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;

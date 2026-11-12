@@ -6,9 +6,16 @@ struct Cascade {
 
 @group(0) @binding(0) var<uniform> cascade: Cascade;
 
+// Where a surface below full opacity (Material::opacity) is sent: it is stippled where it is
+// drawn, so it has no one depth to give a shadow map or the trace pass, and is left out of both.
+const OUT_OF_VIEW: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
+
 @vertex
 fn vs_shadow(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
     let inst = instances[draw_indices[ii]];
+    if (inst.veins_shape.y > 0.0) {
+        return OUT_OF_VIEW;
+    }
     var pos = v.pos;
     if (inst.params.z < 0.0) {
         pos = apply_morphs(u32(-inst.params.z), vid, pos, v.normal).pos;
@@ -20,6 +27,9 @@ fn vs_shadow(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) v
 fn vs_shadow_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid: u32)
     -> @builtin(position) vec4f {
     let inst = instances[draw_indices[ii]];
+    if (inst.veins_shape.y > 0.0) {
+        return OUT_OF_VIEW;
+    }
     var pos = v.pos;
     var base = u32(inst.params.z);
     if (inst.params.z < 0.0) {

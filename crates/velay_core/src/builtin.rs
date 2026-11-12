@@ -12,6 +12,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<Transform>();
     w.register::<Parent>();
     w.register::<MeshRenderer>();
+    w.register::<MeshGeometry>();
     w.register::<Light>();
     w.register::<FigureLight>();
     w.register::<Camera>();
@@ -334,6 +335,38 @@ pub struct Material {
     /// suits most cut-outs. Picking cuts the same holes (shadows stay whole for now).
     #[serde(skip_serializing_if = "is_zero")]
     pub alpha_cutoff: f32,
+    /// Veins running through the material (marble, veined stone). The pattern is solid: it is
+    /// laid out in world space and each surface shows the slice of it that it cuts, so veins
+    /// line up from one object to the next and carry on across a freshly cut face. A block made
+    /// of many pieces reads as one stone. Things that move swim through the pattern, so leave
+    /// it off them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub veins: Option<Veins>,
+    /// How much of the surface is drawn, 1 (all of it, the default) down to 0 (none): below 1
+    /// it thins out to an even stipple that shows what is behind it, so things can fade in and
+    /// out, or stand as a faint presence, with no sorting and at no extra cost. A surface below
+    /// full opacity casts no shadow.
+    #[serde(skip_serializing_if = "is_one")]
+    pub opacity: f32,
+}
+
+/// The veining of a [`Material`]: thin wandering lines in one colour over the base colour, with
+/// a faint clouding of the stone between them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Veins {
+    /// The colour of the veins (linear RGB).
+    pub color: [f32; 3],
+    /// How strongly the veins show, 0..1.
+    pub amount: f32,
+    /// The spacing of the main veins, in metres.
+    pub scale: f32,
+}
+
+impl Default for Veins {
+    fn default() -> Self {
+        Veins { color: [0.32, 0.35, 0.38], amount: 0.6, scale: 1.0 }
+    }
 }
 
 fn is_white(c: &[f32; 4]) -> bool {
@@ -353,6 +386,8 @@ impl Default for Material {
             texture: None,
             tint: [1.0; 4],
             alpha_cutoff: 0.0,
+            veins: None,
+            opacity: 1.0,
         }
     }
 }
@@ -385,6 +420,28 @@ pub struct MeshRenderer {
     pub visible: bool,
 }
 component!(MeshRenderer, "MeshRenderer");
+
+/// Geometry built by game code, for shapes no primitive or asset file has: a surface grown from
+/// the game's own state (a carved block, a terrain, a ribbon). An entity with this and a
+/// `MeshRenderer` draws this geometry in place of the renderer's `mesh`, with its material.
+/// Bump `version` whenever the arrays change; the renderer uploads the geometry again only then.
+/// It casts and receives shadows like any static mesh. Picking and physics colliders don't see
+/// it: test against the game's own state instead.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct MeshGeometry {
+    /// Vertex positions in the entity's local space, metres.
+    pub positions: Vec<[f32; 3]>,
+    /// One unit normal per vertex. Vertices without one face up.
+    pub normals: Vec<[f32; 3]>,
+    /// One texture coordinate per vertex (may be empty: all zero).
+    pub uvs: Vec<[f32; 2]>,
+    /// Triangles, three vertex indices each, counter-clockwise seen from outside.
+    pub indices: Vec<u32>,
+    /// Changes whenever the geometry does.
+    pub version: u64,
+}
+component!(MeshGeometry, "MeshGeometry");
 
 impl Default for MeshRenderer {
     fn default() -> Self {
@@ -506,12 +563,51 @@ pub struct Camera {
     pub near: f32,
     pub far: f32,
     pub active: bool,
+    /// Moves the picture across the screen without turning the camera (a lens shift), in
+    /// normalized device units: x right, y up, 1 = half the screen. `[-0.3, 0]` centres what the
+    /// camera looks at 30% of the half-width left of the middle, with no perspective skew: a
+    /// board beside a side panel. Picking, pinned UI and `view.inspect` follow it.
+    #[serde(skip_serializing_if = "is_zero2")]
+    pub shift: [f32; 2],
+    /// Frames the camera's picture in a rectangle of the screen, `[x, y, width, height]` in UI
+    /// units from the top-left (720 to the screen's height, as screen UI is placed): what the
+    /// camera looks at is centred in the rectangle, and `fov_y_deg` spans its shorter side. A 3D
+    /// board beside a column of UI goes in the box the layout left for it, whatever the window's
+    /// shape. All zero (the default) is the whole screen, with `fov_y_deg` its height. Picking,
+    /// pinned UI and `view.inspect` follow it.
+    #[serde(skip_serializing_if = "is_zero4")]
+    pub frame: [f32; 4],
 }
 component!(Camera, "Camera");
 
+impl Camera {
+    /// The lens for a screen `aspect` (width over height): the vertical field of view of the
+    /// whole screen in radians, and the lens shift in normalized device units, with
+    /// [`Camera::frame`] worked in.
+    pub fn lens(&self, aspect: f32) -> (f32, [f32; 2]) {
+        lens(self.fov_y_deg, self.shift, self.frame, aspect)
+    }
+}
+
+/// [`Camera::lens`] for a field of view, shift and frame held elsewhere (a renderer's view).
+pub fn lens(fov_y_deg: f32, shift: [f32; 2], frame: [f32; 4], aspect: f32) -> (f32, [f32; 2]) {
+    let fov = fov_y_deg.to_radians();
+    let [x, y, w, h] = frame;
+    if w <= 0.0 || h <= 0.0 {
+        return (fov, shift);
+    }
+    // The screen in UI units.
+    let (sh, sw) = (720.0, 720.0 * aspect.max(1e-3));
+    // The focal length at which the frame's shorter side spans the field of view.
+    let focal = w.min(h) * 0.5 / (fov * 0.5).tan().max(1e-4);
+    let full = 2.0 * (sh * 0.5 / focal).atan();
+    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+    (full, [shift[0] + (cx - sw * 0.5) / (sw * 0.5), shift[1] - (cy - sh * 0.5) / (sh * 0.5)])
+}
+
 impl Default for Camera {
     fn default() -> Self {
-        Camera { fov_y_deg: 55.0, near: 0.05, far: 500.0, active: true }
+        Camera { fov_y_deg: 55.0, near: 0.05, far: 500.0, active: true, shift: [0.0; 2], frame: [0.0; 4] }
     }
 }
 
@@ -578,6 +674,63 @@ pub struct Environment {
     /// mode. Captures come back with transparent backgrounds.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub passthrough: bool,
+    /// Light traced with rays against the scene's real geometry, on GPUs that can (off by
+    /// default; see [`RayTracing`]). Elsewhere the world draws as it does without it.
+    #[serde(skip_serializing_if = "RayTracing::is_default")]
+    pub ray_tracing: RayTracing,
+}
+
+/// Ray-traced light ([`Environment::ray_tracing`]). Rays are cast per pixel against the meshes
+/// that cast shadows, so shadows meet their casters exactly at any distance and scale, soften
+/// with distance from the caster, and occlusion reaches into every gap. It needs a GPU with ray
+/// queries (Apple silicon Macs, recent iPhones and iPads, ray-tracing desktop cards); without one
+/// these settings change nothing and the sun's shadow maps and `ssao` are used as before.
+/// Skinned, morphing and cut-out meshes keep casting through the shadow maps.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct RayTracing {
+    /// Trace the sun's shadows instead of reading shadow maps.
+    pub shadows: bool,
+    /// The sun's apparent width in degrees: how soft its shadows get away from their casters.
+    /// The real sun is 0.53; 0 gives hard edges.
+    pub sun_size_deg: f32,
+    /// Rays per pixel for the sun's shadow, 1..=16. More rays smooth the soft edge and cost
+    /// more; a hard-edged sun (`sun_size_deg` 0) needs only 1.
+    pub shadow_rays: u32,
+    /// Traced ambient occlusion, 0 (off) to 1: how much the ambient light dims where nearby
+    /// geometry blocks the sky (corners, gaps, the foot of a wall).
+    pub ao: f32,
+    /// How far (metres) occlusion rays look for geometry.
+    pub ao_radius: f32,
+    /// Rays per pixel for ambient occlusion, 1..=16.
+    pub ao_rays: u32,
+    /// The share of the screen's resolution light is traced at, 0.25..=1. At the default 0.5
+    /// it is traced for every second pixel each way and smoothed: a quarter of the rays, which
+    /// is what keeps it fast on a phone, with soft edges that come out clean. At 1 every pixel
+    /// is traced: the sharpest contact edges, at up to four times the cost.
+    pub resolution: f32,
+}
+
+impl Default for RayTracing {
+    fn default() -> Self {
+        RayTracing { shadows: false, sun_size_deg: 1.0, shadow_rays: 4,
+            ao: 0.0,
+            ao_radius: 1.0,
+            ao_rays: 4,
+            resolution: 0.5,
+        }
+    }
+}
+
+impl RayTracing {
+    fn is_default(&self) -> bool {
+        *self == RayTracing::default()
+    }
+
+    /// Whether anything is traced with these settings.
+    pub fn active(&self) -> bool {
+        self.shadows || self.ao > 0.0
+    }
 }
 
 fn is_default_ssao_radius(v: &f32) -> bool {
@@ -659,6 +812,7 @@ impl Default for Environment {
             ssao: 0.0,
             ssao_radius: 0.5,
             passthrough: false,
+            ray_tracing: RayTracing::default(),
         }
     }
 }
@@ -892,6 +1046,9 @@ pub struct UiPanel {
     pub border_color: [f32; 4],
     /// Multiplies alpha for the panel and everything inside it.
     pub opacity: f32,
+    /// Draw order: higher draws on top. A screen element with no UI parent and a negative `z`
+    /// is a backdrop: it and everything inside it draw behind the 3D world instead of over it
+    /// (paper behind a board, a painted sky behind a model), and the world's own sky isn't drawn.
     pub z: i32,
     pub visible: bool,
     /// A watercolor wash over the fill, 0..1 (0 = flat): pigment pooling at the edge, soft
@@ -929,8 +1086,40 @@ pub struct UiPanel {
     /// shares it (0 stretches it over the panel).
     #[serde(skip_serializing_if = "is_zero")]
     pub texture_span: f32,
+    /// Draws the outline by hand, 0..1 (0 = ruled): the edge wavers like a line from a felt pen
+    /// and the border's weight breathes a little, the same way every frame. Each panel wavers
+    /// differently, so a grid of tiles doesn't repeat. The shadow and texture follow the same
+    /// edge. Layout and hit testing keep the ruled box.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sketch: f32,
+    /// Breaks the border into dashes: the length of a dash and of the gap after it, in UI units
+    /// along the outline (`[0, 0]` = a solid line). The pattern is fitted so it closes evenly.
+    #[serde(skip_serializing_if = "is_zero2")]
+    pub border_dash: [f32; 2],
+    /// How the panel's colour meets what is under it: `""` (the default) lays it over;
+    /// `"multiply"` darkens what's there by it, like a wash of pigment on paper (white changes
+    /// nothing); `"add"` adds it as light, like a glow on slate (black changes nothing). Alpha
+    /// and `opacity` scale the effect. Text and pictures on the panel are laid over as usual.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub blend: String,
 }
 component!(UiPanel, "UiPanel");
+
+fn is_zero2(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
+}
+
+fn is_zero4(v: &[f32; 4]) -> bool {
+    *v == [0.0; 4]
+}
+
+impl UiImage {
+    /// The part of the texture shown, as `[u0, v0, u1, v1]` (the whole of it without a region).
+    pub fn uv(&self) -> [f32; 4] {
+        let [x, y, w, h] = self.region;
+        if w <= 0.0 || h <= 0.0 { [0.0, 0.0, 1.0, 1.0] } else { [x, y, x + w, y + h] }
+    }
+}
 
 fn is_clear(c: &[f32; 4]) -> bool {
     c[3] <= 0.0
@@ -959,6 +1148,9 @@ impl Default for UiPanel {
             shadow_offset: [3.0, 4.0],
             texture: String::new(),
             texture_span: 0.0,
+            sketch: 0.0,
+            border_dash: [0.0; 2],
+            blend: String::new(),
         }
     }
 }
@@ -984,6 +1176,11 @@ pub struct UiImage {
     /// how it's drawn: layout and hit testing keep the unturned box.
     #[serde(skip_serializing_if = "is_zero")]
     pub rotation: f32,
+    /// Shows only part of the texture: `[x, y, width, height]` as fractions of it, from its
+    /// top-left (a glyph in an atlas, a frame of a sprite sheet). All zero (the default) shows
+    /// the whole picture. A size left at 0 takes the region's aspect and pixel size.
+    #[serde(skip_serializing_if = "is_zero4")]
+    pub region: [f32; 4],
 }
 component!(UiImage, "UiImage");
 
@@ -1000,6 +1197,7 @@ impl Default for UiImage {
             z: 0,
             visible: true,
             rotation: 0.0,
+            region: [0.0; 4],
         }
     }
 }
@@ -1186,12 +1384,17 @@ pub struct UiWorld {
     /// Texture pixels per metre (sharpness; default 1024).
     pub pixels_per_metre: f32,
     pub visible: bool,
+    /// Multiplies the whole panel as it's drawn in the world (linear RGBA): shade a face of a
+    /// turning object by how it meets the light, or fade a sign out, without drawing its UI
+    /// again.
+    #[serde(skip_serializing_if = "is_white")]
+    pub tint: [f32; 4],
 }
 component!(UiWorld, "UiWorld");
 
 impl Default for UiWorld {
     fn default() -> Self {
-        UiWorld { size: [1.0, 0.5625], pixels_per_metre: 1024.0, visible: true }
+        UiWorld { size: [1.0, 0.5625], pixels_per_metre: 1024.0, visible: true, tint: [1.0; 4] }
     }
 }
 

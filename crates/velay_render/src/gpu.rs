@@ -24,21 +24,52 @@ impl Gpu {
             apply_limit_buckets: false,
         }))
         .context("no GPU adapter found")?;
+        let (ray_features, experimental) = Gpu::ray_query(&adapter);
+        let ray_query = !ray_features.is_empty();
+        let mut wanted = wgpu::Features::PRIMITIVE_INDEX | wgpu::Features::TIMESTAMP_QUERY;
+        // The usual limits, lowered to what this adapter has: a simulator's GPU offers less
+        // than the defaults in places (15 inter-stage variables, not 16), and asking for more
+        // than it has fails the whole device.
+        let mut limits =
+            wgpu::Limits::default().or_worse_values_from(&adapter.limits()).using_resolution(adapter.limits());
+        if ray_query {
+            wanted |= ray_features;
+            limits = limits.using_acceleration_structure_values(adapter.limits());
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("velay"),
             // Optional, and free to enable. PRIMITIVE_INDEX lets the ID buffer report which
             // triangle is under a pixel (else `IdBuffer::primitives` is `None`); TIMESTAMP_QUERY
             // times each pass on the GPU (else `FrameStats::gpu_ms` is `None`).
-            required_features: adapter.features() & (wgpu::Features::PRIMITIVE_INDEX | wgpu::Features::TIMESTAMP_QUERY),
-            // The usual limits, lowered to what this adapter has: a simulator's GPU offers less
-            // than the defaults in places (15 inter-stage variables, not 16), and asking for more
-            // than it has fails the whole device.
-            required_limits:
-                wgpu::Limits::default().or_worse_values_from(&adapter.limits()).using_resolution(adapter.limits()),
+            required_features: adapter.features() & wanted,
+            required_limits: limits,
+            experimental_features: experimental,
             ..Default::default()
         }))
         .context("could not open the GPU device")?;
         Ok(Gpu { instance, adapter, device, queue })
+    }
+
+    /// What to ask a device on `adapter` for so it can trace rays (traced shadows and
+    /// occlusion): the feature to add to `required_features` and the token for
+    /// `experimental_features`. Both are empty where the adapter has no ray queries. wgpu still
+    /// marks them experimental, so they are asked for by name; `VELAY_RAY_TRACING=0` leaves them
+    /// off (to see or test the fallback on a machine that has them).
+    pub fn ray_query(adapter: &wgpu::Adapter) -> (wgpu::Features, wgpu::ExperimentalFeatures) {
+        let has = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && std::env::var("VELAY_RAY_TRACING").map_or(true, |v| v != "0");
+        if has {
+            // SAFETY: the only experimental feature used is ray queries, through wgpu's validated
+            // API; this accepts that the API itself may still have bugs.
+            (wgpu::Features::EXPERIMENTAL_RAY_QUERY, unsafe { wgpu::ExperimentalFeatures::enabled() })
+        } else {
+            (wgpu::Features::empty(), wgpu::ExperimentalFeatures::disabled())
+        }
+    }
+
+    /// Whether this device traces rays ([`velay_core::RayTracing`]): it has ray queries.
+    pub fn ray_tracing(&self) -> bool {
+        self.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
     }
 
     pub fn adapter_name(&self) -> String {

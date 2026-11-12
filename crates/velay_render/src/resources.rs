@@ -115,6 +115,10 @@ pub(crate) struct GpuModel {
     pub from_asset: bool,
     /// Embedded textures this model owns (freed with it).
     pub textures: Vec<u32>,
+    /// The model's static parts as ray-tracing geometry, on devices that trace rays. `None` for
+    /// a model with nothing static in it or with a cut-out part (rays would hit the whole card,
+    /// holes included); those cast through the shadow maps.
+    pub blas: Option<wgpu::Blas>,
 }
 
 pub(crate) struct GpuTexture {
@@ -123,6 +127,25 @@ pub(crate) struct GpuTexture {
     pub view: wgpu::TextureView,
     /// Width and height in pixels (of the uploaded image, before any downsampling for mips).
     pub size: (u32, u32),
+}
+
+/// A texture a world-space UI panel is drawn into, with a full mip chain so the panel stays
+/// clean when it is small or seen at an angle.
+pub(crate) struct PanelTarget {
+    /// Its slot in the texture list (sampled through every level).
+    pub id: u32,
+    pub size: (u32, u32),
+    /// Each level alone, to draw into: level 0 takes the UI, the rest are halved from above.
+    levels: Vec<wgpu::TextureView>,
+    /// Level `i` as a source, for drawing level `i + 1`.
+    sources: Vec<wgpu::BindGroup>,
+}
+
+impl PanelTarget {
+    /// The full-size level, which the panel's UI is drawn into.
+    pub fn top(&self) -> &wgpu::TextureView {
+        &self.levels[0]
+    }
 }
 
 /// Identifies a built-in primitive without allocating.
@@ -158,7 +181,11 @@ pub(crate) struct Resources {
     textures: Vec<Option<GpuTexture>>,
     free_textures: Vec<u32>,
     /// Render-target textures by key (world-space UI panels, keyed by entity).
-    targets: FxHashMap<u64, (u32, (u32, u32))>,
+    targets: FxHashMap<u64, PanelTarget>,
+    /// Draws each mip level of a render target from the one above it.
+    mip_pipeline: wgpu::RenderPipeline,
+    /// Bilinear, clamped: the tap that halves a level.
+    mip_sampler: wgpu::Sampler,
     prims: FxHashMap<PrimKey, u32>,
     assets: FxHashMap<String, Slot>,
     texture_files: FxHashMap<String, Slot>,
@@ -179,6 +206,8 @@ pub(crate) struct Resources {
     pub morph_buf: wgpu::Buffer,
     /// Bumped whenever `morph_buf` is replaced, so bind groups that use it are rebuilt.
     pub morph_generation: u64,
+    /// The device has ray queries: models get a [`GpuModel::blas`].
+    ray_tracing: bool,
 }
 
 impl Resources {
@@ -242,12 +271,54 @@ impl Resources {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mip"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mip.wgsl").into()),
+        });
+        let mip_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mip"),
+            bind_group_layouts: &[Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mip"),
+            layout: Some(&mip_layout),
+            vertex: wgpu::VertexState {
+                module: &mip_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &mip_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mip"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let mut r = Resources {
             models: Vec::new(),
             free_models: Vec::new(),
             textures: Vec::new(),
             free_textures: Vec::new(),
             targets: FxHashMap::default(),
+            mip_pipeline,
+            mip_sampler,
             prims: FxHashMap::default(),
             assets: FxHashMap::default(),
             texture_files: FxHashMap::default(),
@@ -262,6 +333,7 @@ impl Resources {
             morph_blocks: Default::default(),
             morph_buf: morph_buffer(device, &[]),
             morph_generation: 0,
+            ray_tracing: device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
         };
         let white = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
         let id = r.upload_texture(device, queue, &white, false);
@@ -405,6 +477,17 @@ impl Resources {
         };
         self.set_error(false, key, false);
         self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
+    }
+
+    /// Drops a mesh registered under `key` (see [`Resources::register`]) and frees what it held.
+    pub fn unregister(&mut self, key: &str) {
+        let Some(id) = self.assets.remove(key).and_then(|s| s.id) else { return };
+        if let Some(old) = self.models[id as usize].take() {
+            for t in old.textures {
+                self.free_texture(t);
+            }
+            self.free_models.push(id);
+        }
     }
 
     /// Makes the next use of a file-backed asset check its file now instead of after the poll
@@ -552,6 +635,9 @@ impl Resources {
         let rest_skin = skel.map(assets::rest_skin_matrices).unwrap_or_default();
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        // Static parts for ray tracing: (first vertex, vertex count, first index, index count).
+        let mut traced: Vec<[u32; 4]> = Vec::new();
+        let mut cut_out = false;
         for part in &data.parts {
             let m = &part.mesh;
             let skinned = any_skinned && m.joints.len() == m.positions.len() && m.weights.len() == m.positions.len();
@@ -580,6 +666,10 @@ impl Resources {
             }
             indices.extend_from_slice(&m.indices);
             let a: &AssetMaterial = &part.material;
+            cut_out |= a.alpha_cutoff > 0.0;
+            if !skinned && m.indices.len() >= 3 {
+                traced.push([base_vertex as u32, m.positions.len() as u32, first_index, m.indices.len() as u32]);
+            }
             let tex = |i: Option<usize>, none: u32| i.and_then(|i| textures.get(i).copied()).unwrap_or(none);
             let (texture, orm, emissive_map) =
                 (tex(a.texture, WHITE), tex(a.orm_texture, WHITE), tex(a.emissive_texture, WHITE));
@@ -618,10 +708,12 @@ impl Resources {
         if indices.is_empty() {
             indices.extend([0, 0, 0]);
         }
+        let trace = self.ray_tracing && !cut_out && !traced.is_empty();
+        let traced_usage = if trace { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() };
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vertices"),
             contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | traced_usage,
         });
         let skin_vertices = any_skinned.then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -633,8 +725,9 @@ impl Resources {
         let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("indices"),
             contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
+            usage: wgpu::BufferUsages::INDEX | traced_usage,
         });
+        let blas = trace.then(|| build_blas(device, queue, &vertices, &index_buf, &traced));
         let skin = (any_skinned).then(|| SkinInfo {
             spheres: assets::bone_spheres(&data.parts, rest_skin.len()),
             rest_skin: rest_skin.clone(),
@@ -650,6 +743,7 @@ impl Resources {
             morph,
             from_asset,
             textures,
+            blas,
         };
         (model, block)
     }
@@ -678,15 +772,16 @@ impl Resources {
     /// A texture the renderer draws into (a world-space UI panel), kept per `key` and remade when
     /// its size changes. Returns its texture id, usable in material sets like any texture.
     pub fn render_target(&mut self, device: &wgpu::Device, key: u64, w: u32, h: u32) -> u32 {
-        if let Some(&(id, size)) = self.targets.get(&key)
-            && size == (w, h)
+        if let Some(t) = self.targets.get(&key)
+            && t.size == (w, h)
         {
-            return id;
+            return t.id;
         }
+        let levels = 32 - w.max(h).max(1).leading_zeros();
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ui panel"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -702,12 +797,62 @@ impl Resources {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
+        let level_views: Vec<wgpu::TextureView> = (0..levels)
+            .map(|l| {
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: l,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let sources = level_views[..level_views.len() - 1]
+            .iter()
+            .map(|v| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ui panel mip"),
+                    layout: &self.texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mip_sampler) },
+                    ],
+                })
+            })
+            .collect();
         // A resized panel gets a new slot: material sets built on the old view stay valid until
         // they're dropped with their buckets, so the old slot is not reused.
         self.textures.push(Some(GpuTexture { bind_group, view, size: (w, h) }));
         let id = (self.textures.len() - 1) as u32;
-        self.targets.insert(key, (id, (w, h)));
+        self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources });
         id
+    }
+
+    /// The render target made for `key` by [`Resources::render_target`].
+    pub fn panel_target(&self, key: u64) -> Option<&PanelTarget> {
+        self.targets.get(&key)
+    }
+
+    /// Fills a render target's smaller mip levels from the full-size one just drawn.
+    pub fn build_mips(&self, enc: &mut wgpu::CommandEncoder, key: u64) {
+        let Some(t) = self.targets.get(&key) else { return };
+        for (i, source) in t.sources.iter().enumerate() {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui panel mip"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.levels[i + 1],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.mip_pipeline);
+            pass.set_bind_group(0, source, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     pub fn upload_texture(
@@ -781,6 +926,56 @@ impl Resources {
 
 /// A model's morph deltas in the shared buffer's layout (see [`MorphInfo`]); `base` is filled in
 /// when the buffer is packed.
+/// Builds a model's ray-tracing geometry from its vertex and index buffers: one opaque triangle
+/// geometry per static part, each `[first vertex, vertex count, first index, index count]`.
+fn build_blas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    vertices: &wgpu::Buffer,
+    indices: &wgpu::Buffer,
+    parts: &[[u32; 4]],
+) -> wgpu::Blas {
+    let sizes: Vec<wgpu::BlasTriangleGeometrySizeDescriptor> = parts
+        .iter()
+        .map(|p| wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: p[1],
+            index_format: Some(wgpu::IndexFormat::Uint32),
+            index_count: Some(p[3]),
+            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        })
+        .collect();
+    let blas = device.create_blas(
+        &wgpu::CreateBlasDescriptor {
+            label: Some("model"),
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        },
+        wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: sizes.clone() },
+    );
+    let geometry = sizes
+        .iter()
+        .zip(parts)
+        .map(|(size, p)| wgpu::BlasTriangleGeometry {
+            size,
+            vertex_buffer: vertices,
+            first_vertex: p[0],
+            vertex_stride: std::mem::size_of::<Vertex>() as u64,
+            index_buffer: Some(indices),
+            first_index: Some(p[2]),
+            transform_buffer: None,
+            transform_buffer_offset: None,
+        })
+        .collect();
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("model blas") });
+    enc.build_acceleration_structures(
+        [&wgpu::BlasBuildEntry { blas: &blas, geometry: wgpu::BlasGeometries::TriangleGeometries(geometry) }],
+        std::iter::empty(),
+    );
+    queue.submit([enc.finish()]);
+    blas
+}
+
 fn morph_block(data: &ModelData, parts: &[GpuPart]) -> (Option<MorphInfo>, Vec<[f32; 4]>) {
     let morphing = || data.parts.iter().zip(parts).filter(|(p, _)| !p.morph_positions.is_empty());
     let Some(first) = morphing().map(|(_, g)| g.base_vertex as u32).min() else { return (None, Vec::new()) };

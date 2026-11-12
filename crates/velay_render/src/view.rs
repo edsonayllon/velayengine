@@ -14,6 +14,9 @@ pub struct View {
     /// units (x right, y up; 1 = half the screen). The studio uses it to centre the game in the
     /// space beside its history panel.
     pub shift: [f32; 2],
+    /// The rectangle of the screen the picture is framed in, in UI units (`Camera::frame`); all
+    /// zero for the whole screen.
+    pub frame: [f32; 4],
 }
 
 impl View {
@@ -25,6 +28,7 @@ impl View {
             near: 0.05,
             far: 1000.0,
             shift: [0.0; 2],
+            frame: [0.0; 4],
         }
     }
 
@@ -35,7 +39,7 @@ impl View {
         let globals = global_transforms(world);
         let m = globals.get(&e).copied().unwrap_or_else(|| world.get::<Transform>(e).unwrap_or_default().matrix());
         let (_, rot, pos) = m.to_scale_rotation_translation();
-        Some(View { eye: pos, rotation: rot, fov_y_deg: cam.fov_y_deg, near: cam.near, far: cam.far, shift: [0.0; 2] })
+        Some(View { eye: pos, rotation: rot, fov_y_deg: cam.fov_y_deg, near: cam.near, far: cam.far, shift: cam.shift, frame: cam.frame })
     }
 
     /// The world's camera, or a three-quarter view that frames everything when it has none.
@@ -64,6 +68,7 @@ impl View {
             near,
             far,
             shift: [-cx / half_w.max(1e-4), -cy / half_h.max(1e-4)],
+            frame: [0.0; 4],
         }
     }
 
@@ -72,11 +77,12 @@ impl View {
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        let p = glam::camera::rh::proj::directx::perspective(self.fov_y_deg.to_radians(), aspect, self.near, self.far);
-        if self.shift == [0.0, 0.0] {
+        let (fov, shift) = velay_core::lens(self.fov_y_deg, self.shift, self.frame, aspect);
+        let p = glam::camera::rh::proj::directx::perspective(fov, aspect, self.near, self.far);
+        if shift == [0.0, 0.0] {
             return p;
         }
-        Mat4::from_translation(Vec3::new(self.shift[0], self.shift[1], 0.0)) * p
+        Mat4::from_translation(Vec3::new(shift[0], shift[1], 0.0)) * p
     }
 
     /// Where a world point lands in a `width` x `height` capture of this view, in pixels from

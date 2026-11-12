@@ -261,7 +261,7 @@ impl Splash {
         // Camera at +Z looking down -Z; 40° vertical FOV, 5 m back: the view is 3.64 m tall.
         let cam = world.spawn();
         world.insert(cam, Transform { translation: Vec3::new(0.0, 0.0, 5.0), ..Default::default() });
-        world.insert(cam, Camera { fov_y_deg: 40.0, near: 0.1, far: 50.0, active: true });
+        world.insert(cam, Camera { fov_y_deg: 40.0, near: 0.1, far: 50.0, active: true, ..Default::default() });
         // The plane primitive lies in XZ facing +Y; tilt it to face the camera. Its UVs repeat
         // per meter, so it stays 1×1 and is sized by scale: 1.25× the view height, 2:1 wide.
         let card = world.spawn();

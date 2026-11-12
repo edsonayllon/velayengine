@@ -7,6 +7,8 @@
 //! parent's rectangle). Two OFL fonts are built in: EB Garamond (`serif`) and Lato (`sans`); see
 //! `fonts/*-OFL.txt`.
 
+pub mod flow;
+
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -339,11 +341,16 @@ pub fn panel_of(world: &World, e: EntityId) -> Option<EntityId> {
     None
 }
 
-/// Whether `world` has a scene to show apart from its screen UI: anything drawn in 3D (a mesh,
-/// or a world-space UI panel). A game made only of screen UI (cards, a board) has none: its UI
-/// *is* the game, so a picture of it must keep the UI.
+/// Whether `world` has a scene to show apart from its screen UI: anything visible drawn in 3D (a
+/// mesh, or a world-space UI panel). A game made only of screen UI (cards, a board) has none: its
+/// UI *is* the game, so a picture of it must keep the UI. Hidden ones don't count: a game that
+/// opens on a full-screen menu and hides its 3D until play starts shows only the menu, and a
+/// picture that took the menu off would be empty.
 pub fn has_scene(world: &World) -> bool {
-    world.entities().any(|e| world.has::<velay_core::MeshRenderer>(e) || world.has::<UiWorld>(e))
+    world.entities().any(|e| {
+        world.get::<velay_core::MeshRenderer>(e).is_some_and(|m| m.visible)
+            || world.get::<UiWorld>(e).is_some_and(|w| w.visible)
+    })
 }
 
 /// Takes the screen UI off `world`: every `UiPanel`, `UiText`, `UiImage`, `UiButton` and
@@ -412,12 +419,11 @@ impl Projector {
             .unwrap_or_else(|| world.get::<velay_core::Transform>(e).unwrap_or_default().matrix());
         let (_, rot, pos) = m.to_scale_rotation_translation();
         let view = glam::Mat4::from_rotation_translation(rot, pos).inverse();
-        let proj = glam::camera::rh::proj::directx::perspective(
-            cam.fov_y_deg.to_radians(),
-            w.max(1.0) / h.max(1.0),
-            cam.near,
-            cam.far,
-        );
+        // The camera's lens (its frame and shift), as the renderer applies it.
+        let aspect = w.max(1.0) / h.max(1.0);
+        let (fov, shift) = cam.lens(aspect);
+        let proj = glam::camera::rh::proj::directx::perspective(fov, aspect, cam.near, cam.far);
+        let proj = glam::Mat4::from_translation(glam::Vec3::new(shift[0], shift[1], 0.0)) * proj;
         Some(Projector { vp: proj * view, w, h })
     }
 
@@ -490,16 +496,20 @@ fn layout_tree(
 
     // Dynamic Type: the player's text size, set by the host.
     let text_scale = world.view::<velay_core::UiSettings>().values().first().map(|s| s.text_scale).unwrap_or(1.0);
+    // Only this tree's text and pictures are measured: a world with several panels lays each
+    // one out in turn, and shaping every panel's text for each of them would cost panels squared.
     let mut blocks: FxHashMap<EntityId, TextBlock> = FxHashMap::default();
-    for (e, t) in texts.iter() {
-        if !t.text.is_empty() {
+    let mut img_sizes: FxHashMap<EntityId, [f32; 2]> = FxHashMap::default();
+    for &e in &ids {
+        if let Some(t) = texts.get(e)
+            && !t.text.is_empty()
+        {
             blocks.insert(e, text_block_scaled(fonts, t, unit, text_scale));
         }
-    }
-    let mut img_sizes: FxHashMap<EntityId, [f32; 2]> = FxHashMap::default();
-    for (e, im) in images.iter() {
-        let px = if im.texture.is_empty() { None } else { image_size(&im.texture) };
-        img_sizes.insert(e, image_box(im, px.unwrap_or((1, 1)), unit));
+        if let Some(im) = images.get(e) {
+            let px = if im.texture.is_empty() { None } else { image_size(&im.texture) };
+            img_sizes.insert(e, image_box(im, px.unwrap_or((1, 1)), unit));
+        }
     }
 
     // Stacks: each visible child moves down by what its earlier siblings take up (pixels), and
@@ -1077,6 +1087,9 @@ pub fn focus_ring(el: &Element, b: &UiButton, unit: f32) -> Option<[f32; 4]> {
 }
 
 fn image_box(im: &UiImage, (tw, th): (u32, u32), unit: f32) -> [f32; 2] {
+    // A region is its own picture: its pixels decide the aspect and the natural size.
+    let [u0, v0, u1, v1] = im.uv();
+    let (tw, th) = ((tw as f32 * (u1 - u0)).round().max(1.0) as u32, (th as f32 * (v1 - v0)).round().max(1.0) as u32);
     let aspect = tw as f32 / th.max(1) as f32;
     let [sw, sh] = im.size;
     let (w, h) = match (sw > 0.0, sh > 0.0) {

@@ -9,6 +9,7 @@ mod ibl;
 mod post;
 mod renderer;
 mod resources;
+mod rt;
 mod shadow;
 mod splat;
 mod ssao;

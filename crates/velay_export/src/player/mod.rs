@@ -388,12 +388,15 @@ impl Screen {
             })
             .await
             .context("no GPU adapter found (on the web this needs a browser with WebGPU)")?;
+        // Ray queries where the GPU has them, for worlds that trace their light.
+        let (ray_features, experimental) = Gpu::ray_query(&adapter);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("velay-player"),
                 // Timestamp queries time each pass on the GPU (`perf.stats` frames in dev builds);
                 // free to enable, and left off where the adapter lacks them.
-                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+                required_features: adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | ray_features),
+                experimental_features: experimental,
                 // Whatever the adapter offers: mobile GPUs and the iOS simulator fall short of
                 // the desktop defaults (e.g. 15 inter-stage variables, not 16).
                 required_limits: adapter.limits(),

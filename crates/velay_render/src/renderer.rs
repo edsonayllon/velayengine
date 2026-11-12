@@ -1,4 +1,5 @@
 use crate::post::{PostFx, PostParams};
+use crate::rt::{SceneTlas, TracePass, TraceParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
 use crate::shadow::{self, CASCADES, Cascades, SHADOW_SIZE};
 use crate::splat::Splats;
@@ -11,7 +12,7 @@ use rustc_hash::FxHashMap;
 use velay_core::mesh::MeshData;
 use velay_core::{
     EntityId, Environment, FigureLight, Light, LightKind, MeshRenderer, MeshSource, MorphWeights, Parent, Pose,
-    Reflection, Splat, Time, Transform, World, global_transforms, storage::SparseSet,
+    MeshGeometry, Reflection, Splat, Time, Transform, World, global_transforms, storage::SparseSet,
 };
 
 mod ids;
@@ -86,14 +87,18 @@ struct FrameUniform {
     clip_plane: [f32; 4],
     /// x reflection strength, y ripple, z seconds (for the ripple), w 1 if this is the mirrored view
     water: [f32; 4],
-    /// xy target size in pixels
+    /// xy target size in pixels, z 1 if traced light is read from the trace pass's texture
     viewport: [f32; 4],
+    /// Traced light: x 1 if the sun's shadow is traced, y tangent of the sun's angular radius,
+    /// z occlusion strength (0 = off), w occlusion reach in metres
+    rt: [f32; 4],
+    /// x light count, y shadow map size, z shadow rays, w occlusion rays
     counts: [u32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     figures: [GpuFigure; MAX_FIGURES],
 }
 
-/// One drawn instance of one model part. 112 bytes: the normal matrix is derived in the shader.
+/// One drawn instance of one model part. 144 bytes: the normal matrix is derived in the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct InstanceData {
@@ -105,6 +110,10 @@ struct InstanceData {
     /// x subsurface (0..1), y figure light slot + 1 (0 = none), z normal-map strength, w the
     /// entity id's low 32 bits as raw bits (read only by the ID pass; see `ids::entity_bits`)
     figure: [f32; 4],
+    /// `Material::veins`: rgb colour, a strength (0 = none)
+    veins: [f32; 4],
+    /// x the veins' spacing in metres, y how much of the surface is left out (1 - opacity)
+    veins_shape: [f32; 4],
 }
 
 /// What the last frame drew.
@@ -125,8 +134,18 @@ pub struct FrameStats {
     pub shadow_passes: u32,
     /// Draw calls in the mirrored (planar reflection) view.
     pub mirror_draw_calls: u32,
+    /// Meshes in the ray-traced scene this frame (0 when nothing is traced: the world doesn't
+    /// ask for it, or the device has no ray queries).
+    pub traced_instances: u32,
     /// Gaussian splats drawn (in front of the camera, across all clouds).
     pub splats: u32,
+    /// Quads and draw calls of the screen UI (panels, pictures, glyphs).
+    pub ui_quads: u32,
+    pub ui_draw_calls: u32,
+    /// World-space UI panels whose textures were drawn again this frame, and those left as they
+    /// were because nothing in them changed.
+    pub panels_redrawn: u32,
+    pub panels_kept: u32,
     /// CPU time spent in [`Renderer::render`] (gather, cull, upload, encode), in milliseconds.
     pub cpu_ms: f32,
     /// GPU time of a frame, first pass start to last pass end, in milliseconds (the stages are in
@@ -152,6 +171,10 @@ struct Bucket {
     /// Material set id ([`Resources::material_set`]).
     set: u32,
     skinned: bool,
+    /// World-space UI panels: unlit, so the trace pass leaves them out and traces the surface
+    /// behind them (a label lying on a face would otherwise take the face's light a hair's
+    /// breadth above it, and show as a patch).
+    panel: bool,
     /// Indices into the frame's instance list.
     items: Vec<u32>,
 }
@@ -187,6 +210,10 @@ struct Scratch {
     catcher_parts: Vec<(u32, u16, u32)>,
     /// The current renderer's material set per part when its material replaces the asset's.
     part_sets: Vec<u32>,
+    /// This frame's ray-traced casters: (model, 3x4 world matrix in rows).
+    traced: Vec<(u32, [f32; 12])>,
+    /// Game-built geometry (`MeshGeometry`) uploaded so far: entity -> (version, seen this frame).
+    geometry: FxHashMap<EntityId, (u64, bool)>,
 }
 
 /// Offscreen targets for the mirrored view (a fraction of the screen size).
@@ -295,6 +322,13 @@ pub struct Renderer {
     /// The sky prefiltered for specular reflections (rebaked when the sky changes).
     env_cube: crate::ibl::EnvCube,
     ssao: crate::ssao::Ssao,
+    /// The ray-traced scene, on devices with ray queries.
+    rt: Option<SceneTlas>,
+    /// Traces a frame's light (with `rt`).
+    trace: Option<TracePass>,
+    /// Depth-only drawing of the camera's view for the trace pass.
+    prepass_pipeline: wgpu::RenderPipeline,
+    prepass_skinned_pipeline: wgpu::RenderPipeline,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
     ids: Option<ids::IdPass>,
     /// Timestamps around every pass (off on devices without timestamp queries).
@@ -339,9 +373,19 @@ impl Renderer {
     pub fn new(gpu: &Gpu) -> Renderer {
         let device = &gpu.device;
         let common = include_str!("shaders/common.wgsl");
+        // With ray queries the scene shader traces (rt.wgsl, which needs the extension enabled
+        // at the top of the module); without, the same calls resolve to stubs.
+        let ray_tracing = gpu.ray_tracing();
+        let (enable, rt_source) = if ray_tracing {
+            ("enable wgpu_ray_query;\n", concat!(include_str!("shaders/rt_core.wgsl"), include_str!("shaders/rt.wgsl")))
+        } else {
+            ("", include_str!("shaders/rt_off.wgsl"))
+        };
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
-            source: wgpu::ShaderSource::Wgsl(format!("{common}\n{}", include_str!("shaders/scene.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{enable}{common}\n{}\n{rt_source}", include_str!("shaders/scene.wgsl")).into(),
+            ),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow"),
@@ -351,9 +395,7 @@ impl Renderer {
 
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let v = wgpu::ShaderStages::VERTEX;
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("frame"),
-            entries: &[
+        let mut frame_entries = vec![
                 uniform_entry(0, vf, false),
                 storage_entry(1, vf),
                 storage_entry(2, v),
@@ -391,7 +433,38 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-            ],
+        ];
+        if ray_tracing {
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                count: None,
+            });
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame"),
+            entries: &frame_entries,
         });
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow"),
@@ -547,7 +620,9 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let shadow = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+        // Depth only. `caster`: into a shadow map (both faces, pushed back a little against
+        // acne); otherwise the camera's own view for the trace pass (as the scene draws it).
+        let depth_only = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], caster: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&shadow_pl),
@@ -557,13 +632,20 @@ impl Renderer {
                     buffers,
                     compilation_options: Default::default(),
                 },
-                primitive: Default::default(),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: if caster { None } else { Some(wgpu::Face::Back) },
+                    ..Default::default()
+                },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: Default::default(),
-                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+                    bias: if caster {
+                        wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
+                    } else {
+                        Default::default()
+                    },
                 }),
                 multisample: Default::default(),
                 fragment: None,
@@ -571,8 +653,11 @@ impl Renderer {
                 cache: None,
             })
         };
-        let shadow_pipeline = shadow("vs_shadow", &[Some(vertex_layout.clone())]);
-        let shadow_skinned_pipeline = shadow("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)]);
+        let shadow_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], true);
+        let prepass_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false);
+        let prepass_skinned_pipeline =
+            depth_only("vs_shadow_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())], false);
+        let shadow_skinned_pipeline = depth_only("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)], true);
 
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -590,7 +675,8 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let cascade_buf = uniform("cascades", CASCADE_STRIDE * CASCADES as u64);
+        // One slot per cascade, and one more for the camera's view (the trace pass's depth).
+        let cascade_buf = uniform("cascades", CASCADE_STRIDE * (CASCADES as u64 + 1));
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow cascades"),
@@ -665,6 +751,10 @@ impl Renderer {
             debug_scale: 1.0,
             env_cube: crate::ibl::EnvCube::new(device),
             ssao: crate::ssao::Ssao::new(device, HDR_FORMAT),
+            rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
+            trace: ray_tracing.then(|| TracePass::new(device)),
+            prepass_pipeline,
+            prepass_skinned_pipeline,
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
         }
@@ -754,8 +844,11 @@ impl Renderer {
 
     /// Gathers every visible `MeshRenderer` into instances grouped by (model, part, texture).
     /// Returns the scene bounds and how many renderers had no mesh.
-    fn gather(&mut self, gpu: &Gpu, world: &World) -> (Vec3, Vec3, u32) {
+    /// `traced`: `None` when this frame traces nothing; `Some(shadows)` when static casters go
+    /// into the ray-traced scene, and, if `shadows`, stay out of the shadow maps.
+    fn gather(&mut self, gpu: &Gpu, world: &World, traced: Option<bool>) -> (Vec3, Vec3, u32) {
         let Renderer { res, scratch: s, .. } = self;
+        s.traced.clear();
         for b in &mut s.buckets {
             b.items.clear();
         }
@@ -778,6 +871,10 @@ impl Renderer {
         let morphs = world.view::<MorphWeights>();
         let renderers = world.view::<MeshRenderer>();
         let figure_lights = world.view::<FigureLight>();
+        let geometry = world.view::<MeshGeometry>();
+        for seen in s.geometry.values_mut() {
+            seen.1 = false;
+        }
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         let mut missing = 0;
@@ -797,7 +894,26 @@ impl Renderer {
             if !r.visible {
                 continue;
             }
+            // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
+            // its own when it is new or its version has changed.
+            let own_geometry = (!geometry.is_empty()).then(|| geometry.get(e)).flatten();
             let model_id = match last_mesh {
+                _ if own_geometry.is_some() => {
+                    let g = own_geometry.unwrap();
+                    let key = geometry_key(e);
+                    if s.geometry.get(&e).is_none_or(|known| known.0 != g.version) || !res.has_asset(&key) {
+                        let mesh = MeshData {
+                            positions: g.positions.clone(),
+                            normals: g.normals.clone(),
+                            uvs: g.uvs.clone(),
+                            indices: g.indices.clone(),
+                            ..Default::default()
+                        };
+                        res.register(&gpu.device, &gpu.queue, &key, &mesh);
+                    }
+                    s.geometry.insert(e, (g.version, true));
+                    res.model_for(&gpu.device, &gpu.queue, &MeshSource::Asset { asset: key })
+                }
                 Some((src, id)) if *src == r.mesh => id,
                 _ => {
                     let id = res.model_for(&gpu.device, &gpu.queue, &r.mesh);
@@ -945,6 +1061,27 @@ impl Renderer {
             }
             let use_asset = model.from_asset && r.material.keeps_asset_materials();
             let tint = r.material.tint;
+            let (veins, veins_shape) = match &r.material.veins {
+                Some(v) if v.amount > 0.0 => {
+                    ([v.color[0], v.color[1], v.color[2], v.amount.min(1.0)], [v.scale.max(1e-3), 0.0, 0.0, 0.0])
+                }
+                _ => ([0.0; 4], [0.0; 4]),
+            };
+            let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
+            let veins_shape = [veins_shape[0], left_out, 0.0, 0.0];
+            // Rays hit this entity's static parts as they stand: not a morphed shape, and not
+            // the holes of a cut-out.
+            let in_rays = traced.is_some()
+                && r.cast_shadows
+                && !catcher
+                && model.blas.is_some()
+                && morph_header == 0
+                && r.material.alpha_cutoff <= 0.0
+                && r.material.opacity >= 1.0;
+            if in_rays {
+                s.traced.push((model_id, [rows[0], rows[1], rows[2]].concat().try_into().unwrap()));
+            }
+            let rays_shadow = in_rays && traced == Some(true);
             let figure_slot = match figure_lights.get(e) {
                 Some(f) if s.figures.len() < MAX_FIGURES => {
                     s.figures.push(f.clone());
@@ -963,6 +1100,8 @@ impl Renderer {
                             emissive_metallic: [0.0; 4],
                             params: [1.0, 0.0, 0.0, 0.0],
                             figure: [0.0; 4],
+                            veins: [0.0; 4],
+                            veins_shape: [0.0; 4],
                         });
                         s.spheres.push(sphere);
                         s.casts.push(false);
@@ -995,6 +1134,7 @@ impl Renderer {
                         part: pi as u16,
                         set,
                         skinned: part.skinned,
+                        panel: false,
                         items: Vec::new(),
                     });
                     let b = (s.buckets.len() - 1) as u32;
@@ -1022,14 +1162,25 @@ impl Renderer {
                         cutoff,
                     ],
                     figure: [subsurface, figure_slot, normal_scale, ids::entity_bits(e)],
+                    veins,
+                    veins_shape,
                 });
                 s.spheres.push(sphere);
-                s.casts.push(r.cast_shadows);
+                // A part the sun's rays hit needs no place in the shadow maps.
+                s.casts.push(r.cast_shadows && !(rays_shadow && !part.skinned));
                 s.buckets[b as usize].items.push(idx);
                 if is_mirror && !part.skinned {
                     s.mirror_parts.push((model_id, pi as u16, idx));
                 }
             }
+        }
+
+        // Geometry whose entity is gone (or no longer drawn) is dropped.
+        if s.geometry.values().any(|seen| !seen.1) {
+            for (e, _) in s.geometry.iter().filter(|(_, seen)| !seen.1) {
+                res.unregister(&geometry_key(*e));
+            }
+            s.geometry.retain(|_, seen| seen.1);
         }
 
         // World-space UI panels: a quad facing the entity's +Z, textured with the panel's UI (drawn
@@ -1057,7 +1208,7 @@ impl Renderer {
             let b = match s.bucket_of.get(&key) {
                 Some(&b) => b,
                 None => {
-                    s.buckets.push(Bucket { model: model_id, part: 0, set, skinned: false, items: Vec::new() });
+                    s.buckets.push(Bucket { model: model_id, part: 0, set, skinned: false, panel: true, items: Vec::new() });
                     let b = (s.buckets.len() - 1) as u32;
                     s.bucket_of.insert(key, b);
                     b
@@ -1066,10 +1217,12 @@ impl Renderer {
             let idx = s.instances.len() as u32;
             s.instances.push(InstanceData {
                 rows: [m.row(0).to_array(), m.row(1).to_array(), m.row(2).to_array()],
-                base_color: [1.0; 4],
+                base_color: p.tint,
                 emissive_metallic: [0.0; 4],
                 params: [1.0, 1.0, 0.0, 0.5],
                 figure: [0.0, 0.0, 0.0, ids::entity_bits(e)],
+                veins: [0.0; 4],
+                veins_shape: [0.0; 4],
             });
             s.spheres.push(center.extend(radius));
             s.casts.push(false);
@@ -1177,10 +1330,25 @@ impl Renderer {
             self.timer.begin_frame();
             self.draw_panels(gpu, world);
         }
-        let (scene_lo, scene_hi, missing) = self.gather(gpu, world);
+        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
+        // Traced light, where the world asks for it and the device can (channel views show the
+        // surface, not the light).
+        let rt = &env.ray_tracing;
+        let tracing = self.rt.is_some() && rt.active() && self.debug == DebugView::Lit;
+        // The light is traced in its own pass, at this size, and the scene pass looks it up:
+        // rays cast from inside the multisampled scene pass cost several times as much.
+        let trace_scale = rt.resolution.clamp(0.25, 1.0);
+        let trace_size = tracing.then(|| {
+            (((width as f32 * trace_scale).ceil() as u32).max(1), ((height as f32 * trace_scale).ceil() as u32).max(1))
+        });
+        if let (Some((w, h)), Some(trace)) = (trace_size, &mut self.trace)
+            && trace.resize(device, w, h)
+        {
+            self.frame_bg = None;
+        }
+        let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows));
 
         // ----- camera, sun and cascades -----
-        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
         let aspect = width as f32 / height as f32;
         let view_proj = view.proj_matrix(aspect) * view.view_matrix();
         let fwd = view.rotation * Vec3::NEG_Z;
@@ -1214,7 +1382,8 @@ impl Renderer {
             ],
             clip_plane: [0.0; 4],
             water: [0.0; 4],
-            viewport: [width as f32, height as f32, 0.0, 0.0],
+            viewport: [width as f32, height as f32, if trace_size.is_some() { 1.0 } else { 0.0 }, 0.0],
+            rt: [0.0; 4],
             counts: [0, SHADOW_SIZE, 0, 0],
             lights: [GpuLight::default(); MAX_LIGHTS],
             figures: [GpuFigure::default(); MAX_FIGURES],
@@ -1250,6 +1419,11 @@ impl Renderer {
                         frame.sun_dir = dir.extend(1.0).into();
                         frame.sun_color = (color * l.intensity).extend(if shadows { 1.0 } else { 0.0 }).into();
                         frame.sky_params[1] = l.disc.max(0.0);
+                        if shadows && tracing && rt.shadows {
+                            frame.rt[0] = 1.0;
+                            frame.rt[1] = (rt.sun_size_deg.clamp(0.0, 30.0) * 0.5).to_radians().tan();
+                            frame.counts[2] = rt.shadow_rays.clamp(1, 16);
+                        }
                         if shadows {
                             let c = match &mut self.stereo {
                                 Some(s) => {
@@ -1281,6 +1455,11 @@ impl Renderer {
                 }
             }
             frame.counts[0] = n as u32;
+        }
+        if tracing && rt.ao > 0.0 {
+            frame.rt[2] = rt.ao.min(1.0);
+            frame.rt[3] = rt.ao_radius.max(1e-3);
+            frame.counts[3] = rt.ao_rays.clamp(1, 16);
         }
         let sun = (frame.sun_dir[3] > 0.5).then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]));
         for (slot, f) in self.scratch.figures.iter().enumerate() {
@@ -1374,10 +1553,34 @@ impl Renderer {
 
         // ----- uploads -----
         let index_total: usize = self.scratch.pass_indices.iter().map(Vec::len).sum();
+        // The ray-traced scene: this frame's casters (none when nothing traces), built once per
+        // frame; a stereo frame's second eye reuses the first's.
+        let mut build_tlas = false;
+        if !second_eye && let Some(rt) = &mut self.rt {
+            let count = self.scratch.traced.len() as u32;
+            if count > rt.capacity {
+                *rt = SceneTlas::new(device, count.next_power_of_two());
+                self.frame_bg = None;
+            }
+            // An empty scene that is already built as empty stays as it is.
+            if count > 0 || rt.live != 0 {
+                for i in 0..count.max(if rt.live == u32::MAX { 0 } else { rt.live }) as usize {
+                    rt.tlas[i] = self.scratch.traced.get(i).and_then(|(model, rows)| {
+                        let blas = self.res.model(*model).blas.as_ref()?;
+                        Some(wgpu::TlasInstance::new(blas, *rows, 0, 0xFF))
+                    });
+                }
+                rt.live = count;
+                build_tlas = true;
+            }
+        }
         self.reserve_buffers(device, index_total);
         // Bulk per-frame data goes through reused staging chunks: `Queue::write_buffer` would
         // allocate a fresh staging buffer per call, which at 100k instances is most of the cost.
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        if build_tlas && let Some(rt) = &self.rt {
+            enc.build_acceleration_structures(std::iter::empty(), [&rt.tlas]);
+        }
         let s = &self.scratch;
         let belt = &mut self.belt;
         let mut upload = |enc: &mut wgpu::CommandEncoder, buf: &wgpu::Buffer, offset: u64, bytes: &[u8]| {
@@ -1408,8 +1611,20 @@ impl Renderer {
                 );
             }
         }
+        if trace_size.is_some() {
+            gpu.queue.write_buffer(
+                &self.cascade_buf,
+                CASCADES as u64 * CASCADE_STRIDE,
+                bytemuck::bytes_of(&frame.view_proj),
+            );
+        }
 
-        let mut stats = FrameStats { missing_meshes: missing, splats: splat_count, ..Default::default() };
+        let mut stats = FrameStats {
+            missing_meshes: missing,
+            splats: splat_count,
+            traced_instances: if tracing { s.traced.len() as u32 } else { 0 },
+            ..Default::default()
+        };
         let res = &self.res;
         let frame_bg = self.frame_bg.as_ref().unwrap();
         let shadow_bg = self.shadow_bg.as_ref().unwrap();
@@ -1443,6 +1658,56 @@ impl Renderer {
                 draw_bucket(&mut pass, res.model(b.model), b, pass_base[c + 1] + d.first, d.count);
                 stats.shadow_draw_calls += 1;
             }
+        }
+
+        // ----- traced light -----
+        // The camera's view in depth only at the trace's size, then the trace reads it.
+        if trace_size.is_some()
+            && let (Some(trace), Some(scene)) = (&self.trace, &self.rt)
+        {
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("trace depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: trace.depth(),
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: self.timer.pass("trace"),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, shadow_bg, &[(CASCADES as u64 * CASCADE_STRIDE) as u32]);
+                let mut skinned_bound: Option<bool> = None;
+                for d in &s.pass_draws[0] {
+                    let b = &s.buckets[d.bucket as usize];
+                    if b.panel {
+                        continue;
+                    }
+                    if skinned_bound != Some(b.skinned) {
+                        pass.set_pipeline(if b.skinned { &self.prepass_skinned_pipeline } else { &self.prepass_pipeline });
+                        skinned_bound = Some(b.skinned);
+                    }
+                    draw_bucket(&mut pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
+                }
+            }
+            trace.run(
+                device,
+                &gpu.queue,
+                &mut enc,
+                scene,
+                &TraceParams {
+                    inv_view_proj: Mat4::from_cols_array_2d(&frame.inv_view_proj),
+                    camera: view.eye,
+                    to_sun: (frame.rt[0] > 0.5).then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2])),
+                    sun_radius: frame.rt[1],
+                    shadow_rays: frame.counts[2],
+                    ao_radius: (frame.rt[2] > 0.0).then_some(frame.rt[3]),
+                    ao_rays: frame.counts[3],
+                },
+                &self.timer,
+            );
         }
 
         // ----- mirrored view -----
@@ -1491,7 +1756,9 @@ impl Renderer {
 
         // ----- main pass -----
         let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit;
-        let passthrough = env.passthrough && self.debug == DebugView::Lit;
+        // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
+        let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
+        let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
         let targets = self.targets.as_ref().unwrap();
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1624,10 +1891,38 @@ impl Renderer {
             raw,
             grade: env.grade.clone(),
             passthrough,
+            over: backdrop,
         };
+        let mut ui_counts = (0, 0);
+        if backdrop {
+            // ----- the UI behind the world: cleared, then drawn, then the world laid over it -----
+            drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("backdrop clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+            let layer = crate::ui::Layer::Behind;
+            self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, width, height, &self.timer);
+            ui_counts = self.ui.screen_counts();
+            // The quads go to the GPU before the next layer rewrites the buffer they share.
+            gpu.queue.submit([std::mem::replace(
+                &mut enc,
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") }),
+            )
+            .finish()]);
+        }
         self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
         // ----- screen-space UI over the finished image -----
-        self.ui.draw(gpu, &mut self.res, world, &mut enc, target, format, width, height, &self.timer);
+        let layer = if backdrop { crate::ui::Layer::Front } else { crate::ui::Layer::All };
+        self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, width, height, &self.timer);
         if ends_frame {
             self.timer.resolve(&mut enc);
         }
@@ -1636,6 +1931,9 @@ impl Renderer {
             self.timer.submitted();
         }
         self.belt.recall();
+        let front = self.ui.screen_counts();
+        (stats.ui_quads, stats.ui_draw_calls) = (ui_counts.0 + front.0, ui_counts.1 + front.1);
+        (stats.panels_redrawn, stats.panels_kept) = self.ui.take_panel_counts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
         self.stats = stats;
@@ -1668,9 +1966,14 @@ impl Renderer {
             .map(|(e, p)| (e, p.pixels()))
             .collect();
         for (e, (w, h)) in panels {
+            let before = self.res.panel_target(e.0).map(|t| t.id);
             let id = self.res.render_target(&gpu.device, e.0, w, h);
-            let view = self.res.texture(id).view.clone();
-            self.ui.draw_panel(
+            if before != Some(id) {
+                // A new (or resized) texture holds nothing yet.
+                self.ui.forget_panel(e);
+            }
+            let Some(view) = self.res.panel_target(e.0).map(|t| t.top().clone()) else { continue };
+            let drawn = self.ui.draw_panel(
                 gpu,
                 &mut self.res,
                 world,
@@ -1681,6 +1984,13 @@ impl Renderer {
                 h,
                 &self.timer,
             );
+            if !drawn {
+                continue;
+            }
+            // Smaller levels, so the panel is clean when it's small on screen or seen edge on.
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel mips") });
+            self.res.build_mips(&mut enc, e.0);
+            gpu.queue.submit([enc.finish()]);
         }
     }
 
@@ -1724,10 +2034,7 @@ impl Renderer {
 
     fn rebuild_bind_groups(&mut self, device: &wgpu::Device) {
         let frame_bg = |buf: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("frame"),
-                layout: &self.frame_layout,
-                entries: &[
+            let mut entries = vec![
                     wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: self.instance_buf.buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: self.index_buf.buf.as_entire_binding() },
@@ -1746,7 +2053,24 @@ impl Renderer {
                         binding: 8,
                         resource: wgpu::BindingResource::Sampler(&self.env_cube.sampler),
                     },
-                ],
+            ];
+            if let Some(rt) = &self.rt {
+                entries.push(wgpu::BindGroupEntry { binding: 9, resource: rt.tlas.as_binding() });
+            }
+            if let Some(trace) = &self.trace {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(trace.light()),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(trace.depth()),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("frame"),
+                layout: &self.frame_layout,
+                entries: &entries,
             })
         };
         let (main, mirror) = (frame_bg(&self.frame_buf), frame_bg(&self.mirror_frame_buf));
@@ -1917,8 +2241,13 @@ fn readback(gpu: &Gpu, tex: &wgpu::Texture, width: u32, height: u32) -> Result<i
     Ok(image::RgbaImage::from_raw(width, height, pixels).expect("pixel buffer size"))
 }
 
+/// The asset key a `MeshGeometry` entity's uploaded geometry goes under.
+fn geometry_key(e: EntityId) -> String {
+    format!("geometry:{}", e.0)
+}
+
 fn empty_bucket() -> Bucket {
-    Bucket { model: 0, part: 0, set: 0, skinned: false, items: Vec::new() }
+    Bucket { model: 0, part: 0, set: 0, skinned: false, panel: false, items: Vec::new() }
 }
 
 /// The shader's code for a debug view (`frame.sky_params.z`; see `debug_channel` in scene.wgsl).

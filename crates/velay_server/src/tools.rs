@@ -461,9 +461,12 @@ Everything else you write goes to the history silently.";
         {
             "name": "ui.agent",
             "description": "An agent outside the studio (Claude Code in a terminal, through `velay agent-hook`) says it's working (a turn \
-    began, a tool ran) or idle (the turn ended), so the person's sphere shows it thinking for the whole turn.",
+    began, a tool ran) or idle (the turn ended), so the person's sphere shows it thinking for the whole turn. doing says what it is \
+    working on in a few plain words (\"Changing the game's code: garden\"); the studio shows it under the sphere until the next one, \
+    so the person watching is never in the dark.",
             "inputSchema": {"type": "object", "required": ["state"], "properties": {
-                "state": {"type": "string", "enum": ["working", "idle"]}
+                "state": {"type": "string", "enum": ["working", "idle"]},
+                "doing": {"type": "string", "description": "What the agent is doing now, for the person (at most 120 characters)"}
             }}
         },
         {
