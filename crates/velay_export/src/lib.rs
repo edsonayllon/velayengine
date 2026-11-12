@@ -23,6 +23,7 @@
 pub mod bundle;
 pub mod config;
 pub mod doctor;
+pub mod live;
 pub mod proof;
 mod runner;
 mod targets;

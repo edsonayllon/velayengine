@@ -216,7 +216,8 @@ fn to_linear(c: vec3f) -> vec3f {
 
 // A lattice point's value in 0..1: integer hashing, so it is exact on every GPU.
 fn lattice(p: vec2i, s: u32) -> f32 {
-    var h = bitcast<u32>(p.x) * 0x9E3779B1u ^ bitcast<u32>(p.y) * 0x85EBCA77u ^ (s + 1u) * 0xC2B2AE3Du;
+    // WGSL (and browsers' compilers) require parentheses when mixing `*` and `^`.
+    var h = (bitcast<u32>(p.x) * 0x9E3779B1u) ^ (bitcast<u32>(p.y) * 0x85EBCA77u) ^ ((s + 1u) * 0xC2B2AE3Du);
     h ^= h >> 15u;
     h *= 0x2C1B3C6Du;
     h ^= h >> 12u;

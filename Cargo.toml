@@ -23,7 +23,7 @@ velay_render = { path = "crates/velay_render" }
 velay_sim = { path = "crates/velay_sim" }
 velay_server = { path = "crates/velay_server" }
 velay_mcp = { path = "crates/velay_mcp" }
-velay_forge = { path = "crates/velay_forge" }
+velay_forge = { path = "crates/velay_forge", default-features = false }
 velay_xr = { path = "crates/velay_xr" }
 velay_export = { path = "crates/velay_export" }
 velay_platform = { path = "crates/velay_platform" }
