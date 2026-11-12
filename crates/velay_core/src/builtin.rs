@@ -1098,12 +1098,56 @@ pub struct UiPanel {
     pub border_dash: [f32; 2],
     /// How the panel's colour meets what is under it: `""` (the default) lays it over;
     /// `"multiply"` darkens what's there by it, like a wash of pigment on paper (white changes
-    /// nothing); `"add"` adds it as light, like a glow on slate (black changes nothing). Alpha
-    /// and `opacity` scale the effect. Text and pictures on the panel are laid over as usual.
+    /// nothing); `"add"` adds it as light, like a glow on slate (black changes nothing);
+    /// `"screen"` lightens what's there toward it without ever passing white, like chalk dust
+    /// or a pale glaze on a dark ground (black changes nothing). Alpha and `opacity` scale the
+    /// effect. Text and pictures on the panel are laid over as usual.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub blend: String,
+    /// Lets the fill run like wet paint, 0..1 (0 = a clean edge): the outline wanders in broad
+    /// lobes and frays into overlapping, feathered layers, as a wash dries on paper. The paint
+    /// keeps to the panel's box, so the body is drawn inset by up to 14% of the shorter side
+    /// and its edge runs out from there: size the panel that much larger than the area to
+    /// cover. With `wash`, pigment gathers in a thin tide line along the frayed edge.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub bleed: f32,
+    /// The tooth of the surface under the fill, 0..1 (0 = smooth), without a picture: a fine
+    /// grain that shades the colour a little lighter and darker, and scattered specks, like
+    /// paper, slate or cut stone. Its scale is fixed in UI units, so it matches across panels.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub grain: f32,
+    /// Clouds the fill like polished stone, 0..1 (0 = flat): folded layers that sink darker
+    /// and rise paler, with fine banding where they turn.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cloud: f32,
+    /// Lets what's under the panel show through pits and drag marks, 0..1 (0 = solid), like
+    /// chalk on slate or a brush running dry. On a `stroke` the marks run along the line.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dry: f32,
+    /// Draws the panel as one stroke of a pen, brush or chalk along its longer side, instead of
+    /// a box: a line this many UI units thick (0 = a box). The rest of the shorter side is room
+    /// for the line to wander: `sketch` is how much of it the line uses (0 = ruled), its weight
+    /// swelling and easing as it goes. A border is drawn along both sides of the line.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub stroke: f32,
+    /// Draws veins across the panel instead of filling it: a line this many UI units thick at
+    /// its widest (0 = a box) that wanders from one edge to another, swelling and pinching, with
+    /// two finer branches: a crack in stone, a pale vein, a mended seam. `wash` softens it,
+    /// as a vein seen inside the stone. A border is drawn along both sides of the vein.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub veins: f32,
+    /// What `sketch`, `bleed`, `grain`, `cloud`, `dry`, `stroke` and `veins` are drawn from
+    /// (0 = from the entity, so each panel differs): panels with the same seed and size are
+    /// painted alike, whatever they are and whenever they were spawned. Never from the clock: a
+    /// panel paints the same every frame.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub seed: u32,
 }
 component!(UiPanel, "UiPanel");
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
 
 fn is_zero2(v: &[f32; 2]) -> bool {
     *v == [0.0; 2]
@@ -1151,6 +1195,13 @@ impl Default for UiPanel {
             sketch: 0.0,
             border_dash: [0.0; 2],
             blend: String::new(),
+            bleed: 0.0,
+            grain: 0.0,
+            cloud: 0.0,
+            dry: 0.0,
+            stroke: 0.0,
+            veins: 0.0,
+            seed: 0,
         }
     }
 }

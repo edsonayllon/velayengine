@@ -36,10 +36,33 @@ struct Quad {
     /// wavelength in pixels, z and w a dash and its gap in pixels along the outline. Zero for
     /// everything else.
     extra: [f32; 4],
+    /// A panel's painted fill: bleed, grain, cloud and dry, each 0..1. Zero for everything else.
+    paint: [f32; 4],
 }
 
 /// A quad that isn't sketched or dashed.
 const NO_EXTRA: [f32; 4] = [0.0; 4];
+
+/// A quad with a plain fill.
+const NO_PAINT: [f32; 4] = [0.0; 4];
+
+/// A panel's painted fill (see `Quad::paint`).
+fn panel_paint(panel: &velay_core::UiPanel) -> [f32; 4] {
+    [panel.bleed, panel.grain, panel.cloud, panel.dry].map(|v| v.clamp(0.0, 1.0))
+}
+
+/// What rides in a panel's `uv`: its seed, its blend, the pixels in a UI unit, and its line (a
+/// stroke's weight in pixels, or a vein's, negated; a stroke wins when both are set).
+fn panel_uv(panel: &velay_core::UiPanel, e: EntityId, blend: Blend, unit: f32) -> [f32; 4] {
+    let line = if panel.stroke > 0.0 { panel.stroke * unit } else { -panel.veins.max(0.0) * unit };
+    [paint_seed(panel, e), blend.flag(), unit, line]
+}
+
+/// The seed a panel is painted from: its own when it has one, else one from its entity. A whole
+/// number under 4096, which f32 carries exactly.
+fn paint_seed(panel: &velay_core::UiPanel, e: EntityId) -> f32 {
+    if panel.seed == 0 { sketch_seed(e) } else { (panel.seed.wrapping_mul(2654435761) >> 20) as f32 }
+}
 
 /// A panel's hand-drawn outline and dashes, in pixels (see `Quad::extra`).
 fn panel_extra(panel: &velay_core::UiPanel, unit: f32) -> [f32; 4] {
@@ -176,6 +199,8 @@ enum Blend {
     Multiply,
     /// Target plus colour.
     Add,
+    /// Target plus colour less their product: lightens, and never past white.
+    Screen,
 }
 
 impl Blend {
@@ -183,6 +208,7 @@ impl Blend {
         match panel.blend.as_str() {
             "multiply" => Blend::Multiply,
             "add" => Blend::Add,
+            "screen" => Blend::Screen,
             _ => Blend::Over,
         }
     }
@@ -193,13 +219,14 @@ impl Blend {
             Blend::Over => 0.0,
             Blend::Multiply => 1.0,
             Blend::Add => 2.0,
+            Blend::Screen => 3.0,
         }
     }
 
     fn state(self) -> wgpu::BlendState {
         use wgpu::{BlendComponent, BlendFactor as F, BlendOperation::Add};
         let c = |src_factor, dst_factor| BlendComponent { src_factor, dst_factor, operation: Add };
-        // Multiply and add leave the target's alpha as it was: they tint what is there.
+        // Multiply, add and screen leave the target's alpha as it was: they tint what is there.
         let keep_alpha = c(F::Zero, F::One);
         match self {
             Blend::Over => {
@@ -208,6 +235,7 @@ impl Blend {
             }
             Blend::Multiply => wgpu::BlendState { color: c(F::Dst, F::Zero), alpha: keep_alpha },
             Blend::Add => wgpu::BlendState { color: c(F::One, F::One), alpha: keep_alpha },
+            Blend::Screen => wgpu::BlendState { color: c(F::OneMinusDst, F::One), alpha: keep_alpha },
         }
     }
 }
@@ -385,7 +413,7 @@ impl UiPass {
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<Quad>() as u64,
                             step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4],
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4],
                         })],
                         compilation_options: Default::default(),
                     },
@@ -523,12 +551,14 @@ impl UiPass {
                     None,
                     Quad {
                         rect: [r[0] + ox * unit, r[1] + oy * unit, r[2], r[3]],
-                        uv: [sketch_seed(e), 0.0, 0.0, 0.0],
+                        // The shadow of a stroke or a vein is the same line.
+                        uv: panel_uv(panel, e, Blend::Over, unit),
                         color: linear(panel.shadow_color, el.opacity),
                         color2: [0.0; 4],
                         params: [0.0, panel.corner_radius * unit, 0.0, 0.0],
                         radii: panel_radii(panel, unit),
                         extra,
+                        paint: NO_PAINT,
                     },
                 );
             }
@@ -546,7 +576,8 @@ impl UiPass {
                     None,
                     Quad {
                         rect: grown(el.rect, extra),
-                        uv: [sketch_seed(e), blend.flag(), 0.0, 0.0],
+                        // An orb paints itself.
+                        uv: if panel.orb > 0.0 { [0.0, 0.0, unit, 0.0] } else { panel_uv(panel, e, blend, unit) },
                         color,
                         color2: border,
                         params: if panel.orb > 0.0 {
@@ -556,6 +587,7 @@ impl UiPass {
                         },
                         radii: if panel.orb > 0.0 { NO_RADII } else { panel_radii(panel, unit) },
                         extra,
+                        paint: if panel.orb > 0.0 { NO_PAINT } else { panel_paint(panel) },
                     },
                 );
                 self.blend = Blend::Over;
@@ -581,10 +613,11 @@ impl UiPass {
                             rect: grown(r, extra),
                             uv: [uv[0] - du, uv[1] - dv, uv[2] + du, uv[3] + dv],
                             color: linear([1.0; 4], el.opacity),
-                            color2: [0.0, sketch_seed(e), 0.0, 0.0],
+                            color2: [0.0, paint_seed(panel, e), 0.0, 0.0],
                             params: [1.0, panel.corner_radius * unit, 0.0, 0.0],
                             radii: panel_radii(panel, unit),
                             extra,
+                            paint: NO_PAINT,
                         },
                     );
                 }
@@ -603,6 +636,7 @@ impl UiPass {
                         params: [1.0, im.corner_radius * unit, 0.0, 0.0],
                         radii: NO_RADII,
                         extra: NO_EXTRA,
+                        paint: NO_PAINT,
                     },
                 );
             }
@@ -630,6 +664,7 @@ impl UiPass {
                         params: [0.0, radius, g, 0.0],
                         radii: panel.map(|p| panel_radii(p, unit)).filter(|r| r[0] >= 0.0).map(|r| r.map(|x| x + g)).unwrap_or(NO_RADII),
                         extra: NO_EXTRA,
+                        paint: NO_PAINT,
                     },
                 );
             }
@@ -683,6 +718,7 @@ impl UiPass {
                         params: [3.0, 0.0, 0.0, blur],
                         radii: NO_RADII,
                         extra: NO_EXTRA,
+                        paint: NO_PAINT,
                     },
                 );
             }
@@ -690,7 +726,7 @@ impl UiPass {
         for (rect, uv) in glyph_quads {
             self.push(
                 None,
-                Quad { rect, uv, color, color2: [0.0; 4], params: [2.0, 0.0, 0.0, 0.0], radii: NO_RADII, extra: NO_EXTRA },
+                Quad { rect, uv, color, color2: [0.0; 4], params: [2.0, 0.0, 0.0, 0.0], radii: NO_RADII, extra: NO_EXTRA, paint: NO_PAINT },
             );
         }
         true

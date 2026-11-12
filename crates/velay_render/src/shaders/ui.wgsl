@@ -24,6 +24,10 @@ struct Quad {
     // wavers in pixels (the quad arrives grown by that much), y the waver's wavelength, z a dash
     // and w its gap along the outline. The waver's seed is uv.x on a panel, color2.y on a texture.
     @location(6) extra: vec4f,
+    // A panel's painted fill: x bleed, y grain, z cloud, w dry (each 0..1; zero for the rest).
+    // A panel's uv carries what goes with it: x its seed (a whole number), y its blend, z the
+    // pixels in a UI unit, w its line: a stroke's weight in pixels, or a vein's, negated.
+    @location(7) paint: vec4f,
 }
 
 struct VsOut {
@@ -36,9 +40,15 @@ struct VsOut {
     @location(5) @interpolate(flat) params: vec4f,
     @location(6) @interpolate(flat) radii: vec4f,
     @location(7) @interpolate(flat) extra: vec4f,
-    @location(8) @interpolate(flat) seed: f32,
-    // A panel's blend: 0 over, 1 multiply, 2 add (its uv.y).
-    @location(9) @interpolate(flat) blend: f32,
+    // x the seed, y a panel's blend (0 over, 1 multiply, 2 add, 3 screen), z pixels in a UI
+    // unit, w a panel's line (a stroke's weight in pixels, or a vein's, negated).
+    @location(8) @interpolate(flat) flags: vec4f,
+    @location(9) @interpolate(flat) paint: vec4f,
+    // A vein's two branches: where each leaves it (xy) and which way it runs (zw). The vein's
+    // own ends ride in `radii`, which a vein has no use for. Worked out once a corner here,
+    // not once a pixel.
+    @location(10) @interpolate(flat) twig0: vec4f,
+    @location(11) @interpolate(flat) twig1: vec4f,
 }
 
 @vertex
@@ -59,12 +69,21 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
     // The shape is the quad less the room it was given for a wavering outline.
     o.half_size = q.rect.zw * 0.5 - q.extra.x;
     o.extra = q.extra;
-    o.seed = select(q.uv.x, q.color2.y, q.params.x > 0.5);
-    o.blend = select(q.uv.y, 0.0, q.params.x > 0.5);
+    let panel = q.params.x < 0.5;
+    o.flags = vec4f(select(q.color2.y, q.uv.x, panel), select(0.0, q.uv.y, panel), select(1.0, max(q.uv.z, 1e-3), panel), select(0.0, q.uv.w, panel));
+    o.paint = q.paint;
+    o.twig0 = vec4f(0.0);
+    o.twig1 = vec4f(0.0);
     o.color = q.color;
     o.color2 = q.color2;
     o.params = q.params;
     o.radii = q.radii;
+    if (panel && q.uv.w < 0.0) {
+        let v = vein_path(o.half_size, u32(q.uv.x));
+        o.radii = v.ends;
+        o.twig0 = v.twig0;
+        o.twig1 = v.twig1;
+    }
     return o;
 }
 
@@ -153,6 +172,294 @@ fn wash(c: vec3f, d: f32, half_size: vec2f, frag: vec2f, amount: f32) -> vec3f {
     let grain = vnoise(frag * 0.85);
     let k = amount * (0.26 * pool + 0.22 * (blot - 0.5) + 0.08 * (grain - 0.5));
     return c * clamp(1.0 - k, 0.0, 2.0);
+}
+
+// ----- Painted fills -----
+// Everything below is drawn from a panel's seed and its own coordinates, never the clock or the
+// target's pixels, so a panel paints the same every frame and at every resolution.
+
+fn to_linear(c: vec3f) -> vec3f {
+    let lo = c / 12.92;
+    let hi = pow((max(c, vec3f(0.0)) + 0.055) / 1.055, vec3f(2.4));
+    return select(hi, lo, c <= vec3f(0.04045));
+}
+
+// A lattice point's value in 0..1: integer hashing, so it is exact on every GPU.
+fn lattice(p: vec2i, s: u32) -> f32 {
+    var h = bitcast<u32>(p.x) * 0x9E3779B1u ^ bitcast<u32>(p.y) * 0x85EBCA77u ^ (s + 1u) * 0xC2B2AE3Du;
+    h ^= h >> 15u;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12u;
+    h *= 0x297A2D39u;
+    h ^= h >> 15u;
+    return f32(h >> 8u) / 16777216.0;
+}
+
+fn noise_at(p: vec2f, u: vec2f, s: u32) -> f32 {
+    let i = vec2i(floor(p));
+    let a = lattice(i, s);
+    let b = lattice(i + vec2i(1, 0), s);
+    let c = lattice(i + vec2i(0, 1), s);
+    let d = lattice(i + vec2i(1, 1), s);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Seeded value noise in 0..1, smooth.
+fn snoise(p: vec2f, s: u32) -> f32 {
+    let f = fract(p);
+    return noise_at(p, f * f * (3.0 - 2.0 * f), s);
+}
+
+// The same without the smoothing: its contours run in short straight facets, like the edge of
+// paint that crept across paper.
+fn facets(p: vec2f, s: u32) -> f32 {
+    return noise_at(p, fract(p), s);
+}
+
+// Four octaves of it, 0..1.
+fn sfbm(p: vec2f, s: u32) -> f32 {
+    return snoise(p, s) * 0.533 + snoise(p * 2.03 + 17.0, s) * 0.267 + snoise(p * 4.12 + 41.0, s) * 0.133 + snoise(p * 8.37 + 67.0, s) * 0.067;
+}
+
+// Seeded noise along a line, about -1..1: a curve through the lattice's values with no flat
+// spots or corners, as a hand wanders. `row` picks an independent line.
+fn wave(x: f32, row: i32, s: u32) -> f32 {
+    let k = i32(floor(x));
+    let f = fract(x);
+    let a = lattice(vec2i(k - 1, row), s);
+    let b = lattice(vec2i(k, row), s);
+    let c = lattice(vec2i(k + 1, row), s);
+    let d = lattice(vec2i(k + 2, row), s);
+    let v = 0.5 * (2.0 * b + (c - a) * f + (2.0 * a - 5.0 * b + 4.0 * c - d) * f * f + (3.0 * b - a - 3.0 * c + d) * f * f * f);
+    return 2.0 * v - 1.0;
+}
+
+// The corner radius the quad's shape has nearest `p`, for a box of half-size `h`.
+fn radius_at(i: VsOut, p: vec2f, h: vec2f) -> f32 {
+    var r = i.params.y;
+    if (i.radii.x >= 0.0) {
+        let side = select(vec2f(i.radii.x, i.radii.w), vec2f(i.radii.y, i.radii.z), p.x > 0.0);
+        r = select(side.x, side.y, p.y > 0.0);
+    }
+    return min(r, min(h.x, h.y));
+}
+
+// How far the paint may run from the inset body, as a share of the panel's shorter side.
+const BLEED_RUN: f32 = 0.14;
+// Layers a bled fill dries in: each stops at its own frayed edge.
+const BLEED_LAYERS: u32 = 6u;
+
+// Wet paint (`bleed`): x how much of it covers this pixel, y the tide line where the last layer
+// dried, z the distance to the edge the layers share. The body is the quad's shape drawn inside
+// its box; broad lobes move its whole edge in and out, then each layer frays on its own, so the
+// edge steps down in overlapping, feathered sheets. The noise is read at the nearest point of
+// the body's outline, not at the pixel: the edge is then one line pushed in and out, which
+// can't break into islands or holes.
+fn bled(i: VsOut, amount: f32, s: u32) -> vec3f {
+    let short = 2.0 * min(i.half_size.x, i.half_size.y);
+    let run = BLEED_RUN * amount * short;
+    let h = max(i.half_size - run, vec2f(0.5));
+    let r = radius_at(i, i.local, h);
+    let c = abs(i.local) - h + r;
+    let d0 = length(max(c, vec2f(0.0))) + min(max(c.x, c.y), 0.0) - r;
+    let fray = 0.3 * run;
+    if (d0 < -run) {
+        return vec3f(1.0, 0.0, d0);
+    }
+    var n = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), c.x > c.y);
+    if (c.x > 0.0 && c.y > 0.0) {
+        n = normalize(c);
+    }
+    let q = (i.local - select(vec2f(-1.0), vec2f(1.0), i.local >= vec2f(0.0)) * n * d0) / short;
+    // Three octaves of lobes, pushed hard and then eased in under the limit, so the edge wanders
+    // widely yet never reaches the panel's own.
+    let push = 2.0 * ((snoise(q * 3.0, s) - 0.5) + 0.62 * (facets(q * 6.0, s + 1u) - 0.5) + 0.4 * (facets(q * 12.0, s + 2u) - 0.5));
+    let d = d0 + push / sqrt(1.0 + push * push) * (run - fray - 1.0);
+    if (d > fray + 1.0) {
+        return vec3f(0.0, 0.0, d);
+    }
+    if (d < -fray - 1.0) {
+        return vec3f(1.0, 0.0, d);
+    }
+    var cover = 0.0;
+    var last = 0.0;
+    for (var k = 0u; k < BLEED_LAYERS; k++) {
+        let f = 0.75 * (facets(q * 20.0, s + 8u + k) - 0.5) + 0.25 * (facets(q * 42.0, s + 24u + k) - 0.5);
+        last = d + 2.0 * fray * f;
+        cover += clamp(0.5 - last, 0.0, 1.0);
+    }
+    let tide = clamp(1.0 - abs(last + 0.5) / max(0.004 * short, 0.75), 0.0, 1.0);
+    return vec3f(cover / f32(BLEED_LAYERS), tide, d);
+}
+
+// A stroke (`stroke`): the distance to a line `weight` pixels thick along the panel's longer
+// side, wandering within the shorter one by `sketch` 0..1 of the room it has, its weight
+// swelling and easing along the way.
+fn stroke_d(i: VsOut, weight: f32, s: u32) -> f32 {
+    let wide = i.half_size.x >= i.half_size.y;
+    let along = select(i.local.y, i.local.x, wide);
+    let across = select(i.local.x, i.local.y, wide);
+    let reach = max(i.half_size.x, i.half_size.y);
+    let room = max(min(i.half_size.x, i.half_size.y) - 0.5 * weight, 0.0);
+    let unit = i.flags.z;
+    let sketch = clamp(i.extra.x / (1.4 * unit), 0.0, 1.0);
+    let t = along / max(i.extra.y, 1.0);
+    let wander = clamp(0.75 * wave(t, 0, s) + 0.25 * wave(t * 2.7, 1, s), -1.0, 1.0);
+    let press = 1.0 + sketch * 0.3 * wave(t * 1.9, 2, s);
+    let d = abs(across - sketch * room * wander) - 0.5 * weight * press;
+    return max(d, abs(along) - reach);
+}
+
+fn turned(v: vec2f, a: f32) -> vec2f {
+    let c = cos(a);
+    let s = sin(a);
+    return vec2f(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+// A point `t` 0..1 along one side of the box (0 top, 1 right, 2 bottom, 3 left), just outside.
+fn on_side(side: u32, t: f32, h: vec2f) -> vec2f {
+    let a = (t * 2.0 - 1.0);
+    switch side {
+        case 0u: { return vec2f(a * h.x, -h.y * 1.04); }
+        case 1u: { return vec2f(h.x * 1.04, a * h.y); }
+        case 2u: { return vec2f(a * h.x, h.y * 1.04); }
+        default: { return vec2f(-h.x * 1.04, a * h.y); }
+    }
+}
+
+// How far a vein strays from the straight at `t` along it, as a share of its length.
+fn vein_stray(t: f32, s: u32) -> f32 {
+    return 0.15 * wave(t * 2.3, 0, s) + 0.06 * wave(t * 5.1, 1, s) + 0.03 * wave(t * 11.0, 2, s) + 0.012 * wave(t * 25.0, 3, s) + 0.004 * wave(t * 61.0, 4, s);
+}
+
+// Where a vein runs: from `ends.xy` to `ends.zw`, and its two branches (see `VsOut.twig0`).
+struct VeinPath {
+    ends: vec4f,
+    twig0: vec4f,
+    twig1: vec4f,
+}
+
+fn vein_twig(a: vec2f, dir: vec2f, len: f32, k: i32, s: u32) -> vec4f {
+    let r0 = lattice(vec2i(5, k), s);
+    let r1 = lattice(vec2i(6, k), s);
+    let t0 = 0.2 + 0.6 * r0;
+    // Off to one side of the vein, by a quarter to a full radian.
+    let lean = select(-1.0, 1.0, r1 > 0.5) * (0.4 + 0.6 * fract(r1 * 7.0));
+    return vec4f(a + dir * (len * t0) + vec2f(-dir.y, dir.x) * (len * vein_stray(t0, s)), turned(dir, lean));
+}
+
+fn vein_path(h: vec2f, s: u32) -> VeinPath {
+    let side_a = u32(lattice(vec2i(1, 0), s) * 3.999);
+    let side_b = (side_a + 1u + u32(lattice(vec2i(2, 0), s) * 2.999)) % 4u;
+    let a = on_side(side_a, 0.1 + 0.8 * lattice(vec2i(3, 0), s), h);
+    let b = on_side(side_b, 0.1 + 0.8 * lattice(vec2i(4, 0), s), h);
+    let len = max(length(b - a), 1.0);
+    let dir = (b - a) / len;
+    return VeinPath(vec4f(a, b), vein_twig(a, dir, len, 0, s), vein_twig(a, dir, len, 1, s));
+}
+
+// The distance to branch `k` of a vein: it leaves the vein at `twig.xy` heading `twig.zw`,
+// wanders, and tapers out.
+fn twig_d(p: vec2f, twig: vec4f, k: i32, short: f32, weight: f32, s: u32) -> f32 {
+    let reach = short * (0.1 + 0.24 * lattice(vec2i(7, k), s));
+    let rel = p - twig.xy;
+    let u = dot(rel, twig.zw) / reach;
+    let side = dot(rel, vec2f(-twig.w, twig.z));
+    // Most pixels are nowhere near it.
+    if (u < 0.0 || u > 1.0 || abs(side) > 0.3 * reach + weight) {
+        return 1e6;
+    }
+    let v = side - reach * u * (0.22 * wave(u * 2.2, 5 + k, s) + 0.06 * wave(u * 7.0, 7 + k, s));
+    let taper = clamp((1.0 - u) * 3.0, 0.0, 1.0) * clamp(0.65 + 0.35 * wave(u * 6.0, 9 + k, s), 0.2, 1.0);
+    return abs(v) - 0.5 * max(0.6 * weight * taper, 1.0);
+}
+
+// Veins (`veins`): the distance to a crack `weight` pixels thick at its widest that crosses the
+// panel from one side to another, swelling and pinching, with two finer branches that taper out.
+fn veins_d(i: VsOut, weight: f32, s: u32) -> f32 {
+    let a = i.radii.xy;
+    let len = max(length(i.radii.zw - a), 1.0);
+    let dir = (i.radii.zw - a) / len;
+    let t = dot(i.local - a, dir) / len;
+    // The broad sweep first: a pixel farther from it than the finer wandering can reach is
+    // done, which is nearly all of them.
+    var y = dot(i.local - a, vec2f(-dir.y, dir.x)) - len * 0.15 * wave(t * 2.3, 0, s);
+    var d = 1e6;
+    if (abs(y) < len * 0.12 + weight) {
+        y -= len * (0.06 * wave(t * 5.1, 1, s) + 0.03 * wave(t * 11.0, 2, s) + 0.012 * wave(t * 25.0, 3, s) + 0.004 * wave(t * 61.0, 4, s));
+        let swell = clamp(0.62 + 0.38 * wave(t * 9.0, 12, s), 0.2, 1.0);
+        // Never thinner than a pixel, or a fine vein breaks into dots.
+        d = abs(y) - 0.5 * max(weight * swell, 1.0);
+    }
+    let short = 2.0 * min(i.half_size.x, i.half_size.y);
+    return min(d, min(twig_d(i.local, i.twig0, 0, short, weight, s), twig_d(i.local, i.twig1, 1, short, weight, s)));
+}
+
+// Tooth (`grain`), on a display colour: a fine weave lit from one side, as paper under a lamp,
+// a slower mottle, and scattered specks, pale and dark. `u` is in UI units.
+fn grained(c: vec3f, u: vec2f, amount: f32, s: u32) -> vec3f {
+    let weave = snoise(u * 0.8, s + 3u) - snoise(u * 0.8 + vec2f(0.45, 0.45), s + 3u);
+    let mottle = snoise(u * 0.11, s + 4u) - 0.5;
+    var k = amount * (0.045 * weave + 0.03 * mottle);
+    // A speck in about one cell in twelve, somewhere inside it.
+    let cell = floor(u / 3.0);
+    let ci = vec2i(cell);
+    let pick = lattice(ci, s + 5u);
+    if (pick > 0.92) {
+        let at = (cell + 0.25 + 0.5 * vec2f(lattice(ci, s + 6u), lattice(ci, s + 7u))) * 3.0;
+        let size = 0.35 + 0.9 * fract(pick * 53.0);
+        let speck = 1.0 - smoothstep(size * 0.6, size, length(u - at));
+        // Specks belong to a rough surface: a faint grain has next to none.
+        k += amount * amount * speck * select(-0.12, 0.1, fract(pick * 211.0) > 0.5) * (0.4 + 0.6 * fract(pick * 97.0));
+    }
+    // Paler toward white, darker toward black.
+    return c + k * select(c, 1.0 - c, k > 0.0);
+}
+
+// Two independent noises for the price of one, each 0..1: one hash gives both.
+fn snoise2(p: vec2f, s: u32) -> vec2f {
+    let i = vec2i(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    var c: array<vec2f, 4>;
+    for (var k = 0; k < 4; k++) {
+        let h = u32(lattice(i + vec2i(k & 1, k >> 1), s) * 16777216.0);
+        c[k] = vec2f(f32(h & 0xFFFu), f32(h >> 12u)) / 4096.0;
+    }
+    return mix(mix(c[0], c[1], u.x), mix(c[2], c[3], u.x), u.y);
+}
+
+fn sfbm2(p: vec2f, s: u32) -> vec2f {
+    return snoise2(p, s) * 0.57 + snoise2(p * 2.03 + 17.0, s) * 0.29 + snoise2(p * 4.12 + 41.0, s) * 0.14;
+}
+
+// Stone (`cloud`), on a display colour: layers folded over one another twice, deep where they
+// sink and paler where they rise, with fine pale bands where they turn. `q` spans the panel.
+fn clouded(c: vec3f, q: vec2f, amount: f32, s: u32) -> vec3f {
+    let u = q * 1.7;
+    let w1 = sfbm2(u + vec2f(1.7, 9.2), s + 30u);
+    let w2 = sfbm2(u + 2.4 * w1 + vec2f(1.2, 4.6), s + 31u);
+    let f = sfbm(u + 2.0 * w2, s);
+    let mottle = sfbm2(u * 3.6 + 40.0, s + 32u).x - 0.5;
+    let deep = c * 0.5;
+    let pale = mix(c, vec3f(0.957, 0.937, 0.902), 0.62);
+    let risen = mix(c, pale, 0.22);
+    var o = mix(c, deep, (1.0 - smoothstep(0.35, 0.43, f)) * 0.35);
+    o = mix(o, select(risen, deep, mottle < 0.0), min(abs(mottle) * 0.75, 1.0));
+    o = mix(o, risen, smoothstep(0.56, 0.62, f) * 0.6);
+    let turn = exp(-pow((f - 0.5) / 0.07, 2.0));
+    let ring = 0.5 + 0.5 * cos(f * 40.0 + w2.x * 4.0);
+    o = mix(o, pale, pow(ring, 10.0) * turn * 0.1);
+    return mix(c, o, amount);
+}
+
+// What's left of a dry fill (`dry`), 0..1: the paint skips the surface's pits and leaves drag
+// marks along `u.x`, and lies thicker and thinner. `u` is in UI units.
+fn dried(u: vec2f, amount: f32, s: u32) -> f32 {
+    let pit = max(smoothstep(0.7, 0.8, snoise(u * 0.42, s + 12u)), smoothstep(0.74, 0.82, snoise(u * 1.1, s + 15u)));
+    let drag = smoothstep(0.66, 0.8, snoise(vec2f(u.x * 0.09, u.y * 1.3), s + 13u));
+    let thin = 1.0 - snoise(u * 0.07, s + 14u);
+    return (1.0 - min(amount * 1.6, 1.0) * 0.92 * max(pit, drag * amount)) * (1.0 - amount * 0.3 * thin);
 }
 
 // Segments per ring of the orb: enough that its wavering edge stays round at full size.
@@ -246,34 +553,72 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     var sketch_d = 0.0;
     var pen = 1.0;
     if (i.extra.x > 0.0) {
-        let q = i.local / i.extra.y + vec2f(i.seed * 0.37, i.seed * 0.113);
+        let q = i.local / i.extra.y + vec2f(i.flags.x * 0.37, i.flags.x * 0.113);
         sketch_d = i.extra.x * 2.6 * (fbm(q) - 0.5);
         // The pen's weight breathes along the line.
         pen = 1.0 + 0.5 * (vnoise(q * 2.3 + 31.0) - 0.5);
     }
     if (mode < 0.5) {
-        var d = shape(i) + sketch_d;
         let amount = i.params.w;
-        if (amount > 0.0) {
-            // A brushed edge: the outline wavers with the blotches.
-            let size = max(max(i.half_size.x, i.half_size.y), 4.0);
-            d += amount * (fbm(i.pos.xy / (size * 0.18) + 7.0) - 0.5) * size * 0.05;
-        }
-        let fill = clamp(0.5 - d, 0.0, 1.0);
+        let trace = i.flags.w;
+        let seed = u32(i.flags.x);
+        var d = 0.0;
+        var fill = 0.0;
         var c = i.color;
-        if (amount > 0.0) {
-            c = vec4f(wash(c.rgb, d, i.half_size, i.pos.xy, amount), c.a);
+        if (trace > 0.0) {
+            d = stroke_d(i, trace, seed);
+            fill = clamp(0.5 - d, 0.0, 1.0);
+        } else if (trace < 0.0) {
+            // `wash` blurs a vein's edges, as one seen inside polished stone.
+            d = veins_d(i, -trace, seed);
+            fill = clamp(0.5 - d / (1.0 - amount * trace), 0.0, 1.0);
+        } else if (i.paint.x > 0.0) {
+            let b = bled(i, i.paint.x, seed);
+            d = b.z;
+            fill = b.x;
+            if (amount > 0.0) {
+                // Pigment carried to where the water stopped, and a body that breathes a little.
+                let blot = sfbm(i.local / max(i.half_size.x, i.half_size.y) * 1.4, seed + 40u);
+                c = vec4f(c.rgb * (1.0 - amount * (0.3 * b.y + 0.12 * (blot - 0.5))), c.a);
+            }
+        } else {
+            d = shape(i) + sketch_d;
+            if (amount > 0.0) {
+                // A brushed edge: the outline wavers with the blotches.
+                let size = max(max(i.half_size.x, i.half_size.y), 4.0);
+                d += amount * (fbm(i.pos.xy / (size * 0.18) + 7.0) - 0.5) * size * 0.05;
+            }
+            fill = clamp(0.5 - d, 0.0, 1.0);
+            if (amount > 0.0) {
+                c = vec4f(wash(c.rgb, d, i.half_size, i.pos.xy, amount), c.a);
+            }
+        }
+        if (i.paint.y > 0.0 || i.paint.z > 0.0) {
+            // Stone and tooth are judged by eye, so they work on the colour as displayed.
+            var e = to_srgb(c.rgb);
+            if (i.paint.z > 0.0) {
+                e = clouded(e, i.local / (2.0 * max(i.half_size.x, i.half_size.y)), i.paint.z, seed);
+            }
+            if (i.paint.y > 0.0) {
+                e = grained(e, i.local / i.flags.z, i.paint.y, seed);
+            }
+            c = vec4f(to_linear(clamp(e, vec3f(0.0), vec3f(1.0))), c.a);
+        }
+        if (i.paint.w > 0.0) {
+            // Drag marks follow a stroke; on a box they run across it.
+            let u = select(i.local.xy, i.local.yx, trace > 0.0 && i.half_size.y > i.half_size.x) / i.flags.z;
+            fill *= dried(u, i.paint.w, seed);
         }
         let border = i.params.z * pen;
         if (border > 0.0) {
             let inner = clamp(0.5 - (d + border), 0.0, 1.0);
             var line = 1.0 - inner;
-            if (i.extra.z > 0.0) {
+            if (i.extra.z > 0.0 && i.flags.w == 0.0) {
                 // Dashes: whole periods around the outline, so the pattern closes.
                 let o = outline_at(i.local, i.half_size);
                 let period = o.y / max(round(o.y / (i.extra.z + i.extra.w)), 1.0);
                 let duty = i.extra.z / (i.extra.z + i.extra.w);
-                let t = fract(o.x / period + i.seed * 0.0173);
+                let t = fract(o.x / period + i.flags.x * 0.0173);
                 // Soft ends, about a pixel.
                 let edge = 1.0 / period;
                 line *= smoothstep(0.0, edge, t) * (1.0 - smoothstep(duty, duty + edge, t));
@@ -283,15 +628,17 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
             let a = i.color2.a * line + fill_a;
             c = vec4f((i.color2.rgb * i.color2.a * line + c.rgb * fill_a) / max(a, 1e-5), a);
         }
-        if (i.blend > 0.5) {
-            // Multiply and add work on encoded values, as paint programs do: white (multiply)
-            // or black (add) where the panel isn't, so the target is left alone there.
+        if (i.flags.y > 0.5) {
+            // Multiply, add and screen hand the target's blend a tint: white (multiply) or
+            // black (add, screen) where the panel isn't, so the target is left alone there. A
+            // target that stores display values is given display values, as paint programs
+            // blend; an sRGB target blends light.
             var rgb = c.rgb;
             if (ui.encode_srgb > 0.5) {
                 rgb = to_srgb(rgb);
             }
             let a = c.a * fill;
-            if (i.blend < 1.5) {
+            if (i.flags.y < 1.5) {
                 return vec4f(mix(vec3f(1.0), rgb, a), a);
             }
             return vec4f(rgb * a, a);
