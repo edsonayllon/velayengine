@@ -10,7 +10,7 @@ pub(crate) enum MenuCommand {
     NewWindow,
     /// File ▸ New World, in the hub.
     NewWorld,
-    /// File ▸ Add Folder…, in the hub.
+    /// File ▸ Import…, in the hub.
     AddFolder,
     /// File ▸ Rename…, in the hub: the chosen world.
     Rename,
@@ -44,7 +44,7 @@ impl AppMenu {
         Self::install(&[MenuCommand::NewWindow])
     }
 
-    /// The hub's menu: File ▸ New World, Add Folder… (where there's a folder picker), Rename…
+    /// The hub's menu: File ▸ New World, Import… (where there's a folder picker), Rename…
     /// and Remove from Hub; Edit ▸ Undo.
     pub fn for_hub(can_add_folder: bool) -> Option<AppMenu> {
         let mut items = vec![MenuCommand::NewWorld];
@@ -165,7 +165,7 @@ mod mac {
                 let (text, key) = match c {
                     MenuCommand::NewWindow => ("New Window", Some(Accelerator::new(cmd | Modifiers::SHIFT, Code::KeyN))),
                     MenuCommand::NewWorld => ("New World", Some(Accelerator::new(cmd, Code::KeyN))),
-                    MenuCommand::AddFolder => ("Add Folder…", Some(Accelerator::new(cmd, Code::KeyO))),
+                    MenuCommand::AddFolder => ("Import…", Some(Accelerator::new(cmd, Code::KeyO))),
                     MenuCommand::Rename => ("Rename…", None),
                     MenuCommand::Remove => ("Remove from Hub", Some(Accelerator::new(cmd, Code::Backspace))),
                     MenuCommand::Undo => ("Undo", Some(Accelerator::new(cmd, Code::KeyZ))),

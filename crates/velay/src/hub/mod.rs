@@ -273,7 +273,7 @@ fn scan(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 pub enum Action {
     /// Open project `.0` in the studio.
     Open(usize),
-    /// Ask for another folder to look in (the system folder picker).
+    /// Import: ask for a project folder, or a folder of projects (the system folder picker).
     AddFolder,
     /// Make a new, empty world and open it in the studio.
     NewWorld,
@@ -349,6 +349,10 @@ pub enum Status {
 const TILE_MIN: f32 = 260.0;
 /// Where the mosaic starts, under the title.
 const GRID_TOP: f32 = 100.0;
+/// The Import button's width, in the header.
+const IMPORT_W: f32 = 88.0;
+/// The Restart to update button's width, in the header.
+const RESTART_W: f32 = 172.0;
 /// How much a lit picture grows toward the viewer.
 const LEAN: f32 = 0.035;
 /// The foot of a picture under the pointer, where its name and Open sit: tall enough for the
@@ -405,7 +409,7 @@ pub struct HubState {
     pub scroll: f32,
     pub theme: Theme,
     pub ground: Ground,
-    /// Whether the system folder picker is available (the Add folder button).
+    /// Whether the system folder picker is available (the Import button).
     pub can_add_folder: bool,
     /// The app on disk is newer than the one running: offer to restart into it.
     pub update_ready: bool,
@@ -551,10 +555,20 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
         None,
         top_left(PAGE, 26.0 - state.scroll, UiText { font: VOICE.into(), z: 50, ..label("Your worlds", DISPLAY, t.ink) }),
     );
+    if state.can_add_folder {
+        // The way in for a world made somewhere else: a project folder, or a folder of them. It
+        // sits in the header and scrolls away with the title, so no picture slides under it.
+        // While Restart is offered it stands to that button's left.
+        let right = if state.update_ready { RESTART_W + 12.0 } else { 0.0 };
+        let rect = [screen_w - PAGE - right - IMPORT_W, 30.0 - state.scroll, IMPORT_W, BUTTON];
+        let lit = state.glow(Hot::AddFolder);
+        button(&mut world, None, t, Button { rect, text: "Import", primary: false, lit, z: 41 });
+        hits.push(Hit { rect, hot: Hot::AddFolder, action: Some(Action::AddFolder) });
+    }
     if state.update_ready {
         // A window left open keeps running the old app after an update; closing the window
         // doesn't quit it. Say so, and make switching one click.
-        let rect = [screen_w - PAGE - 172.0, 30.0, 172.0, BUTTON];
+        let rect = [screen_w - PAGE - RESTART_W, 30.0, RESTART_W, BUTTON];
         rest_shadow(&mut world, t, rect, BUTTON / 2.0, 40);
         let lit = state.glow(Hot::Restart);
         button(&mut world, None, t, Button { rect, text: "Restart to update", primary: false, lit, z: 41 });
@@ -567,19 +581,11 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
     let content_bottom = GRID_TOP + rows as f32 * (th + GAP_TILE) - GAP_TILE + PAGE;
     let max_scroll = (content_bottom - 720.0).max(0.0);
 
-    if n == 0 {
-        // No worlds yet: the New world tile is the invitation. Someone whose worlds live
-        // elsewhere can point the hub at them.
-        let y = GRID_TOP + th + 24.0;
-        if state.can_add_folder {
-            let rect = [PAGE, y, 116.0, BUTTON];
-            let lit = state.glow(Hot::AddFolder);
-            button(&mut world, None, t, Button { rect, text: "Add folder…", primary: false, lit, z: 20 });
-            hits.push(Hit { rect, hot: Hot::AddFolder, action: Some(Action::AddFolder) });
-        } else {
-            let hint = "Look in another folder:  velay hub <folder>";
-            spawn_ui(&mut world, None, top_left(PAGE, y, label(hint, CAPTION, t.text2())));
-        }
+    if n == 0 && !state.can_add_folder {
+        // No worlds yet, and no folder picker for Import: say how to point the hub at worlds
+        // that live elsewhere.
+        let hint = "Import a world:  velay hub <folder>";
+        spawn_ui(&mut world, None, top_left(PAGE, GRID_TOP + th + 24.0, label(hint, CAPTION, t.text2())));
     }
 
     for k in 0..tiles {
@@ -981,7 +987,7 @@ fn folder_picker_available() -> bool {
 fn pick_folder() -> std::sync::mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let script = "POSIX path of (choose folder with prompt \"Choose a folder with your Velay projects\")";
+        let script = "POSIX path of (choose folder with prompt \"Choose a Velay project, or a folder of them\")";
         let chosen = Command::new("/usr/bin/osascript")
             .args(["-e", script])
             .output()
@@ -1085,7 +1091,7 @@ struct HubApp {
     show_file: Option<PathBuf>,
     /// A game asked for the hub; it stays up until the next game opens or the person closes it.
     summoned: bool,
-    /// File ▸ New World and Add Folder… in the menu bar.
+    /// File ▸ New World and Import… in the menu bar.
     menu: Option<crate::menu::AppMenu>,
 }
 
@@ -1842,7 +1848,10 @@ mod tests {
         assert_eq!((world_of(0), world_of(tile_of(3))), (None, Some(3)));
         // Every action on the page is a picture (or New world): one way in per world.
         assert_eq!(scene.hits.iter().filter(|h| matches!(h.action, Some(Action::Open(_)))).count(), 3);
-        assert!(!scene.hits.iter().any(|h| h.action == Some(Action::AddFolder)), "Add folder lives in the menu");
+        // Import is the one button of the hub's own: in the header, right of the title, clear of
+        // the mosaic.
+        let import = scene.hits.iter().find(|h| h.action == Some(Action::AddFolder)).expect("Import").rect;
+        assert!(import[1] + import[3] <= GRID_TOP && (import[0] + import[2] - (1280.0 - PAGE)).abs() < 1e-3);
     }
 
     #[test]
@@ -1981,8 +1990,15 @@ mod tests {
     fn with_no_worlds_the_hub_offers_a_new_one_and_a_folder() {
         let scene = build(&state(0), 1280, 720);
         let new = scene.hits.iter().find(|h| h.action == Some(Action::NewWorld)).expect("the New world tile").rect;
-        let add = scene.hits.iter().find(|h| h.action == Some(Action::AddFolder)).expect("Add folder").rect;
-        assert!(new[1] + new[3] <= add[1], "Add folder sits under the tile");
+        let add = scene.hits.iter().find(|h| h.action == Some(Action::AddFolder)).expect("Import").rect;
+        assert!(add[1] + add[3] <= new[1], "Import sits in the header, above the tile");
+        // While Restart is offered, the two stand side by side.
+        let mut s = state(0);
+        s.update_ready = true;
+        let scene = build(&s, 1280, 720);
+        let add = scene.hits.iter().find(|h| h.action == Some(Action::AddFolder)).expect("Import").rect;
+        let restart = scene.hits.iter().find(|h| h.action == Some(Action::Restart)).expect("Restart").rect;
+        assert!(add[0] + add[2] < restart[0]);
         let mut s = state(0);
         s.can_add_folder = false;
         assert!(!build(&s, 1280, 720).hits.iter().any(|h| h.action == Some(Action::AddFolder)));
