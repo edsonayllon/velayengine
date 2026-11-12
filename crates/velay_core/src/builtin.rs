@@ -27,6 +27,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiButton>();
     w.register::<UiScroll>();
     w.register::<UiFocusScope>();
+    w.register::<UiKeep>();
     w.register::<UiWorld>();
     w.register::<UiPin>();
     w.register::<UiTextField>();
@@ -981,7 +982,7 @@ pub struct UiText {
     /// Moves the element from its anchor, in UI units (+y down).
     pub offset: [f32; 2],
     /// Wraps words onto new lines past this width in UI units (0 = no wrapping). Centred text
-    /// wraps into even lines (no lone last word).
+    /// wraps into even lines (no lone last word) unless `fill_lines` is set.
     pub max_width: f32,
     /// Line spacing as a multiple of `font_size`.
     pub line_height: f32,
@@ -1003,8 +1004,18 @@ pub struct UiText {
     /// set at a jaunty angle). Only how it's drawn: layout and hit testing keep the unturned box.
     #[serde(skip_serializing_if = "is_zero")]
     pub rotation: f32,
+    /// Wraps centred text as a paragraph is set: each line takes every word that fits before
+    /// the next begins, so the first lines run the full `max_width` and the last is whatever
+    /// is left. Off (the default), centred text is wrapped into even lines instead. Text
+    /// aligned left or right always wraps this way.
+    #[serde(skip_serializing_if = "is_false")]
+    pub fill_lines: bool,
 }
 component!(UiText, "UiText");
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 impl Default for UiText {
     fn default() -> Self {
@@ -1025,6 +1036,7 @@ impl Default for UiText {
             z: 0,
             visible: true,
             rotation: 0.0,
+            fill_lines: false,
         }
     }
 }
@@ -1173,6 +1185,16 @@ impl UiImage {
         let [x, y, w, h] = self.region;
         if w <= 0.0 || h <= 0.0 { [0.0, 0.0, 1.0, 1.0] } else { [x, y, x + w, y + h] }
     }
+
+    /// The part of the mask laid over the picture, as `[u0, v0, u1, v1]`, while the picture is
+    /// being revealed through one (`None` with no mask, or once `reach` is 1).
+    pub fn mask_uv(&self) -> Option<[f32; 4]> {
+        if self.mask.is_empty() || self.reach >= 1.0 {
+            return None;
+        }
+        let [x, y, w, h] = self.mask_region;
+        Some(if w <= 0.0 || h <= 0.0 { [0.0, 0.0, 1.0, 1.0] } else { [x, y, x + w, y + h] })
+    }
 }
 
 fn is_clear(c: &[f32; 4]) -> bool {
@@ -1243,6 +1265,38 @@ pub struct UiImage {
     /// the whole picture. A size left at 0 takes the region's aspect and pixel size.
     #[serde(skip_serializing_if = "is_zero4")]
     pub region: [f32; 4],
+    /// Reveals the picture through a mask: a second texture (a project image path) whose red
+    /// channel says, pixel by pixel, when that part of the picture appears, from 0 (first) to 1
+    /// (last; 255 in an 8-bit file). The picture shows where the mask is at most `reach`, with
+    /// a soft edge 1/64 wide, so raising `reach` from 0 to 1 plays the reveal: a digit written
+    /// stroke by stroke (the mask holds how far along its strokes the pen reaches each pixel),
+    /// a wipe (a gradient), a fuse burning down. Empty (the default) shows the whole picture.
+    /// The mask is laid over the same box as the picture and turns with it. It is loaded as
+    /// soon as it is named, whatever `reach` is: name it ahead of the reveal (on any picture,
+    /// shown or hidden) and the first frame of the reveal won't wait on the file.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mask: String,
+    /// The part of the mask that lies over the picture, `[x, y, width, height]` as fractions of
+    /// the mask from its top-left, as `region` is for the texture (a mask atlas laid out like
+    /// the picture's). All zero (the default) uses the whole mask.
+    #[serde(skip_serializing_if = "is_zero4")]
+    pub mask_region: [f32; 4],
+    /// How far the reveal has got, 0..1: 0 shows nothing (but what the mask marks 0), 1 (the
+    /// default) the whole picture, as if it had no mask. Whoever animates it advances it; the
+    /// renderer reads no clock. Leave it at 1 once the reveal is done, so the picture costs
+    /// what an unmasked one does.
+    #[serde(skip_serializing_if = "is_one")]
+    pub reach: f32,
+    /// A second tint the picture shades into across its box, from `tint` at the top-left
+    /// corner to this at the bottom-right (display RGBA): gilt lettering lit from above, a
+    /// ribbon running into shade. All zero (the default) is `tint` throughout.
+    #[serde(skip_serializing_if = "is_zero4")]
+    pub tint_to: [f32; 4],
+    /// Softens and spreads the picture by about this many UI units (0 = sharp): a blurred
+    /// copy to lay under the sharp one, tinted, as a glow, a bruise or a soft shadow. Five
+    /// taps of the picture's smaller levels: cheap, and good up to about a tenth of its size.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub soften: f32,
 }
 component!(UiImage, "UiImage");
 
@@ -1260,6 +1314,11 @@ impl Default for UiImage {
             visible: true,
             rotation: 0.0,
             region: [0.0; 4],
+            mask: String::new(),
+            mask_region: [0.0; 4],
+            reach: 1.0,
+            tint_to: [0.0; 4],
+            soften: 0.0,
         }
     }
 }
@@ -1347,6 +1406,28 @@ impl Default for UiButton {
 #[serde(default)]
 pub struct UiFocusScope {}
 component!(UiFocusScope, "UiFocusScope");
+
+/// Keeps a UI element (a `UiPanel`, `UiImage` or `UiText`) and everything inside it as a
+/// picture of their own: drawn once, drawn again only when something in that subtree changes,
+/// and otherwise laid down as a single quad where the element sits. For a part that is costly
+/// to paint and seldom changes under parts that change often: a painted board under its
+/// pieces, a long page of text behind a cursor. What is drawn over it afterwards, `multiply`
+/// and `add` panels included, blends against it as before. It works on the screen and inside a
+/// `UiWorld` panel.
+///
+/// The picture is the element's own box: what its children draw outside that box is cut off.
+/// Blends inside it meet only what is inside it, so give it an opaque ground if its children
+/// multiply or add. A `UiKeep` inside another is drawn as part of the outer one. Moving the
+/// element by whole pixels, or fading what it sits in, does not draw it again.
+///
+/// It costs GPU memory: 4 bytes a pixel of the element's box (4 MB for a 1024 x 1024 face),
+/// held while the component is there. It is laid down texel for pixel into whatever it is part
+/// of, so it needs no smaller levels of its own: inside a `UiWorld` panel it is in the panel's
+/// texture before that texture's levels are made.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiKeep {}
+component!(UiKeep, "UiKeep");
 
 /// Makes a `UiPanel` a scrolling viewport: its UI children are shifted by `offset` and clipped
 /// to the panel. Dragging inside it, the wheel, or moving focus to a child out of view scrolls

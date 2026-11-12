@@ -281,7 +281,7 @@ pub fn text_block_scaled(fonts: &mut Fonts, t: &UiText, unit: f32, text_scale: f
         px
     };
     let max_width = if t.shrink { 0.0 } else { max_width };
-    let mut lines = if t.align == UiAlign::Center {
+    let mut lines = if t.align == UiAlign::Center && !t.fill_lines {
         layout_balanced(f, px, &t.text, max_width)
     } else {
         layout(f, px, &t.text, max_width)
@@ -1303,6 +1303,29 @@ mod tests {
             p[3]
         };
         assert!(plate_height(300.0) > plate_height(700.0) + 30.0, "narrower wraps more, and the plate grows");
+    }
+
+    /// Centred text wraps into even lines unless `fill_lines` asks for a paragraph's wrap: the
+    /// first line full, the last whatever is left. Text that isn't centred wraps that way already.
+    #[test]
+    fn centred_text_fills_its_lines_when_asked() {
+        let mut fonts = Fonts::new(None);
+        let text = "Drag anywhere to turn the cube and look at another of its faces";
+        let centred = UiText { text: text.into(), font_size: 24.0, max_width: 420.0, ..Default::default() };
+        let even = text_block(&mut fonts, &centred, 1.0);
+        let filled = text_block(&mut fonts, &UiText { fill_lines: true, ..centred.clone() }, 1.0);
+        let left = text_block(&mut fonts, &UiText { align: UiAlign::Left, ..centred.clone() }, 1.0);
+        assert_eq!(even.lines.len(), 2);
+        assert_eq!(filled.lines.len(), 2, "no more lines than even wrapping");
+        assert!(filled.lines[0].width > even.lines[0].width + 40.0, "the first line takes all it can");
+        assert!(filled.lines[0].width > filled.lines[1].width + 80.0, "and the last is what is left");
+        assert!((even.lines[0].width - even.lines[1].width).abs() < 80.0, "unset, the lines stay even");
+        let widths = |b: &TextBlock| b.lines.iter().map(|l| l.width).collect::<Vec<_>>();
+        assert_eq!(widths(&filled), widths(&left), "the wrap of text that isn't centred");
+        // Unset, it isn't written, and setting it changes nothing where there's nothing to wrap.
+        assert!(serde_json::to_value(&centred).unwrap().get("fill_lines").is_none());
+        let short = UiText { text: "Turn".into(), fill_lines: true, ..centred };
+        assert_eq!(text_block(&mut fonts, &short, 1.0).lines.len(), 1);
     }
 
     /// `shrink` scales a headline down to its width instead of wrapping it; and a line past a

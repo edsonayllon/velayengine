@@ -11,7 +11,8 @@ use crate::resources::Resources;
 use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
-use velay_core::{EntityId, UiAlign, UiButton, UiImage, UiPanel, UiText, World};
+use std::sync::Arc;
+use velay_core::{EntityId, UiAlign, UiButton, UiImage, UiKeep, UiPanel, UiText, World};
 use velay_ui::ab_glyph::{Font, GlyphId, ScaleFont, point};
 use velay_ui::{Fonts, TextBlock, px_scale};
 
@@ -36,8 +37,30 @@ struct Quad {
     /// wavelength in pixels, z and w a dash and its gap in pixels along the outline. Zero for
     /// everything else.
     extra: [f32; 4],
-    /// A panel's painted fill: bleed, grain, cloud and dry, each 0..1. Zero for everything else.
+    /// A panel's painted fill: bleed, grain, cloud and dry, each 0..1. On a picture shown
+    /// through a mask, the part of the mask laid over it (`u0, v0, u1, v1`). Zero for
+    /// everything else.
     paint: [f32; 4],
+    /// A turn about a point (`UiPanel.rotation`, `UiText.rotation`): the point in pixels, then
+    /// the angle in radians, clockwise on screen. Zero for a quad that isn't turned.
+    turn: [f32; 4],
+}
+
+/// A quad that isn't turned.
+const NO_TURN: [f32; 4] = [0.0; 4];
+
+/// The quad mode of a kept picture laid down where its element sits (see `ui.wgsl`).
+const MODE_KEPT: f32 = 5.0;
+
+/// `p` turned about `pivot` by `angle` radians, clockwise on screen (as the shader turns a quad).
+fn turned(p: [f32; 2], pivot: [f32; 2], angle: f32) -> [f32; 2] {
+    let (s, c) = angle.sin_cos();
+    let (x, y) = (p[0] - pivot[0], p[1] - pivot[1]);
+    [pivot[0] + x * c - y * s, pivot[1] + x * s + y * c]
+}
+
+fn centre(r: [f32; 4]) -> [f32; 2] {
+    [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5]
 }
 
 /// A quad that isn't sketched or dashed.
@@ -97,6 +120,11 @@ struct Uniform {
     screen: [f32; 2],
     encode_srgb: f32,
     atlas_size: f32,
+    /// Where the target's top-left pixel sits in what it is part of (a kept picture's corner;
+    /// zero for the screen or a panel), so fills drawn from pixel positions come out the same
+    /// kept or not.
+    origin: [f32; 2],
+    _pad: [f32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,6 +201,20 @@ pub(crate) struct UiPass {
     clip: Option<[f32; 4]>,
     /// The blend of the quad being pushed.
     blend: Blend,
+    /// The mask of the quad being pushed (a picture being revealed).
+    mask: Option<u32>,
+    /// The turn of the quads being pushed (see `Quad::turn`).
+    turn: [f32; 4],
+    /// The next quad starts a batch of its own (the first of a kept picture).
+    break_batch: bool,
+    /// The kept pictures of the layout just built (`UiKeep`), each with its own quads.
+    kept: Arc<Vec<KeptDraw>>,
+    /// The picture each kept element was last drawn into.
+    pictures: FxHashMap<EntityId, KeptPicture>,
+    /// The `UiKeep` storage's stamp when pictures of elements no longer kept were last dropped.
+    keep_stamp: u64,
+    /// Clamped to the picture's edge, texel for pixel.
+    kept_sampler: wgpu::Sampler,
     /// What each world-space panel's texture was last drawn from (a hash of its quads), so a
     /// panel that hasn't changed isn't drawn again.
     panel_drawn: FxHashMap<u64, u64>,
@@ -247,6 +289,58 @@ struct Laid {
     built: web_time::Instant,
     quads: Vec<Quad>,
     batches: Vec<Batch>,
+    kept: Arc<Vec<KeptDraw>>,
+}
+
+/// What a kept element (`UiKeep`) and everything inside it draw: quads placed from the corner
+/// of its picture, so moving the element doesn't change them.
+struct KeptDraw {
+    entity: EntityId,
+    /// The picture's size in pixels: the element's box, grown to whole pixels.
+    size: (u32, u32),
+    /// Its corner in the target it is part of, in whole pixels.
+    origin: [f32; 2],
+    quads: Vec<Quad>,
+    batches: Vec<Batch>,
+    /// What the quads would draw (as [`UiPass::signature`]): the picture is drawn again when
+    /// this changes.
+    signature: u64,
+}
+
+/// A kept element's picture on the GPU.
+struct KeptPicture {
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    /// The [`KeptDraw::signature`] it was drawn from.
+    signature: u64,
+}
+
+/// A kept subtree being laid out.
+struct Keeping {
+    first_quad: usize,
+    first_batch: usize,
+    entity: EntityId,
+    origin: [f32; 2],
+    size: (u32, u32),
+    /// The kept element's own clip: its picture is cut by it where it is laid down, not inside.
+    clip: Option<[f32; 4]>,
+    /// The opacity of what the element sits in: applied where the picture is laid down, so a
+    /// fade of the screen around it doesn't draw it again.
+    outer: f32,
+    members: rustc_hash::FxHashSet<EntityId>,
+}
+
+/// What a quad samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Source {
+    /// The glyph atlas (and quads that sample nothing).
+    Atlas,
+    /// A picture, by its id in [`Resources`].
+    Texture(u32),
+    /// A kept element's picture.
+    Kept(EntityId),
 }
 
 /// How long a kept layout is trusted. Pictures and fonts are read from files that can change
@@ -276,12 +370,13 @@ pub(crate) fn has_backdrop(world: &World) -> bool {
     panels.iter().any(|(e, p)| p.z < 0 && p.visible && root(e)) || images.iter().any(|(e, i)| i.z < 0 && i.visible && root(e))
 }
 
-/// A run of quads with one texture, one clip rect and one blend.
+/// A run of quads with one texture, one mask, one clip rect and one blend.
 #[derive(Clone, Copy, PartialEq)]
 struct Batch {
     blend: Blend,
-    /// None = the glyph atlas.
-    texture: Option<u32>,
+    texture: Source,
+    /// The mask a picture is revealed through (`UiImage.mask`).
+    mask: Option<u32>,
     first: u32,
     count: u32,
     clip: Option<[f32; 4]>,
@@ -312,7 +407,8 @@ impl UiPass {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ui"),
-            bind_group_layouts: &[Some(&layout), Some(&res.texture_layout)],
+            // The uniform, the quad's texture, and the mask a picture is revealed through.
+            bind_group_layouts: &[Some(&layout), Some(&res.texture_layout), Some(&res.texture_layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -376,6 +472,13 @@ impl UiPass {
             batches: Vec::new(),
             clip: None,
             blend: Blend::Over,
+            mask: None,
+            turn: NO_TURN,
+            break_batch: false,
+            kept: Arc::default(),
+            pictures: FxHashMap::default(),
+            keep_stamp: 0,
+            kept_sampler: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("kept ui"), ..Default::default() }),
             panel_drawn: FxHashMap::default(),
             laid: FxHashMap::default(),
             atlas_epoch: 0,
@@ -413,7 +516,7 @@ impl UiPass {
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<Quad>() as u64,
                             step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4],
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4],
                         })],
                         compilation_options: Default::default(),
                     },
@@ -492,6 +595,10 @@ impl UiPass {
         self.quads.clear();
         self.batches.clear();
         self.clip = None;
+        self.mask = None;
+        self.turn = NO_TURN;
+        self.break_batch = false;
+        self.kept = Arc::default();
         let texts = world.view::<UiText>();
         let panels = world.view::<UiPanel>();
         let images = world.view::<UiImage>();
@@ -502,6 +609,10 @@ impl UiPass {
         for (_, im) in images.iter() {
             if !im.texture.is_empty() {
                 res.texture_for(&gpu.device, &gpu.queue, &im.texture);
+            }
+            // A mask is loaded as soon as it is named, so a reveal doesn't wait on it to start.
+            if !im.mask.is_empty() {
+                res.texture_for(&gpu.device, &gpu.queue, &im.mask);
             }
         }
         for (_, p) in panels.iter() {
@@ -518,12 +629,27 @@ impl UiPass {
             }
         };
         let buttons = world.view::<UiButton>();
+        let keeps = world.view::<UiKeep>();
+        let most = gpu.device.limits().max_texture_dimension_2d as f32;
         let unit = layout.unit;
+        // Kept elements (`UiKeep`): the quads of each one's subtree are taken out of the list
+        // into a picture of their own, and one quad that shows the picture takes their place.
+        let mut kept: Vec<KeptDraw> = Vec::new();
+        let mut keeping: Option<Keeping> = None;
         // Elements come parents first, so each one's layer is its parent's, and a root's is
         // decided by its own `z`.
         let mut behind: FxHashMap<EntityId, bool> = FxHashMap::default();
         for el in &layout.elements {
             let e = el.entity;
+            // A subtree is one run of elements: it ends at the first that isn't inside it.
+            if keeping.as_ref().is_some_and(|k| !el.parent.is_some_and(|p| k.members.contains(&p)))
+                && let Some(k) = keeping.take()
+            {
+                self.end_keep(k, &mut kept);
+            }
+            if let Some(k) = &mut keeping {
+                k.members.insert(e);
+            }
             if layer != Layer::All {
                 let back = match el.parent.and_then(|p| behind.get(&p).copied()) {
                     Some(b) => b,
@@ -537,8 +663,23 @@ impl UiPass {
             if !el.drawn() {
                 continue;
             }
-            self.clip = el.clip;
+            if keeping.is_none() && keeps.contains(e) {
+                let outer = el.parent.and_then(|p| layout.get(p)).map_or(1.0, |p| p.opacity);
+                keeping = self.begin_keep(el, outer, most);
+            }
+            // Inside a kept picture, what the element sits in (its fade, its clip) is applied
+            // to the picture as a whole.
+            let (opacity, clip) = match &keeping {
+                Some(k) => (el.opacity / k.outer, if el.clip == k.clip { None } else { el.clip }),
+                None => (el.opacity, el.clip),
+            };
+            self.clip = clip;
             let panel = panels.get(e);
+            // A turned panel takes its shadow, its texture, its own text and its picture round.
+            let spin = panel.map(|p| p.rotation.to_radians()).filter(|a| *a != 0.0);
+            let pivot = centre(el.rect);
+            let panel_turn = spin.map_or(NO_TURN, |a| [pivot[0], pivot[1], a, 0.0]);
+            self.turn = panel_turn;
             if let Some(panel) = panel
                 && panel.shadow_color[3] > 0.0
                 && panel.orb <= 0.0
@@ -548,23 +689,24 @@ impl UiPass {
                 let extra = [panel_extra(panel, unit)[0], panel_extra(panel, unit)[1], 0.0, 0.0];
                 let r = grown(el.rect, extra);
                 self.push(
-                    None,
+                    Source::Atlas,
                     Quad {
                         rect: [r[0] + ox * unit, r[1] + oy * unit, r[2], r[3]],
                         // The shadow of a stroke or a vein is the same line.
                         uv: panel_uv(panel, e, Blend::Over, unit),
-                        color: linear(panel.shadow_color, el.opacity),
+                        color: linear(panel.shadow_color, opacity),
                         color2: [0.0; 4],
                         params: [0.0, panel.corner_radius * unit, 0.0, 0.0],
                         radii: panel_radii(panel, unit),
                         extra,
                         paint: NO_PAINT,
+                        turn: NO_TURN,
                     },
                 );
             }
             if let Some(panel) = panel {
-                let color = linear(panel.color, el.opacity);
-                let mut border = linear(panel.border_color, el.opacity);
+                let color = linear(panel.color, opacity);
+                let mut border = linear(panel.border_color, opacity);
                 if panel.orb > 0.0 {
                     // The orb's rings are opaque, so their alpha carries the turn instead.
                     border[3] = panel.orb_turn.rem_euclid(std::f32::consts::TAU);
@@ -573,7 +715,7 @@ impl UiPass {
                 let blend = if panel.orb > 0.0 { Blend::Over } else { Blend::of(panel) };
                 self.blend = blend;
                 self.push(
-                    None,
+                    Source::Atlas,
                     Quad {
                         rect: grown(el.rect, extra),
                         // An orb paints itself.
@@ -588,6 +730,7 @@ impl UiPass {
                         radii: if panel.orb > 0.0 { NO_RADII } else { panel_radii(panel, unit) },
                         extra,
                         paint: if panel.orb > 0.0 { NO_PAINT } else { panel_paint(panel) },
+                        turn: NO_TURN,
                     },
                 );
                 self.blend = Blend::Over;
@@ -608,45 +751,66 @@ impl UiPass {
                     let m = extra[0];
                     let (du, dv) = ((uv[2] - uv[0]) * m / r[2].max(1.0), (uv[3] - uv[1]) * m / r[3].max(1.0));
                     self.push(
-                        Some(id),
+                        Source::Texture(id),
                         Quad {
                             rect: grown(r, extra),
                             uv: [uv[0] - du, uv[1] - dv, uv[2] + du, uv[3] + dv],
-                            color: linear([1.0; 4], el.opacity),
+                            color: linear([1.0; 4], opacity),
                             color2: [0.0, paint_seed(panel, e), 0.0, 0.0],
                             params: [1.0, panel.corner_radius * unit, 0.0, 0.0],
                             radii: panel_radii(panel, unit),
                             extra,
                             paint: NO_PAINT,
+                            turn: NO_TURN,
                         },
                     );
                 }
             }
             if let (Some(im), Some(rect)) = (images.get(e), el.image_rect) {
                 let id = res.texture_for(&gpu.device, &gpu.queue, &im.texture);
-                let alpha = if el.has_panel { el.opacity * im.opacity } else { el.opacity };
+                let alpha = if el.has_panel { opacity * im.opacity } else { opacity };
+                // A picture being revealed carries the mask's region where a panel carries its
+                // paint, and how far the reveal has got beside its own turn.
+                let mask = im.mask_uv();
+                let shaded = im.tint_to != [0.0; 4];
+                self.mask = mask.map(|_| res.texture_for(&gpu.device, &gpu.queue, &im.mask));
                 self.push(
-                    Some(id),
+                    Source::Texture(id),
                     Quad {
                         rect,
                         uv: im.uv(),
                         color: linear(im.tint, alpha),
-                        // Images carry their turn (radians) in the second colour.
-                        color2: [im.rotation.to_radians(), 0.0, 0.0, 0.0],
-                        params: [1.0, im.corner_radius * unit, 0.0, 0.0],
-                        radii: NO_RADII,
+                        // Images carry their turn (radians) in the second colour, with how far
+                        // a reveal has got and what they have: 1 a mask, 2 a second tint.
+                        color2: [im.rotation.to_radians(), 0.0, im.reach.clamp(0.0, 1.0), mask.is_some() as u8 as f32 + if shaded { 2.0 } else { 0.0 }],
+                        params: [1.0, im.corner_radius * unit, im.soften.max(0.0) * unit, 0.0],
+                        // A picture has one corner radius, so its second tint rides here.
+                        radii: if shaded { linear(im.tint_to, alpha) } else { NO_RADII },
                         extra: NO_EXTRA,
-                        paint: NO_PAINT,
+                        paint: mask.unwrap_or(NO_PAINT),
+                        turn: NO_TURN,
                     },
                 );
+                self.mask = None;
             }
             if let (Some(t), Some(block), Some(rect)) = (texts.get(e), &el.text, el.text_rect)
                 && t.visible
             {
-                let alpha = if el.has_panel || el.has_image { el.opacity * t.opacity } else { el.opacity };
-                if !self.text(gpu, block, rect, t, alpha) {
+                let alpha = if el.has_panel || el.has_image { opacity * t.opacity } else { opacity };
+                // The text's own turn is about its block's centre, on top of its panel's: both
+                // together are one turn about where the panel's turn leaves that centre.
+                let own = t.rotation.to_radians();
+                let mut shift = [0.0; 2];
+                if own != 0.0 || spin.is_some() {
+                    let at = centre(rect);
+                    let to = turned(at, pivot, spin.unwrap_or(0.0));
+                    shift = [to[0] - at[0], to[1] - at[1]];
+                    self.turn = [to[0], to[1], spin.unwrap_or(0.0) + own, 0.0];
+                }
+                if !self.text(gpu, block, rect, t, alpha, shift) {
                     return false;
                 }
+                self.turn = panel_turn;
             }
             if let Some(b) = buttons.get(e)
                 && let Some(ring) = velay_ui::focus_ring(el, b, unit)
@@ -655,25 +819,102 @@ impl UiPass {
                 let g = b.focus_width * unit;
                 let radius = panel.map(|p| p.corner_radius * unit).unwrap_or(0.0) + g;
                 self.push(
-                    None,
+                    Source::Atlas,
                     Quad {
                         rect: ring,
                         uv: [0.0; 4],
                         color: [0.0; 4],
-                        color2: linear(b.focus_color, el.opacity),
+                        color2: linear(b.focus_color, opacity),
                         params: [0.0, radius, g, 0.0],
                         radii: panel.map(|p| panel_radii(p, unit)).filter(|r| r[0] >= 0.0).map(|r| r.map(|x| x + g)).unwrap_or(NO_RADII),
                         extra: NO_EXTRA,
                         paint: NO_PAINT,
+                        turn: NO_TURN,
                     },
                 );
             }
         }
+        if let Some(k) = keeping.take() {
+            self.end_keep(k, &mut kept);
+        }
+        for k in &mut kept {
+            k.signature = Self::signature_of(res, k.size.0, k.size.1, &k.quads, &k.batches, &[]);
+        }
+        self.kept = Arc::new(kept);
         true
     }
 
-    /// Emits glyph quads (and shadows) for a laid-out text block inside `rect`.
-    fn text(&mut self, gpu: &Gpu, block: &TextBlock, rect: [f32; 4], t: &UiText, alpha: f32) -> bool {
+    /// Starts keeping `el` and what's inside it: the quads pushed from here on are its
+    /// picture's. `outer` is the opacity of what it sits in; `most` the largest picture the
+    /// device holds. `None` when it can't be a picture (no area, or too large): it is then
+    /// drawn as if it weren't kept.
+    fn begin_keep(&mut self, el: &velay_ui::Element, outer: f32, most: f32) -> Option<Keeping> {
+        let r = el.rect;
+        // Whole pixels, so the picture is laid down texel for pixel.
+        let origin = [r[0].floor(), r[1].floor()];
+        let (w, h) = ((r[0] + r[2]).ceil() - origin[0], (r[1] + r[3]).ceil() - origin[1]);
+        if !(w >= 1.0 && h >= 1.0 && w <= most && h <= most && outer > 0.0) {
+            return None;
+        }
+        self.break_batch = true;
+        Some(Keeping {
+            first_quad: self.quads.len(),
+            first_batch: self.batches.len(),
+            entity: el.entity,
+            origin,
+            size: (w as u32, h as u32),
+            clip: el.clip,
+            outer,
+            members: std::iter::once(el.entity).collect(),
+        })
+    }
+
+    /// Ends a kept subtree: its quads leave the list for `kept`, placed from the picture's
+    /// corner, and one quad that lays the picture down takes their place.
+    fn end_keep(&mut self, k: Keeping, kept: &mut Vec<KeptDraw>) {
+        self.break_batch = false;
+        if self.quads.len() == k.first_quad {
+            return;
+        }
+        let [ox, oy] = k.origin;
+        let mut quads: Vec<Quad> = self.quads.drain(k.first_quad..).collect();
+        for q in &mut quads {
+            q.rect[0] -= ox;
+            q.rect[1] -= oy;
+            if q.turn[2] != 0.0 {
+                q.turn[0] -= ox;
+                q.turn[1] -= oy;
+            }
+        }
+        let mut batches: Vec<Batch> = self.batches.drain(k.first_batch..).collect();
+        for b in &mut batches {
+            b.first -= k.first_quad as u32;
+            if let Some(c) = &mut b.clip {
+                c[0] -= ox;
+                c[1] -= oy;
+            }
+        }
+        kept.push(KeptDraw { entity: k.entity, size: k.size, origin: k.origin, quads, batches, signature: 0 });
+        (self.clip, self.blend, self.mask, self.turn) = (k.clip, Blend::Over, None, NO_TURN);
+        self.push(
+            Source::Kept(k.entity),
+            Quad {
+                rect: [ox, oy, k.size.0 as f32, k.size.1 as f32],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 1.0, 1.0, k.outer],
+                color2: [0.0; 4],
+                params: [MODE_KEPT, 0.0, 0.0, 0.0],
+                radii: NO_RADII,
+                extra: NO_EXTRA,
+                paint: NO_PAINT,
+                turn: NO_TURN,
+            },
+        );
+    }
+
+    /// Emits glyph quads (and shadows) for a laid-out text block inside `rect`, moved by
+    /// `shift` pixels (a turned block's).
+    fn text(&mut self, gpu: &Gpu, block: &TextBlock, rect: [f32; 4], t: &UiText, alpha: f32, shift: [f32; 2]) -> bool {
         let (font, px) = (block.font, block.px);
         let f = self.fonts.get(font).clone();
         let sf = f.as_scaled(px_scale(&f, px));
@@ -699,8 +940,9 @@ impl UiPass {
                     }
                     continue;
                 };
-                let gx = (x0 + x).round() + g.left;
-                let gy = baseline + g.top;
+                // On whole pixels, so upright glyphs stay crisp; a turn's shift comes after.
+                let gx = (x0 + x).round() + g.left + shift[0];
+                let gy = baseline + g.top + shift[1];
                 let uv = [g.x as f32 * inv, g.y as f32 * inv, (g.x + g.w) as f32 * inv, (g.y + g.h) as f32 * inv];
                 glyph_quads.push(([gx, gy, g.w as f32, g.h as f32], uv));
             }
@@ -709,7 +951,7 @@ impl UiPass {
             for (r, uv) in &glyph_quads {
                 let rect = [r[0] + shadow_offset, r[1] + shadow_offset, r[2], r[3]];
                 self.push(
-                    None,
+                    Source::Atlas,
                     Quad {
                         rect,
                         uv: *uv,
@@ -719,27 +961,30 @@ impl UiPass {
                         radii: NO_RADII,
                         extra: NO_EXTRA,
                         paint: NO_PAINT,
+                        turn: NO_TURN,
                     },
                 );
             }
         }
         for (rect, uv) in glyph_quads {
             self.push(
-                None,
-                Quad { rect, uv, color, color2: [0.0; 4], params: [2.0, 0.0, 0.0, 0.0], radii: NO_RADII, extra: NO_EXTRA, paint: NO_PAINT },
+                Source::Atlas,
+                Quad { rect, uv, color, color2: [0.0; 4], params: [2.0, 0.0, 0.0, 0.0], radii: NO_RADII, extra: NO_EXTRA, paint: NO_PAINT, turn: NO_TURN },
             );
         }
         true
     }
 
-    fn push(&mut self, texture: Option<u32>, q: Quad) {
+    /// Adds a quad to the list with the clip, blend, mask and turn in force.
+    fn push(&mut self, texture: Source, mut q: Quad) {
+        q.turn = self.turn;
         let n = self.quads.len() as u32;
-        let clip = self.clip;
-        let blend = self.blend;
+        let (clip, blend, mask) = (self.clip, self.blend, self.mask);
         match self.batches.last_mut() {
-            Some(b) if b.texture == texture && b.clip == clip && b.blend == blend => b.count += 1,
-            _ => self.batches.push(Batch { blend, texture, first: n, count: 1, clip }),
+            Some(b) if !self.break_batch && b.texture == texture && b.mask == mask && b.clip == clip && b.blend == blend => b.count += 1,
+            _ => self.batches.push(Batch { blend, texture, mask, first: n, count: 1, clip }),
         }
+        self.break_batch = false;
         self.quads.push(q);
     }
 
@@ -759,6 +1004,7 @@ impl UiPass {
         timer: &GpuTimer,
     ) {
         self.prepare(gpu, res, world, None, layer, w as f32, h as f32);
+        self.draw_kept(gpu, res, format, timer, "ui");
         self.flush(gpu, res, enc, target, format, w, h, timer, "ui");
     }
 
@@ -780,20 +1026,71 @@ impl UiPass {
         self.panel_drawn.remove(&panel.0);
     }
 
-    /// What the quads just built would draw: their bytes, their batches' textures and clips, and
-    /// the target's size. Two frames with the same signature draw the same picture.
-    fn signature(&self, res: &Resources, w: u32, h: u32) -> u64 {
+    /// What quads would draw: their bytes, their batches' textures and clips, the kept pictures
+    /// among them, and the target's size. Two frames with the same signature draw the same
+    /// picture.
+    fn signature_of(res: &Resources, w: u32, h: u32, quads: &[Quad], batches: &[Batch], kept: &[KeptDraw]) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = rustc_hash::FxHasher::default();
         (w, h).hash(&mut hasher);
-        bytemuck::cast_slice::<Quad, u8>(&self.quads).hash(&mut hasher);
-        for b in &self.batches {
-            (b.first, b.count, b.blend).hash(&mut hasher);
+        bytemuck::cast_slice::<Quad, u8>(quads).hash(&mut hasher);
+        for b in batches {
+            (b.first, b.count, b.blend, b.texture).hash(&mut hasher);
             // A picture that finished loading keeps its place in the list but changes size.
-            b.texture.map(|t| (t, res.texture(t).size)).hash(&mut hasher);
+            if let Source::Texture(t) = b.texture {
+                res.texture(t).size.hash(&mut hasher);
+            }
+            b.mask.map(|t| (t, res.texture(t).size)).hash(&mut hasher);
             b.clip.map(|c| c.map(f32::to_bits)).hash(&mut hasher);
         }
+        // The quad that lays a kept picture down says nothing of what is in the picture.
+        for k in kept {
+            (k.entity, k.size, k.signature).hash(&mut hasher);
+        }
         hasher.finish()
+    }
+
+    /// Draws the kept pictures of the layout just prepared that have changed since they were
+    /// last drawn (or never were), each into its own texture in the target's `format`, and
+    /// submits each at once (they share the quad and uniform buffers with what follows).
+    fn draw_kept(&mut self, gpu: &Gpu, res: &Resources, format: wgpu::TextureFormat, timer: &GpuTimer, stage: &'static str) {
+        let kept = self.kept.clone();
+        for k in kept.iter() {
+            let fits = self.pictures.get(&k.entity).is_some_and(|p| p.size == k.size && p.format == format);
+            if fits && self.pictures[&k.entity].signature == k.signature {
+                continue;
+            }
+            if !fits {
+                // One level: the picture is only ever laid down texel for pixel.
+                let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("kept ui"),
+                    size: wgpu::Extent3d { width: k.size.0, height: k.size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("kept ui"),
+                    layout: &res.texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.kept_sampler) },
+                    ],
+                });
+                self.pictures.insert(k.entity, KeptPicture { view, bind_group, size: k.size, format, signature: 0 });
+            }
+            let view = self.pictures[&k.entity].view.clone();
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kept ui") });
+            self.paint(gpu, res, &mut enc, &view, format, k.size.0, k.size.1, timer, stage, &k.quads, &k.batches, k.origin, true);
+            gpu.queue.submit([enc.finish()]);
+            if let Some(p) = self.pictures.get_mut(&k.entity) {
+                p.signature = k.signature;
+            }
+        }
     }
 
     /// Draws a world-space panel's UI into its own texture, cleared to transparent first, and
@@ -823,13 +1120,15 @@ impl UiPass {
             return false;
         }
         self.prepare(gpu, res, world, Some(panel), Layer::All, w as f32, h as f32);
-        let signature = self.signature(res, w, h);
+        let signature = Self::signature_of(res, w, h, &self.quads, &self.batches, &self.kept);
         if self.panel_drawn.get(&panel.0) == Some(&signature) {
             self.panels_kept += 1;
             return false;
         }
         self.panel_drawn.insert(panel.0, signature);
         self.panels_redrawn += 1;
+        // Only the kept parts that changed are painted again; the rest are laid down as they are.
+        self.draw_kept(gpu, res, format, timer, "panels");
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel") });
         // An empty pass clears the texture even when the panel has no UI yet.
         drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -865,6 +1164,12 @@ impl UiPass {
         fw: f32,
         fh: f32,
     ) {
+        // Pictures of elements that are no longer kept (or no longer there) are let go.
+        let keeps = world.view::<UiKeep>();
+        if keeps.stamp() != self.keep_stamp {
+            self.keep_stamp = keeps.stamp();
+            self.pictures.retain(|e, _| keeps.contains(*e));
+        }
         let key = self.ui_key(world, panel, layer, fw, fh);
         if let Some(kept) = self.laid.get(&(panel, layer))
             && kept.key == key
@@ -873,12 +1178,19 @@ impl UiPass {
             // The same UI as last time: its quads, as they were.
             self.quads.clone_from(&kept.quads);
             self.batches.clone_from(&kept.batches);
+            self.kept = kept.kept.clone();
             return;
         }
         self.build_fresh(gpu, res, world, panel, layer, fw, fh);
         // The key again: building can start the atlas over, which is part of it.
         let key = self.ui_key(world, panel, layer, fw, fh);
-        let kept = Laid { key, built: web_time::Instant::now(), quads: self.quads.clone(), batches: self.batches.clone() };
+        let kept = Laid {
+            key,
+            built: web_time::Instant::now(),
+            quads: self.quads.clone(),
+            batches: self.batches.clone(),
+            kept: self.kept.clone(),
+        };
         self.laid.insert((panel, layer), kept);
         // Panels that are gone leave their layouts behind; don't let them pile up.
         if self.laid.len() > 256 {
@@ -903,6 +1215,7 @@ impl UiPass {
             world.view::<UiWorld>().stamp(),
             world.view::<Parent>().stamp(),
             world.view::<UiSettings>().stamp(),
+            world.view::<UiKeep>().stamp(),
         )
             .hash(&mut h);
         // Pinned elements follow the world: the camera and what they're pinned to.
@@ -957,37 +1270,63 @@ impl UiPass {
         timer: &GpuTimer,
         stage: &'static str,
     ) {
+        let (quads, batches) = (std::mem::take(&mut self.quads), std::mem::take(&mut self.batches));
+        self.paint(gpu, res, enc, target, format, w, h, timer, stage, &quads, &batches, [0.0; 2], false);
+        (self.quads, self.batches) = (quads, batches);
+    }
+
+    /// Draws `quads` into `target`, over what it holds or (`clear`) over nothing. `origin` is
+    /// where the target's corner sits in what it is part of (a kept picture's; else zero).
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &mut self,
+        gpu: &Gpu,
+        res: &Resources,
+        enc: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        timer: &GpuTimer,
+        stage: &'static str,
+        quads: &[Quad],
+        batches: &[Batch],
+        origin: [f32; 2],
+        clear: bool,
+    ) {
         let (fw, fh) = (w as f32, h as f32);
-        if self.quads.is_empty() {
+        if quads.is_empty() {
             return;
         }
         let device = &gpu.device;
-        let bytes = (self.quads.len() * std::mem::size_of::<Quad>()) as u64;
+        let bytes = std::mem::size_of_val(quads) as u64;
         if bytes > self.capacity {
             self.capacity = bytes.next_power_of_two();
             self.buffer = Self::make_buffer(device, self.capacity);
         }
-        gpu.queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.quads));
+        gpu.queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(quads));
         let u = Uniform {
             screen: [fw, fh],
             encode_srgb: if format.is_srgb() { 0.0 } else { 1.0 },
             atlas_size: ATLAS as f32,
+            origin,
+            _pad: [0.0; 2],
         };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
-        let blends: Vec<Blend> = self.batches.iter().map(|b| b.blend).collect();
         let mut pipelines: FxHashMap<Blend, wgpu::RenderPipeline> = FxHashMap::default();
-        for b in blends {
-            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(b) {
-                slot.insert(self.pipeline(device, format, b));
+        for b in batches {
+            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(b.blend) {
+                slot.insert(self.pipeline(device, format, b.blend));
             }
         }
+        let load = if clear { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: timer.pass(stage),
@@ -997,11 +1336,7 @@ impl UiPass {
         pass.set_bind_group(0, &self.uniform_bg, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         let mut bound: Option<Blend> = None;
-        for b in &self.batches {
-            if bound != Some(b.blend) {
-                pass.set_pipeline(&pipelines[&b.blend]);
-                bound = Some(b.blend);
-            }
+        for b in batches {
             // Scroll viewports clip their content with a scissor rect.
             let [x, y, sw, sh] = match b.clip {
                 Some(c) => {
@@ -1016,12 +1351,24 @@ impl UiPass {
             if sw == 0 || sh == 0 {
                 continue;
             }
-            pass.set_scissor_rect(x, y, sw, sh);
             let bg = match b.texture {
-                None => &self.atlas.bind_group,
-                Some(id) => &res.texture(id).bind_group,
+                Source::Atlas => &self.atlas.bind_group,
+                Source::Texture(id) => &res.texture(id).bind_group,
+                // A picture that was let go since the layout was built: nothing to lay down.
+                Source::Kept(e) => match self.pictures.get(&e) {
+                    Some(p) => &p.bind_group,
+                    None => continue,
+                },
             };
+            if bound != Some(b.blend) {
+                pass.set_pipeline(&pipelines[&b.blend]);
+                bound = Some(b.blend);
+            }
+            pass.set_scissor_rect(x, y, sw, sh);
             pass.set_bind_group(1, bg, &[]);
+            // Every draw needs a mask bound; one that has none is given the atlas and ignores it.
+            let mask = b.mask.map_or(&self.atlas.bind_group, |id| &res.texture(id).bind_group);
+            pass.set_bind_group(2, mask, &[]);
             pass.draw(0..4, b.first..b.first + b.count);
         }
     }

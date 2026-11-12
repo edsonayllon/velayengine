@@ -6,18 +6,31 @@ struct Ui {
     screen: vec2f, // target size in pixels
     encode_srgb: f32,
     atlas_size: f32,
+    // Where the target's top-left pixel sits in what it is part of: a kept picture's corner
+    // (zero for the screen or a panel). Fills drawn from pixel positions add it, so they come
+    // out the same kept or not.
+    origin: vec2f,
+    pad: vec2f,
 }
 
 @group(0) @binding(0) var<uniform> ui: Ui;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
+// The mask a picture is revealed through (the atlas, unread, for everything else).
+@group(2) @binding(0) var mask_tex: texture_2d<f32>;
+@group(2) @binding(1) var mask_samp: sampler;
 
 struct Quad {
     @location(0) rect: vec4f,   // x, y, w, h in pixels (top-left origin)
     @location(1) uv: vec4f,     // u0, v0, u1, v1
     @location(2) color: vec4f,  // linear RGBA
-    @location(3) color2: vec4f, // border colour (panels)
-    // Mode 4 is an orb: y liveliness, z time in seconds, w swirl.
+    // The border colour (panels). On an image: x its own turn in radians, y the seed of the
+    // panel it is the texture of, z how far its reveal has got (0..1) and w what it has: 1 a
+    // mask it is shown through, 2 a second tint (which rides in `radii`), 3 both.
+    // An image's params.z is how far it is softened, in pixels.
+    @location(3) color2: vec4f,
+    // Mode 4 is an orb: y liveliness, z time in seconds, w swirl. Mode 5 is a kept picture,
+    // laid down texel for pixel as it was drawn.
     @location(4) params: vec4f, // x mode (0 panel, 1 image, 2 glyph, 3 glyph shadow), y corner radius, z border, w blur (glyph shadows) or wash (panels)
     @location(5) radii: vec4f,  // per-corner radii in pixels (top left, top right, bottom right, bottom left); x < 0 uses params.y
     // A hand-drawn outline and dashes (panels and the textures on them): x how far the edge
@@ -27,12 +40,16 @@ struct Quad {
     // A panel's painted fill: x bleed, y grain, z cloud, w dry (each 0..1; zero for the rest).
     // A panel's uv carries what goes with it: x its seed (a whole number), y its blend, z the
     // pixels in a UI unit, w its line: a stroke's weight in pixels, or a vein's, negated.
+    // On an image shown through a mask: the part of the mask laid over it (u0, v0, u1, v1).
     @location(7) paint: vec4f,
+    // A turn about a point: xy the point in pixels, z the angle in radians, clockwise on
+    // screen (a turned panel with its text and picture, a turned text block). z = 0: no turn.
+    @location(8) turn: vec4f,
 }
 
 struct VsOut {
     @builtin(position) pos: vec4f,
-    @location(0) uv: vec2f,
+    @location(0) uv: vec4f,    // xy in the texture, zw in the mask
     @location(1) local: vec2f, // pixels from the quad's centre
     @location(2) @interpolate(flat) half_size: vec2f,
     @location(3) @interpolate(flat) color: vec4f,
@@ -62,9 +79,17 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
         let d = (corner - 0.5) * q.rect.zw;
         px = q.rect.xy + 0.5 * q.rect.zw + vec2f(d.x * c - d.y * s, d.x * s + d.y * c);
     }
+    // Then the turn of what it belongs to. Only where the quad lands turns: its own
+    // coordinates (`local`) don't, so shapes and their soft edges are worked out as upright.
+    if (q.turn.z != 0.0) {
+        let c = cos(q.turn.z);
+        let s = sin(q.turn.z);
+        let d = px - q.turn.xy;
+        px = q.turn.xy + vec2f(d.x * c - d.y * s, d.x * s + d.y * c);
+    }
     var o: VsOut;
     o.pos = vec4f(px.x / ui.screen.x * 2.0 - 1.0, 1.0 - px.y / ui.screen.y * 2.0, 0.0, 1.0);
-    o.uv = mix(q.uv.xy, q.uv.zw, corner);
+    o.uv = vec4f(mix(q.uv.xy, q.uv.zw, corner), mix(q.paint.xy, q.paint.zw, corner));
     o.local = (corner - 0.5) * q.rect.zw;
     // The shape is the quad less the room it was given for a wavering outline.
     o.half_size = q.rect.zw * 0.5 - q.extra.x;
@@ -78,6 +103,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
     o.color2 = q.color2;
     o.params = q.params;
     o.radii = q.radii;
+    if (q.params.x > 0.5 && q.params.x < 1.5 && q.color2.w > 1.5) {
+        // A picture's second tint arrives where a panel's corner radii do; it has one radius.
+        o.twig0 = q.radii;
+        o.radii = vec4f(-1.0);
+    }
     if (panel && q.uv.w < 0.0) {
         let v = vein_path(o.half_size, u32(q.uv.x));
         o.radii = v.ends;
@@ -462,6 +492,9 @@ fn dried(u: vec2f, amount: f32, s: u32) -> f32 {
     return (1.0 - min(amount * 1.6, 1.0) * 0.92 * max(pit, drag * amount)) * (1.0 - amount * 0.3 * thin);
 }
 
+// Where a softened picture is read: its middle and four points around it.
+const SOFT_TAPS = array<vec2f, 5>(vec2f(0.0, 0.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(-1.0, -1.0));
+
 // Segments per ring of the orb: enough that its wavering edge stays round at full size.
 const RING_SEGMENTS: i32 = 64;
 
@@ -544,6 +577,10 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     let dx = dpdx(i.uv);
     let dy = dpdy(i.uv);
     let mode = i.params.x;
+    if (mode > 4.5) {
+        // A kept picture: already blended, premultiplied and encoded for this target.
+        return textureSampleLevel(tex, samp, i.uv.xy, 0.0) * i.color.a;
+    }
     if (mode > 3.5) {
         let p = i.local / max(min(i.half_size.x, i.half_size.y), 1.0);
         let o = orb(p, i.color.rgb, i.color2.rgb, i.params.y, i.params.z, i.params.w, i.color2.a);
@@ -586,11 +623,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
             if (amount > 0.0) {
                 // A brushed edge: the outline wavers with the blotches.
                 let size = max(max(i.half_size.x, i.half_size.y), 4.0);
-                d += amount * (fbm(i.pos.xy / (size * 0.18) + 7.0) - 0.5) * size * 0.05;
+                d += amount * (fbm((i.pos.xy + ui.origin) / (size * 0.18) + 7.0) - 0.5) * size * 0.05;
             }
             fill = clamp(0.5 - d, 0.0, 1.0);
             if (amount > 0.0) {
-                c = vec4f(wash(c.rgb, d, i.half_size, i.pos.xy, amount), c.a);
+                c = vec4f(wash(c.rgb, d, i.half_size, i.pos.xy + ui.origin, amount), c.a);
             }
         }
         if (i.paint.y > 0.0 || i.paint.z > 0.0) {
@@ -646,13 +683,43 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         return out(vec4f(c.rgb, c.a * fill));
     }
     if (mode < 1.5) {
-        let s = textureSampleGrad(tex, samp, i.uv, dx, dy);
+        var s = textureSampleGrad(tex, samp, i.uv.xy, dx.xy, dy.xy);
+        if (i.params.z > 0.0) {
+            // Softened: the picture spread out by about that many pixels. Five taps, each
+            // read from a blurrier level, weighed by how much is there.
+            let r = i.params.z;
+            let bx = dx.xy * (1.0 + r);
+            let by = dy.xy * (1.0 + r);
+            let ox = dx.xy * (0.5 * r);
+            let oy = dy.xy * (0.5 * r);
+            var sum = vec4f(0.0);
+            for (var k = 0; k < 5; k++) {
+                let at = i.uv.xy + ox * SOFT_TAPS[k].x + oy * SOFT_TAPS[k].y;
+                let t = textureSampleGrad(tex, samp, at, bx, by);
+                sum += vec4f(t.rgb * t.a, t.a);
+            }
+            s = vec4f(sum.rgb / max(sum.a, 1e-4), clamp(sum.a * 0.4, 0.0, 1.0));
+        }
+        var tint = i.color;
+        let has = u32(i.color2.w + 0.5);
+        if ((has & 2u) != 0u) {
+            // A second tint: from the first at the top-left corner to it at the bottom-right.
+            let across = i.local / max(i.half_size, vec2f(1e-3));
+            tint = mix(i.color, i.twig0, clamp(0.5 + 0.25 * (across.x + across.y), 0.0, 1.0));
+        }
         let d = shape(i) + sketch_d;
-        let fill = clamp(0.5 - d, 0.0, 1.0);
-        return out(vec4f(s.rgb * i.color.rgb, s.a * i.color.a * fill));
+        var fill = clamp(0.5 - d, 0.0, 1.0);
+        if ((has & 1u) != 0u) {
+            // Shown through a mask: where the mask is at most how far the reveal has got, with
+            // a soft edge. The mask is a picture like any other, stored for display; what it
+            // holds is the number in the file.
+            let order = to_srgb(textureSampleGrad(mask_tex, mask_samp, i.uv.zw, dx.zw, dy.zw).rrr).x;
+            fill *= 1.0 - smoothstep(i.color2.z, i.color2.z + 2.0 / 128.0, order);
+        }
+        return out(vec4f(s.rgb * tint.rgb, s.a * tint.a * fill));
     }
     if (mode < 2.5) {
-        let cov = textureSampleLevel(tex, samp, i.uv, 0.0).r;
+        let cov = textureSampleLevel(tex, samp, i.uv.xy, 0.0).r;
         return out(vec4f(i.color.rgb, i.color.a * cov));
     }
     // Shadow: the glyph's coverage blurred over a 5x5 Gaussian, spaced to the blur radius.
@@ -663,7 +730,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
             let w = exp(-f32(x * x + y * y) * 0.35);
-            sum += textureSampleLevel(tex, samp, i.uv + vec2f(f32(x), f32(y)) * step, 0.0).r * w;
+            sum += textureSampleLevel(tex, samp, i.uv.xy + vec2f(f32(x), f32(y)) * step, 0.0).r * w;
             wsum += w;
         }
     }

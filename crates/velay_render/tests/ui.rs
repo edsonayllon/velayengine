@@ -511,3 +511,387 @@ fn painted_fills_scale_with_the_target_and_leave_plain_panels_alone() {
     let seeded = r.capture(&gpu, &scene(json!({"wash": 1.0, "corner_radius": 20, "seed": 11})), &view, 720, 720).unwrap();
     assert_eq!(washed.as_raw(), seeded.as_raw());
 }
+
+/// The box `[x0, y0, x1, y1]` around the pixels of `img` that `lit` picks out.
+fn extent(img: &image::RgbaImage, lit: impl Fn([u8; 4]) -> bool) -> [u32; 4] {
+    let mut b = [u32::MAX, u32::MAX, 0, 0];
+    for (x, y, p) in img.enumerate_pixels() {
+        if lit(p.0) {
+            b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+        }
+    }
+    b
+}
+
+fn black_env() -> serde_json::Value {
+    json!({"op": "spawn", "name": "env", "components": {"Environment": {"sky_zenith": [0.0, 0.0, 0.0], "sky_horizon": [0.0, 0.0, 0.0], "ground": [0.0, 0.0, 0.0]}}})
+}
+
+fn head_on() -> View {
+    View::look_at(glam::Vec3::new(0.0, 0.0, 5.0), glam::Vec3::ZERO, 45.0)
+}
+
+/// `UiPanel.rotation` turns a panel about its centre with its own text and picture, and
+/// `UiText.rotation` a text block about its own; children keep their place. Unset, nothing
+/// changes, down to the pixel.
+#[test]
+fn panels_and_text_turn_about_their_centres() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("ui_turn_project");
+    badge(&dir);
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir);
+    let scene = |panel_turn: f32, text_turn: f32| {
+        world(json!([
+            black_env(),
+            {"op": "spawn", "name": "card", "components": {
+                "UiPanel": {"anchor": "center", "size": [300, 60], "color": [0.9, 0.1, 0.1, 1.0], "rotation": panel_turn},
+                "UiText": {"text": "TURNED", "font_size": 40, "color": [1, 1, 1, 1]},
+                "UiImage": {"texture": "textures/badge.png", "anchor": "left", "size": [40, 40]}}},
+            {"op": "spawn", "name": "child", "components": {"Parent": {"entity": "card"},
+                "UiPanel": {"anchor": "right", "size": [20, 20], "color": [0.1, 0.9, 0.1, 1.0]}}},
+            {"op": "spawn", "name": "stamp", "components": {
+                "UiText": {"text": "IIIIIIIIII", "font_size": 30, "color": [0.2, 0.4, 1.0, 1], "anchor": "top", "offset": [0, 120], "rotation": text_turn}}},
+        ]))
+    };
+    let red = |p: [u8; 4]| p[0] > 150 && p[1] < 90 && p[2] < 90;
+    let white = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] > 200;
+    let green = |p: [u8; 4]| p[1] > 150 && p[0] < 90 && p[2] < 90;
+    let blue = |p: [u8; 4]| p[2] > 150 && p[0] < 110;
+
+    let flat = r.capture(&gpu, &scene(0.0, 0.0), &head_on(), 720, 720).unwrap();
+    let [x0, y0, x1, y1] = extent(&flat, red);
+    assert!((x1 - x0) as i32 - 300 <= 1 && (y1 - y0) as i32 - 60 <= 1, "the card lies flat: {:?}", [x0, y0, x1, y1]);
+    let label = extent(&flat, white);
+    assert!(label[2] - label[0] > 2 * (label[3] - label[1]), "its label reads across: {label:?}");
+
+    // A quarter turn: the card stands on end about the same centre, its label and picture with
+    // it, and its child stays where the unturned box put it.
+    let stood = r.capture(&gpu, &scene(90.0, 90.0), &head_on(), 720, 720).unwrap();
+    stood.save(out_dir().join("ui_turned.png")).unwrap();
+    let [x0, y0, x1, y1] = extent(&stood, red);
+    assert!((x1 - x0).abs_diff(60) <= 1 && (y1 - y0).abs_diff(300) <= 1, "the card stands on end: {:?}", [x0, y0, x1, y1]);
+    assert!((x0 + x1).abs_diff(720) <= 1 && (y0 + y1).abs_diff(720) <= 1, "about its centre");
+    let label = extent(&stood, white);
+    assert!(label[3] - label[1] > 2 * (label[2] - label[0]), "its label reads down: {label:?}");
+    assert!(label[0] >= x0 && label[2] <= x1, "and stays on the card");
+    // Clockwise: the picture at the card's left end is now at its top.
+    let badge_at = extent(&stood, |p| p[0] > 150 && p[1] > 60 && p[1] < 200 && p[2] < 70 && !red(p));
+    assert!(badge_at[3] < 360 - 80, "the picture went round to the top: {badge_at:?}");
+    assert_eq!(extent(&stood, green), extent(&flat, green), "a child keeps the unturned box");
+    let (lying, standing) = (extent(&flat, blue), extent(&stood, blue));
+    assert!(lying[2] - lying[0] > 3 * (lying[3] - lying[1]), "{lying:?}");
+    assert!(standing[3] - standing[1] > 3 * (standing[2] - standing[0]), "a text block turns by itself: {standing:?}");
+    // (The block's centre, which its glyphs sit a little above.)
+    assert!((standing[0] + standing[2]).abs_diff(lying[0] + lying[2]) <= 16 && (standing[1] + standing[3]).abs_diff(lying[1] + lying[3]) <= 16, "about its own centre: {lying:?} to {standing:?}");
+
+    // A small turn is the same card, a little askew: wider and taller than its box, no more.
+    let askew = r.capture(&gpu, &scene(10.0, 0.0), &head_on(), 720, 720).unwrap();
+    askew.save(out_dir().join("ui_askew.png")).unwrap();
+    let [x0, y0, x1, y1] = extent(&askew, red);
+    let (c, s) = (10f32.to_radians().cos(), 10f32.to_radians().sin());
+    assert!(((x1 - x0) as f32 - (300.0 * c + 60.0 * s)).abs() < 3.0 && ((y1 - y0) as f32 - (300.0 * s + 60.0 * c)).abs() < 3.0, "{:?}", [x0, y0, x1, y1]);
+    // Glyphs stay sharp when turned: as many fully lit pixels, give or take, as lying flat.
+    let solid = |img: &image::RgbaImage| img.pixels().filter(|p| white(p.0)).count() as f32;
+    assert!(solid(&askew) > 0.8 * solid(&flat), "turned glyphs keep their weight: {} of {}", solid(&askew), solid(&flat));
+
+    // Unset is zero, zero isn't written, and upright text sits on whole pixels as before.
+    let mut unset = scene(0.0, 0.0);
+    for name in ["card", "stamp"] {
+        let e = unset.resolve(&velay_core::EntityRef::Name(name.into())).unwrap();
+        let t = unset.get::<velay_core::UiText>(e).unwrap();
+        assert!(serde_json::to_value(&t).unwrap().get("rotation").is_none());
+        unset.insert(e, velay_core::UiText { rotation: 0.0, ..t });
+    }
+    assert_eq!(r.capture(&gpu, &unset, &head_on(), 720, 720).unwrap().as_raw(), flat.as_raw());
+}
+
+/// The most any channel of two pictures differs by, inside `[x0, y0, x1, y1]`.
+fn worst(a: &image::RgbaImage, b: &image::RgbaImage, at: [u32; 4]) -> u8 {
+    let mut worst = 0;
+    for y in at[1]..at[3] {
+        for x in at[0]..at[2] {
+            for c in 0..3 {
+                worst = worst.max(a.get_pixel(x, y).0[c].abs_diff(b.get_pixel(x, y).0[c]));
+            }
+        }
+    }
+    worst
+}
+
+/// A board with paint on it, something laid over it afterwards, and (kept or not) the same
+/// picture. `at` moves the board; `tint` recolours the wash inside it.
+fn board_scene(keep: bool, at: [f32; 2], tint: [f32; 4]) -> World {
+    let mut w = world(json!([
+        black_env(),
+        {"op": "spawn", "name": "board", "components": {
+            "UiPanel": {"anchor": "top_left", "offset": at, "size": [400, 300], "color": [0.96, 0.93, 0.86, 1.0], "grain": 0.5, "seed": 5}}},
+        {"op": "spawn", "name": "pool", "components": {"Parent": {"entity": "board"},
+            "UiPanel": {"anchor": "center", "size": [220, 220], "color": tint, "bleed": 1.0, "blend": "multiply", "seed": 3}}},
+        {"op": "spawn", "name": "old", "components": {"Parent": {"entity": "board"},
+            "UiPanel": {"anchor": "top_left", "offset": [10, 10], "size": [120, 70], "color": [0.3, 0.5, 0.9, 1.0], "wash": 1.0, "corner_radius": 12}}},
+        {"op": "spawn", "name": "label", "components": {"Parent": {"entity": "board"},
+            "UiText": {"text": "Kept", "font_size": 48, "color": [0.1, 0.1, 0.12, 1], "anchor": "bottom", "offset": [0, -10]}}},
+        {"op": "spawn", "name": "spill", "components": {"Parent": {"entity": "board"},
+            "UiPanel": {"anchor": "right", "offset": [60, 0], "size": [100, 40], "color": [0.9, 0.1, 0.1, 1.0]}}},
+        {"op": "spawn", "name": "over", "components": {
+            "UiPanel": {"anchor": "top_left", "offset": [350, 260], "size": [260, 200], "color": [0.5, 0.8, 0.95, 1.0], "blend": "multiply", "z": 1}}},
+    ]));
+    if keep {
+        let board = w.resolve(&velay_core::EntityRef::Name("board".into())).unwrap();
+        w.insert(board, velay_core::UiKeep {});
+    }
+    w
+}
+
+/// `UiKeep` draws an element and its children into a picture of their own, laid down where the
+/// element sits: the frame is the one it would be unkept (what is drawn over it afterwards
+/// still blends against it), the picture follows what changes inside it, is cut to the
+/// element's box, and isn't drawn again when the element only moves.
+#[test]
+fn a_kept_element_is_the_same_picture_drawn_once() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let rose = [0.95, 0.6, 0.6, 1.0];
+    let shot = |r: &mut Renderer, w: &World| r.capture(&gpu, w, &head_on(), 720, 720).unwrap();
+    let board = [100, 100, 500, 400];
+
+    let plain = shot(&mut r, &board_scene(false, [100.0, 100.0], rose));
+    let mut kept_world = board_scene(true, [100.0, 100.0], rose);
+    let kept = shot(&mut r, &kept_world);
+    kept.save(out_dir().join("ui_kept.png")).unwrap();
+    // The same inside the board, under the panel multiplied over its corner, and beside it.
+    assert!(worst(&plain, &kept, board) <= 1, "kept and unkept differ by {} levels on the board", worst(&plain, &kept, board));
+    assert!(worst(&plain, &kept, [500, 400, 720, 720]) <= 1, "and by {} beside it", worst(&plain, &kept, [500, 400, 720, 720]));
+    let under = kept.get_pixel(420, 330).0;
+    let beside = kept.get_pixel(300, 330).0;
+    assert!(under[0] < beside[0] && under[0] > 60, "what is laid over a kept picture blends against it: {under:?} beside {beside:?}");
+    // The picture is the board's box: the child that runs past its edge is cut there.
+    assert!(plain.get_pixel(530, 250).0[0] > 150 && kept.get_pixel(530, 250).0[0] < 20, "a kept child is cut at the box");
+    assert!(kept.get_pixel(495, 250).0[0] > 150, "and drawn up to it");
+
+    // The board moves by whole pixels: its picture is laid down again, not drawn again. A
+    // washed panel shows it: its blotches are drawn from where its pixels are, so drawn again
+    // they would change (as they do unkept), and laid down again they come along as they were.
+    let crop = |img: &image::RgbaImage, x: u32| image::imageops::crop_imm(img, x + 10, 110, 120, 70).to_image();
+    // (Straight after the kept frame: a renderer shown a world that keeps nothing lets its
+    // pictures go.)
+    let moved = shot(&mut r, &board_scene(true, [117.0, 100.0], rose));
+    let moved_plain = shot(&mut r, &board_scene(false, [117.0, 100.0], rose));
+    assert_eq!(crop(&moved, 117).as_raw(), crop(&kept, 100).as_raw(), "a kept picture that only moves isn't drawn again");
+    assert_ne!(crop(&moved_plain, 117).as_raw(), crop(&plain, 100).as_raw(), "(unkept, the wash is drawn again where it now is)");
+
+    // Something inside changes: the picture follows.
+    let sea = [0.5, 0.7, 0.95, 1.0];
+    let pool = kept_world.resolve(&velay_core::EntityRef::Name("pool".into())).unwrap();
+    let kept = shot(&mut r, &kept_world);
+    let recoloured_world = {
+        let was = kept_world.get::<velay_core::UiPanel>(pool).unwrap();
+        kept_world.insert(pool, velay_core::UiPanel { color: sea, ..was });
+        kept_world
+    };
+    let recoloured = shot(&mut r, &recoloured_world);
+    let plain_sea = shot(&mut r, &board_scene(false, [100.0, 100.0], sea));
+    assert!(worst(&recoloured, &kept, board) > 30, "the kept picture is drawn again when a child changes");
+    assert!(worst(&recoloured, &plain_sea, board) <= 1);
+
+    // Faded with what it sits in, as one picture, and gone when hidden.
+    let faded_world = |keep: bool| {
+        let mut w = board_scene(keep, [100.0, 100.0], rose);
+        let board = w.resolve(&velay_core::EntityRef::Name("board".into())).unwrap();
+        let p = w.get::<velay_core::UiPanel>(board).unwrap();
+        let sheet = w.spawn();
+        w.insert(sheet, velay_core::UiPanel { size: [0.0, 0.0], color: [0.0; 4], opacity: 0.5, ..Default::default() });
+        w.insert(board, velay_core::Parent { entity: sheet });
+        w.insert(board, velay_core::UiPanel { visible: keep, ..p });
+        w
+    };
+    let faded = shot(&mut r, &faded_world(true));
+    let ground = |img: &image::RgbaImage| img.get_pixel(480, 110).0[0] as f32;
+    assert!((ground(&faded) - ground(&kept) * 0.74).abs() < 12.0, "half as opaque over black: {} of {}", ground(&faded), ground(&kept));
+    assert_eq!(extent(&shot(&mut r, &faded_world(false)), |p| p[0] > 8), [u32::MAX, u32::MAX, 0, 0], "a hidden kept element draws nothing");
+
+    // Not written when absent; nothing to write when present.
+    assert_eq!(serde_json::to_value(velay_core::UiKeep {}).unwrap(), json!({}));
+}
+
+/// A kept element inside a world-space panel is part of the panel's texture (and of its smaller
+/// levels) exactly as it would be unkept.
+#[test]
+fn a_kept_element_works_inside_a_world_space_panel() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let scene = |keep: bool, digit: &str| {
+        let mut w = world(json!([
+            {"op": "spawn", "name": "sign", "components": {"Transform": {"translation": [0, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 512}}},
+            {"op": "spawn", "name": "ground", "components": {"Parent": {"entity": "sign"},
+                "UiPanel": {"size": [0, 0], "color": [0.9, 0.85, 0.7, 1.0], "cloud": 1.0, "seed": 9}}},
+            {"op": "spawn", "name": "pool", "components": {"Parent": {"entity": "ground"},
+                "UiPanel": {"anchor": "center", "size": [500, 500], "color": [0.6, 0.8, 0.95, 1.0], "bleed": 1.0, "blend": "multiply", "seed": 4}}},
+            {"op": "spawn", "name": "vein", "components": {"Parent": {"entity": "ground"},
+                "UiPanel": {"size": [0, 0], "color": [0.2, 0.15, 0.1, 0.8], "veins": 6.0, "seed": 2}}},
+            {"op": "spawn", "name": "digit", "components": {"Parent": {"entity": "sign"},
+                "UiText": {"text": digit, "font_size": 300, "color": [0.1, 0.1, 0.3, 1], "z": 1}}},
+            {"op": "spawn", "name": "glow", "components": {"Parent": {"entity": "sign"},
+                "UiPanel": {"anchor": "top_left", "size": [360, 360], "color": [0.9, 0.7, 0.7, 1.0], "blend": "multiply", "z": 2}}},
+        ]));
+        if keep {
+            let ground = w.resolve(&velay_core::EntityRef::Name("ground".into())).unwrap();
+            w.insert(ground, velay_core::UiKeep {});
+        }
+        w
+    };
+    // Head on and filling the frame, then small and far (the panel's smaller levels).
+    let near = View::look_at(glam::Vec3::new(0.0, 0.0, 1.3), glam::Vec3::ZERO, 45.0);
+    let far = View::look_at(glam::Vec3::new(1.5, 0.0, 6.0), glam::Vec3::ZERO, 45.0);
+    let whole = [0, 0, 360, 360];
+    for view in [&near, &far] {
+        let plain = r.capture(&gpu, &scene(false, "5"), view, 360, 360).unwrap();
+        let mut w = scene(true, "5");
+        let kept = r.capture(&gpu, &w, view, 360, 360).unwrap();
+        kept.save(out_dir().join("ui_kept_world.png")).unwrap();
+        assert!(worst(&plain, &kept, whole) <= 2, "kept and unkept differ by {} levels", worst(&plain, &kept, whole));
+        assert!(extent(&kept, |p| p[0] > 120).iter().all(|v| *v != u32::MAX), "the panel shows");
+        // What changes over the kept ground is drawn again on it; the ground stays as it was.
+        let digit = w.resolve(&velay_core::EntityRef::Name("digit".into())).unwrap();
+        let t = w.get::<velay_core::UiText>(digit).unwrap();
+        w.insert(digit, velay_core::UiText { text: "8".into(), ..t });
+        let next = r.capture(&gpu, &w, view, 360, 360).unwrap();
+        let plain_next = r.capture(&gpu, &scene(false, "8"), view, 360, 360).unwrap();
+        assert!(worst(&next, &kept, whole) > 30, "the digit changed");
+        assert!(worst(&next, &plain_next, whole) <= 2, "over the same ground: {} levels", worst(&next, &plain_next, whole));
+    }
+}
+
+/// `UiImage.mask` reveals a picture through a second texture: it shows where the mask is at
+/// most `reach`, with a soft edge. `mask_region` picks part of the mask, and at the default
+/// `reach` of 1 the picture is whole, as if it had no mask.
+#[test]
+fn a_picture_is_revealed_through_its_mask() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("ui_mask_project");
+    std::fs::create_dir_all(dir.join("textures")).unwrap();
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255])).save(dir.join("textures/white.png")).unwrap();
+    // The mask: left to right, first to last; its lower half never.
+    image::GrayImage::from_fn(256, 64, |x, y| image::Luma([if y < 32 { x as u8 } else { 255 }])).save(dir.join("textures/order.png")).unwrap();
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir);
+    let scene = |fields: serde_json::Value| {
+        let mut im = json!({"texture": "textures/white.png", "anchor": "center", "size": [512, 512]});
+        for (k, v) in fields.as_object().unwrap() {
+            im[k] = v.clone();
+        }
+        world(json!([black_env(), {"op": "spawn", "name": "pic", "components": {"UiImage": im}}]))
+    };
+    let lit = |p: [u8; 4]| p[0] > 128;
+    // Rows well inside the upper half, clear of the lower half's edge.
+    let top = json!([0.0, 0.125, 1.0, 0.25]);
+    let mut shot = |fields: serde_json::Value| r.capture(&gpu, &scene(fields), &head_on(), 720, 720).unwrap();
+
+    let whole = shot(json!({}));
+    assert_eq!(extent(&whole, lit), [104, 104, 616, 616]);
+    // Half way: the half of the picture the mask reaches first, and a soft edge.
+    let half = shot(json!({"mask": "textures/order.png", "mask_region": top, "reach": 0.5}));
+    half.save(out_dir().join("ui_masked.png")).unwrap();
+    let [x0, y0, x1, y1] = extent(&half, lit);
+    assert!(x0 <= 106 && [y0, y1] == [104, 616], "from the picture's left edge, top to bottom: {:?}", [x0, y0, x1, y1]);
+    assert!(x1.abs_diff(104 + 256 + 4) <= 3, "shown up to half way: {x1}");
+    let edge = (x1 - 12..x1 + 12).filter(|&x| (20..236).contains(&half.get_pixel(x, 300).0[0])).count();
+    assert!((3..=12).contains(&edge), "a soft edge about a 64th of the mask wide ({edge} px)");
+    // Further on, more of it; nothing at the start; the part of the mask marked never, never.
+    let most = shot(json!({"mask": "textures/order.png", "mask_region": top, "reach": 0.75}));
+    assert!(extent(&most, lit)[2].abs_diff(104 + 384 + 4) <= 3);
+    let none = shot(json!({"mask": "textures/order.png", "mask_region": top, "reach": 0.0}));
+    assert!(extent(&none, lit)[2] == 0 || extent(&none, lit)[2] < 104 + 12, "next to nothing shows before the reveal starts");
+    let never = shot(json!({"mask": "textures/order.png", "mask_region": [0.0, 0.625, 1.0, 0.25], "reach": 0.9}));
+    assert_eq!(extent(&never, lit)[2], 0, "255 in the mask never shows short of the end");
+    // Without a region the whole mask lies over the picture: here its upper half reveals.
+    let both = shot(json!({"mask": "textures/order.png", "reach": 0.5}));
+    let b = extent(&both, lit);
+    assert!(b[3].abs_diff(360) <= 6 && b[2].abs_diff(104 + 256 + 4) <= 3, "{b:?}");
+    // At the end (the default) it is the picture, to the pixel, and unset nothing is written.
+    let done = shot(json!({"mask": "textures/order.png", "mask_region": top}));
+    assert_eq!(done.as_raw(), whole.as_raw());
+    assert_eq!(shot(json!({"mask": "textures/order.png", "reach": 1.0})).as_raw(), whole.as_raw());
+    let written = serde_json::to_value(velay_core::UiImage::default()).unwrap();
+    for field in ["mask", "mask_region", "reach", "rotation", "region", "tint_to", "soften"] {
+        assert!(written.get(field).is_none(), "`{field}` is written when unset");
+    }
+}
+
+/// `UiText.fill_lines` wraps centred text as a paragraph, the first line full; unset, centred
+/// text keeps its even lines.
+#[test]
+fn centred_text_wraps_evenly_unless_it_fills_its_lines() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let scene = |fill: Option<bool>| {
+        let mut text = json!({"text": "Drag anywhere to turn the cube and look at another of its faces", "font_size": 24, "max_width": 420, "color": [1, 1, 1, 1]});
+        if let Some(fill) = fill {
+            text["fill_lines"] = json!(fill);
+        }
+        world(json!([black_env(), {"op": "spawn", "name": "hint", "components": {"UiText": text}}]))
+    };
+    let lit = |p: [u8; 4]| p[0] > 100;
+    let mut lines = |fill: Option<bool>| {
+        let img = r.capture(&gpu, &scene(fill), &head_on(), 720, 720).unwrap();
+        let [_, y0, _, y1] = extent(&img, lit);
+        let mid = (y0 + y1) / 2;
+        let width = |from: u32, to: u32| {
+            let e = extent(&image::imageops::crop_imm(&img, 0, from, 720, to - from).to_image(), lit);
+            e[2] - e[0]
+        };
+        let (first, last) = (width(y0, mid), width(mid, y1));
+        (img, first, last)
+    };
+    let (even, first, last) = lines(None);
+    assert!(first.abs_diff(last) < 80, "even lines by default: {first} and {last}");
+    let (filled, first_filled, last_filled) = lines(Some(true));
+    filled.save(out_dir().join("ui_fill_lines.png")).unwrap();
+    assert!(first_filled > first + 40 && first_filled <= 421, "the first line fills the width: {first_filled} (even: {first})");
+    assert!(last_filled + 80 < first_filled, "the last line is what is left: {last_filled}");
+    assert_eq!(lines(Some(false)).0.as_raw(), even.as_raw(), "unset is off");
+}
+
+/// `UiImage.tint_to` shades a picture from its tint at the top-left corner to a second one at
+/// the bottom-right, and `soften` spreads it into a blur to lay under a sharp copy.
+#[test]
+fn a_picture_shades_between_two_tints_and_softens() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("ui_tint_project");
+    badge(&dir);
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255])).save(dir.join("textures/white.png")).unwrap();
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir);
+    let mut shot = |texture: &str, fields: serde_json::Value| {
+        let mut im = json!({"texture": texture, "anchor": "center", "size": [400, 400]});
+        for (k, v) in fields.as_object().unwrap() {
+            im[k] = v.clone();
+        }
+        let w = world(json!([black_env(), {"op": "spawn", "name": "pic", "components": {"UiImage": im}}]));
+        r.capture(&gpu, &w, &head_on(), 720, 720).unwrap()
+    };
+    let shaded = shot("textures/white.png", json!({"tint": [1.0, 0.0, 0.0, 1.0], "tint_to": [0.0, 0.0, 1.0, 1.0]}));
+    shaded.save(out_dir().join("ui_tint_to.png")).unwrap();
+    let at = |x: u32, y: u32| shaded.get_pixel(x, y).0;
+    assert!(at(165, 165)[0] > 240 && at(165, 165)[2] < 60, "the first tint at the top left: {:?}", at(165, 165));
+    assert!(at(555, 555)[2] > 240 && at(555, 555)[0] < 60, "the second at the bottom right: {:?}", at(555, 555));
+    assert!(at(360, 360)[0].abs_diff(at(360, 360)[2]) < 12, "half and half in the middle: {:?}", at(360, 360));
+    assert!(worst(&shaded, &image::imageops::flip_horizontal(&image::imageops::rotate90(&shaded)), [161, 161, 559, 559]) <= 2, "even along the other diagonal");
+    // With no second tint the picture is its tint throughout.
+    let flat = shot("textures/white.png", json!({"tint": [1.0, 0.0, 0.0, 1.0]}));
+    assert_eq!(flat.get_pixel(165, 165), flat.get_pixel(555, 555));
+
+    // Softened, the badge (a disc 30 of 64 texels across each way) spreads past its edge and
+    // fades out over many pixels where the sharp one ends in one or two.
+    let lit = |p: [u8; 4]| p[0] > 12;
+    let sharp = shot("textures/badge.png", json!({}));
+    let soft = shot("textures/badge.png", json!({"soften": 24.0}));
+    soft.save(out_dir().join("ui_soften.png")).unwrap();
+    let (a, b) = (extent(&sharp, lit), extent(&soft, lit));
+    assert!(b[0] + 6 < a[0] && b[2] > a[2] + 6 && b[2] < a[2] + 40, "it spreads by about its radius: {a:?} to {b:?}");
+    let ramp = |img: &image::RgbaImage| (360..720).filter(|&x| (20..180).contains(&img.get_pixel(x, 360).0[0])).count();
+    assert!(ramp(&soft) > ramp(&sharp) + 10, "and fades out softly: {} px against {}", ramp(&soft), ramp(&sharp));
+    let (m, s) = (soft.get_pixel(360, 360).0, sharp.get_pixel(360, 360).0);
+    assert!((0..3).all(|c| m[c].abs_diff(s[c]) < 40), "the same picture in the middle: {m:?} and {s:?}");
+}
