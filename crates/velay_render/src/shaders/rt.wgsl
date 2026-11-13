@@ -2,8 +2,8 @@
 // rt_off.wgsl stands in elsewhere. (Follows rt_core.wgsl in the module.)
 //
 // The frame traces its light once per screen texel in a pass of its own (trace.wgsl) and every
-// surface looks it up here. Only the mirrored view and surfaces that pass doesn't draw (shadow
-// catchers) cast rays from the pixel: rays cast from this multisampled pass cost far more.
+// surface looks it up here, shadow catchers included. Only the mirrored view, which that pass
+// doesn't draw, casts rays from the pixel: rays cast from this multisampled pass cost far more.
 
 @group(0) @binding(9) var scene_tlas: acceleration_structure;
 // The trace pass's result: r the sun's visible share, g how open the surface is to ambient
@@ -83,10 +83,13 @@ fn rt_light(world_pos: vec3f, n: vec3f, pixel: vec2f) -> vec2f {
     return vec2f(select(1.0, open.x, shadows), 1.0 - strength * (1.0 - open.y));
 }
 
-// The sun's visible share for a surface the trace pass doesn't draw (shadow catchers).
+// The sun's visible share alone, for shadow catchers: they need no ambient light.
 fn rt_sun_only(world_pos: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     if (frame.rt.x < 0.5) {
         return 1.0;
+    }
+    if (frame.viewport.z > 0.5) {
+        return rt_screen(world_pos, n, pixel).x;
     }
     return rt_sun_here(world_pos, n, pixel);
 }

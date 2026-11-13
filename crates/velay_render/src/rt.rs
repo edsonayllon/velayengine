@@ -5,8 +5,9 @@
 //! depth-only drawing of the view at that size (which the renderer draws); then smooths it, and
 //! the scene shader looks it up. Tracing in a pass of its own, and not from the scene shader's
 //! pixels, is what makes it affordable: measured on Apple GPUs, ray queries inside the
-//! multisampled scene pass cost several times as much for the same rays. The scene shader still
-//! casts its own rays in the mirrored view and on shadow catchers, which this pass doesn't draw.
+//! multisampled scene pass cost several times as much for the same rays. The depth drawing
+//! includes shadow catchers, which are otherwise drawn only by their own pipeline, so they read
+//! this pass's light too. The scene shader still casts its own rays in the mirrored view.
 
 use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};

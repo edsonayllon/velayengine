@@ -138,3 +138,42 @@ fn traced_occlusion_darkens_corners_only() {
         assert!((a - b).abs() < 2.0, "open floor: {a} -> {b}");
     }
 }
+
+/// A shadow catcher reads the trace pass's light like any surface: with traced shadows, the
+/// floating cube's shadow falls on a catcher where the shadow maps put it. (The catcher lies a
+/// hair over an unlit floor, which shows the darkening and casts nothing of its own.)
+#[test]
+fn a_shadow_catcher_takes_the_traced_shadow() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.ray_tracing() {
+        eprintln!("skipping: no ray queries on this GPU");
+        return;
+    }
+    let catcher_scene = |ray_tracing: Value| {
+        let ops = json!([
+            {"op": "spawn", "name": "env", "components": {"Environment": {"ambient_intensity": 0.6, "bloom": 0.0, "ray_tracing": ray_tracing}}},
+            {"op": "spawn", "name": "sun", "components": {"Light": {"intensity": 2.0}, "Transform": {"rotation": [-50, 60, 0]}}},
+            {"op": "spawn", "name": "floor", "components": {"MeshRenderer": {"mesh": {"shape": "plane", "size": [20, 20]}, "cast_shadows": false, "material": {"base_color": [0.6, 0.6, 0.6, 1], "unlit": true}}}},
+            {"op": "spawn", "name": "catcher", "components": {"Transform": {"translation": [0, 0.01, 0]}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [20, 20]}, "material": {"shadow_catcher": 0.5}}}},
+            {"op": "spawn", "name": "floating", "components": {"Transform": {"translation": [0, 2, 0]}, "MeshRenderer": {"material": {"base_color": [0.4, 0.4, 0.4, 1]}}}},
+            {"op": "spawn", "name": "camera", "components": {"Transform": {"translation": [0, 9, 9], "rotation": [-45, 0, 0]}, "Camera": {"fov_y_deg": 50}}},
+        ]);
+        let ops: Vec<Op> = serde_json::from_value(ops).unwrap();
+        let mut w = World::new();
+        apply_batch(&mut w, &ops).unwrap();
+        w
+    };
+    let mut r = Renderer::new(&gpu);
+    let w = catcher_scene(json!({}));
+    let shadow = in_shadow(&w);
+    let (maps, view) = capture(&mut r, &gpu, &w, "rt_catcher_off.png");
+    let (lit, shade) = (brightness(&maps, &view, IN_SUN), brightness(&maps, &view, shadow));
+    assert!(shade < lit * 0.8, "shadow maps: shade {shade} lit {lit}");
+    for (resolution, name) in [(0.5, "rt_catcher_half.png"), (1.0, "rt_catcher.png")] {
+        let (traced, _) = capture(&mut r, &gpu, &catcher_scene(json!({"shadows": true, "resolution": resolution})), name);
+        assert!(r.stats.traced_instances > 0, "{:?}", r.stats);
+        let (t_lit, t_shade) = (brightness(&traced, &view, IN_SUN), brightness(&traced, &view, shadow));
+        assert!((t_lit - lit).abs() < 2.0, "resolution {resolution}: lit {lit} -> {t_lit}");
+        assert!((t_shade - shade).abs() < 6.0, "resolution {resolution}: shade {shade} -> {t_shade}");
+    }
+}

@@ -329,6 +329,8 @@ pub struct Renderer {
     /// Depth-only drawing of the camera's view for the trace pass.
     prepass_pipeline: wgpu::RenderPipeline,
     prepass_skinned_pipeline: wgpu::RenderPipeline,
+    /// Shadow catchers into the trace pass's depth, so they read the traced light.
+    prepass_catcher_pipeline: wgpu::RenderPipeline,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
     ids: Option<ids::IdPass>,
     /// Timestamps around every pass (off on devices without timestamp queries).
@@ -623,9 +625,10 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        // Depth only. `caster`: into a shadow map (both faces, pushed back a little against
-        // acne); otherwise the camera's own view for the trace pass (as the scene draws it).
-        let depth_only = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], caster: bool| {
+        // Depth only. `caster`: into a shadow map (pushed back a little against acne);
+        // otherwise the camera's own view for the trace pass (as the scene draws it). `cull`:
+        // the faces left out (shadow maps and shadow catchers keep both).
+        let depth_only = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], caster: bool, cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&shadow_pl),
@@ -636,7 +639,7 @@ impl Renderer {
                     compilation_options: Default::default(),
                 },
                 primitive: wgpu::PrimitiveState {
-                    cull_mode: if caster { None } else { Some(wgpu::Face::Back) },
+                    cull_mode: cull,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -656,11 +659,14 @@ impl Renderer {
                 cache: None,
             })
         };
-        let shadow_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], true);
-        let prepass_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false);
+        let back = Some(wgpu::Face::Back);
+        let shadow_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], true, None);
+        let prepass_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false, back);
+        // Colliders come in either winding, as the catcher pipeline draws them.
+        let prepass_catcher_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false, None);
         let prepass_skinned_pipeline =
-            depth_only("vs_shadow_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())], false);
-        let shadow_skinned_pipeline = depth_only("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)], true);
+            depth_only("vs_shadow_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())], false, back);
+        let shadow_skinned_pipeline = depth_only("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)], true, None);
 
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -758,6 +764,7 @@ impl Renderer {
             trace: ray_tracing.then(|| TracePass::new(device)),
             prepass_pipeline,
             prepass_skinned_pipeline,
+            prepass_catcher_pipeline,
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
         }
@@ -1693,6 +1700,26 @@ impl Renderer {
                         skinned_bound = Some(b.skinned);
                     }
                     draw_bucket(&mut pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
+                }
+                // Shadow catchers too, so the trace finds their surface and they read its light
+                // like any other: rays cast from their own pixels in the multisampled scene pass
+                // cost several times as much. Where a catcher is nearer than a mesh, that mesh
+                // reads the catcher's light (none should stand behind one: a catcher is the
+                // ground or the backdrop).
+                if !s.catcher_parts.is_empty() {
+                    pass.set_pipeline(&self.prepass_catcher_pipeline);
+                    for (k, &(model, part, _)) in s.catcher_parts.iter().enumerate() {
+                        let model = res.model(model);
+                        let part = &model.parts[part as usize];
+                        let first = pass_base[CATCHER_PASS] + k as u32;
+                        pass.set_vertex_buffer(0, model.vertices.slice(..));
+                        pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(
+                            part.first_index..part.first_index + part.index_count,
+                            part.base_vertex,
+                            first..first + 1,
+                        );
+                    }
                 }
             }
             trace.run(
