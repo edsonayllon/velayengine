@@ -89,6 +89,10 @@ for `--release`. Output: `index.html`, `velay_game.js`, `velay_game_bg.wasm`, `p
 Serve over HTTP (`python3 -m http.server -d dist/web`) and open in a WebGPU browser. Sound
 files are not loaded on the web yet (no file system; needs fetch-based loading in `velay_sim`).
 
+**Games with their own code.** A project whose Rust lives where hot reload looks for it
+(`<project>/game`, exporting `pub const GAME`) is exported with that code without an
+`export.game` entry, and its `velay_core = "*"` style dependencies are pointed at this engine.
+
 **Live preview (`velay web`).** Exports for the web, then serves the build with the project's
 `velay.json`, `world.json` and `assets/` read live from the project folder (never `.velay/` or
 hidden files). The page polls `/__velay/version` once a second and reloads when the world, an

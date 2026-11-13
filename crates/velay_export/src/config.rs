@@ -46,6 +46,31 @@ pub struct GameCrate {
     pub expr: String,
 }
 
+impl GameCrate {
+    /// The game crate where hot reload looks for it: `<project>/game`, with a `Cargo.toml` and a
+    /// `src/lib.rs` that exports `pub const GAME: velay_core::Game`. A project that plays with
+    /// its own code in the studio exports with that code without saying so in `velay.json`.
+    pub fn conventional(root: &Path) -> Option<GameCrate> {
+        let dir = root.join("game");
+        if !dir.join("src/lib.rs").is_file() {
+            return None;
+        }
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+        let mut in_package = false;
+        let package = manifest.lines().find_map(|raw| {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                in_package = line == "[package]";
+                return None;
+            }
+            let (k, v) = line.split_once('=')?;
+            (in_package && k.trim() == "name").then(|| v.trim().trim_matches('"').to_string())
+        })?;
+        let expr = format!("{}::GAME", package.replace('-', "_"));
+        Some(GameCrate { path: "game".into(), package, expr })
+    }
+}
+
 /// Export settings read from `velay.json` (`"export": {...}`). Every field has a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,7 +150,12 @@ impl ExportConfig {
         let path = root.join("velay.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("{} is not a Velay project (no velay.json)", root.display()))?;
-        Self::from_project_json(&text).with_context(|| format!("bad \"export\" section in {}", path.display()))
+        let mut cfg =
+            Self::from_project_json(&text).with_context(|| format!("bad \"export\" section in {}", path.display()))?;
+        if cfg.game.is_none() {
+            cfg.game = GameCrate::conventional(root);
+        }
+        Ok(cfg)
     }
 
     /// Parses the export settings out of a `velay.json` document.
@@ -170,6 +200,31 @@ pub fn slug(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_game_crate_in_the_hot_reload_place_is_found() {
+        let root = std::env::temp_dir().join(format!("velay-conventional-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(super::GameCrate::conventional(&root), None, "no game folder, no game crate");
+        std::fs::create_dir_all(root.join("game/src")).unwrap();
+        std::fs::write(root.join("game/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            root.join("game/Cargo.toml"),
+            "[package]\nname = \"my-game\" # the crate\n\n[dependencies]\nname = \"1\"\nvelay_core = \"*\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("velay.json"), r#"{"name": "T"}"#).unwrap();
+        let g = super::ExportConfig::load(&root).unwrap().game.unwrap();
+        assert_eq!((g.path.as_str(), g.package.as_str(), g.expr.as_str()), ("game", "my-game", "my_game::GAME"));
+        // What velay.json says wins.
+        std::fs::write(
+            root.join("velay.json"),
+            r#"{"name": "T", "export": {"game": {"path": "x", "package": "x", "expr": "x::GAME"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(super::ExportConfig::load(&root).unwrap().game.unwrap().path, "x");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     #[test]

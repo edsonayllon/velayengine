@@ -43,6 +43,10 @@ pub fn generate(ctx: &Ctx, features: &[&str]) -> Result<PathBuf> {
         }
         None => (String::new(), "velay_export::player::standard_game()".to_string()),
     };
+    // A game crate written for hot reload names the engine's crates without saying where they
+    // are (`velay_core = "*"`): the engine builds it against itself. Point those names at this
+    // engine, so the same crate builds here unchanged.
+    let patch = if ctx.cfg.game.is_some() { engine_patch(&ctx.engine) } else { String::new() };
     let mut features: Vec<&str> = features.to_vec();
     if ctx.opts.dev {
         if ctx.target == crate::Target::Web {
@@ -79,7 +83,7 @@ velay_export = {{ path = "{engine}/crates/velay_export", features = ["player"] }
 {game_dep}
 [workspace]
 
-{profiles}"#,
+{patch}{profiles}"#,
         version = semver_ish(&ctx.cfg.version),
         enabled = enabled.join(", "),
     );
@@ -96,6 +100,27 @@ velay_export = {{ path = "{engine}/crates/velay_export", features = ["player"] }
         std::fs::copy(&lock, dir.join("Cargo.lock"))?;
     }
     Ok(dir)
+}
+
+/// `[patch.crates-io]` entries for every engine crate, so `velay_core = "*"` in a game crate
+/// means this engine's `velay_core`.
+fn engine_patch(engine: &Path) -> String {
+    let mut names: Vec<String> = std::fs::read_dir(engine.join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("Cargo.toml").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        // The CLI is a program, not something a game links.
+        .filter(|n| n.starts_with("velay_"))
+        .collect();
+    names.sort();
+    let root = engine.display().to_string().replace('\\', "/");
+    let mut out = String::from("[patch.crates-io]\n");
+    for n in names {
+        out += &format!("{n} = {{ path = \"{root}/crates/{n}\" }}\n");
+    }
+    out + "\n"
 }
 
 /// The `[profile.*]` sections of the engine's `Cargo.toml`, so the runner builds the same way.
