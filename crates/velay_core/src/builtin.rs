@@ -329,7 +329,9 @@ pub struct Material {
     /// Above 0, this mesh is a shadow catcher: it is not drawn itself, only the sun's shadows
     /// that fall on it, darkening whatever was drawn there at this strength (0..1; about 0.5
     /// reads well). Put it on the collider of a Gaussian-splat world, which can't receive light,
-    /// so figures cast shadows on the painted ground. It casts no shadow of its own.
+    /// so figures cast shadows on the painted ground, or behind an object that stands over a UI
+    /// backdrop or the room in passthrough, which the shadow then darkens. It casts no shadow of
+    /// its own.
     #[serde(skip_serializing_if = "is_zero")]
     pub shadow_catcher: f32,
     /// Texels whose alpha (texture alpha × `base_color` alpha) is below this are cut out, not

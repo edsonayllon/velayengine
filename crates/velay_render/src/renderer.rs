@@ -578,7 +578,10 @@ impl Renderer {
                 entry_point: Some("fs_catcher"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR_FORMAT,
-                    // dst * (1 - alpha): only darkens, never adds colour.
+                    // Black laid over what is there: the colour is dst * (1 - alpha), which only
+                    // darkens, and the alpha is covered by as much. Where the world drew, alpha
+                    // is 1 and stays 1; where it drew nothing (a UI backdrop or the room shows
+                    // there), the shadow gains the alpha that darkens what is laid under it.
                     blend: Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
                             src_factor: wgpu::BlendFactor::Zero,
@@ -586,8 +589,8 @@ impl Renderer {
                             operation: wgpu::BlendOperation::Add,
                         },
                         alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                             operation: wgpu::BlendOperation::Add,
                         },
                     }),

@@ -163,6 +163,27 @@ fn passthrough_leaves_the_room_visible() {
     assert_eq!(img.get_pixel(4, 4).0[3], 255, "by default the sky fills the frame");
 }
 
+/// A shadow catcher darkens what shows through the world too: where nothing else drew (the
+/// room in passthrough, a UI backdrop), the shadow is black at the catcher's strength, so laying
+/// the frame over what is behind it darkens that. The rest of the catcher stays clear.
+#[test]
+fn a_shadow_catcher_darkens_what_shows_through() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let w = world(json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": {"passthrough": true}}},
+        {"op": "spawn", "name": "sun", "components": {"Light": {"intensity": 3.0}, "Transform": {"rotation": [-60, 0, 0]}}},
+        {"op": "spawn", "name": "cube", "components": {"Transform": {"translation": [0, 0.5, 0]}, "MeshRenderer": {}}},
+        {"op": "spawn", "name": "floor", "components": {"MeshRenderer": {"mesh": {"shape": "plane", "size": [10, 10]}, "material": {"shadow_catcher": 0.5}}}}
+    ]));
+    // Seen from the side the shadow falls on.
+    let view = View::look_at(glam::Vec3::new(0.0, 5.0, -4.0), glam::Vec3::new(0.0, 0.0, -0.5), 45.0);
+    let img = r.capture(&gpu, &w, &view, 160, 90).unwrap();
+    assert_eq!(img.get_pixel(4, 4).0[3], 0, "the catcher itself is clear");
+    let shadow = img.pixels().filter(|p| (90..=165).contains(&p.0[3]) && p.0[..3].iter().all(|&c| c < 8)).count();
+    assert!(shadow > 60, "the cube's shadow is half-opaque black on the catcher: {shadow} pixels");
+}
+
 /// `UiPanel.wash` paints a watercolor wash on the GPU: the body varies, pigment pools at the
 /// edge; with no wash the fill stays flat.
 #[test]
