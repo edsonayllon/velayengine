@@ -40,6 +40,11 @@ pub struct CharacterController {
     pub disabled: bool,
     /// Mass in kg used when walking into dynamic bodies to push them (0 = don't push).
     pub push_mass: f32,
+    /// A velocity the world lays on the character, in m/s, added to its own walking: wind, a
+    /// current, a conveyor, a blast. It collides like any other movement, applies while `disabled`
+    /// too, and never turns the character to face it. The game sets it (each tick if it changes)
+    /// and zeroes it when the push ends.
+    pub external_velocity: [f32; 3],
 }
 impl Component for CharacterController {
     const NAME: &'static str = "CharacterController";
@@ -59,6 +64,7 @@ impl Default for CharacterController {
             turn_smoothing: 12.0,
             disabled: false,
             push_mass: 80.0,
+            external_velocity: [0.0; 3],
         }
     }
 }
@@ -260,7 +266,10 @@ pub fn character_move(world: &mut World) {
             }
             state.jump_held = jump;
 
-            let desired = (horizontal + Vec3::Y * state.vertical_speed) * dt;
+            // What the world lays on top (wind, a current): it moves the character like its own
+            // walking does, and collides the same way.
+            let pushed = Vec3::from_array(cc.external_velocity);
+            let desired = (horizontal + pushed + Vec3::Y * state.vertical_speed) * dt;
             let controller = KinematicCharacterController {
                 offset: CharacterLength::Absolute(SKIN),
                 slide: true,

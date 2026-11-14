@@ -17,6 +17,7 @@
 //! | [`Spin`], [`Bob`], [`Waypoints`] | transform animation (spinning, floating, patrols) |
 //! | [`Follow`], [`LookAt`] | track another entity's position / face it |
 //! | [`Timer`], [`Lifetime`] | timed events / timed despawn |
+//! | `ParticleEmitter` (in `velay_core`) | soft particles: dust, smoke, sparks; [`particles`] notes when each started |
 //! | [`AudioSource`], [`AudioListener`] | sound (windowed play only) |
 //!
 //! Pointers (touch, mouse, Pencil, XR aim) pick the world and drive `UiButton` and `UiScroll`;
@@ -31,6 +32,7 @@ pub mod camera;
 pub mod character;
 pub mod debug;
 pub mod events;
+pub mod particles;
 pub mod physics;
 pub mod pick;
 pub mod pointer;
@@ -84,6 +86,7 @@ pub fn setup(world: &mut World) {
 /// 2. `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
+///    (then `sim.particles` notes when each new `ParticleEmitter` started)
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
@@ -99,6 +102,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("store.test", store::test_store)
         .add("auth.test", store::test_auth)
         .add("sim.timers", behaviours::timers)
+        .add("sim.particles", particles::particles)
         .add("sim.animate", behaviours::animate)
         .add("physics.sync", physics::physics_sync)
         .add("physics.characters", character::character_move)

@@ -6,6 +6,7 @@
 mod assets;
 mod gpu;
 mod ibl;
+mod particles;
 mod post;
 mod renderer;
 mod resources;

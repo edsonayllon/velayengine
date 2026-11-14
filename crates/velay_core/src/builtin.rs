@@ -21,6 +21,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<Pose>();
     w.register::<MorphWeights>();
     w.register::<Splat>();
+    w.register::<ParticleEmitter>();
     w.register::<UiText>();
     w.register::<UiPanel>();
     w.register::<UiImage>();
@@ -883,6 +884,155 @@ component!(Splat, "Splat");
 impl Default for Splat {
     fn default() -> Self {
         Splat { asset: String::new(), opacity: 1.0, visible: true, true_color: true }
+    }
+}
+
+/// Where an emitter's particles are born, in the emitter's own space ([`ParticleEmitter::shape`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EmitShape {
+    /// At the emitter's origin.
+    #[default]
+    Point,
+    /// Anywhere on a flat disc of `radius` on the emitter's XZ plane.
+    Disc,
+    /// On the XZ plane between `inner_radius` and `radius`.
+    Ring,
+}
+
+/// How an emitter's particles set off ([`ParticleEmitter::velocity`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EmitVelocity {
+    /// Within `spread_deg` of `direction`, at `speed`.
+    #[default]
+    Cone,
+    /// Outward from the emitter's Y axis at `speed`, and upward at `lift`: what air does when it
+    /// is driven down onto the ground and spreads.
+    Radial,
+}
+
+/// How particles are laid over the picture ([`ParticleEmitter::blend`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleBlend {
+    /// Covers what is behind it: dust, smoke, spray.
+    #[default]
+    Alpha,
+    /// Adds its light to what is behind it: sparks, fire, glints.
+    Additive,
+}
+
+/// A cloud of soft particles (dust, smoke, spray, sparks) at this entity's transform.
+///
+/// Particles keep no state. Where each one is, how big and how faint, is worked out on the GPU
+/// from this component and the time alone, so a world with emitters still steps, hashes, saves
+/// and replays exactly as one without, and a capture of the same tick is always the same picture.
+/// The cost of that: the cloud belongs to its emitter. Moving the emitter moves every particle
+/// with it, and changing `speed`, `wind` or `drag` moves the ones already in the air, so change
+/// them gradually. `intensity` is the field to animate: it thins or fills the cloud without
+/// re-timing anything.
+///
+/// `shape` and `direction` are in the emitter's space (its rotation turns them, its scale sizes
+/// the shape); `gravity` and `wind` are in the world's. Particles are hidden behind meshes in
+/// front of them and fade where they meet a surface (`soft`). They cast no shadows.
+///
+/// Dust driven outward along the ground by air coming down, in a 6 m circle:
+/// `{"max": 900, "lifetime": 2.8, "shape": "ring", "inner_radius": 1.5, "radius": 6, "velocity":
+/// "radial", "speed": [6, 12], "lift": [0.5, 3], "drag": 1.2, "gravity": [0, -0.6, 0], "size":
+/// [0.8, 3.5], "color": [0.62, 0.52, 0.4, 0.5], "color_end": [0.7, 0.62, 0.5, 0]}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ParticleEmitter {
+    /// How many particles the cloud holds at full `intensity` (at most 4096).
+    pub max: u32,
+    /// Seconds a particle lasts.
+    pub lifetime: f32,
+    /// How much shorter a particle's life may be, as a share of `lifetime` (0..1).
+    pub lifetime_jitter: f32,
+    /// The share of the cloud that is alive, 0..1.
+    pub intensity: f32,
+    /// All particles are born together at `born` and the cloud plays once (a puff, a spark
+    /// shower), instead of being born one after another for as long as the emitter lives.
+    pub burst: bool,
+    pub shape: EmitShape,
+    /// The disc's radius, or the ring's outer radius, in metres.
+    pub radius: f32,
+    /// The ring's inner radius.
+    pub inner_radius: f32,
+    pub velocity: EmitVelocity,
+    /// The cone's axis, in the emitter's space.
+    pub direction: [f32; 3],
+    /// The cone's half angle in degrees (180 = every direction).
+    pub spread_deg: f32,
+    /// Starting speed, between these two, in metres per second.
+    pub speed: [f32; 2],
+    /// `radial` only: starting upward speed, between these two.
+    pub lift: [f32; 2],
+    /// World-space acceleration, metres per second squared. Dust and smoke want far less than
+    /// 9.8, or a little upward.
+    pub gravity: [f32; 3],
+    /// How quickly the air stops a particle (per second). 0 = none: particles fly on.
+    pub drag: f32,
+    /// World-space wind, metres per second: what particles drift at once drag has slowed them.
+    pub wind: [f32; 3],
+    /// A particle's width in metres when born and when it dies.
+    pub size: [f32; 2],
+    /// Colour (linear RGB) and opacity when born.
+    pub color: [f32; 4],
+    /// Colour and opacity at the end of life. Particles also fade in and out at both ends.
+    pub color_end: [f32; 4],
+    /// Metres over which a particle fades out where it meets a surface, so its flat card
+    /// doesn't show as a hard line on the ground.
+    pub soft: f32,
+    /// Lit by the sun and the sky like a surface (dust, smoke). Off: `color` is the light the
+    /// particle gives out itself (sparks, fire).
+    pub lit: bool,
+    pub blend: ParticleBlend,
+    /// Changes which way each particle goes: two emitters with different seeds don't mirror
+    /// each other.
+    pub seed: u32,
+    pub visible: bool,
+    /// The time ([`crate::Time::elapsed`]) the emitter started. The simulation fills it in on
+    /// the emitter's first tick; clear it to play a `burst` again.
+    pub born: Option<f64>,
+}
+component!(ParticleEmitter, "ParticleEmitter");
+
+impl ParticleEmitter {
+    /// The most particles one emitter draws.
+    pub const MAX: u32 = 4096;
+}
+
+impl Default for ParticleEmitter {
+    fn default() -> Self {
+        ParticleEmitter {
+            max: 256,
+            lifetime: 2.0,
+            lifetime_jitter: 0.3,
+            intensity: 1.0,
+            burst: false,
+            shape: EmitShape::Point,
+            radius: 1.0,
+            inner_radius: 0.0,
+            velocity: EmitVelocity::Cone,
+            direction: [0.0, 1.0, 0.0],
+            spread_deg: 25.0,
+            speed: [1.0, 2.0],
+            lift: [0.0, 1.0],
+            gravity: [0.0, -0.5, 0.0],
+            drag: 1.0,
+            wind: [0.0; 3],
+            size: [0.3, 1.2],
+            color: [0.7, 0.66, 0.6, 0.5],
+            color_end: [0.7, 0.66, 0.6, 0.0],
+            soft: 0.5,
+            lit: true,
+            blend: ParticleBlend::Alpha,
+            seed: 1,
+            visible: true,
+            born: None,
+        }
     }
 }
 
@@ -1821,5 +1971,16 @@ mod tests {
         let replaced = Material { base_color: [1.0, 0.6, 0.2, 1.0], ..glow.clone() };
         assert!(!replaced.keeps_asset_materials(), "any other field is the override rule");
         assert!(Material::default().keeps_asset_materials());
+    }
+
+    #[test]
+    fn a_particle_emitter_fills_in_what_is_left_out() {
+        let p: ParticleEmitter =
+            serde_json::from_value(serde_json::json!({"shape": "ring", "velocity": "radial", "blend": "additive"})).unwrap();
+        assert_eq!((p.shape, p.velocity, p.blend), (EmitShape::Ring, EmitVelocity::Radial, ParticleBlend::Additive));
+        assert_eq!(p.max, ParticleEmitter::default().max);
+        assert!(p.visible && p.born.is_none());
+        let back: ParticleEmitter = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
     }
 }

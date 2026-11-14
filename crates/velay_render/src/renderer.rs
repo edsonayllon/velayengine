@@ -139,6 +139,8 @@ pub struct FrameStats {
     pub traced_instances: u32,
     /// Gaussian splats drawn (in front of the camera, across all clouds).
     pub splats: u32,
+    /// Particle cards drawn (every slot of every visible `ParticleEmitter`).
+    pub particles: u32,
     /// Quads and draw calls of the screen UI (panels, pictures, glyphs).
     pub ui_quads: u32,
     pub ui_draw_calls: u32,
@@ -322,6 +324,7 @@ pub struct Renderer {
     /// The sky prefiltered for specular reflections (rebaked when the sky changes).
     env_cube: crate::ibl::EnvCube,
     ssao: crate::ssao::Ssao,
+    particles: crate::particles::Particles,
     /// The ray-traced scene, on devices with ray queries.
     rt: Option<SceneTlas>,
     /// Traces a frame's light (with `rt`).
@@ -760,6 +763,7 @@ impl Renderer {
             debug_scale: 1.0,
             env_cube: crate::ibl::EnvCube::new(device),
             ssao: crate::ssao::Ssao::new(device, HDR_FORMAT),
+            particles: crate::particles::Particles::new(device, HDR_FORMAT),
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
             trace: ray_tracing.then(|| TracePass::new(device)),
             prepass_pipeline,
@@ -848,6 +852,7 @@ impl Renderer {
         // Sampleable for SSAO; it is only stored when SSAO is on.
         let depth = tex("depth", DEPTH_FORMAT, MSAA, ra | wgpu::TextureUsages::TEXTURE_BINDING);
         self.ssao.resize(device, &depth, w, h);
+        self.particles.resize(device, &depth);
         self.targets =
             Some(Targets { size: (w, h), hdr_msaa: tex("hdr msaa", HDR_FORMAT, MSAA, ra), hdr_resolve, depth });
     }
@@ -1508,6 +1513,42 @@ impl Renderer {
             )
         };
 
+        // ----- particles: one uniform per emitter, farthest first -----
+        let particle_count = if self.debug == DebugView::Lit {
+            let transforms = world.view::<Transform>();
+            let parents = world.view::<Parent>();
+            let emitters: Vec<(Mat4, velay_core::ParticleEmitter)> = world
+                .view::<velay_core::ParticleEmitter>()
+                .iter()
+                .filter(|(_, p)| p.visible)
+                .map(|(e, p)| (global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache), p.clone()))
+                .collect();
+            let amb = match env.ambient_color {
+                Some(c) => Vec3::from_array(c),
+                None => (Vec3::from_array(env.sky_zenith) + Vec3::from_array(env.sky_horizon)) * 0.5,
+            };
+            self.particles.prepare(
+                &gpu.queue,
+                &crate::particles::ParticleFrame {
+                    view_proj,
+                    eye: view.eye,
+                    right: view.rotation * Vec3::X,
+                    up: view.rotation * Vec3::Y,
+                    near: view.near,
+                    far: view.far,
+                    time: world.resource::<Time>().map(|t| t.elapsed).unwrap_or(0.0),
+                    sun_dir: Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]),
+                    sun_color: Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]),
+                    ambient: amb * env.ambient_intensity,
+                    fog_color: Vec3::from_array(env.fog_color),
+                    fog_density: env.fog_density,
+                },
+                &emitters,
+            )
+        } else {
+            0
+        };
+
         // ----- planar reflection: the scene mirrored across the reflecting surface -----
         // The mirrored view is the main view of the reflected world (`view_proj * R`), so the
         // reflection of a point lands exactly where the main camera sees it; a horizontal flip
@@ -1632,6 +1673,7 @@ impl Renderer {
         let mut stats = FrameStats {
             missing_meshes: missing,
             splats: splat_count,
+            particles: particle_count,
             traced_instances: if tracing { s.traced.len() as u32 } else { 0 },
             ..Default::default()
         };
@@ -1809,10 +1851,11 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth,
-                    // Kept only when SSAO reads it (on tile GPUs, storing MSAA depth isn't free).
+                    // Kept only when SSAO or particles read it (on tile GPUs, storing MSAA depth
+                    // isn't free).
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if ssao_on { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: if ssao_on || particle_count > 0 { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops: None,
                 }),
@@ -1907,6 +1950,11 @@ impl Renderer {
                 },
                 &self.timer,
             );
+        }
+
+        // ----- particles over the lit frame, before it is exposed and bloomed -----
+        if particle_count > 0 {
+            self.particles.draw(&mut enc, &targets.hdr_resolve, &self.timer);
         }
 
         // ----- bloom, tone map, painterly -> target -----

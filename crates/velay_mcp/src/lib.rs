@@ -42,7 +42,7 @@ FigureLight {} on a character (a painter's warm key and rim that light only that
 Environment {sky_zenith, sky_horizon, ground, ambient_intensity, fog_color, fog_density, \
 exposure, painterly 0..1, bloom, bloom_radius 0..1, bloom_threshold, vignette, ambient_color (else ambient is the sky), \
 ambient_sky_mix, sky_band (a third sky colour), sky_band_height}, Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \
-gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/flat mesh: a mirror or still water). Screen UI, drawn over the frame (units are 1/720 of screen height, +y down, sRGB \
+gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/flat mesh: a mirror or still water). ParticleEmitter {max, lifetime, intensity 0..1 (animate this one), burst, shape:point|disc|ring, radius, inner_radius, velocity:cone|radial, direction, spread_deg, speed:[min,max], lift:[min,max], gravity, drag, wind, size:[start,end], color, color_end, soft, lit, blend:alpha|additive} (soft particles: dust, smoke, spray, sparks; they keep no state, so the cloud moves with its emitter). Screen UI, drawn over the frame (units are 1/720 of screen height, +y down, sRGB \
 colours; a UI child of a panel via Parent sits inside it): UiText {text, font:serif|sans|inter|inter-light|inter-medium|path.ttf, font_size, \
 color, align, anchor:top_left|top|..|center|..|bottom_right, offset, max_width (wraps), opacity (fade), \
 shadow, z}, UiPanel {anchor, offset, size ([0,0] fills), color, corner_radius, border_width, border_color, \

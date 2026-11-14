@@ -571,3 +571,57 @@ fn determinism_200_bodies_and_character() {
     let b = run();
     assert_eq!(a, b, "two runs of the same scene diverged");
 }
+
+/// An emitter's start time is noted on its first tick and left alone after, so the particles
+/// the renderer places from it don't jump, and two runs hash alike.
+#[test]
+fn particle_emitters_are_stamped_once_and_hash_alike() {
+    let run = || {
+        let (mut w, mut s) = new_world();
+        for _ in 0..30 {
+            s.step(&mut w);
+        }
+        let dust = spawn(&mut w, "dust", json!({"Transform": {}, "ParticleEmitter": {"shape": "ring", "velocity": "radial"}}));
+        assert_eq!(w.get::<velay_core::ParticleEmitter>(dust).unwrap().born, None);
+        s.step(&mut w);
+        let born = w.get::<velay_core::ParticleEmitter>(dust).unwrap().born.expect("stamped on its first tick");
+        assert!((born - 0.5).abs() < 0.02, "born at {born}");
+        for _ in 0..30 {
+            s.step(&mut w);
+        }
+        assert_eq!(w.get::<velay_core::ParticleEmitter>(dust).unwrap().born, Some(born));
+        // Cleared, a burst plays again from now.
+        let mut p = w.get::<velay_core::ParticleEmitter>(dust).unwrap();
+        p.born = None;
+        w.insert(dust, p);
+        s.step(&mut w);
+        assert!(w.get::<velay_core::ParticleEmitter>(dust).unwrap().born.unwrap() > born + 0.4);
+        w.hash()
+    };
+    assert_eq!(run(), run());
+}
+
+/// Wind on a character: it drifts while standing still, walks slower into it and faster with
+/// it, and keeps facing the way it walks.
+#[test]
+fn an_external_velocity_pushes_a_character() {
+    let travel = |external: [f32; 3], move_y: f32| {
+        let (mut w, mut s) = new_world();
+        floor(&mut w);
+        let p = player(&mut w, json!({"camera_relative": false, "external_velocity": external}));
+        walk(&mut w, move_y);
+        for _ in 0..60 {
+            s.step(&mut w);
+        }
+        w.get::<Transform>(p).unwrap().translation
+    };
+    let still = travel([0.0; 3], 0.0);
+    assert!(still[0].abs() < 0.01 && still[2].abs() < 0.01, "{still:?}");
+    let blown = travel([2.0, 0.0, 0.0], 0.0);
+    assert!((blown[0] - 2.0).abs() < 0.15 && blown[1].abs() < 0.1, "blown a second at 2 m/s: {blown:?}");
+    // Walking is world -Z at 4 m/s; a 3 m/s headwind leaves 1, a tailwind makes 7.
+    let (calm, head, tail) = (travel([0.0; 3], 1.0)[2], travel([0.0, 0.0, 3.0], 1.0)[2], travel([0.0, 0.0, -3.0], 1.0)[2]);
+    assert!((calm + 4.0).abs() < 0.3, "{calm}");
+    assert!((head + 1.0).abs() < 0.3, "into the wind: {head}");
+    assert!((tail + 7.0).abs() < 0.3, "with the wind: {tail}");
+}
