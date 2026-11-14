@@ -51,7 +51,8 @@ COMMANDS
   tidy [--dry-run]            Remove old builds from the engine's and your projects' build folders
                               (the hub does it daily); keeps what hot reload links to
   agent-hook [working|idle]   Tell open studios an outside agent is working (Claude Code's hooks run
-                              it with the event on stdin); --install adds those hooks
+                              it with the event on stdin); --install adds those hooks to this
+                              project's .claude/settings.local.json, never to your user settings
   agent-proxy [--port 8787]   The reference credits proxy for Velay's agent (ANTHROPIC_API_KEY,
                               VELAY_PROXY_TOKEN; meters turns on the local ledger)
   new <dir> [--name N]        Create a project
@@ -452,8 +453,12 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
         }
         "agent-hook" => {
             if args.has("install") {
-                let path = agent_hook::install(&std::env::current_exe()?)?;
-                println!("Claude Code's hooks now tell open studios when it's working ({})", path.display());
+                // The hooks belong to a project: in the user's settings they would run in every repository.
+                let path = agent_hook::install(&std::env::current_exe()?, &args.project_root()?)?;
+                println!("Claude Code's hooks in this project now tell open studios when it's working ({})", path.display());
+                if let Some(user) = agent_hook::in_user_settings() {
+                    println!("{} still runs `velay agent-hook` in every repository: remove those entries.", user.display());
+                }
                 return Ok(());
             }
             // A hook never fails the agent it runs in.

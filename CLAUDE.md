@@ -10,6 +10,10 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   with `--features voice` on this Mac: the hub, the studio and Claude Code's hooks run that binary,
   and one built without the feature has no voice of its own, so the studio speaks in the system's
   robot voice (`say`).
+- `velay agent-hook` is set up per project (`velay agent-hook --install`, run in the project, writes
+  the repository's `.claude/settings.local.json`). Never put it in user-wide settings
+  (`~/.claude/settings.json`) or any other agent's global settings: there it runs in every repository,
+  including ones that don't use Velay.
 - `cargo test --workspace` runs every test. GPU tests skip themselves when no adapter exists.
   Testing `velay` rebuilds `target/debug/velay` without the voice: run
   `cargo build -p velay --features voice` afterwards.

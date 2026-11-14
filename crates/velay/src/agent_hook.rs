@@ -1,7 +1,8 @@
 //! `velay agent-hook`: tells open studios that an agent working outside them is busy, so the
 //! person's sphere shows it thinking for a whole turn, not only while its engine calls come in.
 //!
-//! Claude Code runs it from its hooks (`velay agent-hook --install` adds them): a prompt sent
+//! Claude Code runs it from its hooks (`velay agent-hook --install`, run in a project, adds them
+//! to that project's settings and never to the user's, so other repositories don't run it): a prompt sent
 //! (`UserPromptSubmit`) or a tool about to run (`PreToolUse`) is `working`; the turn ending
 //! (`Stop`) is `idle`. Claude Code passes the event as JSON on stdin; `velay agent-hook working`
 //! and `velay agent-hook idle` work from anything else.
@@ -194,11 +195,22 @@ fn live_studios() -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Adds the hooks to Claude Code's user settings (`~/.claude/settings.json`), keeping what's
+/// Where a project's hooks go: `.claude/settings.local.json` in the folder Claude Code is opened
+/// in, which is the repository holding the project, or the project folder when it isn't in one.
+/// It is the local file because the command is this machine's path to `velay`.
+pub fn settings_path(project: &Path) -> PathBuf {
+    let top = project.ancestors().find(|d| d.join(".git").exists()).unwrap_or(project);
+    top.join(".claude/settings.local.json")
+}
+
+/// Adds the hooks to the project's own Claude Code settings ([`settings_path`]), keeping what's
 /// there; running it again changes nothing. `exe` is the `velay` to run.
-pub fn install(exe: &Path) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("no HOME")?;
-    let path = PathBuf::from(home).join(".claude/settings.json");
+///
+/// They never go in the user's settings (`~/.claude/settings.json`): hooks there run in every
+/// repository the person opens, and a project that has nothing to do with Velay would wait on
+/// this one at every prompt.
+pub fn install(exe: &Path, project: &Path) -> Result<PathBuf> {
+    let path = settings_path(project);
     let mut settings: Value = match std::fs::read_to_string(&path) {
         Ok(t) => serde_json::from_str(&t).with_context(|| format!("{} isn't JSON; not touching it", path.display()))?,
         Err(_) => json!({}),
@@ -223,6 +235,13 @@ pub fn install(exe: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Whether the user's own Claude Code settings still carry the hook (from an engine that
+/// installed it there). It should be taken out by hand: those settings are the person's.
+pub fn in_user_settings() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("HOME")?).join(".claude/settings.json");
+    std::fs::read_to_string(&path).ok().filter(|t| t.contains("agent-hook")).map(|_| path)
+}
+
 fn shell_quote(s: &str) -> String {
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
 }
@@ -237,6 +256,30 @@ mod tests {
         assert_eq!(state_for("PreToolUse"), Some("working"));
         assert_eq!(state_for("Stop"), Some("idle"));
         assert_eq!(state_for("Notification"), None);
+    }
+
+    #[test]
+    fn hooks_install_into_the_project_and_once() {
+        let dir = std::env::temp_dir().join(format!("velay-hook-{}", std::process::id()));
+        let project = dir.join("repo/project");
+        std::fs::create_dir_all(&project).unwrap();
+        // Without a repository the project folder holds the settings; inside one, the repository does.
+        assert_eq!(settings_path(&project), project.join(".claude/settings.local.json"));
+        std::fs::create_dir_all(dir.join("repo/.git")).unwrap();
+        let path = dir.join("repo/.claude/settings.local.json");
+        assert_eq!(settings_path(&project), path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"permissions": {"allow": ["Bash(ls)"]}}"#).unwrap();
+        assert_eq!(install(Path::new("/opt/velay"), &project).unwrap(), path);
+        let first = std::fs::read_to_string(&path).unwrap();
+        install(Path::new("/opt/velay"), &project).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        let v: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(v["permissions"]["allow"][0], "Bash(ls)");
+        for event in ["UserPromptSubmit", "PreToolUse", "Stop"] {
+            assert_eq!(v["hooks"][event][0]["hooks"][0]["command"], "/opt/velay agent-hook");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

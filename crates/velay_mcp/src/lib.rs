@@ -66,7 +66,12 @@ returns pass/fail with actual values; view_compare checks a capture against a go
 tests/golden/. Game logic in Rust lives in the project's game/ crate: edit it, then code_reload \
 (compiles and hot-swaps in about a second, keeping worlds and sessions; compiler errors come back \
 as file/line/message). perf_stats and logs_tail help when something is slow or failing; on a dev \
-build, perf_stats frames gives the device's frame rate and GPU time by render stage.";
+build, perf_stats frames gives the device's frame rate and GPU time by render stage. \
+Agent hooks: `velay agent-hook` (it shows the person's studio that you are working) is set up per project, in \
+the agent settings of the repository that holds the Velay project (Claude Code: .claude/settings.local.json, \
+written by `velay agent-hook --install` run in the project). Never add it to user-wide or global agent \
+settings, in any agent: there it runs in every repository the person opens, including ones that have nothing \
+to do with Velay. If you find it in global settings, tell the person and offer to move it into the project.";
 
 /// Tool results longer than this are cut, with a note on how to narrow the request.
 const MAX_TEXT: usize = 60_000;
