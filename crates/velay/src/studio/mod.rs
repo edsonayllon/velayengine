@@ -50,8 +50,11 @@ const GLOW_S: f32 = 1.6;
 const PREVIEW: &str = "preview";
 /// The session the hub's picture of the world is drawn from.
 const PICTURE_SESSION: &str = "hub_picture";
-/// Beside `.velay/picture.png`: the build that drew it ([`this_build`]).
+/// Beside `.velay/picture.png`: the build that drew it and the game code it ran
+/// ([`picture_stamp`]).
 const PICTURE_BUILD: &str = ".velay/picture.build";
+/// How long the window's size holds still before the preview is laid out for it again.
+const PREVIEW_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// This binary, as the path and modified time of its executable. A world's systems are code, so
 /// its picture is only as current as the build that drew it: a world first opened on the stock
@@ -116,6 +119,13 @@ fn updating_note(changed: &[String]) -> String {
             format!("Updating the game: {}, {} and {} more", first.replace('_', " "), second.replace('_', " "), rest.len())
         }
     }
+}
+
+/// What a picture is drawn from: the studio's build ([`this_build`]) and the game's code, as
+/// the newest change to its source. Either one changing means the picture shows another game.
+fn picture_stamp(build: &str, code: Option<std::time::SystemTime>) -> String {
+    let code = code.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    format!("{build} code {code}")
 }
 
 fn picture_is_current(root: &Path, build: &str) -> bool {
@@ -264,9 +274,16 @@ pub struct Studio {
     /// A question the studio itself asked about which agent to use, with the request it holds.
     agent_question: Option<(u64, String, [Option<AgentPath>; 2])>,
     play: Option<PlayRun>,
-    /// What the preview session was last built from: the trunk's head and version and the code
-    /// epoch. `None` until the first frame.
-    preview_key: Option<(u64, u64, u64)>,
+    /// What the preview session was last built from: the trunk's head and version, the code
+    /// epoch and the window's size. `None` until the first frame.
+    preview_key: Option<(u64, u64, u64, [u32; 2])>,
+    /// The window's size the preview is laid out for (zero until the window says): a game that
+    /// lays itself out for its screen's shape shows the person the layout their window gets.
+    preview_screen: [f32; 2],
+    /// The window's latest size and since when it has held it. The preview follows it once it
+    /// holds still ([`PREVIEW_SETTLE`]), so dragging the window's edge doesn't rebuild the
+    /// preview on every frame.
+    screen_seen: ([f32; 2], Instant),
     /// Whether the preview session holds the game's first frame (otherwise the trunk is shown).
     preview_ok: bool,
     /// Held while this studio builds and loads game code, so the load at opening and the one
@@ -323,6 +340,9 @@ pub struct Studio {
     picture_due: bool,
     /// The due picture follows an outside agent's turn (so it's redrawn even if one exists).
     picture_after_turn: bool,
+    /// The code epoch the studio last looked at for the picture: when the game's code is loaded
+    /// again (its source changed), the picture is due, and redrawn if the code it shows is new.
+    picture_epoch: u64,
     /// The followed session and the window size it was last given.
     followed_screen: Option<(String, [f32; 2])>,
     /// The text bar is tucked away (remembered across launches, in `<velay home>/studio.json`).
@@ -417,6 +437,8 @@ impl Studio {
             play: None,
             preview_key: None,
             preview_ok: false,
+            preview_screen: [0.0, 0.0],
+            screen_seen: ([0.0, 0.0], Instant::now()),
             code_lock: Arc::default(),
             code_seen: newest_source(&project.game_crate_dir()),
             code_dir: project.game_crate_dir(),
@@ -439,6 +461,7 @@ impl Studio {
             remote: false,
             picture_due: true,
             picture_after_turn: false,
+            picture_epoch: 0,
             followed_screen: None,
             tucked: pref_on("tucked"),
             agent_session: None,
@@ -1017,18 +1040,25 @@ impl Studio {
     /// person a game that doesn't match what they play. Rebuilt only when the trunk or the code
     /// changed.
     fn refresh_preview(&mut self) {
+        let screen = self.preview_screen;
         let key = {
             let t = self.engine.trunk();
-            (t.head(), t.world.version(), self.engine.code_epoch())
+            (t.head(), t.world.version(), self.engine.code_epoch(), screen.map(|side| side as u32))
         };
         if self.preview_key == Some(key) {
             return;
         }
         self.preview_key = Some(key);
+        // Laid out for the window it's drawn in (until the window has said, the engine's own
+        // default screen).
+        let mut step = json!({"session": PREVIEW, "ticks": 1});
+        if screen[0] > 0.0 && screen[1] > 0.0 {
+            step["input"] = json!({"screen": screen});
+        }
         self.preview_ok = self
             .engine
             .call("sim.reset", json!({"session": PREVIEW}))
-            .and_then(|_| self.engine.call("sim.step", json!({"session": PREVIEW, "ticks": 1})))
+            .and_then(|_| self.engine.call("sim.step", step))
             .is_ok();
     }
 
@@ -1046,11 +1076,21 @@ impl Studio {
         self.play.as_ref().map_or(0, |p| p.ticked)
     }
 
-    /// The size of the window the player's pointer is measured on.
+    /// The size of the window the player's pointer is measured on, and while nothing is playing,
+    /// the window the preview is laid out for.
     pub fn set_play_screen(&mut self, w: f32, h: f32) {
         if let Some(p) = &mut self.play {
             p.screen = [w, h];
             return;
+        }
+        // The preview is the game as it stands in this window: once the window's size has
+        // held still, it's laid out again for it ([`Studio::refresh_preview`]).
+        if self.screen_seen.0 != [w, h] {
+            self.screen_seen = ([w, h], Instant::now());
+        }
+        let first = self.preview_screen == [0.0, 0.0];
+        if self.preview_screen != [w, h] && (first || self.screen_seen.1.elapsed() >= PREVIEW_SETTLE) {
+            self.preview_screen = [w, h];
         }
         // The session the person follows lays itself out for their window (a phone-shaped
         // window gets the game's upright layout), as it would if they were playing it.
@@ -1337,7 +1377,9 @@ impl Studio {
     fn write_picture(&mut self) {
         // Not before the game's code is in: without it the picture would be of some other world,
         // and it would replace the one standing in for the game right now.
-        if self.code_load().waiting {
+        // Nor while the code is being built and loaded again: the picture would be of the code
+        // on its way out.
+        if self.code_load().waiting || self.code_loading.load(std::sync::atomic::Ordering::Relaxed) {
             self.picture_due = true;
             return;
         }
@@ -1364,7 +1406,7 @@ impl Studio {
         if let Some(src) = self.capture_to(picture, "picture.png") {
             let _ = std::fs::create_dir_all(self.root.join(".velay"));
             if std::fs::rename(&src, self.root.join(".velay/picture.png")).is_ok() {
-                let _ = std::fs::write(self.root.join(PICTURE_BUILD), this_build());
+                let _ = std::fs::write(self.root.join(PICTURE_BUILD), picture_stamp(&this_build(), self.code_seen));
             }
         }
     }
@@ -1373,7 +1415,7 @@ impl Studio {
     /// opening only when the world has none yet, or one drawn by another build (drawing costs a
     /// capture).
     fn has_picture_due_reason(&mut self) -> bool {
-        if picture_is_current(&self.root, &this_build()) && !self.picture_after_turn {
+        if picture_is_current(&self.root, &picture_stamp(&this_build(), self.code_seen)) && !self.picture_after_turn {
             self.picture_due = false;
             return false;
         }
@@ -1403,8 +1445,16 @@ impl Studio {
     pub fn update(&mut self) {
         self.follow_remote_agent();
         self.follow_code();
-        // Opened without a picture, or an outside agent's turn ended: redraw it once the world
-        // is still (no turn of the studio's own agent in progress).
+        // The game's code was loaded again: the picture is due, and drawn again when the code
+        // it shows has changed since ([`picture_stamp`]; at opening, loading the same code
+        // draws nothing).
+        let epoch = self.engine.code_epoch();
+        if epoch != self.picture_epoch {
+            self.picture_epoch = epoch;
+            self.picture_due = true;
+        }
+        // Opened without a picture, the code changed, or an outside agent's turn ended: redraw
+        // it once the world is still (no turn of the studio's own agent in progress).
         if self.picture_due && !self.busy && !self.remote && self.has_picture_due_reason() {
             self.write_picture();
         }
@@ -2559,15 +2609,22 @@ mod tests {
         let root = std::env::temp_dir().join(format!("velay_studio_picture_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".velay")).unwrap();
-        let build = this_build();
-        assert!(!build.starts_with(' ') && !build.ends_with(" 0"), "the build names its executable and its time");
+        let studio = this_build();
+        assert!(!studio.starts_with(' ') && !studio.ends_with(" 0"), "the build names its executable and its time");
+        let code = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000));
+        let build = picture_stamp(&studio, code);
         assert!(!picture_is_current(&root, &build), "no picture yet");
         // A picture from before builds were stamped: the stock engine's empty world, say.
         std::fs::write(root.join(".velay/picture.png"), b"png").unwrap();
         assert!(!picture_is_current(&root, &build));
         std::fs::write(root.join(PICTURE_BUILD), &build).unwrap();
         assert!(picture_is_current(&root, &build), "drawn by this build: kept, no capture");
-        assert!(!picture_is_current(&root, "/elsewhere/velay 1"), "another binary, or a rebuild, redraws it");
+        assert!(
+            !picture_is_current(&root, &picture_stamp("/elsewhere/velay 1", code)),
+            "another binary, or a rebuild, redraws it"
+        );
+        let edited = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000));
+        assert!(!picture_is_current(&root, &picture_stamp(&studio, edited)), "the game's code changed: redrawn");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

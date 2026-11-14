@@ -341,6 +341,53 @@ fn play_runs_the_game_in_the_studio_and_stop_returns_to_the_world_as_built() {
     assert_eq!(s.engine.trunk().world.hash(), built, "playing never changes the world as built");
 }
 
+/// A game that lays itself out for its screen: each tick a panel named "page" is sized to it.
+fn laid_out() -> velay_core::Game {
+    fn lay_out(w: &mut velay_core::World) {
+        let size = w.resource::<velay_core::Input>().map(|i| i.screen).unwrap_or_default();
+        let page = w.find("page").unwrap_or_else(|| {
+            let e = w.spawn();
+            w.set_name(e, Some("page".into())).unwrap();
+            e
+        });
+        w.insert(page, velay_core::UiPanel { size, ..Default::default() });
+    }
+    velay_core::Game {
+        name: "laid_out",
+        setup: |_| {},
+        schedule: || {
+            let mut s = velay_core::Schedule::new();
+            s.add("lay_out", lay_out);
+            s
+        },
+    }
+}
+
+/// The size the preview's page was laid out at.
+fn preview_page(s: &Studio) -> [f32; 2] {
+    let w = s.engine.session_world("preview").unwrap();
+    w.find("page").and_then(|e| w.get::<velay_core::UiPanel>(e)).map(|p| p.size).unwrap_or_default()
+}
+
+#[test]
+fn the_preview_is_laid_out_for_the_window_it_is_drawn_in() {
+    let mut s = Studio::open(&project("preview_screen", false), laid_out()).unwrap();
+    // The window's first size is taken at once: a game that lays itself out for its screen
+    // shows the layout this window gets, not the one for some other shape.
+    s.set_play_screen(800.0, 1200.0);
+    s.update();
+    assert_eq!(preview_page(&s), [800.0, 1200.0]);
+    // While the window's edge is dragged the preview waits; once the size holds still it
+    // follows.
+    s.set_play_screen(1600.0, 900.0);
+    s.update();
+    assert_eq!(preview_page(&s), [800.0, 1200.0], "not on every frame of a drag");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    s.set_play_screen(1600.0, 900.0);
+    s.update();
+    assert_eq!(preview_page(&s), [1600.0, 900.0]);
+}
+
 /// The real thing: a world whose game is its own code (`VELAY_PLAY_WORLD`, a copy of one), built
 /// and played through the studio with a click at `VELAY_PLAY_CLICK` ("x,y" in a 1280x720 window).
 /// The click must change the game.
@@ -611,3 +658,4 @@ fn a_game_whose_code_doesnt_build_keeps_its_picture_and_says_so() {
     s.update();
     assert!(s.frame_world(1280, 720).0.find("dealt").is_some());
 }
+
