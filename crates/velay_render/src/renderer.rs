@@ -1536,7 +1536,6 @@ impl Renderer {
                     up: view.rotation * Vec3::Y,
                     near: view.near,
                     far: view.far,
-                    time: world.resource::<Time>().map(|t| t.elapsed).unwrap_or(0.0),
                     sun_dir: Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]),
                     sun_color: Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]),
                     ambient: amb * env.ambient_intensity,

@@ -17,7 +17,7 @@
 //! | [`Spin`], [`Bob`], [`Waypoints`] | transform animation (spinning, floating, patrols) |
 //! | [`Follow`], [`LookAt`] | track another entity's position / face it |
 //! | [`Timer`], [`Lifetime`] | timed events / timed despawn |
-//! | `ParticleEmitter` (in `velay_core`) | soft particles: dust, smoke, sparks; [`particles`] notes when each started |
+//! | `ParticleEmitter` (in `velay_core`) | soft particles: dust, smoke, sparks; [`particles`] runs each one's clock |
 //! | [`AudioSource`], [`AudioListener`] | sound (windowed play only) |
 //!
 //! Pointers (touch, mouse, Pencil, XR aim) pick the world and drive `UiButton` and `UiScroll`;
@@ -86,7 +86,7 @@ pub fn setup(world: &mut World) {
 /// 2. `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
-///    (then `sim.particles` notes when each new `ParticleEmitter` started)
+///    (then `sim.particles` advances each `ParticleEmitter`'s clock)
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
 /// 6. `physics.characters` — `CharacterController` movement from `Input`

@@ -3,17 +3,17 @@ mod common;
 use common::*;
 use image::RgbaImage;
 use serde_json::{Value, json};
-use velay_core::{Op, Time, World, ops::apply_batch};
+use velay_core::{Op, World, ops::apply_batch};
 use velay_render::{Renderer, View};
 
-/// A sunlit floor with an emitter on it, `seconds` into the world's time. `extra` is merged into
+/// A sunlit floor with an emitter on it that has run for `seconds`. `extra` is merged into
 /// the emitter; `blocker` stands a wall between the camera and the cloud.
 fn scene(extra: Value, seconds: f64, blocker: bool) -> World {
     let mut emitter = json!({
         "max": 600, "lifetime": 2.5, "shape": "ring", "inner_radius": 0.5, "radius": 2.0,
         "velocity": "radial", "speed": [1.5, 3.0], "lift": [0.3, 1.5], "drag": 1.2,
         "gravity": [0, -0.3, 0], "size": [0.5, 1.6], "color": [0.7, 0.6, 0.45, 0.6],
-        "color_end": [0.75, 0.68, 0.55, 0.0], "born": 0.0,
+        "color_end": [0.75, 0.68, 0.55, 0.0], "age": seconds,
     });
     for (k, v) in extra.as_object().unwrap() {
         emitter[k] = v.clone();
@@ -33,7 +33,6 @@ fn scene(extra: Value, seconds: f64, blocker: bool) -> World {
     let ops: Vec<Op> = serde_json::from_value(ops).unwrap();
     let mut w = World::new();
     apply_batch(&mut w, &ops).unwrap();
-    w.insert_resource(Time { tick: (seconds * 60.0) as u64, dt: 1.0 / 60.0, elapsed: seconds });
     w
 }
 

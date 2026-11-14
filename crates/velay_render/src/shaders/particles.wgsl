@@ -1,11 +1,12 @@
 // Soft particles (`ParticleEmitter`): camera-facing cards drawn over the lit, resolved frame.
 // Nothing is stored per particle: each one's place, size and opacity is worked out here from
-// its slot number, the emitter and the time, so the same tick always draws the same cloud.
+// its slot number and the emitter (whose age is the clock), so the same tick always draws the
+// same cloud.
 
 struct Emitter {
     model: mat4x4f,
     view_proj: mat4x4f,
-    cam_right: vec4f,  // w: seconds since the emitter was born
+    cam_right: vec4f,  // w: the emitter's age in seconds
     cam_up: vec4f,     // w: lifetime
     cam_pos: vec4f,    // w: lifetime jitter
     proj: vec4f,       // near, far, soft distance, intensity

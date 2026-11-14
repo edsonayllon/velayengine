@@ -572,30 +572,25 @@ fn determinism_200_bodies_and_character() {
     assert_eq!(a, b, "two runs of the same scene diverged");
 }
 
-/// An emitter's start time is noted on its first tick and left alone after, so the particles
-/// the renderer places from it don't jump, and two runs hash alike.
+/// An emitter's clock runs with the simulation, starts again from 0 when set there, and two
+/// runs hash alike.
 #[test]
-fn particle_emitters_are_stamped_once_and_hash_alike() {
+fn particle_emitters_age_with_the_simulation() {
     let run = || {
         let (mut w, mut s) = new_world();
-        for _ in 0..30 {
-            s.step(&mut w);
-        }
         let dust = spawn(&mut w, "dust", json!({"Transform": {}, "ParticleEmitter": {"shape": "ring", "velocity": "radial"}}));
-        assert_eq!(w.get::<velay_core::ParticleEmitter>(dust).unwrap().born, None);
-        s.step(&mut w);
-        let born = w.get::<velay_core::ParticleEmitter>(dust).unwrap().born.expect("stamped on its first tick");
-        assert!((born - 0.5).abs() < 0.02, "born at {born}");
+        let age = |w: &World| w.get::<velay_core::ParticleEmitter>(dust).unwrap().age;
+        assert_eq!(age(&w), 0.0);
         for _ in 0..30 {
             s.step(&mut w);
         }
-        assert_eq!(w.get::<velay_core::ParticleEmitter>(dust).unwrap().born, Some(born));
-        // Cleared, a burst plays again from now.
+        assert!((age(&w) - 0.5).abs() < 1e-3, "half a second in: {}", age(&w));
+        // Set back to 0, a burst plays again from now.
         let mut p = w.get::<velay_core::ParticleEmitter>(dust).unwrap();
-        p.born = None;
+        p.age = 0.0;
         w.insert(dust, p);
         s.step(&mut w);
-        assert!(w.get::<velay_core::ParticleEmitter>(dust).unwrap().born.unwrap() > born + 0.4);
+        assert!((age(&w) - 1.0 / 60.0).abs() < 1e-4);
         w.hash()
     };
     assert_eq!(run(), run());

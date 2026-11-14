@@ -4,8 +4,8 @@
 //! contact shadows and before bloom and tone mapping, so dust takes the frame's exposure and
 //! glow but is not multisampled (blending large cards four times over is the cost to avoid).
 //! The cards read the main pass's depth to hide behind nearer surfaces and to fade where they
-//! meet one. Nothing is kept per particle: the shader places each from its slot number, the
-//! emitter and the world's time.
+//! meet one. Nothing is kept per particle: the shader places each from its slot number and the
+//! emitter, whose `age` is the cloud's clock.
 
 use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
@@ -49,8 +49,6 @@ pub(crate) struct ParticleFrame {
     pub up: Vec3,
     pub near: f32,
     pub far: f32,
-    /// The world's time ([`velay_core::Time::elapsed`]).
-    pub time: f64,
     /// The way the sun's light travels, and its colour times intensity (zero without a sun).
     pub sun_dir: Vec3,
     pub sun_color: Vec3,
@@ -180,7 +178,7 @@ impl Particles {
         for (slot, &(_, i)) in order.iter().enumerate() {
             let (model, p) = &emitters[i];
             let count = p.max.min(ParticleEmitter::MAX);
-            let age = (f.time - p.born.unwrap_or(0.0)) as f32;
+            let age = p.age;
             let radial = p.velocity == EmitVelocity::Radial;
             let u = EmitterUniform {
                 model: model.to_cols_array_2d(),

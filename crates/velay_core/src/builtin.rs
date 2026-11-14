@@ -926,8 +926,9 @@ pub enum ParticleBlend {
 /// A cloud of soft particles (dust, smoke, spray, sparks) at this entity's transform.
 ///
 /// Particles keep no state. Where each one is, how big and how faint, is worked out on the GPU
-/// from this component and the time alone, so a world with emitters still steps, hashes, saves
-/// and replays exactly as one without, and a capture of the same tick is always the same picture.
+/// from this component alone (`age` is its clock, advanced by the simulation), so a world with
+/// emitters still steps, hashes, saves and replays exactly as one without, and a capture of the
+/// same tick is always the same picture, in a window, a capture or a viewer.
 /// The cost of that: the cloud belongs to its emitter. Moving the emitter moves every particle
 /// with it, and changing `speed`, `wind` or `drag` moves the ones already in the air, so change
 /// them gradually. `intensity` is the field to animate: it thins or fills the cloud without
@@ -952,8 +953,8 @@ pub struct ParticleEmitter {
     pub lifetime_jitter: f32,
     /// The share of the cloud that is alive, 0..1.
     pub intensity: f32,
-    /// All particles are born together at `born` and the cloud plays once (a puff, a spark
-    /// shower), instead of being born one after another for as long as the emitter lives.
+    /// All particles are born together when `age` is 0 and the cloud plays once (a puff, a
+    /// spark shower), instead of being born one after another for as long as the emitter lives.
     pub burst: bool,
     pub shape: EmitShape,
     /// The disc's radius, or the ring's outer radius, in metres.
@@ -993,9 +994,10 @@ pub struct ParticleEmitter {
     /// each other.
     pub seed: u32,
     pub visible: bool,
-    /// The time ([`crate::Time::elapsed`]) the emitter started. The simulation fills it in on
-    /// the emitter's first tick; clear it to play a `burst` again.
-    pub born: Option<f64>,
+    /// Seconds the emitter has been running: the cloud's clock. The simulation advances it every
+    /// tick; set it to 0 to play a `burst` again. A world that isn't running shows the cloud as
+    /// it is at this age (0 = nothing in the air yet), so set a few seconds to look at one.
+    pub age: f32,
 }
 component!(ParticleEmitter, "ParticleEmitter");
 
@@ -1031,7 +1033,7 @@ impl Default for ParticleEmitter {
             blend: ParticleBlend::Alpha,
             seed: 1,
             visible: true,
-            born: None,
+            age: 0.0,
         }
     }
 }
@@ -1979,7 +1981,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"shape": "ring", "velocity": "radial", "blend": "additive"})).unwrap();
         assert_eq!((p.shape, p.velocity, p.blend), (EmitShape::Ring, EmitVelocity::Radial, ParticleBlend::Additive));
         assert_eq!(p.max, ParticleEmitter::default().max);
-        assert!(p.visible && p.born.is_none());
+        assert!(p.visible && p.age == 0.0);
         let back: ParticleEmitter = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
         assert_eq!(back, p);
     }
