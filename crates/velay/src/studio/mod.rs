@@ -197,6 +197,13 @@ fn reload_code(engine: &Engine, code: &std::sync::Mutex<CodeLoad>) -> Result<(),
     outcome
 }
 
+/// Whether a world has anything on screen: a mesh, a splat or text.
+fn shows_something(world: &World) -> bool {
+    !world.view::<MeshRenderer>().is_empty()
+        || !world.view::<velay_core::Splat>().is_empty()
+        || !world.view::<velay_core::UiText>().is_empty()
+}
+
 /// What stands where the game will be while its code loads: the studio's ground over the whole
 /// window and, on it, the world's last picture, as tall as the window. Once the game is live
 /// both fade out together (`opacity`), so the game arrives through the picture, not in a cut.
@@ -286,6 +293,9 @@ pub struct Studio {
     screen_seen: ([f32; 2], Instant),
     /// Whether the preview session holds the game's first frame (otherwise the trunk is shown).
     preview_ok: bool,
+    /// Whether the preview shows anything. A game whose code builds everything at its first
+    /// step has an empty trunk, and is still a game to play.
+    preview_shows: bool,
     /// Held while this studio builds and loads game code, so the load at opening and the one
     /// Play does never run together (the second would find nothing to load).
     code_lock: Arc<std::sync::Mutex<()>>,
@@ -437,6 +447,7 @@ impl Studio {
             play: None,
             preview_key: None,
             preview_ok: false,
+            preview_shows: false,
             preview_screen: [0.0, 0.0],
             screen_seen: ([0.0, 0.0], Instant::now()),
             code_lock: Arc::default(),
@@ -1060,6 +1071,7 @@ impl Studio {
             .call("sim.reset", json!({"session": PREVIEW}))
             .and_then(|_| self.engine.call("sim.step", step))
             .is_ok();
+        self.preview_shows = self.preview_ok && self.engine.session_world(PREVIEW).is_ok_and(|w| shows_something(&w));
     }
 
     /// The game as the person sees it when it isn't running: the preview session, or the trunk
@@ -1818,10 +1830,10 @@ impl Studio {
         });
         let arrive =
             self.subtitle.as_ref().map_or(1.0, |(_, at)| (at.elapsed().as_secs_f32() / crate::look::ARRIVE).min(1.0));
-        let world = &self.engine.trunk().world;
-        let has_game = !world.view::<MeshRenderer>().is_empty()
-            || !world.view::<velay_core::Splat>().is_empty()
-            || !world.view::<velay_core::UiText>().is_empty();
+        // A game is what the person sees: the trunk, or what the game's code builds from it
+        // (the preview). A world with code counts while that code loads, as its picture
+        // stands in for it.
+        let has_game = self.preview_shows || self.has_code() || shows_something(&self.engine.trunk().world);
         overlay::State {
             mode: self.mode,
             sphere,
@@ -2603,6 +2615,33 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_built_by_its_code_alone_can_be_played() {
+        // Everything on screen comes from the game's first step; the trunk holds nothing.
+        fn schedule() -> velay_core::Schedule {
+            let mut s = velay_core::Schedule::new();
+            s.add("board", |w: &mut World| {
+                if w.view::<MeshRenderer>().is_empty() {
+                    let e = w.spawn();
+                    w.insert(e, MeshRenderer::default());
+                }
+            });
+            s
+        }
+        const GAME: Game = Game { name: "code_only", setup: |_| {}, schedule };
+        let root = std::env::temp_dir().join(format!("velay_studio_code_only_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        Project::create(&root, "code only").unwrap();
+        let mut studio = Studio::open(&root, GAME).unwrap();
+        assert!(!shows_something(&studio.engine.trunk().world));
+        studio.update();
+        let st = studio.overlay_state();
+        assert!(st.has_game, "the preview shows the board, so Play is offered");
+        assert!(!st.greeting);
+        drop(studio);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_picture_drawn_by_another_build_is_redrawn() {
