@@ -12,7 +12,8 @@
 //! `velay_core`; a separate `cargo build` of the game resolves its own features and profile and
 //! produces a different `velay_core` (checked: the `TypeId`s differ). So the game crate is
 //! compiled with `rustc` directly against the exact `velay_core` rlib this server was linked
-//! with, found next to the executable in the cargo target's `deps/` folder. After loading, the
+//! with, found next to the executable in the cargo target: side by side in `deps/`, or, from
+//! cargo 1.100 on, each in its crate's own `build/<crate>/<hash>/out/`. After loading, the
 //! library reports its view of the ABI and is rejected if it differs from the server's.
 //!
 //! **Panics.** The library has its own copy of `std`, and a panic can't unwind from one copy into
@@ -352,14 +353,67 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
     Ok(Manifest { name, edition, deps, version })
 }
 
-/// A folder of links to just the libraries in `deps` (`.rlib`, `.rmeta`, and proc-macro
-/// dylibs), made again when `deps` changes. rustc finds the same candidates there as in
-/// `deps` itself, without listing the build's other files (objects, dep-info, test binaries) for
-/// every crate it resolves. Unix only (elsewhere hot builds search `deps` directly).
+/// Whether `libs` is the build folder cargo 1.100 and later make (`target/<profile>/build`),
+/// where each crate's libraries sit in `build/<crate>/<hash>/out/` and not side by side in a
+/// `deps` folder. [`deps_dir_for`] only hands one back when there is no `deps`.
+fn is_nested(libs: &Path) -> bool {
+    libs.file_name().is_some_and(|n| n == "build")
+}
+
+/// Whether a file name is a library rustc links or loads: an rlib, its metadata, or a
+/// proc-macro's dylib.
+fn is_library(name: &str) -> bool {
+    name.starts_with("lib") && (name.ends_with(".rlib") || name.ends_with(".rmeta") || name.ends_with(std::env::consts::DLL_SUFFIX))
+}
+
+/// Every library in the engine's build: the files of `deps`, or of each crate's
+/// `<crate>/<hash>/out/` in the newer layout ([`is_nested`]).
+fn library_files(deps: &Path) -> Vec<PathBuf> {
+    let list = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let folders: Vec<PathBuf> = if is_nested(deps) {
+        list(deps).iter().flat_map(|krate| list(krate)).map(|hash| hash.join("out")).collect()
+    } else {
+        vec![deps.to_path_buf()]
+    };
+    let mut files: Vec<PathBuf> = folders
+        .iter()
+        .flat_map(|f| list(f))
+        .filter(|p| p.file_name().is_some_and(|n| is_library(&n.to_string_lossy())))
+        .collect();
+    files.sort();
+    files
+}
+
+/// What changes when the engine's build gains or loses a library: when `deps` was last written
+/// to, or in the newer layout when each crate's folder was (a rebuilt crate gets a new `<hash>`
+/// folder there).
+fn libraries_stamp(deps: &Path) -> Result<String> {
+    let written = |p: &Path| -> Result<u128> {
+        Ok(std::fs::metadata(p)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos())
+    };
+    if !is_nested(deps) {
+        return Ok(written(deps)?.to_string());
+    }
+    let mut crates: Vec<PathBuf> = std::fs::read_dir(deps)?.flatten().map(|e| e.path()).collect();
+    crates.sort();
+    let mut h = std::hash::DefaultHasher::new();
+    for c in &crates {
+        use std::hash::Hash;
+        (c, written(c).unwrap_or(0)).hash(&mut h);
+    }
+    Ok(format!("{}-{:x}", crates.len(), std::hash::Hasher::finish(&h)))
+}
+
+/// A folder of links to just the libraries of the engine's build (`.rlib`, `.rmeta`, and
+/// proc-macro dylibs), made again when the build changes. rustc finds the same candidates there
+/// as in `deps` itself, without listing the build's other files (objects, dep-info, test
+/// binaries) for every crate it resolves; and in the newer layout ([`is_nested`]), where the
+/// libraries are spread over a folder a crate, it is the one folder rustc can search. Unix only
+/// (elsewhere hot builds search `deps` directly, which the newer layout doesn't have).
 fn library_links(deps: &Path, hot: &Path) -> Result<PathBuf> {
     #[cfg(unix)]
     {
-        let stamp = std::fs::metadata(deps)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().to_string();
+        let stamp = libraries_stamp(deps)?;
         let dir = hot.join("libs");
         let stamp_file = hot.join("libs.stamp");
         if dir.is_dir() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp) {
@@ -368,13 +422,9 @@ fn library_links(deps: &Path, hot: &Path) -> Result<PathBuf> {
         let fresh = hot.join(format!("libs.{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&fresh);
         std::fs::create_dir_all(&fresh)?;
-        for e in std::fs::read_dir(deps)?.flatten() {
-            let name = e.file_name();
-            let n = name.to_string_lossy();
-            let lib = n.starts_with("lib")
-                && (n.ends_with(".rlib") || n.ends_with(".rmeta") || n.ends_with(std::env::consts::DLL_SUFFIX));
-            if lib {
-                std::os::unix::fs::symlink(e.path(), fresh.join(&name))?;
+        for file in library_files(deps) {
+            if let Some(name) = file.file_name() {
+                std::os::unix::fs::symlink(&file, fresh.join(name))?;
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -385,6 +435,9 @@ fn library_links(deps: &Path, hot: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     {
         let _ = hot;
+        if is_nested(deps) {
+            bail!("hot reload can't yet search the build folders of cargo 1.100 and later on this system");
+        }
         Ok(deps.to_path_buf())
     }
 }
@@ -394,7 +447,14 @@ pub fn engine_target_dir() -> Option<PathBuf> {
     Some(deps_dir().ok()?.parent()?.parent()?.to_path_buf())
 }
 
-/// The folder holding the rlibs this binary was linked from (`target/<profile>/deps`).
+/// The folder this binary's libraries are in, when it is a development build: for whoever
+/// copies the binary elsewhere and must say where they are (`velay app`).
+pub fn engine_libraries_dir() -> Option<PathBuf> {
+    deps_dir().ok()
+}
+
+/// The folder holding the rlibs this binary was linked from: `target/<profile>/deps`, or
+/// `target/<profile>/build` in the newer layout ([`is_nested`]).
 fn deps_dir() -> Result<PathBuf> {
     if let Ok(d) = std::env::var("VELAY_DEPS_DIR") {
         return Ok(PathBuf::from(d));
@@ -403,7 +463,8 @@ fn deps_dir() -> Result<PathBuf> {
 }
 
 /// The libraries folder for an engine binary at `exe`: `deps` beside it, or the folder a macOS
-/// app made by `velay app` recorded in its `Resources/deps-dir`.
+/// app made by `velay app` recorded in its `Resources/deps-dir`, or (cargo 1.100 and later,
+/// which make no `deps`) the `build` folder beside it or around it.
 fn deps_dir_for(exe: &Path) -> Result<PathBuf> {
     let dir = exe.parent().context("executable has no folder")?;
     let deps = if dir.file_name().is_some_and(|n| n == "deps") { dir.to_path_buf() } else { dir.join("deps") };
@@ -411,6 +472,18 @@ fn deps_dir_for(exe: &Path) -> Result<PathBuf> {
     let noted = dir.parent().map(|c| c.join("Resources/deps-dir")).and_then(|f| std::fs::read_to_string(f).ok());
     if let Some(noted) = noted.map(|n| PathBuf::from(n.trim())).filter(|d| !deps.is_dir() && d.is_dir()) {
         return Ok(noted);
+    }
+    // The newer layout: `build/<crate>/<hash>/out/` beside the binary, or around it (a test
+    // binary is in its own crate's `out`).
+    let has_crates = |build: &Path| {
+        let mut crates = std::fs::read_dir(build).into_iter().flatten().flatten();
+        crates.any(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten().any(|h| h.path().join("out").is_dir()))
+    };
+    let around = dir.ancestors().skip(1).find(|a| is_nested(a)).map(Path::to_path_buf);
+    if !deps.is_dir()
+        && let Some(build) = [Some(dir.join("build")), around].into_iter().flatten().find(|b| has_crates(b))
+    {
+        return Ok(build);
     }
     if !deps.is_dir() {
         bail!(
@@ -508,13 +581,20 @@ fn scan_linked_rlib(exe: &[u8], candidates: &[PathBuf], krate: &str) -> Option<P
 /// most of the time a hot build took.
 fn rlibs(listed: &Path, deps: &Path) -> std::collections::HashMap<String, Vec<(SystemTime, PathBuf)>> {
     let mut found: std::collections::HashMap<String, Vec<(SystemTime, PathBuf)>> = Default::default();
-    for e in std::fs::read_dir(listed).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+    // The folder of links names each library once; without it, the build's own folders do.
+    let files: Vec<PathBuf> = if listed == deps {
+        library_files(deps)
+    } else {
+        std::fs::read_dir(listed).into_iter().flatten().flatten().map(|e| e.path()).collect()
+    };
+    for file in files {
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let Some(krate) = name.strip_prefix("lib").and_then(|n| n.strip_suffix(".rlib")).and_then(|n| n.rsplit_once('-'))
         else {
             continue;
         };
-        let path = deps.join(&name);
+        // Where the library really is: what its link points at.
+        let path = std::fs::read_link(&file).unwrap_or(file);
         if let Ok(t) = std::fs::metadata(&path).and_then(|m| m.modified()) {
             found.entry(krate.0.to_string()).or_default().push((t, path));
         }
@@ -1232,6 +1312,55 @@ mod deps_tests {
         assert!(new.resource::<velay_sim::AudioEnabled>().is_some(), "a world that could be heard still can");
         assert!(new.resource::<SawRoot>().is_some_and(|s| s.0), "setup ran without the project's folder");
         assert_eq!(new.resource::<velay_core::AssetRoot>().map(|r| r.0.clone()), Some("/somewhere/project".into()));
+    }
+
+    /// Cargo 1.100 and later keep each crate's libraries in `build/<crate>/<hash>/out/` and
+    /// make no `deps`: the engine's binary beside that folder, and a test binary inside it,
+    /// both find it, and every library in it is found where it really is.
+    #[cfg(unix)]
+    #[test]
+    fn the_newer_cargo_layout_is_found_and_searched() {
+        let root = std::env::temp_dir().join(format!("velay-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = root.join("target/debug");
+        let core = profile.join("build/velay_core/0123abcd/out");
+        let serde = profile.join("build/serde/89ef4567/out");
+        let test = profile.join("build/velay_server/aa11bb22/out");
+        for d in [&core, &serde, &test, &profile.join("build/velay_core/0123abcd/fingerprint")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in ["libvelay_core-0123abcd.rlib", "libvelay_core-0123abcd.rmeta", "velay_core-0123abcd.d"] {
+            std::fs::write(core.join(f), b"x").unwrap();
+        }
+        std::fs::write(serde.join("libserde-89ef4567.rlib"), b"x").unwrap();
+        let build = profile.join("build");
+        assert_eq!(deps_dir_for(&profile.join("velay")).unwrap(), build);
+        assert_eq!(deps_dir_for(&test.join("hot-aa11bb22")).unwrap(), build);
+
+        let names = |files: &[PathBuf]| -> Vec<String> {
+            files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(names(&library_files(&build)), ["libserde-89ef4567.rlib", "libvelay_core-0123abcd.rlib", "libvelay_core-0123abcd.rmeta"]);
+        // One folder of links for rustc to search, and each rlib resolved to its real place.
+        let hot = root.join("hot");
+        std::fs::create_dir_all(&hot).unwrap();
+        let links = library_links(&build, &hot).unwrap();
+        assert_eq!(std::fs::read_dir(&links).unwrap().count(), 3);
+        for listed in [&links, &build] {
+            let found = rlibs(listed, &build);
+            assert_eq!(found["velay_core"][0].1, core.join("libvelay_core-0123abcd.rlib"));
+            assert_eq!(found["serde"][0].1, serde.join("libserde-89ef4567.rlib"));
+        }
+        // A rebuilt crate (a new hash folder) makes the links again; nothing new keeps them.
+        let before = libraries_stamp(&build).unwrap();
+        assert_eq!(libraries_stamp(&build).unwrap(), before);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(profile.join("build/serde/ffff0000/out")).unwrap();
+        assert_ne!(libraries_stamp(&build).unwrap(), before);
+        // With a `deps` folder it is the older layout, whatever else is there.
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        assert_eq!(deps_dir_for(&profile.join("velay")).unwrap(), profile.join("deps"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

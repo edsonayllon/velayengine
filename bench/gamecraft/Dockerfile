@@ -11,8 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb xdotool ffmpeg python3 python3-pip time \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rust CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
-# Pinned: cargo 1.100 lays build folders out differently (no target/<profile>/deps), and the
-# engine's hot reload of game code looks for the engine's libraries there.
+# Pinned so every run of the benchmark compiles with the same Rust.
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
 # The engine's source is mounted at /velay; builds go to a volume so they survive the container.
 ENV CARGO_TARGET_DIR=/target

@@ -59,7 +59,7 @@ pub fn build(out: Option<&Path>) -> Result<PathBuf> {
     std::fs::write(contents.join("PkgInfo"), "APPL????")?;
     // The app is a copy of a development build, so game code is compiled against the libraries
     // that build left behind. Say where they are: nothing sits next to the copy.
-    if let Some(deps) = exe.parent().map(|d| d.join("deps")).filter(|d| d.is_dir()) {
+    if let Some(deps) = velay_server::engine_libraries_dir().filter(|d| d.is_dir()) {
         std::fs::write(resources.join("deps-dir"), deps.display().to_string())?;
     }
     icns(&resources.join("AppIcon.icns"))?;
