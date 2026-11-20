@@ -38,7 +38,7 @@ Built-in components: Transform {translation:[x,y,z], rotation:[pitch,yaw,roll] d
 scale}, MeshRenderer {mesh:{shape:cube|sphere|plane|capsule|cylinder|cone|torus,...} or \
 {asset:path}, material:{base_color:[r,g,b,a], metallic, roughness, emissive:[r,g,b], unlit, tint (on an asset, tint and emissive alone keep its own part materials and textures, multiplying by tint and adding emissive; any other field replaces them)}}, \
 Light {kind:directional|point|spot, color, intensity, range, spot_angle_deg, disc (sun disc size, 0 hides)}, \
-FigureLight {} on a character (a painter's warm key and rim that light only that figure; key, rim, fill 0..1 ambient share), Camera {fov_y_deg}, \
+FigureLight {} on a character (a painter's warm key and rim that light only that figure; key, rim, fill 0..1 ambient share), Camera {fov_y_deg, ortho_height (above 0: orthographic, the screen's height in world units)}, \
 Environment {sky_zenith, sky_horizon, ground, ambient_intensity, fog_color, fog_density, \
 exposure, painterly 0..1, bloom, bloom_radius 0..1, bloom_threshold, vignette, ambient_color (else ambient is the sky), \
 ambient_sky_mix, sky_band (a third sky colour), sky_band_height}, Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \
@@ -46,7 +46,17 @@ gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/fla
 colours; a UI child of a panel via Parent sits inside it): UiText {text, font:serif|sans|inter|inter-light|inter-medium|path.ttf, font_size, \
 color, align, anchor:top_left|top|..|center|..|bottom_right, offset, max_width (wraps), opacity (fade), \
 shadow, z}, UiPanel {anchor, offset, size ([0,0] fills), color, corner_radius, border_width, border_color, \
-opacity, z}, UiImage {texture, anchor, offset, size, tint, corner_radius, opacity, z}. Gameplay components (no code needed): RigidBody {kind:dynamic|fixed|kinematic}, \
+opacity, z}, UiImage {texture, anchor, offset, size, tint, corner_radius, opacity, z}. 2D games: a camera at \
+{Transform:{translation:[0,0,100]}, Camera:{ortho_height:720}} makes one world unit one pixel at 720p, x right and y up from the camera, \
+which scrolls by moving and zooms by a smaller ortho_height; Sprite {texture (PNG path; empty = a plain rectangle), rect:[x,y,w,h] \
+(texels of a sheet or tileset; default the whole picture), size (world units; [0,0] = a unit per texel), pivot ([0.5,0.5] middle, [0.5,0] feet), \
+flip:[x,y], tint, layer (higher on top), visible, smooth} draws a picture at its Transform (rotation z turns it, scale stretches it) in exact \
+colours over the 3D scene and under the UI, and takes taps (tap events carry sprite:true and where on the picture); \
+SpriteAnimation {frames:[[x,y,w,h],..], fps, looping, playing} plays a sheet's frames (sprite_animation_end when a one-shot stops). \
+2D physics: RigidBody {flat:true} keeps a body in the XY plane (turning only about z); give sprite bodies an explicit Collider \
+{shape:{type:box, half_extents:[w/2,h/2,16]}} (auto fits meshes, not sprites) and set PhysicsSettings {gravity:[0,-1500,0]} or so at a unit per pixel. \
+Input a game reads: Input.held has key_a..key_z, key_0..key_9, key_space, key_enter, key_escape, key_up/down/left/right, key_shift... \
+and mouse_right, mouse_middle; the left button and touches are Input.pointers. Gameplay components (no code needed): RigidBody {kind:dynamic|fixed|kinematic}, \
 Collider {shape:auto|box|sphere|capsule|cylinder|mesh_from_renderer, sensor}, Velocity, \
 PhysicsSettings, Trigger (emits enter/exit events), CharacterController (WASD/move_x,move_y + jump), \
 FollowCamera {target, distance, height}, Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \

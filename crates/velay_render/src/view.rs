@@ -8,6 +8,9 @@ pub struct View {
     pub eye: Vec3,
     pub rotation: Quat,
     pub fov_y_deg: f32,
+    /// Above 0, an orthographic view whose height shows this many world units
+    /// (`Camera::ortho_height`); 0 is perspective.
+    pub ortho_height: f32,
     pub near: f32,
     pub far: f32,
     /// Moves the picture across the screen without turning the camera, in normalized device
@@ -25,6 +28,7 @@ impl View {
             eye,
             rotation: look_rotation(target - eye, Vec3::Y),
             fov_y_deg,
+            ortho_height: 0.0,
             near: 0.05,
             far: 1000.0,
             shift: [0.0; 2],
@@ -39,12 +43,32 @@ impl View {
         let globals = global_transforms(world);
         let m = globals.get(&e).copied().unwrap_or_else(|| world.get::<Transform>(e).unwrap_or_default().matrix());
         let (_, rot, pos) = m.to_scale_rotation_translation();
-        Some(View { eye: pos, rotation: rot, fov_y_deg: cam.fov_y_deg, near: cam.near, far: cam.far, shift: cam.shift, frame: cam.frame })
+        Some(View {
+            eye: pos,
+            rotation: rot,
+            fov_y_deg: cam.fov_y_deg,
+            ortho_height: cam.ortho_height,
+            near: cam.near,
+            far: cam.far,
+            shift: cam.shift,
+            frame: cam.frame,
+        })
     }
 
-    /// The world's camera, or a three-quarter view that frames everything when it has none.
+    /// The world's camera. With none: a 2D world (sprites and nothing in 3D) is seen head on,
+    /// a world unit per pixel at 720 pixels tall with the origin in the middle, as the usual 2D
+    /// camera (`Camera.ortho_height: 720`) would show it; any other world gets a three-quarter
+    /// view that frames everything.
     pub fn for_world(world: &World) -> View {
         View::from_world(world).unwrap_or_else(|| {
+            let flat = !world.view::<velay_core::Sprite>().is_empty()
+                && world.view::<velay_core::MeshRenderer>().is_empty()
+                && world.view::<velay_core::Splat>().is_empty();
+            if flat {
+                let mut v = View::look_at(Vec3::new(0.0, 0.0, 500.0), Vec3::ZERO, 50.0);
+                v.ortho_height = 720.0;
+                return v;
+            }
             let (lo, hi) = crate::renderer::world_bounds(world);
             let center = (lo + hi) * 0.5;
             let radius = ((hi - lo).length() * 0.5).max(1.0);
@@ -72,6 +96,7 @@ impl View {
             eye,
             rotation,
             fov_y_deg: (2.0 * half_h.max(1e-4).atan()).to_degrees(),
+            ortho_height: 0.0,
             near,
             far,
             shift: [-cx / half_w.max(1e-4), -cy / half_h.max(1e-4)],
@@ -84,12 +109,12 @@ impl View {
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        let (fov, shift) = velay_core::lens(self.fov_y_deg, self.shift, self.frame, aspect);
-        let p = glam::camera::rh::proj::directx::perspective(fov, aspect, self.near, self.far);
-        if shift == [0.0, 0.0] {
-            return p;
-        }
-        Mat4::from_translation(Vec3::new(shift[0], shift[1], 0.0)) * p
+        velay_core::projection(self.fov_y_deg, self.ortho_height, self.shift, self.frame, self.near, self.far, aspect)
+    }
+
+    /// Whether the view is orthographic.
+    pub fn is_ortho(&self) -> bool {
+        self.ortho_height > 0.0
     }
 
     /// Where a world point lands in a `width` x `height` capture of this view, in pixels from
@@ -109,6 +134,27 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An orthographic view 720 units tall on a 1280x720 target is one unit per pixel, +Y up,
+    /// at any depth; a framed one centres on its frame and spans the frame's shorter side.
+    #[test]
+    fn ortho_is_a_unit_per_pixel() {
+        let mut v = View::look_at(Vec3::new(100.0, 50.0, 10.0), Vec3::new(100.0, 50.0, 0.0), 50.0);
+        v.ortho_height = 720.0;
+        for z in [0.0, -300.0] {
+            let p = v.project(1280, 720, Vec3::new(100.0, 50.0, z)).unwrap();
+            assert!((p - glam::Vec2::new(640.0, 360.0)).length() < 1e-2, "{p:?}");
+            let p = v.project(1280, 720, Vec3::new(110.0, 70.0, z)).unwrap();
+            assert!((p - glam::Vec2::new(650.0, 340.0)).length() < 1e-2, "{p:?}");
+        }
+        // A 400-unit square frame at the left: its centre is the camera's, 200 units span it.
+        v.ortho_height = 200.0;
+        v.frame = [0.0, 160.0, 400.0, 400.0];
+        let p = v.project(1280, 720, Vec3::new(100.0, 50.0, 0.0)).unwrap();
+        assert!((p - glam::Vec2::new(200.0, 360.0)).length() < 1e-2, "{p:?}");
+        let p = v.project(1280, 720, Vec3::new(200.0, 50.0, 0.0)).unwrap();
+        assert!((p - glam::Vec2::new(400.0, 360.0)).length() < 1e-2, "{p:?}");
+    }
 
     /// Points on an asymmetric eye frustum's edges land on the target's edges.
     #[test]

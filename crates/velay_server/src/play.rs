@@ -59,8 +59,8 @@ pub(crate) struct ExpectEvent {
     pub absent: bool,
 }
 
-/// A tap for one step: at a pixel, on a UI element's centre, or on an entity's origin as the
-/// world's camera sees it. It takes two ticks (down, then up) before the step's own ticks.
+/// A tap for one step: at a pixel, on a UI element's centre, on the middle of a sprite's
+/// picture, or on any other entity's origin as the world's camera sees it. It takes two ticks (down, then up) before the step's own ticks.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tap {
@@ -355,8 +355,24 @@ fn tap_pos(world: &World, tap: &Tap, root: Option<&std::path::Path>, screen: [f3
     }
     if let Some(r) = &tap.entity {
         let e = world.resolve(r)?;
-        let origin = velay_core::global_transforms(world).get(&e).map(|m| m.w_axis.truncate()).unwrap_or_default();
         let view = velay_render::View::for_world(world);
+        if world.has::<velay_core::Sprite>(e) {
+            // A sprite is tapped in the middle of its picture, wherever its pivot puts that.
+            let vp = view.proj_matrix(screen[0].max(1.0) / screen[1].max(1.0)) * view.view_matrix();
+            let quads = velay_ui::sprite_quads(world, vp, screen[0], screen[1], &mut |path| {
+                image::image_dimensions(match root {
+                    Some(root) => root.join(path),
+                    None => path.into(),
+                })
+                .ok()
+            });
+            let q = quads
+                .iter()
+                .find(|q| q.entity == e)
+                .with_context(|| format!("sprite {r:?} isn't drawn (hidden, clear or outside the camera's depth)"))?;
+            return Ok(q.centre);
+        }
+        let origin = velay_core::global_transforms(world).get(&e).map(|m| m.w_axis.truncate()).unwrap_or_default();
         let p = view
             .project(screen[0] as u32, screen[1] as u32, origin)
             .with_context(|| format!("{r:?} is behind the camera"))?;

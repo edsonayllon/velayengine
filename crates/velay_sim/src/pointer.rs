@@ -59,7 +59,7 @@ pub enum PointerTarget {
         #[serde(skip_serializing_if = "Option::is_none")]
         panel: Option<EntityId>,
     },
-    /// A mesh in the world.
+    /// A mesh or a sprite in the world.
     World(Hit),
 }
 
@@ -184,8 +184,32 @@ fn panel_layout(world: &mut World, panel: EntityId) -> Layout {
     layout
 }
 
-/// What a pointer is over and where, in its layout space: the screen UI first, then the nearer
-/// of a world-space panel and a mesh along its ray (XR aim rays skip the screen).
+/// The topmost sprite under a screen position, with picture sizes remembered between ticks.
+fn sprite_hit(world: &mut World, pos: [f32; 2], screen: [f32; 2]) -> Option<Hit> {
+    if world.view::<velay_core::Sprite>().is_empty() {
+        return None;
+    }
+    let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());
+    let mut sizes = std::mem::take(&mut world.resource_or_default::<Pointers>().image_sizes);
+    let hit = crate::pick::sprite_at(world, pos, screen, &mut |path| {
+        if let Some(s) = sizes.get(path) {
+            return *s;
+        }
+        let p = velay_assets::resolve(root.as_deref(), path);
+        let size = velay_assets::image_size(&p);
+        // Only a known size is kept: on the web a file still on its way is asked again.
+        if size.is_some() || velay_assets::file_stamp(&p).is_some() {
+            sizes.insert(path.to_string(), size);
+        }
+        size
+    });
+    world.resource_or_default::<Pointers>().image_sizes = sizes;
+    hit
+}
+
+/// What a pointer is over and where, in its layout space: the screen UI first, then a sprite
+/// (sprites are drawn over the 3D scene), then the nearer of a world-space panel and a mesh
+/// along its ray (XR aim rays skip the screen and sprites).
 fn locate(
     world: &mut World,
     layouts: &mut BTreeMap<Option<EntityId>, Layout>,
@@ -197,6 +221,9 @@ fn locate(
         _ => {
             if let Some(t) = ui_hit(world, &layouts[&None], p.pos[0], p.pos[1], None) {
                 return (Some(t), None, p.pos);
+            }
+            if let Some(h) = sprite_hit(world, p.pos, screen) {
+                return (Some(PointerTarget::World(h)), None, p.pos);
             }
             match camera_ray(world, p.pos, screen) {
                 Some(r) => r,

@@ -1373,7 +1373,9 @@ impl Renderer {
             cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
             cascade_splits: [0.0; 4],
             cascade_texel: [0.0; 4],
-            camera_pos: view.eye.extend(1.0).into(),
+            // w: 1 for a perspective view, 0 for an orthographic one, whose rays are all
+            // `camera_fwd` (the sky and the view vector read it).
+            camera_pos: view.eye.extend(if view.is_ortho() { 0.0 } else { 1.0 }).into(),
             camera_fwd: fwd.extend(0.0).into(),
             sun_dir: [0.0; 4],
             sun_color: [0.0; 4],
@@ -1488,7 +1490,8 @@ impl Renderer {
             let clouds: Vec<(EntityId, Mat4, String, f32, f32)> = world
                 .view::<Splat>()
                 .iter()
-                .filter(|(_, s)| s.visible && !s.asset.is_empty())
+                // Splats are projected by focal length: an orthographic view leaves them out.
+                .filter(|(_, s)| s.visible && !s.asset.is_empty() && !view.is_ortho())
                 .map(|(e, s)| {
                     (
                         e,
@@ -1534,7 +1537,8 @@ impl Renderer {
                     eye: view.eye,
                     right: view.rotation * Vec3::X,
                     up: view.rotation * Vec3::Y,
-                    near: view.near,
+                    // A negative near marks an orthographic view, whose depth is linear.
+                    near: if view.is_ortho() { -view.near } else { view.near },
                     far: view.far,
                     sun_dir: Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]),
                     sun_color: Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]),
@@ -1572,7 +1576,7 @@ impl Renderer {
                 let mut mf = frame;
                 mf.view_proj = vp.to_cols_array_2d();
                 mf.inv_view_proj = vp.inverse().to_cols_array_2d();
-                mf.camera_pos = reflect.transform_point3(view.eye).extend(1.0).into();
+                mf.camera_pos = reflect.transform_point3(view.eye).extend(frame.camera_pos[3]).into();
                 mf.camera_fwd = reflect.transform_vector3(fwd).extend(frame.camera_fwd[3]).into();
                 // A little above the surface, so the surface itself (and z-fighting ground at
                 // its edge) never shows in its own reflection.
@@ -1826,7 +1830,9 @@ impl Renderer {
         }
 
         // ----- main pass -----
-        let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit;
+        // Contact shadows rebuild positions from a perspective depth: left out of an
+        // orthographic view.
+        let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
         // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
         let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
         let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
@@ -1997,6 +2003,17 @@ impl Renderer {
             .finish()]);
         }
         self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
+        // ----- sprites over the finished image, in exact colours, under the screen UI -----
+        if self.ui.draw_sprites(gpu, &mut self.res, world, view_proj, &mut enc, target, format, width, height, &self.timer)
+            > 0
+        {
+            // Their quads go to the GPU before the UI rewrites the buffer they share.
+            gpu.queue.submit([std::mem::replace(
+                &mut enc,
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") }),
+            )
+            .finish()]);
+        }
         // ----- screen-space UI over the finished image -----
         let layer = if backdrop { crate::ui::Layer::Front } else { crate::ui::Layer::All };
         self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, width, height, &self.timer);

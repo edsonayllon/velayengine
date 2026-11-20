@@ -22,6 +22,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<MorphWeights>();
     w.register::<Splat>();
     w.register::<ParticleEmitter>();
+    w.register::<Sprite>();
     w.register::<UiText>();
     w.register::<UiPanel>();
     w.register::<UiImage>();
@@ -564,7 +565,20 @@ impl Default for FigureLight {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Camera {
+    /// The vertical field of view of a perspective camera, in degrees. Unused while
+    /// `ortho_height` is above 0.
     pub fov_y_deg: f32,
+    /// Above 0, the camera is orthographic, for 2D games and plans: the screen's height shows
+    /// this many world units, however far away things are, and nothing shrinks with distance.
+    /// Look along -Z (the default rotation) for a 2D world in the XY plane with +Y up: at
+    /// `ortho_height: 720` on a 1280x720 screen one world unit is one pixel, and the camera's
+    /// `Transform.translation` is the world point at the middle of the screen. Halve it to zoom
+    /// in 2x; move the camera to scroll. 0 (the default) is a perspective camera.
+    ///
+    /// Meshes, sun shadows, sprites, pinned UI and picking all follow it. Contact shadows
+    /// (`Environment.ssao`) and Gaussian splats are perspective only and are left out.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ortho_height: f32,
     pub near: f32,
     pub far: f32,
     pub active: bool,
@@ -592,6 +606,50 @@ impl Camera {
     pub fn lens(&self, aspect: f32) -> (f32, [f32; 2]) {
         lens(self.fov_y_deg, self.shift, self.frame, aspect)
     }
+
+    /// The projection for a screen `aspect` (width over height), with [`Camera::shift`] and
+    /// [`Camera::frame`] worked in: what the renderer, pinned UI and picking all use.
+    pub fn projection(&self, aspect: f32) -> glam::Mat4 {
+        projection(self.fov_y_deg, self.ortho_height, self.shift, self.frame, self.near, self.far, aspect)
+    }
+}
+
+/// The world height an orthographic camera shows on the whole screen, and its lens shift in
+/// normalized device units, with a frame worked in (as [`lens`] does for a field of view):
+/// `ortho_height` spans the frame's shorter side.
+pub fn ortho_lens(ortho_height: f32, shift: [f32; 2], frame: [f32; 4], aspect: f32) -> (f32, [f32; 2]) {
+    let [x, y, w, h] = frame;
+    if w <= 0.0 || h <= 0.0 {
+        return (ortho_height, shift);
+    }
+    let (sh, sw) = (720.0, 720.0 * aspect.max(1e-3));
+    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+    (ortho_height * sh / w.min(h), [shift[0] + (cx - sw * 0.5) / (sw * 0.5), shift[1] - (cy - sh * 0.5) / (sh * 0.5)])
+}
+
+/// [`Camera::projection`] for a lens held elsewhere (a renderer's view): depth 0 at `near`, 1 at
+/// `far`. Orthographic when `ortho_height` is above 0, else perspective.
+pub fn projection(
+    fov_y_deg: f32,
+    ortho_height: f32,
+    shift: [f32; 2],
+    frame: [f32; 4],
+    near: f32,
+    far: f32,
+    aspect: f32,
+) -> glam::Mat4 {
+    let (p, shift) = if ortho_height > 0.0 {
+        let (height, shift) = ortho_lens(ortho_height, shift, frame, aspect);
+        let (hw, hh) = (height * 0.5 * aspect, height * 0.5);
+        (glam::camera::rh::proj::directx::orthographic(-hw, hw, -hh, hh, near, far), shift)
+    } else {
+        let (fov, shift) = lens(fov_y_deg, shift, frame, aspect);
+        (glam::camera::rh::proj::directx::perspective(fov, aspect, near, far), shift)
+    };
+    if shift == [0.0, 0.0] {
+        return p;
+    }
+    glam::Mat4::from_translation(glam::Vec3::new(shift[0], shift[1], 0.0)) * p
 }
 
 /// [`Camera::lens`] for a field of view, shift and frame held elsewhere (a renderer's view).
@@ -612,7 +670,15 @@ pub fn lens(fov_y_deg: f32, shift: [f32; 2], frame: [f32; 4], aspect: f32) -> (f
 
 impl Default for Camera {
     fn default() -> Self {
-        Camera { fov_y_deg: 55.0, near: 0.05, far: 500.0, active: true, shift: [0.0; 2], frame: [0.0; 4] }
+        Camera {
+            fov_y_deg: 55.0,
+            ortho_height: 0.0,
+            near: 0.05,
+            far: 500.0,
+            active: true,
+            shift: [0.0; 2],
+            frame: [0.0; 4],
+        }
     }
 }
 
@@ -1389,6 +1455,100 @@ impl Default for UiPanel {
             stroke: 0.0,
             veins: 0.0,
             seed: 0,
+        }
+    }
+}
+
+/// A flat picture in the world, for 2D games: a character, a tile, a bullet, a card on a table.
+/// It is drawn at its entity's `Transform`, facing the camera, in exact colours (no lighting,
+/// no tone mapping), over the 3D scene and under the screen UI (`UiPanel`, `UiText`...). A
+/// screen backdrop (a root `UiPanel` or `UiImage` with a negative `z`) is drawn behind it.
+///
+/// With an orthographic camera (`Camera.ortho_height`) a world unit is a fixed number of
+/// pixels: at `ortho_height: 720` on a 720-pixel-tall screen, a sprite at translation
+/// `[x, y, 0]` with `size: [0, 0]` shows each texel as one pixel, `x` to the right and `y` up
+/// from the camera. `Transform.rotation`'s Z turns it and `Transform.scale` stretches it (a
+/// negative scale mirrors it); `Parent` carries it with another entity, `Tween` moves it.
+///
+/// Draw order is `layer` (higher on top); within a layer, what is farther from the camera is
+/// drawn first, then the lower entity id. Taps land on the topmost sprite under the pointer (a
+/// `tap` event named after its entity), ahead of meshes. A sheet of frames is one texture with
+/// `rect` picking the frame; `SpriteAnimation` steps through frames over time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Sprite {
+    /// The picture: a project image path (`assets/hero.png`) or forge hash. Empty draws a
+    /// plain rectangle in `tint` (give it a `size`).
+    pub texture: String,
+    /// The part of the texture shown, `[x, y, width, height]` in texels from its top-left: a
+    /// frame of a sprite sheet, a tile of a tileset. All zero (the default) shows the whole
+    /// texture.
+    #[serde(skip_serializing_if = "is_zero4")]
+    pub rect: [f32; 4],
+    /// Width and height in world units, before `Transform.scale`. 0 on one axis keeps the
+    /// picture's shape from the other; both 0 (the default) is one world unit per texel of
+    /// what is shown.
+    pub size: [f32; 2],
+    /// The point of the picture that sits at the entity's position, as fractions from its
+    /// left and bottom edges: `[0.5, 0.5]` (the default) its middle, `[0.5, 0]` the middle of
+    /// its bottom edge (a character standing on its feet), `[0, 1]` its top-left corner. It
+    /// turns about this point.
+    pub pivot: [f32; 2],
+    /// Mirrors the picture left to right (`[true, false]`: a character facing the other way)
+    /// or top to bottom.
+    pub flip: [bool; 2],
+    /// Multiplies the picture (display RGBA); the alpha fades it.
+    pub tint: [f32; 4],
+    /// Draw order: higher layers are drawn over lower ones (background 0, characters 10,
+    /// effects 20).
+    pub layer: i32,
+    pub visible: bool,
+    /// How an enlarged picture is sampled. `false` (the default) keeps each texel a crisp
+    /// square, as pixel art wants; `true` blends between texels, for painted or photographic
+    /// art shown larger than it was drawn. Pictures shown smaller are averaged either way.
+    pub smooth: bool,
+}
+component!(Sprite, "Sprite");
+
+impl Default for Sprite {
+    fn default() -> Self {
+        Sprite {
+            texture: String::new(),
+            rect: [0.0; 4],
+            size: [0.0; 2],
+            pivot: [0.5, 0.5],
+            flip: [false; 2],
+            tint: [1.0; 4],
+            layer: 0,
+            visible: true,
+            smooth: false,
+        }
+    }
+}
+
+impl Sprite {
+    /// The texels shown, `[x, y, width, height]`, for a texture of `texture_size` pixels: `rect`
+    /// kept inside the texture, or the whole of it.
+    pub fn texels(&self, texture_size: (u32, u32)) -> [f32; 4] {
+        let (tw, th) = (texture_size.0.max(1) as f32, texture_size.1.max(1) as f32);
+        let [x, y, w, h] = self.rect;
+        if w <= 0.0 || h <= 0.0 {
+            return [0.0, 0.0, tw, th];
+        }
+        let (x, y) = (x.clamp(0.0, tw), y.clamp(0.0, th));
+        [x, y, w.min(tw - x), h.min(th - y)]
+    }
+
+    /// Width and height in world units before the entity's scale, for a texture of
+    /// `texture_size` pixels (see `size`).
+    pub fn world_size(&self, texture_size: (u32, u32)) -> [f32; 2] {
+        let [_, _, tw, th] = self.texels(texture_size);
+        let (tw, th) = (tw.max(1e-6), th.max(1e-6));
+        match self.size {
+            [w, h] if w > 0.0 && h > 0.0 => [w, h],
+            [w, _] if w > 0.0 => [w, w * th / tw],
+            [_, h] if h > 0.0 => [h * tw / th, h],
+            _ => [tw, th],
         }
     }
 }

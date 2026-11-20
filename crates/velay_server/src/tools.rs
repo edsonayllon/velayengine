@@ -180,14 +180,15 @@ fn builtin_json() -> Value {
             "description": "What is on screen, as facts instead of a picture. For each entity: state (on_screen, partly_off_screen, \
     off_screen, behind_camera, not_drawn), pixels, pixels_alone (drawn with nothing in front), occluded_fraction and occluded_by, \
     bbox, origin_px, and ui_over (UI covering it). For each point [x, y]: the entity, world point, depth and triangle under it, and \
-    the UI element there. For UI entities: rect, text_rect, glyph_px, contrast, shown_fraction, scroll extent. issues lists every \
+    the UI element and the topmost sprite there. For UI entities: rect, text_rect, glyph_px, contrast, shown_fraction, scroll extent. \
+    For Sprite entities: state, center_px, size_px, turn_deg, bbox, shown_fraction, layer and covered_at_center_by (sprites drawn over its middle). issues lists every \
     layout problem on screen (off_screen, clipped_by_screen, overflows_parent, overflows_width, small_glyphs, text_overlap, \
     focus_ring_clipped, low_contrast). No image unless image: 'full' or 'crop' (cropped to the entities asked about). \
     Default size 1280x720 (UI is laid out at this size, so use the device's).",
             "inputSchema": {"type": "object", "properties": with_target(json!({
                 "camera": {"type": "object", "description": "{entity: name} or {eye, target, fov}; default the world's camera"},
                 "width": {"type": "integer"}, "height": {"type": "integer"},
-                "entities": {"type": "array", "items": {}, "description": "Names or ids: meshes or UI elements"},
+                "entities": {"type": "array", "items": {}, "description": "Names or ids: meshes, sprites or UI elements"},
                 "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Pixels [x, y] from the top-left"},
                 "ui": {"type": "boolean", "description": "Run the UI layout checks (default true)"},
                 "min_glyph_px": {"type": "number", "description": "Default 9"},

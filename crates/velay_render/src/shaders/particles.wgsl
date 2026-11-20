@@ -158,14 +158,19 @@ fn fs_main(i: Out) -> @location(0) vec4f {
     let size = vec2i(textureDimensions(depth_tex));
     let px = clamp(vec2i(i.clip.xy), vec2i(0), size - vec2i(1));
     let d = textureLoad(depth_tex, px, 0);
-    let scene_z = e.proj.x * e.proj.y / (e.proj.y - d * (e.proj.y - e.proj.x));
+    // A negative near marks an orthographic view: its depth is linear from near to far.
+    let near = abs(e.proj.x);
+    var scene_z = near * e.proj.y / (e.proj.y - d * (e.proj.y - near));
+    if (e.proj.x < 0.0) {
+        scene_z = near + d * (e.proj.y - near);
+    }
     let gap = scene_z - i.info.x;
     if (gap <= 0.0) {
         discard;
     }
     alpha *= clamp(gap / max(e.proj.z, 1e-3), 0.0, 1.0);
     // And fading as the camera passes through it, instead of a card filling the screen.
-    alpha *= smoothstep(e.proj.x * 2.0, e.proj.x * 2.0 + max(i.info.z * 0.5, 0.2), i.info.x);
+    alpha *= smoothstep(near * 2.0, near * 2.0 + max(i.info.z * 0.5, 0.2), i.info.x);
     if (alpha <= 0.002) {
         discard;
     }

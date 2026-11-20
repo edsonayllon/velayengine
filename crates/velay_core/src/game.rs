@@ -27,7 +27,9 @@ impl Game {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Input {
-    /// Actions currently held, such as `"jump"` or `"interact"`.
+    /// Actions currently held, such as `"jump"` or `"interact"`. Every key is also held as its
+    /// own action (`key_a`, `key_space`, `key_escape`...), and the right and middle mouse buttons
+    /// as `mouse_right` and `mouse_middle` (the left button is pointer 0 in `pointers`).
     pub held: BTreeSet<String>,
     /// Analog axes in -1..1, such as `"move_x"` and `"move_y"`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

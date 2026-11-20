@@ -1383,8 +1383,17 @@ impl Engine {
                         let e = world.resolve(entity)?;
                         let m = velay_core::global_transforms(world).get(&e).copied().unwrap_or_default();
                         let (_, rot, pos) = m.to_scale_rotation_translation();
-                        let fov = world.get::<velay_core::Camera>(e).map(|c| c.fov_y_deg).unwrap_or(50.0);
-                        View { eye: pos, rotation: rot, fov_y_deg: fov, near: 0.05, far: 1000.0, shift: [0.0; 2], frame: [0.0; 4] }
+                        let cam = world.get::<velay_core::Camera>(e);
+                        View {
+                            eye: pos,
+                            rotation: rot,
+                            fov_y_deg: cam.as_ref().map(|c| c.fov_y_deg).unwrap_or(50.0),
+                            ortho_height: cam.as_ref().map(|c| c.ortho_height).unwrap_or(0.0),
+                            near: 0.05,
+                            far: 1000.0,
+                            shift: [0.0; 2],
+                            frame: [0.0; 4],
+                        }
                     }
                 })
             })

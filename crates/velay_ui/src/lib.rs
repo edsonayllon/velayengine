@@ -403,6 +403,112 @@ pub fn project_point(world: &World, point: glam::Vec3, w: f32, h: f32) -> Option
     Projector::new(world, w, h)?.project(point)
 }
 
+/// The world's first active camera as a view-projection matrix for a `w` x `h` pixel screen:
+/// what [`sprite_quads`] takes when there is no renderer's view to hand (hit testing).
+pub fn camera_view_proj(world: &World, w: f32, h: f32) -> Option<glam::Mat4> {
+    Projector::new(world, w, h).map(|p| p.vp)
+}
+
+/// One `Sprite` as it lands on screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteQuad {
+    pub entity: EntityId,
+    /// The middle of the picture, in pixels from the screen's top-left.
+    pub centre: [f32; 2],
+    /// Its width and height in pixels.
+    pub size: [f32; 2],
+    /// Its turn about `centre`, in radians clockwise on screen.
+    pub angle: f32,
+    /// The part of the texture shown, `[u0, v0, u1, v1]`, with flips and mirroring worked in
+    /// (`u0 > u1` is a picture drawn right to left).
+    pub uv: [f32; 4],
+    pub layer: i32,
+    /// Depth from the camera, 0 at its near plane to 1 at its far one.
+    pub depth: f32,
+}
+
+impl SpriteQuad {
+    /// Whether a pixel is inside the picture's (turned) box.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let (s, c) = self.angle.sin_cos();
+        let (dx, dy) = (x - self.centre[0], y - self.centre[1]);
+        // The point in the picture's own axes: turned back by the angle.
+        let (lx, ly) = (dx * c + dy * s, dy * c - dx * s);
+        lx.abs() <= self.size[0] * 0.5 && ly.abs() <= self.size[1] * 0.5
+    }
+}
+
+/// Every visible `Sprite` in `world` as it lands on a `w` x `h` pixel screen seen through
+/// `view_proj`, in draw order (later draws on top): by layer, then farthest first, then entity
+/// id. The renderer draws these and pointers hit-test them, so a tap lands on what is drawn.
+/// `image_size` gives a texture path's pixel size (`None` when unknown, taken as 1x1).
+pub fn sprite_quads(
+    world: &World,
+    view_proj: glam::Mat4,
+    w: f32,
+    h: f32,
+    image_size: &mut dyn FnMut(&str) -> Option<(u32, u32)>,
+) -> Vec<SpriteQuad> {
+    use glam::{Vec2, Vec3};
+    let sprites = world.view::<velay_core::Sprite>();
+    let mut out = Vec::with_capacity(sprites.len());
+    if sprites.is_empty() {
+        return out;
+    }
+    let globals = velay_core::global_transforms(world);
+    let to_px = |p: Vec3| -> Option<(Vec2, f32)> {
+        let c = view_proj * p.extend(1.0);
+        if c.w <= 1e-6 {
+            return None;
+        }
+        let n = c.truncate() / c.w;
+        Some((Vec2::new((n.x * 0.5 + 0.5) * w, (0.5 - n.y * 0.5) * h), n.z))
+    };
+    for (e, sp) in sprites.iter() {
+        if !sp.visible || sp.tint[3] <= 0.0 {
+            continue;
+        }
+        let tex = if sp.texture.is_empty() { (1, 1) } else { image_size(&sp.texture).unwrap_or((1, 1)) };
+        let [sw, sh] = sp.world_size(tex);
+        let m = globals
+            .get(&e)
+            .copied()
+            .unwrap_or_else(|| world.get::<velay_core::Transform>(e).unwrap_or_default().matrix());
+        // The picture's middle and its half-width and half-height as world vectors.
+        let mid = m.transform_point3(Vec3::new((0.5 - sp.pivot[0]) * sw, (0.5 - sp.pivot[1]) * sh, 0.0));
+        let right = m.transform_vector3(Vec3::X * sw * 0.5);
+        let up = m.transform_vector3(Vec3::Y * sh * 0.5);
+        let (Some((c, depth)), Some((px, _)), Some((py, _))) = (to_px(mid), to_px(mid + right), to_px(mid + up)) else {
+            continue;
+        };
+        if !(0.0..=1.0).contains(&depth) {
+            continue; // nearer than the near plane or past the far one
+        }
+        let (rx, ry) = (px - c, py - c);
+        let size = [rx.length() * 2.0, ry.length() * 2.0];
+        if size[0] <= 0.0 || size[1] <= 0.0 {
+            continue;
+        }
+        let [tx, ty, tw, th] = sp.texels(tex);
+        let (tex_w, tex_h) = (tex.0.max(1) as f32, tex.1.max(1) as f32);
+        let mut uv = [tx / tex_w, ty / tex_h, (tx + tw) / tex_w, (ty + th) / tex_h];
+        // On screen +y is down, so an unmirrored picture's up is anticlockwise of its right.
+        // A negative scale (or a turn to face away) mirrors it: it is drawn bottom up instead.
+        let mirrored = rx.perp_dot(ry) > 0.0;
+        if sp.flip[0] {
+            uv.swap(0, 2);
+        }
+        if sp.flip[1] != mirrored {
+            uv.swap(1, 3);
+        }
+        out.push(SpriteQuad { entity: e, centre: c.into(), size, angle: rx.y.atan2(rx.x), uv, layer: sp.layer, depth });
+    }
+    out.sort_by(|a, b| {
+        (a.layer, std::cmp::Reverse(a.depth.to_bits()), a.entity).cmp(&(b.layer, std::cmp::Reverse(b.depth.to_bits()), b.entity))
+    });
+    out
+}
+
 struct Projector {
     vp: glam::Mat4,
     w: f32,
@@ -421,10 +527,7 @@ impl Projector {
         let view = glam::Mat4::from_rotation_translation(rot, pos).inverse();
         // The camera's lens (its frame and shift), as the renderer applies it.
         let aspect = w.max(1.0) / h.max(1.0);
-        let (fov, shift) = cam.lens(aspect);
-        let proj = glam::camera::rh::proj::directx::perspective(fov, aspect, cam.near, cam.far);
-        let proj = glam::Mat4::from_translation(glam::Vec3::new(shift[0], shift[1], 0.0)) * proj;
-        Some(Projector { vp: proj * view, w, h })
+        Some(Projector { vp: cam.projection(aspect) * view, w, h })
     }
 
     fn project(&self, p: glam::Vec3) -> Option<[f32; 2]> {

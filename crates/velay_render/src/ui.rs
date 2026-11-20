@@ -339,6 +339,8 @@ enum Source {
     Atlas,
     /// A picture, by its id in [`Resources`].
     Texture(u32),
+    /// A picture sampled as pixel art: enlarged texels stay square (sprites).
+    Pixel(u32),
     /// A kept element's picture.
     Kept(EntityId),
 }
@@ -1008,6 +1010,61 @@ impl UiPass {
         self.flush(gpu, res, enc, target, format, w, h, timer, "ui");
     }
 
+    /// Draws the world's `Sprite`s over `target` as `view_proj` sees them, in their draw order
+    /// (`velay_ui::sprite_quads`). Returns how many were drawn; with none, nothing is recorded.
+    /// It uses the quad buffer the UI layers share: submit `enc` before the next of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sprites(
+        &mut self,
+        gpu: &Gpu,
+        res: &mut Resources,
+        world: &World,
+        view_proj: glam::Mat4,
+        enc: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        timer: &GpuTimer,
+    ) -> u32 {
+        let sprites = world.view::<velay_core::Sprite>();
+        if sprites.is_empty() {
+            return 0;
+        }
+        // Load the pictures first: their pixel size decides a sprite's size.
+        let mut ids: FxHashMap<EntityId, u32> = FxHashMap::default();
+        for (e, sp) in sprites.iter() {
+            if sp.visible && !sp.texture.is_empty() {
+                ids.insert(e, res.sprite_texture_for(&gpu.device, &gpu.queue, &sp.texture));
+            }
+        }
+        let placed = velay_ui::sprite_quads(world, view_proj, w as f32, h as f32, &mut |path| res.sprite_texture_size(path));
+        self.quads.clear();
+        self.batches.clear();
+        (self.clip, self.mask, self.turn, self.blend, self.break_batch) = (None, None, NO_TURN, Blend::Over, false);
+        for q in &placed {
+            let Some(sp) = sprites.get(q.entity) else { continue };
+            let id = ids.get(&q.entity).copied().unwrap_or(crate::resources::WHITE);
+            self.push(
+                if sp.smooth { Source::Texture(id) } else { Source::Pixel(id) },
+                Quad {
+                    rect: [q.centre[0] - q.size[0] * 0.5, q.centre[1] - q.size[1] * 0.5, q.size[0], q.size[1]],
+                    uv: q.uv,
+                    color: linear(sp.tint, 1.0),
+                    // An image's turn, nothing revealed through a mask, and 4: hard edges.
+                    color2: [q.angle, 0.0, 1.0, 4.0],
+                    params: [1.0, 0.0, 0.0, 0.0],
+                    radii: NO_RADII,
+                    extra: NO_EXTRA,
+                    paint: NO_PAINT,
+                    turn: NO_TURN,
+                },
+            );
+        }
+        self.flush(gpu, res, enc, target, format, w, h, timer, "sprites");
+        placed.len() as u32
+    }
+
     /// Quads and draw calls of the last layout drawn (the screen UI, right after its draw).
     pub fn screen_counts(&self) -> (u32, u32) {
         (self.quads.len() as u32, self.batches.len() as u32)
@@ -1354,6 +1411,7 @@ impl UiPass {
             let bg = match b.texture {
                 Source::Atlas => &self.atlas.bind_group,
                 Source::Texture(id) => &res.texture(id).bind_group,
+                Source::Pixel(id) => &res.texture(id).pixel_bind_group,
                 // A picture that was let go since the layout was built: nothing to lay down.
                 Source::Kept(e) => match self.pictures.get(&e) {
                     Some(p) => &p.bind_group,

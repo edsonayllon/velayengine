@@ -175,3 +175,32 @@ fn fuzzing_with_invariants_and_nothing_wrong_passes() {
         "{r:#}"
     );
 }
+
+/// A playtest taps a sprite in the middle of its picture, wherever its pivot puts that: a
+/// character standing on its feet (pivot at the bottom) is tapped on its body, not its soles.
+#[test]
+fn a_playtest_taps_a_sprite_on_its_picture() {
+    let dir = std::env::temp_dir().join(format!("velay_verify_test_{}_sprite_tap", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = Engine::new(GAME, Some(Project::create(&dir, "sprite_tap").unwrap())).unwrap();
+    e.call("world.apply_ops", json!({"ops": [
+        {"op": "spawn", "name": "cam", "components": {"Transform": {"translation": [0, 0, 100]}, "Camera": {"ortho_height": 720}}},
+        {"op": "spawn", "name": "hero", "components": {"Transform": {}, "Sprite": {"size": [40, 80], "pivot": [0.5, 0]}}},
+        // Right under the hero's feet, where its origin is: a tap there would land on this.
+        {"op": "spawn", "name": "floor", "components": {"Transform": {"translation": [0, -10, 0]}, "Sprite": {"size": [300, 20], "layer": 1}}},
+        {"op": "spawn", "name": "ghost", "components": {"Transform": {}, "Sprite": {"size": [10, 10], "visible": false}}}
+    ]}))
+    .unwrap();
+    let r = e
+        .call(
+            "playtest.run",
+            json!({"steps": [
+                {"tap": {"entity": "hero"}, "events": [{"kind": "tap", "name": "hero", "data": {"sprite": true}}]},
+                {"tap": {"entity": "floor"}, "events": [{"kind": "tap", "name": "floor"}]}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(r["passed"], true, "{r:#}");
+    let err = e.call("playtest.run", json!({"steps": [{"tap": {"entity": "ghost"}}]})).unwrap_err();
+    assert!(format!("{err:#}").contains("isn't drawn"), "{err:#}");
+}

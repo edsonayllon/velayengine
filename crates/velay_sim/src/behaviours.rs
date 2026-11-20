@@ -322,7 +322,84 @@ impl Default for Waypoints {
     }
 }
 
+/// Plays a `Sprite` through frames of its sheet: a walk cycle, a spinning coin, an explosion.
+/// Each tick it sets the entity's `Sprite.rect` to the frame that is due. Change `frames` (and
+/// set `time` back to 0) to switch from one animation to another.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct SpriteAnimation {
+    /// The frames in order, each `[x, y, width, height]` in texels of the sprite's texture (as
+    /// `Sprite.rect`): four 16-pixel frames in a row are `[0,0,16,16]`, `[16,0,16,16]`,
+    /// `[32,0,16,16]`, `[48,0,16,16]`.
+    pub frames: Vec<[f32; 4]>,
+    /// Frames shown per second.
+    pub fps: f32,
+    /// Start again after the last frame (the default). Otherwise, once the last frame has been
+    /// shown for its full time, it holds that frame, sets `playing` to false and emits a
+    /// `sprite_animation_end` event (an explosion despawns itself on it).
+    pub looping: bool,
+    /// Whether it is running. Set it to false to hold the current frame.
+    pub playing: bool,
+    /// Seconds played so far (written by the sim; set it to 0 to start over).
+    pub time: f32,
+}
+impl Component for SpriteAnimation {
+    const NAME: &'static str = "SpriteAnimation";
+}
+impl Default for SpriteAnimation {
+    fn default() -> Self {
+        SpriteAnimation { frames: Vec::new(), fps: 10.0, looping: true, playing: true, time: 0.0 }
+    }
+}
+
 // ----- systems -----
+
+/// System: steps every playing `SpriteAnimation` and shows its frame on the entity's `Sprite`.
+pub fn sprite_animations(world: &mut World) {
+    let dt = dt(world);
+    let mut shown: Vec<(EntityId, [f32; 4])> = Vec::new();
+    let mut ended = Vec::new();
+    {
+        let mut anims = world.view_mut::<SpriteAnimation>();
+        for e in sorted(&anims) {
+            let a = anims.get_mut(e).unwrap();
+            let n = a.frames.len();
+            if n == 0 {
+                continue;
+            }
+            // The frame for the time already played, then the clock moves on: a new animation
+            // shows its first frame for a whole frame's time.
+            let mut i = (a.time * a.fps.max(0.0) + 1e-4).floor() as usize;
+            if a.looping {
+                i %= n;
+            } else if i >= n {
+                // The last frame has had its whole time: hold it and say the animation is over.
+                i = n - 1;
+                if a.playing {
+                    a.playing = false;
+                    ended.push(e);
+                }
+            }
+            shown.push((e, a.frames[i]));
+            if a.playing {
+                a.time += dt;
+            }
+        }
+    }
+    // Only frames that changed are written: a mutable view marks its storage changed.
+    shown.retain(|(e, rect)| world.view::<velay_core::Sprite>().get(*e).is_some_and(|s| s.rect != *rect));
+    if !shown.is_empty() {
+        let mut sprites = world.view_mut::<velay_core::Sprite>();
+        for (e, rect) in shown {
+            if let Some(s) = sprites.get_mut(e) {
+                s.rect = rect;
+            }
+        }
+    }
+    for e in ended {
+        emit(world, "sprite_animation_end", Some(e), serde_json::Value::Null);
+    }
+}
 
 /// System: counts down `Timer`s and `Lifetime`s, emitting events and despawning expired entities.
 pub fn timers(world: &mut World) {

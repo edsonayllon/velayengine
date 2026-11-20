@@ -121,6 +121,15 @@ fn vs_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(ver
 // Above the horizon: horizon -> zenith, halfway at the band height; or, with a band colour,
 // horizon -> band (purest at the band height) -> zenith, so a warm band can sit low under a
 // cool ceiling without the two mixing to grey.
+// From a surface point toward the viewer. An orthographic view (`camera_pos.w` 0) sees every
+// point from the same direction.
+fn view_dir(world_pos: vec3f) -> vec3f {
+    if (frame.camera_pos.w < 0.5) {
+        return -frame.camera_fwd.xyz;
+    }
+    return normalize(frame.camera_pos.xyz - world_pos);
+}
+
 fn sky(dir: vec3f) -> vec3f {
     let y = dir.y;
     if (y >= 0.0) {
@@ -368,7 +377,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
             n = normalize(ts.x * i.tangent.xyz + ts.y * b + ts.z * i.normal);
         }
     }
-    let v = normalize(frame.camera_pos.xyz - i.world_pos);
+    let v = view_dir(i.world_pos);
     if (dot(geo_n, v) < 0.0) {
         n = -n; // two-sided lighting for planes and open meshes
     }
@@ -503,7 +512,11 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
         return vec4f(0.22, 0.22, 0.24, 1.0);
     }
     let far = frame.inv_view_proj * vec4f(i.ndc, 1.0, 1.0);
-    let dir = normalize(far.xyz / far.w - frame.camera_pos.xyz);
+    // An orthographic view looks one way everywhere: its sky is the one colour straight ahead.
+    var dir = frame.camera_fwd.xyz;
+    if (frame.camera_pos.w > 0.5) {
+        dir = normalize(far.xyz / far.w - frame.camera_pos.xyz);
+    }
     var c = sky(dir);
     let disc = frame.sky_params.y;
     if (frame.sun_dir.w > 0.5 && disc > 0.0) {
@@ -555,7 +568,7 @@ fn fs_water(i: VsOut) -> @location(0) vec4f {
     ) * frame.water.y * 0.006;
     let refl = textureSampleLevel(base_tex, base_sampler, clamp(uv + ripple, vec2f(0.001), vec2f(0.999)), 0.0).rgb;
     let n = normalize(i.normal);
-    let v = normalize(frame.camera_pos.xyz - i.world_pos);
+    let v = view_dir(i.world_pos);
     let nv = abs(dot(n, v));
     let fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
     // Painterly water: a floor of reflection even looking down, so the mirror reads at all.

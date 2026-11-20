@@ -17,6 +17,7 @@
 //! | [`Spin`], [`Bob`], [`Waypoints`] | transform animation (spinning, floating, patrols) |
 //! | [`Follow`], [`LookAt`] | track another entity's position / face it |
 //! | [`Timer`], [`Lifetime`] | timed events / timed despawn |
+//! | `Sprite` (in `velay_core`), [`SpriteAnimation`] | 2D pictures in the world, and their frame animation |
 //! | `ParticleEmitter` (in `velay_core`) | soft particles: dust, smoke, sparks; [`particles`] runs each one's clock |
 //! | [`AudioSource`], [`AudioListener`] | sound (windowed play only) |
 //!
@@ -40,13 +41,13 @@ pub mod store;
 mod util;
 
 pub use audio::{AudioEnabled, AudioListener, AudioSource, allow_audio, audio_output, enable_audio_output};
-pub use behaviours::{Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, Timer, Tween, TweenStart, Waypoints};
+pub use behaviours::{Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, SpriteAnimation, Timer, Tween, TweenStart, Waypoints};
 pub use camera::FollowCamera;
 pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};
 pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity};
-pub use pick::{Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray};
+pub use pick::{Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray, screen_ray_ortho, sprite_at};
 pub use pointer::{FocusRequest, PointerTarget, Pointers, request_focus, ui_layout};
 pub use rapier3d;
 
@@ -68,6 +69,7 @@ pub fn setup(world: &mut World) {
     world.register::<Follow>();
     world.register::<LookAt>();
     world.register::<Lifetime>();
+    world.register::<SpriteAnimation>();
     world.register::<Timer>();
     world.register::<Waypoints>();
     world.register::<AudioSource>();
@@ -86,7 +88,8 @@ pub fn setup(world: &mut World) {
 /// 2. `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
-///    (then `sim.particles` advances each `ParticleEmitter`'s clock)
+///    (then `sim.particles` advances each `ParticleEmitter`'s clock and `sim.sprites` shows
+///    each `SpriteAnimation`'s frame)
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
@@ -103,6 +106,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("auth.test", store::test_auth)
         .add("sim.timers", behaviours::timers)
         .add("sim.particles", particles::particles)
+        .add("sim.sprites", behaviours::sprite_animations)
         .add("sim.animate", behaviours::animate)
         .add("physics.sync", physics::physics_sync)
         .add("physics.characters", character::character_move)

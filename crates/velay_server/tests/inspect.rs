@@ -101,3 +101,46 @@ fn inspect_rejects_unknown_params() {
     let err = e.call("view.inspect", json!({"entites": ["back"]})).unwrap_err();
     assert!(format!("{err:#}").contains("entites"), "{err:#}");
 }
+
+/// A 2D scene through an orthographic camera: sprites report where they land, what is drawn
+/// over them and whether they are on screen, and a point names the topmost sprite there.
+#[test]
+fn inspect_reports_sprites() {
+    let dir = std::env::temp_dir().join(format!("velay_inspect_test_{}_sprites", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = Engine::new(Game::empty(), Some(Project::create(&dir, "sprites").unwrap())).unwrap();
+    e.call("world.apply_ops", json!({"ops": [
+        {"op": "spawn", "name": "cam", "components": {"Transform": {"translation": [0, 0, 100]}, "Camera": {"ortho_height": 720}}},
+        {"op": "spawn", "name": "floor", "components": {"Transform": {}, "Sprite": {"size": [200, 100]}}},
+        {"op": "spawn", "name": "hero", "components": {"Transform": {"translation": [50, 0, 0]}, "Sprite": {"size": [40, 60], "layer": 5}}},
+        {"op": "spawn", "name": "edge", "components": {"Transform": {"translation": [640, 0, 0]}, "Sprite": {"size": [100, 100]}}},
+        {"op": "spawn", "name": "away", "components": {"Transform": {"translation": [5000, 0, 0]}, "Sprite": {"size": [10, 10]}}},
+        {"op": "spawn", "name": "ghost", "components": {"Transform": {}, "Sprite": {"size": [10, 10], "visible": false}}}
+    ]}))
+    .unwrap();
+    if !has_gpu(&e) {
+        return;
+    }
+    let r = e
+        .call("view.inspect", json!({"entities": ["floor", "hero", "edge", "away", "ghost"], "points": [[690, 360], [560, 360], [20, 20]]}))
+        .unwrap();
+    assert_eq!(r["camera"]["ortho_height"], 720.0, "{:#}", r["camera"]);
+    let ents = &r["entities"];
+    let hero = by_name(ents, "hero");
+    assert_eq!((&hero["state"], &hero["sprite"], &hero["layer"]), (&json!("on_screen"), &json!(true), &json!(5)), "{hero:#}");
+    assert_eq!(hero["center_px"], json!([690.0, 360.0]));
+    assert_eq!(hero["size_px"], json!([40.0, 60.0]));
+    assert!(hero.get("covered_at_center_by").is_none(), "nothing is over the hero: {hero:#}");
+    let floor = by_name(ents, "floor");
+    assert_eq!(floor["bbox"], json!([540.0, 310.0, 200.0, 100.0]));
+    assert!(floor.get("covered_at_center_by").is_none(), "the hero is beside the floor's middle: {floor:#}");
+    let edge = by_name(ents, "edge");
+    assert_eq!((&edge["state"], &edge["shown_fraction"]), (&json!("partly_off_screen"), &json!(0.5)), "{edge:#}");
+    assert_eq!(by_name(ents, "away")["state"], "off_screen");
+    assert_eq!(by_name(ents, "ghost")["state"], "not_drawn");
+    // On the hero (over the floor), on the floor alone, and on nothing.
+    let pts = r["points"].as_array().unwrap();
+    assert_eq!(pts[0]["sprite"]["name"], "hero");
+    assert_eq!(pts[1]["sprite"]["name"], "floor");
+    assert!(pts[2].get("sprite").is_none());
+}

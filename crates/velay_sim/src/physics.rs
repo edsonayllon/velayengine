@@ -60,6 +60,13 @@ pub struct RigidBody {
     pub gravity_scale: f32,
     /// Prevents the body from rotating (useful for upright NPCs and pickups).
     pub lock_rotation: bool,
+    /// Keeps the body in the XY plane, for 2D games: it never moves along Z and turns only
+    /// about Z, whatever hits it. Give a `Sprite` body an explicit box or sphere `Collider`
+    /// sized to its picture (an `auto` collider fits a mesh, not a sprite), and set
+    /// `PhysicsSettings.gravity` to suit the world's units (at one unit per pixel, something
+    /// like `[0, -1500, 0]`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub flat: bool,
     /// Continuous collision detection: stops fast, small bodies tunnelling through thin walls.
     pub ccd: bool,
 }
@@ -76,6 +83,7 @@ impl Default for RigidBody {
             angular_damping: 0.05,
             gravity_scale: 1.0,
             lock_rotation: false,
+            flat: false,
             ccd: false,
         }
     }
@@ -679,7 +687,7 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             statics.retain(|_, c| c.key.parent.is_none_or(|(p, _, _)| p != e));
         }
 
-        let vel = vels.get(e).copied().or(keep_vel).unwrap_or_default();
+        let vel = in_plane(&cfg, vels.get(e).copied().or(keep_vel).unwrap_or_default());
         let mut rb = RigidBodyBuilder::new(body_type(kind))
             .pose(rpose(wp.translation, wp.rotation))
             .linear_damping(cfg.linear_damping.max(0.0))
@@ -689,6 +697,9 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             .user_data(e.0 as u128);
         if kind == BodyKind::Dynamic {
             rb = rb.linvel(rv(Vec3::from_array(vel.linear))).angvel(rv(Vec3::from_array(vel.angular)));
+        }
+        if cfg.flat {
+            rb = rb.enabled_translations(true, true, false).enabled_rotations(false, false, true);
         }
         if cfg.lock_rotation || is_char {
             rb = rb.lock_rotations();
@@ -791,11 +802,21 @@ fn update_body(rapier: &mut PhysicsWorld, entry: &mut BodyEntry, wp: &WorldPose,
         && let Some(v) = vel
         && Some(*v) != entry.last_vel
     {
-        body.set_linvel(rv(Vec3::from_array(v.linear)), true);
-        body.set_angvel(rv(Vec3::from_array(v.angular)), true);
+        let set = in_plane(&entry.cfg, *v);
+        body.set_linvel(rv(Vec3::from_array(set.linear)), true);
+        body.set_angvel(rv(Vec3::from_array(set.angular)), true);
         entry.last_vel = Some(*v);
         entry.asleep = false;
     }
+}
+
+/// A velocity as a body may take it: a `flat` body's has nothing along Z and turns only about Z.
+/// Locked axes stop forces and contacts, not a velocity handed to the body, so that is cut here.
+fn in_plane(cfg: &RigidBody, v: Velocity) -> Velocity {
+    if !cfg.flat {
+        return v;
+    }
+    Velocity { linear: [v.linear[0], v.linear[1], 0.0], angular: [0.0, 0.0, v.angular[2]] }
 }
 
 /// Kinematic bodies with a `Velocity` move their `Transform` by it (moving platforms, conveyors).

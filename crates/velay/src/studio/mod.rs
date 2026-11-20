@@ -1957,7 +1957,12 @@ impl Studio {
                 // Undo the lens shift: the ray goes through the point as the unshifted camera saw it.
                 let x0 = x - view.shift[0] * w as f32 * 0.5;
                 let y0 = y + view.shift[1] * h as f32 * 0.5;
-                let ray = velay_sim::screen_ray(view.eye, view.rotation, view.fov_y_deg, [x0, y0], [w as f32, h as f32]);
+                let (at, screen) = ([x0, y0], [w as f32, h as f32]);
+                let ray = if view.is_ortho() {
+                    velay_sim::screen_ray_ortho(view.eye, view.rotation, view.ortho_height, at, screen)
+                } else {
+                    velay_sim::screen_ray(view.eye, view.rotation, view.fov_y_deg, at, screen)
+                };
                 self.pointing = velay_sim::raycast(world, ray, f32::MAX).map(|hit| {
                     self.glow.insert(hit.entity, Instant::now());
                     (hit.entity, hit.name.clone().unwrap_or_else(|| format!("entity {}", hit.entity)), hit.point)

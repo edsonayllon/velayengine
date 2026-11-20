@@ -362,6 +362,12 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => {
                 self.input.mouse_button(self.cursor.0, self.cursor.1, state == ElementState::Pressed);
             }
+            // The other buttons are held actions, like keys: the left button is the pointer.
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(n) = super::input::mouse_action(button) {
+                    self.input.key(super::input::Key::Named(n), state == ElementState::Pressed);
+                }
+            }
             // Wheel down (negative y) shows content further down. A wheel scrolls by the line;
             // by the pixel is two fingers on a trackpad, which the game hears as a pan.
             WindowEvent::MouseWheel { delta, .. } => match delta {

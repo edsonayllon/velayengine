@@ -124,6 +124,9 @@ pub(crate) struct GpuModel {
 pub(crate) struct GpuTexture {
     /// The texture alone with the material sampler (UI images, the mirrored view's layout).
     pub bind_group: wgpu::BindGroup,
+    /// The texture with the pixel sampler: enlarged texels stay square and nothing wraps
+    /// (sprites that aren't `smooth`).
+    pub pixel_bind_group: wgpu::BindGroup,
     pub view: wgpu::TextureView,
     /// Width and height in pixels (of the uploaded image, before any downsampling for mips).
     pub size: (u32, u32),
@@ -199,6 +202,8 @@ pub(crate) struct Resources {
     set_of: FxHashMap<Maps, u32>,
     free_sets: Vec<u32>,
     sampler: wgpu::Sampler,
+    /// Nearest when enlarged, averaged when shrunk, clamped at the edges: pixel art.
+    pixel_sampler: wgpu::Sampler,
     pub asset_root: Option<PathBuf>,
     /// Morph deltas of every model that has targets (see [`MorphInfo`]), by model id.
     morph_blocks: std::collections::BTreeMap<u32, Vec<[f32; 4]>>,
@@ -271,6 +276,13 @@ impl Resources {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        let pixel_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pixel"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mip"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mip.wgsl").into()),
@@ -328,6 +340,7 @@ impl Resources {
             sets: Vec::new(),
             set_of: FxHashMap::default(),
             free_sets: Vec::new(),
+            pixel_sampler,
             sampler,
             asset_root: None,
             morph_blocks: Default::default(),
@@ -388,6 +401,18 @@ impl Resources {
 
     pub fn model(&self, id: u32) -> &GpuModel {
         self.models[id as usize].as_ref().expect("live model id")
+    }
+
+    /// A texture's bind group with the pixel sampler (`GpuTexture::pixel_bind_group`).
+    fn pixel_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pixel texture"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.pixel_sampler) },
+            ],
+        })
     }
 
     pub fn texture(&self, id: u32) -> &GpuTexture {
@@ -510,13 +535,33 @@ impl Resources {
 
     /// The texture for a project path, loading or reloading it as needed (white when missing).
     pub fn texture_for(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> u32 {
+        self.texture_file(device, queue, key, key, false)
+    }
+
+    /// [`Resources::texture_for`] for a `Sprite`: the same file, uploaded with the picture's
+    /// colour carried into its clear texels (`bleed_into_clear`), so a sprite shown smaller or
+    /// between pixels has no dark rim. It is a texture of its own: screen UI keeps the file as
+    /// it is (`UiImage.soften` spreads a picture by those dark texels).
+    pub fn sprite_texture_for(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> u32 {
+        self.texture_file(device, queue, &sprite_key(key), key, true)
+    }
+
+    /// Pixel size of a texture [`Resources::sprite_texture_for`] has loaded.
+    pub fn sprite_texture_size(&self, key: &str) -> Option<(u32, u32)> {
+        self.texture_size(&sprite_key(key))
+    }
+
+    /// The texture kept under `slot` for the file at project path `key`, loading or reloading
+    /// it as needed (white when missing); `bleed` carries colour into its clear texels.
+    fn texture_file(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: &str, path_key: &str, bleed: bool) -> u32 {
+        let key = slot;
         let now = Instant::now();
         if let Some(slot) = self.texture_files.get(key)
             && slot.checked.is_some_and(|t| now.duration_since(t) < POLL)
         {
             return slot.id.unwrap_or(WHITE);
         }
-        let path = self.resolve(key);
+        let path = self.resolve(path_key);
         let stamp = velay_assets::file_stamp(&path);
         if let Some(slot) = self.texture_files.get_mut(key) {
             slot.checked = Some(now);
@@ -531,13 +576,16 @@ impl Resources {
             assets::load_image(&path)
         };
         let (id, error) = match result {
-            Ok(img) => {
+            Ok(mut img) => {
                 if let Some(old) = old {
                     self.free_texture(old);
                 }
+                if bleed {
+                    bleed_into_clear(&mut img);
+                }
                 (Some(self.upload_texture(device, queue, &img, false)), None)
             }
-            Err(e) => (old, Some(format!("{key}: {e:#}"))),
+            Err(e) => (old, Some(format!("{path_key}: {e:#}"))),
         };
         self.set_error(true, key, error.is_some());
         self.texture_files.insert(key.to_string(), Slot { path: Some(path), stamp, checked: Some(now), id, error });
@@ -821,7 +869,8 @@ impl Resources {
             .collect();
         // A resized panel gets a new slot: material sets built on the old view stay valid until
         // they're dropped with their buckets, so the old slot is not reused.
-        self.textures.push(Some(GpuTexture { bind_group, view, size: (w, h) }));
+        let pixel_bind_group = self.pixel_group(device, &view);
+        self.textures.push(Some(GpuTexture { bind_group, pixel_bind_group, view, size: (w, h) }));
         let id = (self.textures.len() - 1) as u32;
         self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources });
         id
@@ -910,7 +959,8 @@ impl Resources {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        let t = GpuTexture { bind_group, view, size: (w, h) };
+        let pixel_bind_group = self.pixel_group(device, &view);
+        let t = GpuTexture { bind_group, pixel_bind_group, view, size: (w, h) };
         match self.free_textures.pop() {
             Some(id) => {
                 self.textures[id as usize] = Some(t);
@@ -1030,6 +1080,59 @@ fn load_model_file(path: &Path) -> Result<ModelData> {
     match ext.as_str() {
         "glb" | "gltf" => assets::load_gltf(path),
         _ => bail!("unsupported mesh asset type .{ext} (use .glb or .gltf)"),
+    }
+}
+
+/// The slot a sprite's copy of a texture file is kept under (see `sprite_texture_for`): a name
+/// no project path can be.
+fn sprite_key(key: &str) -> String {
+    format!("\u{0}sprite:{key}")
+}
+
+/// Gives the fully clear texels next to a picture the colour of the picture beside them (their
+/// alpha stays 0, so they still show nothing). Files store clear texels as black; sampled between
+/// texels or shrunk, that black would mix into the picture's rim as a dark outline. A few passes
+/// carry the colour four texels out: enough for the blend at an edge and for a picture shown at
+/// a quarter of its size (smaller still, the rim darkens a little again). An image with no clear texels, or
+/// none beside painted ones, is left as it is.
+fn bleed_into_clear(img: &mut image::RgbaImage) {
+    let (w, h) = img.dimensions();
+    if !img.pixels().any(|p| p[3] == 0) {
+        return;
+    }
+    // Texels that have a colour to give: painted ones, then those filled in earlier passes.
+    let mut known: Vec<bool> = img.pixels().map(|p| p[3] > 0).collect();
+    for _ in 0..4 {
+        let mut filled: Vec<(u32, u32, [u8; 3])> = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                if known[(y * w + x) as usize] {
+                    continue;
+                }
+                let (mut sum, mut n) = ([0u32; 3], 0u32);
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 || !known[(ny as u32 * w + nx as u32) as usize] {
+                        continue;
+                    }
+                    let p = img.get_pixel(nx as u32, ny as u32).0;
+                    for c in 0..3 {
+                        sum[c] += p[c] as u32;
+                    }
+                    n += 1;
+                }
+                if let Some(c) = sum[0].checked_div(n).zip(sum[1].checked_div(n)).zip(sum[2].checked_div(n)) {
+                    filled.push((x, y, [c.0.0 as u8, c.0.1 as u8, c.1 as u8]));
+                }
+            }
+        }
+        if filled.is_empty() {
+            break;
+        }
+        for (x, y, c) in filled {
+            img.put_pixel(x, y, image::Rgba([c[0], c[1], c[2], 0]));
+            known[(y * w + x) as usize] = true;
+        }
     }
 }
 

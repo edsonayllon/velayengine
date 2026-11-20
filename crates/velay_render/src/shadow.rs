@@ -55,6 +55,9 @@ pub(crate) struct Cover {
     /// The largest tangents off the axis, each way.
     pub tan_x: f32,
     pub tan_y: f32,
+    /// Half the view's width and height at every depth, for an orthographic view (whose
+    /// tangents are zero); zero for a perspective one.
+    pub half: [f32; 2],
     /// Extra radius, for eyes either side of `eye`.
     pub pad: f32,
 }
@@ -62,6 +65,19 @@ pub(crate) struct Cover {
 impl Cover {
     /// One view. A lens shift pushes one edge further off the axis, so the tangents include it.
     pub fn of(view: &View, aspect: f32) -> Cover {
+        if view.is_ortho() {
+            let (height, shift) = velay_core::ortho_lens(view.ortho_height, view.shift, view.frame, aspect);
+            return Cover {
+                eye: view.eye,
+                rotation: view.rotation,
+                near: view.near,
+                far: view.far,
+                tan_x: 0.0,
+                tan_y: 0.0,
+                half: [height * 0.5 * aspect * (1.0 + shift[0].abs()), height * 0.5 * (1.0 + shift[1].abs())],
+                pad: 0.0,
+            };
+        }
         let tan_y = (view.fov_y_deg.to_radians() * 0.5).tan();
         Cover {
             eye: view.eye,
@@ -70,6 +86,7 @@ impl Cover {
             far: view.far,
             tan_x: tan_y * aspect * (1.0 + view.shift[0].abs()),
             tan_y: tan_y * (1.0 + view.shift[1].abs()),
+            half: [0.0; 2],
             pad: 0.0,
         }
     }
@@ -89,6 +106,7 @@ impl Cover {
             far: ca.far.max(cb.far),
             tan_x: ca.tan_x.max(cb.tan_x),
             tan_y: ca.tan_y.max(cb.tan_y),
+            half: [ca.half[0].max(cb.half[0]), ca.half[1].max(cb.half[1])],
             pad: (a.eye - b.eye).length() * 0.5,
         })
     }
@@ -122,7 +140,11 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
     let gap = (view.eye.clamp(lo, hi) - view.eye).length();
     let split_near = near.max(gap.min(far * 0.25)).max(0.5);
 
-    let spread2 = view.tan_x * view.tan_x + view.tan_y * view.tan_y;
+    // How far the view's corner is off its axis at depth `d`, squared.
+    let off2 = |d: f32| {
+        let (x, y) = (view.tan_x * d + view.half[0], view.tan_y * d + view.half[1]);
+        x * x + y * y
+    };
 
     let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let light_view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, dir, up);
@@ -151,7 +173,7 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
         // Bounding sphere of the frustum slice [start, end]: centered on the view axis, so its
         // radius depends only on the slice, never on where the camera looks.
         let mid = (start + end) * 0.5;
-        let r_at = |d: f32| ((d - mid) * (d - mid) + d * d * spread2).sqrt();
+        let r_at = |d: f32| ((d - mid) * (d - mid) + off2(d)).sqrt();
         let radius = r_at(start).max(r_at(end)) + view.pad;
         let radius = (radius * 16.0).ceil() / 16.0;
         let center_ws = view.eye + fwd * mid;
@@ -219,6 +241,33 @@ mod stereo_tests {
             for depth in [start, cascade.split] {
                 for (x, y) in [(l, u), (r, u), (l, d), (r, d)] {
                     let p = c.light_rot * (v.eye + Vec3::new(x * depth, y * depth, -depth));
+                    let reach = cascade.radius + cascade.texel;
+                    assert!(
+                        (p.x - cascade.center.x).abs() <= reach && (p.y - cascade.center.y).abs() <= reach,
+                        "corner ({x}, {y}) at depth {depth} is outside the cascade ending at {}",
+                        cascade.split
+                    );
+                }
+            }
+            start = cascade.split;
+        }
+    }
+
+    /// An orthographic view is a box, as wide at its near plane as at its far one: every
+    /// corner of every slice lands inside that slice's cascade.
+    #[test]
+    fn an_orthographic_view_is_fully_inside_its_cascades() {
+        let mut v = View::look_at(Vec3::new(0.0, 20.0, 30.0), Vec3::new(0.0, 0.0, -10.0), 50.0);
+        v.ortho_height = 24.0;
+        v.far = 200.0;
+        let aspect = 16.0 / 9.0;
+        let c = fit(&v, aspect, sun(), SCENE.0, SCENE.1);
+        let (hw, hh) = (12.0 * aspect, 12.0);
+        let mut start = v.near;
+        for cascade in &c.list[..c.count] {
+            for depth in [start, cascade.split] {
+                for (x, y) in [(-hw, hh), (hw, hh), (-hw, -hh), (hw, -hh)] {
+                    let p = c.light_rot * (v.eye + v.rotation * Vec3::new(x, y, -depth));
                     let reach = cascade.radius + cascade.texel;
                     assert!(
                         (p.x - cascade.center.x).abs() <= reach && (p.y - cascade.center.y).abs() <= reach,

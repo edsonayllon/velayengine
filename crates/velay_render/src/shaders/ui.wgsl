@@ -710,6 +710,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         }
         let d = shape(i) + sketch_d;
         var fill = clamp(0.5 - d, 0.0, 1.0);
+        if ((has & 4u) != 0u) {
+            // A sprite: the whole quad, with no softened edge, so tiles laid side by side
+            // meet without a seam wherever they land between pixels.
+            fill = 1.0;
+        }
         if ((has & 1u) != 0u) {
             // Shown through a mask: where the mask is at most how far the reveal has got, with
             // a soft edge. The mask is a picture like any other, stored for display; what it

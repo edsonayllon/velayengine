@@ -46,6 +46,10 @@ pub struct Hit {
     /// the entity's own axes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub face: Option<&'static str>,
+    /// The hit is on a `Sprite`, not a mesh: `uv` is then where on the picture's box it
+    /// landed, `[0, 0]` its top-left corner to `[1, 1]` its bottom-right as it is drawn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sprite: bool,
 }
 
 /// The faces of [`velay_core::mesh::cube`] in the order it builds them, two triangles each.
@@ -61,6 +65,16 @@ pub fn screen_ray(eye: Vec3, rotation: Quat, fov_y_deg: f32, pos: [f32; 2], scre
     Ray::new(eye, rotation * local)
 }
 
+/// The ray through a screen position for an orthographic camera whose screen height shows
+/// `height` world units (`Camera::ortho_height`): it starts on the camera's plane, under the
+/// position, and runs straight along the camera's -Z, parallel to every other.
+pub fn screen_ray_ortho(eye: Vec3, rotation: Quat, height: f32, pos: [f32; 2], screen: [f32; 2]) -> Ray {
+    let (w, h) = (screen[0].max(1.0), screen[1].max(1.0));
+    let ndc = Vec2::new(pos[0] / w * 2.0 - 1.0, 1.0 - pos[1] / h * 2.0);
+    let local = Vec3::new(ndc.x * height * 0.5 * (w / h), ndc.y * height * 0.5, 0.0);
+    Ray::new(eye + rotation * local, rotation * Vec3::NEG_Z)
+}
+
 /// The ray through a screen position from the world's first active [`Camera`]. `None` when the
 /// world has no active camera (the renderer's auto-framed view is a preview, not a game camera).
 pub fn camera_ray(world: &World, pos: [f32; 2], screen: [f32; 2]) -> Option<Ray> {
@@ -70,9 +84,57 @@ pub fn camera_ray(world: &World, pos: [f32; 2], screen: [f32; 2]) -> Option<Ray>
     let (_, rot, pos3) = m.to_scale_rotation_translation();
     // The lens for this screen (a framed camera's depends on its shape), then the lens shift
     // undone: the ray goes through the point as the unshifted lens saw it.
-    let (fov, shift) = cam.lens(screen[0].max(1.0) / screen[1].max(1.0));
-    let pos = [pos[0] - shift[0] * screen[0].max(1.0) * 0.5, pos[1] + shift[1] * screen[1].max(1.0) * 0.5];
-    Some(screen_ray(pos3, rot, fov.to_degrees(), pos, screen))
+    let aspect = screen[0].max(1.0) / screen[1].max(1.0);
+    let unshift = |shift: [f32; 2]| [pos[0] - shift[0] * screen[0].max(1.0) * 0.5, pos[1] + shift[1] * screen[1].max(1.0) * 0.5];
+    if cam.ortho_height > 0.0 {
+        let (height, shift) = velay_core::ortho_lens(cam.ortho_height, cam.shift, cam.frame, aspect);
+        return Some(screen_ray_ortho(pos3, rot, height, unshift(shift), screen));
+    }
+    let (fov, shift) = cam.lens(aspect);
+    Some(screen_ray(pos3, rot, fov.to_degrees(), unshift(shift), screen))
+}
+
+/// The topmost `Sprite` drawn under a screen position, seen from the world's first active
+/// [`Camera`]: the one a player would say they tapped. A sprite's whole box counts, clear texels
+/// included. `image_size` gives a texture path's pixel size (as `velay_ui::sprite_quads` takes).
+pub fn sprite_at(
+    world: &World,
+    pos: [f32; 2],
+    screen: [f32; 2],
+    image_size: &mut dyn FnMut(&str) -> Option<(u32, u32)>,
+) -> Option<Hit> {
+    if world.view::<velay_core::Sprite>().is_empty() {
+        return None;
+    }
+    let (w, h) = (screen[0].max(1.0), screen[1].max(1.0));
+    let vp = velay_ui::camera_view_proj(world, w, h)?;
+    let quads = velay_ui::sprite_quads(world, vp, w, h, image_size);
+    let q = quads.iter().rev().find(|q| q.contains(pos[0], pos[1]))?;
+    // Where on the picture, in its own upright axes.
+    let (s, c) = q.angle.sin_cos();
+    let (dx, dy) = (pos[0] - q.centre[0], pos[1] - q.centre[1]);
+    let uv = [(dx * c + dy * s) / q.size[0] + 0.5, (dy * c - dx * s) / q.size[1] + 0.5];
+    // Where the pointer's ray meets the sprite's plane.
+    let m = global_transforms(world).get(&q.entity).copied().unwrap_or(Mat4::IDENTITY);
+    let at = m.w_axis.truncate();
+    let ray = camera_ray(world, pos, screen)?;
+    let mut normal = m.z_axis.truncate().normalize_or(Vec3::Z);
+    if normal.dot(ray.dir) > 0.0 {
+        normal = -normal;
+    }
+    let facing = normal.dot(ray.dir);
+    let distance = if facing.abs() > 1e-6 { (at - ray.origin).dot(normal) / facing } else { (at - ray.origin).dot(ray.dir) };
+    Some(Hit {
+        entity: q.entity,
+        name: world.name(q.entity).map(str::to_string),
+        point: (ray.origin + ray.dir * distance).into(),
+        normal: normal.into(),
+        distance,
+        triangle: 0,
+        uv,
+        face: None,
+        sprite: true,
+    })
 }
 
 /// The nearest visible mesh along `ray` within `max_distance`. Ties go to the lower entity id, so
@@ -144,6 +206,7 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
         triangle,
         uv: uv.to_array(),
         face: is_cube.then(|| CUBE_FACES.get(triangle as usize / 2).copied()).flatten(),
+        sprite: false,
     })
 }
 

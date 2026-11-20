@@ -121,7 +121,24 @@ impl Engine {
         let view: View = Engine::views(&world, &specs)?.remove(0);
         let root = self.project.as_ref().map(|p| p.root.clone());
         let layout = layout_for(&world, root.as_deref(), width as f32, height as f32);
-        let mesh_ids: Vec<EntityId> = ids.iter().copied().filter(|e| layout.get(*e).is_none()).collect();
+        // Sprites as they land on screen, in draw order (the last is on top).
+        let aspect = width as f32 / height as f32;
+        let sprites = velay_ui::sprite_quads(
+            &world,
+            view.proj_matrix(aspect) * view.view_matrix(),
+            width as f32,
+            height as f32,
+            &mut |path| {
+                image::image_dimensions(match &root {
+                    Some(r) => r.join(path),
+                    None => path.into(),
+                })
+                .ok()
+            },
+        );
+        let is_sprite = |e: EntityId| world.has::<velay_core::Sprite>(e);
+        let mesh_ids: Vec<EntityId> =
+            ids.iter().copied().filter(|e| layout.get(*e).is_none() && !is_sprite(*e)).collect();
         let solo: Vec<Vec<EntityId>> = mesh_ids.iter().map(|e| vec![*e]).collect();
         let rendered = self.gpu()?.inspect(world.clone(), view, solo, width, height)?;
         let img = &rendered.images[0].0;
@@ -142,6 +159,45 @@ impl Engine {
             if let Some(s) = solos[i].coverage().get(&e) {
                 grow(s.bbox);
             }
+        }
+        for &e in ids.iter().filter(|e| layout.get(**e).is_none() && is_sprite(**e)) {
+            // A sprite that isn't among those drawn is hidden, clear, or outside the camera's depth.
+            let Some(q) = sprites.iter().find(|q| q.entity == e) else {
+                entities.push(json!({"entity": e, "name": name(e), "sprite": true, "state": "not_drawn"}));
+                continue;
+            };
+            // Its box on screen (of the turned picture), and how much of that the screen shows.
+            let (s, c) = q.angle.sin_cos();
+            let (hw, hh) = (q.size[0] * 0.5, q.size[1] * 0.5);
+            let (ex, ey) = ((hw * c).abs() + (hh * s).abs(), (hw * s).abs() + (hh * c).abs());
+            let bbox = [q.centre[0] - ex, q.centre[1] - ey, ex * 2.0, ey * 2.0];
+            let shown = velay_ui::intersect(bbox, [0.0, 0.0, width as f32, height as f32]);
+            let fraction = shown.map(|s| s[2] * s[3]).unwrap_or(0.0) / (bbox[2] * bbox[3]).max(1e-6);
+            let state = if shown.is_none() {
+                "off_screen"
+            } else if fraction < 0.999 {
+                "partly_off_screen"
+            } else {
+                "on_screen"
+            };
+            // Sprites drawn after it whose boxes reach its middle are over it there.
+            let after = sprites.iter().skip_while(|o| o.entity != e).skip(1);
+            let over: Vec<Value> = after
+                .filter(|o| o.contains(q.centre[0], q.centre[1]))
+                .map(|o| json!({"entity": o.entity, "name": name(o.entity)}))
+                .collect();
+            let mut r = json!({
+                "entity": e, "name": name(e), "sprite": true, "state": state,
+                "center_px": q.centre.map(r1), "size_px": q.size.map(r1), "turn_deg": r1(q.angle.to_degrees()),
+                "bbox": bbox.map(r1), "shown_fraction": r1(fraction * 10.0) / 10.0, "layer": q.layer,
+            });
+            if !over.is_empty() {
+                r["covered_at_center_by"] = json!(over);
+            }
+            if let Some(b) = shown {
+                grow([b[0] as u32, b[1] as u32, (b[0] + b[2]) as u32, (b[1] + b[3]) as u32]);
+            }
+            entities.push(r);
         }
         for &e in ids.iter().filter(|e| layout.get(**e).is_some()) {
             let el = layout.get(e).unwrap();
@@ -193,6 +249,10 @@ impl Engine {
                 if let Some(ui) = layout.hit(x, y) {
                     r["ui"] = json!({"entity": ui, "name": name(ui)});
                 }
+                // The topmost sprite there: sprites are drawn over the meshes reported below.
+                if let Some(q) = sprites.iter().rev().find(|q| q.contains(x, y)) {
+                    r["sprite"] = json!({"entity": q.entity, "name": name(q.entity), "layer": q.layer});
+                }
                 match full.id_at(px, py) {
                     Some(e) => {
                         r["entity"] = json!(e);
@@ -233,7 +293,11 @@ impl Engine {
 
         let mut out = json!({
             "target": t.label(), "width": width, "height": height,
-            "camera": {"eye": view.eye.to_array().map(r3), "fov": view.fov_y_deg},
+            "camera": if view.is_ortho() {
+                json!({"eye": view.eye.to_array().map(r3), "ortho_height": view.ortho_height})
+            } else {
+                json!({"eye": view.eye.to_array().map(r3), "fov": view.fov_y_deg})
+            },
             "entities": entities, "points": points, "ui": ui_summary,
             "issues": issues, "ms": round3(t0.elapsed().as_secs_f64() * 1000.0),
         });

@@ -85,6 +85,95 @@ fn a_tap_on_a_cube_names_the_face_and_cell() {
     assert_eq!(kinds(&ev), ["pointer_down", "pointer_up"]);
 }
 
+/// An orthographic camera 720 units tall on a 720-pixel screen: a world unit is a pixel, the
+/// camera's position is the middle of the screen, and a tap picks what is drawn under it at any
+/// depth. Where a point projects and where a tap there lands agree.
+#[test]
+fn an_orthographic_camera_picks_a_unit_per_pixel() {
+    let (mut w, mut s) = new_world();
+    spawn(&mut w, "camera", json!({"Transform": {"translation": [100, 50, 10]}, "Camera": {"ortho_height": 720}}));
+    let cube = json!({"shape": "cube", "size": [20, 20, 20]});
+    spawn(&mut w, "crate", json!({"Transform": {"translation": [300, 200, 0]}, "MeshRenderer": {"mesh": cube}}));
+    // 200 right of and 150 above the camera, so right of and above the screen's middle.
+    let at = velay_ui::project_point(&w, glam::Vec3::new(300.0, 200.0, 0.0), SCREEN[0], SCREEN[1]).unwrap();
+    assert!((at[0] - 840.0).abs() < 0.01 && (at[1] - 210.0).abs() < 0.01, "{at:?}");
+    let ray = velay_sim::camera_ray(&w, at, SCREEN).unwrap();
+    assert!((ray.origin - glam::Vec3::new(300.0, 200.0, 10.0)).length() < 0.01, "{:?}", ray.origin);
+    assert!((ray.dir - glam::Vec3::NEG_Z).length() < 1e-5, "{:?}", ray.dir);
+
+    let ev = tap_at(&mut w, &mut s, at);
+    let tap = ev.iter().find(|e| e.kind == "tap").expect("the tap lands on the crate");
+    assert_eq!(tap.name.as_deref(), Some("crate"));
+    assert_eq!(tap.data["face"], "+z");
+    // 9 pixels from its middle is still the crate (it is 10 units to an edge); 11 is past it.
+    let ev = tap_at(&mut w, &mut s, [at[0] + 9.0, at[1] - 9.0]);
+    assert!(ev.iter().any(|e| e.kind == "tap"));
+    let ev = tap_at(&mut w, &mut s, [at[0] + 11.0, at[1]]);
+    assert!(!ev.iter().any(|e| e.kind == "tap"));
+}
+
+/// Sprites take taps where they are drawn: the topmost one under the pointer (by layer), ahead
+/// of a mesh behind them, with where on the picture the tap landed.
+#[test]
+fn a_tap_lands_on_the_topmost_sprite() {
+    let (mut w, mut s) = new_world();
+    spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 0, 100]}, "Camera": {"ortho_height": 720, "far": 500}}));
+    let wall = json!({"shape": "cube", "size": [400, 400, 10]});
+    spawn(&mut w, "wall", json!({"Transform": {"translation": [0, 0, -50]}, "MeshRenderer": {"mesh": wall}}));
+    spawn(&mut w, "card", json!({"Transform": {}, "Sprite": {"size": [100, 60], "layer": 1}}));
+    // Above it and turned a quarter: 40 wide and 100 tall on screen.
+    let coin = json!({"Transform": {"translation": [40, 0, 0], "rotation": [0, 0, 90]}, "Sprite": {"size": [100, 40], "layer": 2}});
+    spawn(&mut w, "coin", coin);
+
+    let tap = |w: &mut World, s: &mut Schedule, pos| tap_at(w, s, pos).into_iter().find(|e| e.kind == "tap");
+    // The card alone, a quarter of the way in from its left and top edges.
+    let ev = tap(&mut w, &mut s, [640.0 - 25.0, 360.0 - 15.0]).expect("a tap on the card");
+    assert_eq!(ev.name.as_deref(), Some("card"));
+    assert_eq!(ev.data["sprite"], true);
+    let uv = &ev.data["uv"];
+    assert!((uv[0].as_f64().unwrap() - 0.25).abs() < 1e-3 && (uv[1].as_f64().unwrap() - 0.25).abs() < 1e-3, "{uv}");
+    assert!(ev.data["point"][2].as_f64().unwrap().abs() < 1e-3, "on the sprite's plane: {}", ev.data["point"]);
+    // Where both are drawn, the higher layer; the coin's turned box reaches 50 above its middle.
+    assert_eq!(tap(&mut w, &mut s, [640.0 + 40.0, 360.0]).unwrap().name.as_deref(), Some("coin"));
+    assert_eq!(tap(&mut w, &mut s, [640.0 + 40.0, 360.0 - 45.0]).unwrap().name.as_deref(), Some("coin"));
+    // Beside the sprites, the mesh behind them; hidden sprites take nothing.
+    assert_eq!(tap(&mut w, &mut s, [640.0 - 150.0, 360.0]).unwrap().name.as_deref(), Some("wall"));
+    let card = id(&w, "card");
+    w.set_json(card, "Sprite", json!({"size": [100, 60], "visible": false})).unwrap();
+    assert_eq!(tap(&mut w, &mut s, [640.0 - 25.0, 360.0]).unwrap().name.as_deref(), Some("wall"));
+}
+
+/// A `SpriteAnimation` shows each frame for its share of a second, loops, or stops on the last
+/// frame and says so.
+#[test]
+fn sprite_animations_step_through_their_frames() {
+    let (mut w, mut s) = new_world();
+    let frames = json!([[0, 0, 16, 16], [16, 0, 16, 16], [32, 0, 16, 16]]);
+    let e = spawn(&mut w, "coin", json!({"Sprite": {"texture": "coin.png"}, "SpriteAnimation": {"frames": frames, "fps": 20}}));
+    let x = |w: &World| w.get::<velay_core::Sprite>(e).unwrap().rect[0];
+    // 60 ticks a second at 20 frames a second: three ticks a frame.
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        tick(&mut w, &mut s, vec![], &[]);
+        seen.push(x(&w));
+    }
+    assert_eq!(seen, [0.0, 0.0, 0.0, 16.0, 16.0, 16.0, 32.0, 32.0, 32.0, 0.0, 0.0, 0.0]);
+
+    w.set_json(e, "SpriteAnimation", json!({"frames": frames, "fps": 20, "looping": false})).unwrap();
+    // Each of the three frames gets its three ticks; the end comes on the tick after.
+    let mut ended = Vec::new();
+    for t in 1..=30 {
+        if tick(&mut w, &mut s, vec![], &[]).iter().any(|e| e.kind == "sprite_animation_end") {
+            ended.push(t);
+        }
+        if t == 9 {
+            assert_eq!(x(&w), 32.0, "the last frame is still showing on its third tick");
+        }
+    }
+    assert_eq!((x(&w), ended), (32.0, vec![10]), "it holds the last frame and ends once");
+    assert!(!w.get::<velay_sim::SpriteAnimation>(e).unwrap().playing);
+}
+
 #[test]
 fn a_rotated_cube_reports_the_face_in_its_own_axes_and_xr_rays_pick() {
     let (mut w, mut s) = new_world();

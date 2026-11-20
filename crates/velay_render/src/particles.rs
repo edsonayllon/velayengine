@@ -47,6 +47,8 @@ pub(crate) struct ParticleFrame {
     pub eye: Vec3,
     pub right: Vec3,
     pub up: Vec3,
+    /// The near plane; negative (minus the near plane) for an orthographic view, whose depth
+    /// buffer is linear between near and far.
     pub near: f32,
     pub far: f32,
     /// The way the sun's light travels, and its colour times intensity (zero without a sun).

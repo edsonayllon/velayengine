@@ -99,6 +99,44 @@ fn bouncy_ball_and_gravity_settings() {
     assert!((fell - 0.81).abs() < 0.05, "fell {fell} m in 1 s of moon gravity");
 }
 
+/// A 2D world at a unit per pixel: sprite bodies with box colliders, gravity in pixels. A crate
+/// knocked off-centre and across the plane stays at z = 0 and turns only about Z, and comes to
+/// rest on the ground sprite.
+#[test]
+fn flat_bodies_stay_in_the_plane() {
+    let (mut w, mut s) = new_world();
+    spawn(&mut w, "settings", json!({"PhysicsSettings": {"gravity": [0, -1500, 0]}}));
+    spawn(
+        &mut w,
+        "ground",
+        json!({
+            "Transform": {"translation": [0, -16, 0]},
+            "Sprite": {"size": [640, 32]},
+            "RigidBody": {"kind": "fixed"},
+            "Collider": {"shape": {"type": "box", "half_extents": [320, 16, 16]}}
+        }),
+    );
+    let crate_ = spawn(
+        &mut w,
+        "crate",
+        json!({
+            "Transform": {"translation": [0, 200, 0], "rotation": [0, 0, 20]},
+            "Sprite": {"size": [32, 32]},
+            "RigidBody": {"flat": true},
+            "Collider": {"shape": {"type": "box", "half_extents": [16, 16, 16]}},
+            // Thrown sideways, out of the plane, and tumbling about every axis.
+            "Velocity": {"linear": [60, 0, 400], "angular": [3, 5, 1]}
+        }),
+    );
+    s.run_ticks(&mut w, 180);
+    let t = w.get::<velay_core::Transform>(crate_).unwrap();
+    assert!(t.translation.z.abs() < 1e-3, "it left the plane: {}", t.translation);
+    assert!((t.translation.y - 16.0).abs() < 1.0, "it rests on the ground: {}", t.translation);
+    assert!(t.translation.x > 10.0, "it kept its sideways throw: {}", t.translation);
+    let (axis, _) = t.rotation.to_axis_angle();
+    assert!(axis.x.abs() < 1e-3 && axis.y.abs() < 1e-3, "it turned out of the plane: {axis}");
+}
+
 #[test]
 fn setting_velocity_launches_a_body_and_teleport_works() {
     let (mut w, mut s) = new_world();

@@ -350,7 +350,7 @@ impl Orbit {
     fn view(&self) -> View {
         let rot = Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0);
         let eye = self.target + rot * Vec3::new(0.0, 0.0, self.distance);
-        View { eye, rotation: rot, fov_y_deg: 50.0, near: 0.05, far: 2000.0, shift: [0.0; 2], frame: [0.0; 4] }
+        View { eye, rotation: rot, fov_y_deg: 50.0, ortho_height: 0.0, near: 0.05, far: 2000.0, shift: [0.0; 2], frame: [0.0; 4] }
     }
 
     fn from_view(v: &View, focus: f32) -> Orbit {
@@ -373,6 +373,13 @@ struct App {
     dragging: Option<MouseButton>,
     last_cursor: Option<(f64, f64)>,
     keys: BTreeSet<KeyCode>,
+    /// Mouse buttons other than the left one, held as actions (`mouse_right`, `mouse_middle`)
+    /// while the game has the input (play mode, or watching with input).
+    buttons: BTreeSet<&'static str>,
+    /// Keys and buttons pressed since the last tick. A press and its release can both arrive
+    /// between two ticks (a quick tap, a synthetic click); these hold the press until one tick
+    /// has seen it, as `PointerQueue` does for the left button.
+    tapped: (BTreeSet<KeyCode>, BTreeSet<&'static str>),
     mods: winit::keyboard::ModifiersState,
     /// The mouse as a game pointer (play mode), edges delivered once per tick.
     pointers: velay_core::PointerQueue,
@@ -417,6 +424,8 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
         dragging: None,
         last_cursor: None,
         keys: BTreeSet::new(),
+        buttons: BTreeSet::new(),
+        tapped: Default::default(),
         mods: Default::default(),
         pointers: Default::default(),
         cursor: (0.0, 0.0),
@@ -454,7 +463,7 @@ impl App {
             Mode::Watch { updates, target, input } => {
                 // The person's input since last frame, to the session being watched.
                 if let Some(client) = input {
-                    let held: Vec<String> = keyboard_input(&self.keys).held.into_iter().collect();
+                    let held: Vec<String> = held_input(&self.keys, &self.buttons, &mut self.tapped).held.into_iter().collect();
                     let events = std::mem::take(&mut self.sent.0);
                     if !events.is_empty() || held != self.sent.1 || !self.typed.is_empty() {
                         let screen = self.gfx.as_ref().map(|g| g.size()).unwrap_or((0, 0));
@@ -485,7 +494,7 @@ impl App {
                 let mut steps = 0;
                 while self.sim_accum + dt <= now && steps < MAX_CATCH_UP_STEPS {
                     // Each tick gets its own pointers, so a click's down and up land once each.
-                    let mut input = keyboard_input(&self.keys);
+                    let mut input = held_input(&self.keys, &self.buttons, &mut self.tapped);
                     #[cfg(not(target_os = "android"))]
                     crate::pad::apply(&mut input);
                     input.pointers = self.pointers.next_tick();
@@ -563,6 +572,34 @@ impl App {
             self.orbit = Some(Orbit::from_view(&v, 8.0));
         }
         self.orbit.as_mut().unwrap()
+    }
+}
+
+/// The keys and mouse buttons held now as an [`Input`], plus any in `tapped` (pressed, and
+/// perhaps already released, since this was last asked): each of those is held for this one
+/// reading, which empties `tapped`.
+fn held_input(
+    keys: &BTreeSet<KeyCode>,
+    buttons: &BTreeSet<&'static str>,
+    tapped: &mut (BTreeSet<KeyCode>, BTreeSet<&'static str>),
+) -> Input {
+    let (tapped_keys, tapped_buttons) = std::mem::take(tapped);
+    let mut input = if tapped_keys.is_subset(keys) {
+        keyboard_input(keys)
+    } else {
+        keyboard_input(&keys.union(&tapped_keys).copied().collect())
+    };
+    input.held.extend(buttons.iter().chain(&tapped_buttons).map(|b| b.to_string()));
+    input
+}
+
+/// A mouse button other than the left one (the pointer) as its held action, the names exported
+/// players use (`velay_export::player::input::mouse_action`).
+fn mouse_action(button: MouseButton) -> Option<&'static str> {
+    match button {
+        MouseButton::Right => Some("mouse_right"),
+        MouseButton::Middle => Some("mouse_middle"),
+        _ => None,
     }
 }
 
@@ -685,6 +722,7 @@ impl ApplicationHandler for App {
                         }
                         ElementState::Pressed => {
                             self.keys.insert(code);
+                            self.tapped.0.insert(code);
                             if let Some(t) = &event.text {
                                 self.typed.push_str(t);
                             }
@@ -723,7 +761,7 @@ impl ApplicationHandler for App {
                 let kind = if state == ElementState::Pressed { "down" } else { "up" };
                 self.sent.0.push(serde_json::json!({"type": kind, "x": self.cursor.0, "y": self.cursor.1}));
             }
-            // In play mode the left button is the game's pointer; the right button still orbits.
+            // In play mode the left button is the game's pointer.
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. }
                 if matches!(self.mode, Mode::Play { .. }) =>
             {
@@ -733,6 +771,20 @@ impl ApplicationHandler for App {
                     [self.cursor.0, self.cursor.1],
                     state == ElementState::Pressed,
                 );
+            }
+            // When the game has the input, the right and middle buttons are its held actions
+            // (as exported players give them), not the free camera's: a game that right-clicks
+            // must not swing the view. Watching without input still orbits with them.
+            WindowEvent::MouseInput { state, button, .. }
+                if (matches!(self.mode, Mode::Play { .. }) || self.forwards_input()) && mouse_action(button).is_some() =>
+            {
+                let name = mouse_action(button).unwrap_or_default();
+                if state == ElementState::Pressed {
+                    self.buttons.insert(name);
+                    self.tapped.1.insert(name);
+                } else {
+                    self.buttons.remove(name);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.dragging = (state == ElementState::Pressed).then_some(button);
@@ -842,6 +894,22 @@ mod tests {
             }
         }
         frames
+    }
+
+    /// A key or button pressed and released between two ticks is held for exactly one, and
+    /// one still down stays held.
+    #[test]
+    fn a_quick_press_reaches_one_tick() {
+        let (mut keys, mut buttons) = (BTreeSet::new(), BTreeSet::new());
+        let mut tapped = (BTreeSet::from([KeyCode::KeyF]), BTreeSet::from(["mouse_right"]));
+        keys.insert(KeyCode::Space);
+        buttons.insert("mouse_middle");
+        let first = held_input(&keys, &buttons, &mut tapped);
+        assert!(first.held("key_f") && first.held("mouse_right"));
+        assert!(first.held("key_space") && first.held("mouse_middle"));
+        let second = held_input(&keys, &buttons, &mut tapped);
+        assert!(!second.held("key_f") && !second.held("mouse_right"));
+        assert!(second.held("key_space") && second.held("mouse_middle"));
     }
 
     #[test]

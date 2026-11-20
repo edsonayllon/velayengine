@@ -75,6 +75,10 @@ struct Touch {
 #[derive(Debug, Default)]
 pub struct InputState {
     keys: BTreeSet<Key>,
+    /// Keys pressed since the last tick. A press and its release can both arrive between two
+    /// ticks (a quick tap, a synthetic key press); this holds the press until one tick has seen
+    /// it, as [`PointerQueue`] does for pointer edges.
+    tapped: BTreeSet<Key>,
     touches: BTreeMap<u64, Touch>,
     /// Touches and the mouse as pointers, edges queued per tick.
     pub pointers: PointerQueue,
@@ -97,6 +101,7 @@ impl InputState {
     pub fn key(&mut self, key: Key, down: bool) {
         if down {
             self.keys.insert(key);
+            self.tapped.insert(key);
         } else {
             self.keys.remove(&key);
         }
@@ -165,9 +170,19 @@ impl InputState {
     }
 
     /// The input for the next fixed tick: [`InputState::current`] plus the pointers, each
-    /// pointer edge delivered on exactly one tick.
+    /// pointer edge delivered on exactly one tick. A key pressed and released since the last
+    /// tick is held for this one.
     pub fn next_tick(&mut self) -> Input {
-        let mut input = self.current();
+        let tapped = std::mem::take(&mut self.tapped);
+        let mut input = if tapped.is_subset(&self.keys) {
+            self.current()
+        } else {
+            let down = self.keys.clone();
+            self.keys.extend(tapped);
+            let input = self.current();
+            self.keys = down;
+            input
+        };
         input.pointers = self.pointers.next_tick();
         input.screen = [self.screen.0, self.screen.1];
         input.text = std::mem::take(&mut self.typed);
@@ -218,6 +233,17 @@ impl InputState {
             }
         }
         input
+    }
+}
+
+/// A mouse button other than the left one (which is pointer 0) as its held action:
+/// `mouse_right` or `mouse_middle`. The same names `velay play` uses.
+#[cfg(not(target_os = "visionos"))]
+pub fn mouse_action(button: winit::event::MouseButton) -> Option<&'static str> {
+    match button {
+        winit::event::MouseButton::Right => Some("mouse_right"),
+        winit::event::MouseButton::Middle => Some("mouse_middle"),
+        _ => None,
     }
 }
 
@@ -308,6 +334,28 @@ mod tests {
         assert!(i.held("jump"));
         s.key(Key::Jump, false);
         assert!(!s.current().held("jump"));
+    }
+
+    /// The right and middle buttons are held actions; the left one is the pointer, not an action.
+    #[cfg(not(target_os = "visionos"))]
+    #[test]
+    fn other_mouse_buttons_are_held_actions() {
+        use winit::event::MouseButton;
+        assert_eq!(mouse_action(MouseButton::Left), None);
+        let mut s = InputState::default();
+        let right = mouse_action(MouseButton::Right).unwrap();
+        s.key(Key::Named(right), true);
+        assert!(s.current().held("mouse_right"));
+        assert!(!s.current().held("mouse_middle"));
+        s.key(Key::Named(right), false);
+        assert!(!s.current().held("mouse_right"));
+        // A click that starts and ends between two ticks still reaches one tick, and only one.
+        s.next_tick();
+        s.key(Key::Named(right), true);
+        s.key(Key::Named(right), false);
+        assert!(s.next_tick().held("mouse_right"));
+        assert!(!s.next_tick().held("mouse_right"));
+        assert_eq!(mouse_action(MouseButton::Middle), Some("mouse_middle"));
     }
 
     #[test]
