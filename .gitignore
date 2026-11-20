@@ -8,3 +8,6 @@
 CLAUDE.local.md
 # Terms the git hooks keep out of the repo (see .githooks/check-private)
 .private-terms
+
+# Python bytecode (workers/)
+__pycache__/

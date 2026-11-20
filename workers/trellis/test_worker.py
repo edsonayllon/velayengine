@@ -62,7 +62,11 @@ class FakeComfy(BaseHTTPRequestHandler):
             if cls.fail:
                 status = {"status_str": "error", "completed": False, "messages": [["execution_error", {"exception_message": "out of memory"}]]}
                 return self._send(json.dumps({"p1": {"status": status, "outputs": {}}}).encode())
-            saved = {"4": {"3d": [{"filename": "velay_00001.glb", "subfolder": "mesh", "type": "output"}]}}
+            # A preview node's temp file sorts first; the saved model is the one to return.
+            saved = {
+                "30": {"3d": [{"filename": "preview3d.glb", "subfolder": "", "type": "temp"}]},
+                "4": {"3d": [{"filename": "velay_00001.glb", "subfolder": "mesh", "type": "output"}]},
+            }
             entry = {"status": {"status_str": "success", "completed": True}, "outputs": saved if cls.save_glb else {}}
             return self._send(json.dumps({"p1": entry}).encode())
         if self.path.startswith("/view?"):
@@ -131,7 +135,7 @@ class ComfyBackend(unittest.TestCase):
         graph = FakeComfy.seen["prompt"]["prompt"]
         self.assertEqual(graph["1"]["inputs"]["image"], "ref.png")
         self.assertEqual(graph["2"]["inputs"]["seed"], 7)
-        self.assertEqual(graph["2"]["inputs"]["resolution"], "512", "a setting keeps the type the graph gave it")
+        self.assertEqual(graph["2"]["inputs"]["resolution"], "1024", "resolution is the graph's own")
         self.assertEqual(graph["3"]["inputs"]["decimation_target"], 40000)
         self.assertEqual(graph["2"]["inputs"]["image"], ["1", 0], "links between nodes are left alone")
         self.assertIn("filename=velay_00001.glb", FakeComfy.seen["view"])

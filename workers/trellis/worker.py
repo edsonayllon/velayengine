@@ -18,8 +18,10 @@ uses NVIDIA's nvdiffrast and nvdiffrec, whose licence is non-commercial.
 same machine. TRELLIS.2's code and weights are MIT, and ComfyUI's built-in TRELLIS.2 nodes
 replace the NVIDIA libraries, so nothing in this path is non-commercial. `--workflow` is the
 image-to-3D graph saved from ComfyUI in API format (Workflow > Export (API)); the worker puts
-the uploaded image in its `LoadImage` node, sets any `seed`, `resolution`, `decimation_target`
-and `texture_size` inputs the request names, and returns the first .glb the graph saves. On a
+the uploaded image in its `LoadImage` node, sets any `seed`, `decimation_target` and
+`texture_size` inputs the request names, and returns the first .glb the graph saves. The
+request's `resolution` is left to the graph: there the name belongs to several unrelated inputs
+(voxel grid, remesh, bakes), each with its own range. On a
 rented GPU, bind it to the network and give it a key the engine must send:
 
     VELAY_WORKER_KEY=... python3 workers/trellis/worker.py --backend comfy \\
@@ -68,7 +70,8 @@ CONFIG = {
 }
 
 # Request fields copied into the graph: every node input with the same name gets the value.
-GRAPH_PARAMS = ("seed", "resolution", "decimation_target", "texture_size")
+# Not `resolution`: in a TRELLIS.2 graph that name is on unrelated inputs with their own ranges.
+GRAPH_PARAMS = ("seed", "decimation_target", "texture_size")
 
 
 def update(job_id, **kw):
@@ -141,7 +144,10 @@ def build_graph(workflow, image_name, p):
 
 
 def saved_glb(outputs):
-    """The first .glb among a finished prompt's outputs, as ComfyUI's {filename, subfolder, type}."""
+    """The first .glb a finished prompt saved, as ComfyUI's {filename, subfolder, type}.
+
+    Preview nodes report .glb files too, in ComfyUI's temp folder: a saved one (type "output")
+    wins over those whatever the node order."""
     found = []
 
     def walk(v):
@@ -156,6 +162,7 @@ def saved_glb(outputs):
 
     for node_id in sorted(outputs):
         walk(outputs[node_id])
+    found.sort(key=lambda v: v.get("type", "output") != "output")  # stable: saved files first
     return found[0] if found else None
 
 

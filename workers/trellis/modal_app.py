@@ -12,7 +12,8 @@ Then give the engine the URL and the key:
     velay call platform.set_key '{"provider":"trellis","key":"..."}'
 
 `trellis2_api.json` beside this file is the graph the worker runs: ComfyUI's
-`3d_pixal3d_trellis2_image_to_model` template saved in API format (Workflow > Export (API)).
+`3d_pixal3d_trellis2_image_to_model` template (templates 0.11.105, ComfyUI v0.45.0) saved in API
+format (Workflow > Export (API)), unchanged.
 To make or change it, `modal serve workers/trellis/modal_app.py::ui_app` opens ComfyUI itself at
 a temporary address for as long as the command runs. Nothing guards that address, so stop the
 command when the graph is saved.
