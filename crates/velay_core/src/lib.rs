@@ -30,7 +30,7 @@ pub use entity::{EntityId, EntityRef};
 pub use ext::{ExtContext, Extension, ToolDef};
 pub use game::{
     AssetRoot, Game, HeadPose, HostRequest, HostState, Input, Pointer, PointerKind, PointerPhase, PointerQueue,
-    PointerRay, input_runs, is_web_url,
+    PointerRay, Scenario, input_runs, is_web_url,
 };
 pub use history::{CodeSnapshot, Step};
 pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};

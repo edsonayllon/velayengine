@@ -578,7 +578,7 @@ impl App {
 /// The keys and mouse buttons held now as an [`Input`], plus any in `tapped` (pressed, and
 /// perhaps already released, since this was last asked): each of those is held for this one
 /// reading, which empties `tapped`.
-fn held_input(
+pub(crate) fn held_input(
     keys: &BTreeSet<KeyCode>,
     buttons: &BTreeSet<&'static str>,
     tapped: &mut (BTreeSet<KeyCode>, BTreeSet<&'static str>),
@@ -864,6 +864,11 @@ impl ApplicationHandler for App {
 /// A playable copy of a saved world: the game's setup applied and runtime resources inserted.
 pub fn start_world(game: Game, saved: &World, asset_root: Option<&std::path::Path>) -> World {
     let mut w = saved.clone();
+    // The scenario asked for (`velay play --scenario`) rides in the saved world, so a restart
+    // (Cmd/Ctrl+R) begins in it again.
+    if let Some(s) = saved.resource::<velay_core::Scenario>().cloned() {
+        w.insert_resource(s);
+    }
     if let Some(root) = asset_root {
         w.insert_resource(velay_core::AssetRoot(root.to_path_buf()));
     }

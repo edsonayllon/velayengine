@@ -428,6 +428,9 @@ impl Engine {
             .context("steps: [{ticks, input?: {held, axes, pointers}, tap?, walk_to?, expect?: [{entity, component, path, op, value, when?}], events?: [{kind, name?, data?, count?, absent?}], capture?}]")?;
         let opts = PlaytestOptions::from_params(&p)?;
         let mut reset = json!({"session": session});
+        if let Some(s) = p.get("scenario") {
+            reset["scenario"] = s.clone();
+        }
         if let Some(b) = p.get("branch") {
             reset["branch"] = b.clone();
         }

@@ -1125,6 +1125,9 @@ impl Engine {
         if let Some(p) = &self.project {
             world.insert_resource(velay_core::AssetRoot(p.root.clone()));
         }
+        if let Some(s) = p.get("scenario").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            world.insert_resource(velay_core::Scenario(s.to_string()));
+        }
         code.setup(&mut world)?;
         // Sound, when this process plays it (the studio's Play): given here and not left to
         // setup, which in hot-reloaded game code can't see that the host allowed it.

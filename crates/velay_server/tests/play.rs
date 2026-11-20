@@ -279,3 +279,38 @@ fn a_capture_reports_its_gpu_time_by_stage() {
     let sum: f64 = stages.iter().map(|s| s["ms"].as_f64().unwrap()).sum();
     assert!(sum <= ms + 0.01, "stages add up to at most the frame: {sum} > {ms}");
 }
+
+/// A scenario named by `sim.reset` or `playtest.run` reaches the game's setup, which starts in
+/// that state; without one the game starts as usual, and each reset starts over.
+#[test]
+fn a_scenario_reaches_the_games_setup() {
+    fn setup(w: &mut World) {
+        let level = match w.resource::<velay_core::Scenario>() {
+            Some(s) if s.0 == "boss_fight" => 9,
+            Some(s) => panic!("unknown scenario {:?}", s.0),
+            None => 1,
+        };
+        let e = w.spawn();
+        w.set_name(e, Some("state".into())).unwrap();
+        w.set_json(e, "Level", json!({"n": level})).unwrap();
+    }
+    const SCENARIOS: Game = Game { name: "scenario_game", setup, schedule: Schedule::new };
+    let dir = std::env::temp_dir().join(format!("velay_play_test_{}_scenario", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = Engine::new(SCENARIOS, Some(Project::create(&dir, "scenario").unwrap())).unwrap();
+    let level = |e: &Engine, session: &str| {
+        e.call("world.query", json!({"session": session, "name": "state"})).unwrap()["entities"][0]["components"]["Level"]["n"].clone()
+    };
+    e.call("sim.reset", json!({"scenario": "boss_fight"})).unwrap();
+    assert_eq!(level(&e, "play"), 9);
+    e.call("sim.reset", json!({})).unwrap();
+    assert_eq!(level(&e, "play"), 1, "a plain reset is a normal start");
+    let r = e
+        .call(
+            "playtest.run",
+            json!({"scenario": "boss_fight", "steps": [{"ticks": 1, "expect": [
+                {"entity": "state", "component": "Level", "path": "/n", "op": "==", "value": 9}]}]}),
+        )
+        .unwrap();
+    assert_eq!(r["passed"], true, "{r:#}");
+}

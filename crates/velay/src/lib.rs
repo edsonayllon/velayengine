@@ -12,6 +12,7 @@ mod menu;
 pub mod on_target;
 #[cfg(not(target_os = "android"))]
 pub mod pad;
+pub mod replay;
 pub mod studio;
 mod window;
 
@@ -62,7 +63,14 @@ COMMANDS
                               Watch the game live as agents build it: by default it follows the
                               agent (the session or branch it works in); you can click and type in
                               a running session (the agent runs one with sim.run)
-  play                        Play the game in a window
+  play [--scenario NAME]      Play the game in a window; --scenario starts it in a named state
+                              its setup code knows (a late level, the result screen)
+  replay <trace.json> [--out DIR] [--every 0.5] [--fps 30] [--width W] [--height H]
+                              Play a recorded trace of mouse and keyboard events through a fresh
+                              session, tick by tick (no window, no GPU speed needed), saving a frame
+                              to DIR every --every seconds; the trace's `scenario` picks the start.
+                              With no events and a short duration it is a build check: the code
+                              compiles, the game starts and runs those ticks, or it fails
   capture [--out F] [--session S|--branch B] [--width W] [--height H]
                               Render the world to a PNG
   call <method> [json|@file]  Call an engine method (e.g. world.query '{}'); @file.json or @- reads
@@ -384,10 +392,68 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             let mut saved = World::new();
             saved.insert_resource(velay_core::AssetRoot(root.clone()));
             (game.setup)(&mut saved);
-            let saved = project.load(saved)?.world;
+            let mut saved = project.load(saved)?.world;
+            if let Some(s) = args.flag("scenario").filter(|s| !s.is_empty()) {
+                saved.insert_resource(velay_core::Scenario(s.to_string()));
+            }
             let world = window::start_world(game, &saved, Some(&root));
             let mode = window::Mode::Play { schedule: (game.schedule)(), initial: Box::new(saved) };
             window::run(game, project.config.name.clone(), Some(root), world, mode)
+        }
+        "replay" => {
+            let path = args.positional.first().context("usage: velay replay <trace.json> [--out DIR]")?;
+            let text = std::fs::read_to_string(path).with_context(|| format!("can't read the trace {path}"))?;
+            let trace: replay::Trace = serde_json::from_str(&text).with_context(|| format!("{path} is not a trace"))?;
+            let root = args.project_root()?;
+            let num = |name: &str, default: f32| args.flag(name).and_then(|v| v.parse::<f32>().ok()).unwrap_or(default);
+            let (width, height) = (num("width", 1280.0).max(16.0) as u32, num("height", 720.0).max(16.0) as u32);
+            let hz = Project::open(&root)?.config.tick_hz;
+            let inputs = replay::inputs(&trace, num("fps", 30.0), hz, [width as f32, height as f32])?;
+            // A frame is saved at the start and then every `--every` seconds of game time.
+            let every = ((num("every", 0.5) * hz).round() as usize).max(1);
+            let out = PathBuf::from(args.flag("out").unwrap_or("replay"));
+            std::fs::create_dir_all(&out).with_context(|| format!("can't make {}", out.display()))?;
+            let session = args.flag("session").unwrap_or("replay");
+            let mut client = Client::for_project(&root, true)?;
+            // The project's own game code, as it is on disk now: built and swapped in first, so
+            // a replay never shows an older build (or the engine's stock game) by mistake.
+            if Project::open(&root)?.game_crate_dir().join("Cargo.toml").exists() {
+                let r = client.call("code.reload", json!({}))?;
+                if r["ok"] != true {
+                    let first = r["errors"][0]["rendered"].as_str().or(r["errors"][0]["message"].as_str()).unwrap_or("");
+                    bail!("the game's code doesn't build ({} errors)\n{first}", r["error_count"]);
+                }
+            }
+            let mut reset = json!({"session": session});
+            if let Some(s) = &trace.scenario {
+                reset["scenario"] = json!(s);
+            }
+            client.call("sim.reset", reset)?;
+            let mut frames = 0;
+            let mut save = |client: &mut Client| -> Result<()> {
+                let r = client.call("view.capture", json!({"session": session, "width": width, "height": height}))?;
+                let b64 = r["images"][0]["png_base64"].as_str().context("no image returned")?;
+                use base64::Engine as _;
+                let png = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                std::fs::write(out.join(format!("frame_{frames:04}.png")), png)?;
+                frames += 1;
+                Ok(())
+            };
+            save(&mut client)?;
+            for (i, input) in inputs.iter().enumerate() {
+                client
+                    .call("sim.step", json!({"session": session, "ticks": 1, "input": input}))
+                    .with_context(|| format!("the game failed on tick {}", i + 1))?;
+                if (i + 1) % every == 0 {
+                    save(&mut client)?;
+                }
+            }
+            let seconds = inputs.len() as f32 / hz;
+            println!(
+                "{}",
+                json!({"ticks": inputs.len(), "seconds": seconds, "frames": frames, "frame_seconds": every as f32 / hz, "out": out})
+            );
+            Ok(())
         }
         "capture" => {
             let root = args.project_root()?;

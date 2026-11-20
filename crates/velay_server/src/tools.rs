@@ -149,8 +149,10 @@ fn builtin_json() -> Value {
         },
         {
             "name": "sim.reset",
-            "description": "Start (or restart) a play session: a running copy of the trunk or a branch with the game's systems.",
-            "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}, "branch": {"type": "string"}}}
+            "description": "Start (or restart) a play session: a running copy of the trunk or a branch with the game's systems. \
+    scenario names a starting state the game's setup code knows (it reads the velay_core::Scenario resource): a late level, the result screen.",
+            "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}, "branch": {"type": "string"},
+                "scenario": {"type": "string", "description": "A named starting state for the game's setup (default: a normal start)"}}}
         },
         {
             "name": "sim.step",
@@ -361,6 +363,7 @@ pointers: [{id, kind: mouse|touch|pen|xr_aim, phase: hover|down|held|up, pos: [x
             "inputSchema": {"type": "object", "properties": {
                 "session": {"type": "string", "description": "Session name (default 'playtest'); it is reset first and left running after"},
                 "branch": {"type": "string"},
+                "scenario": {"type": "string", "description": "A named starting state for the game's setup (as sim_reset takes)"},
                 "file": {"type": "string", "description": "A saved playtest in the project; other params given here override its own"},
                 "screen": {"type": "array", "items": {"type": "number"}, "description": "[w, h] pixels for layout and pointers (default 1280x720)"},
                 "layout": {"type": "boolean", "description": "Layout checks after every step (default true)"},

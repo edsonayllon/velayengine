@@ -265,6 +265,15 @@ impl Pointer {
     }
 }
 
+/// A named starting state the game was asked to begin in (`velay play --scenario boss_fight`,
+/// `sim.reset {scenario}`, `playtest.run {scenario}`), for tests and demos that need a
+/// particular moment: a late level, a full inventory, the result screen. Hosts insert it into a
+/// world before running [`Game::setup`]; a game that knows the name skips its menus, sets that
+/// state up the same way every time (seed any randomness) and takes input from the first tick.
+/// Absent for a normal start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scenario(pub String);
+
 /// The project folder that asset paths (`assets/forge/hero.glb`) resolve against. Hosts insert
 /// it into a world before running [`Game::setup`], so setup code can load rigs, clips and sounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
