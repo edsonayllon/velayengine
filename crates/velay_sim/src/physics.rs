@@ -615,6 +615,8 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
     let parents = world.view::<Parent>();
     let vels = world.view::<Velocity>();
     let PhysicsState { rapier, bodies, statics, refresh_queries, asset_stamps, .. } = st;
+    // Bodies added this tick (see where collision detection is refreshed, below).
+    let mut inserted = Vec::new();
     // The file time of a mesh asset a collider is built from (checked every ASSET_POLL_TICKS).
     let mut stamp_of = |collider: &Collider, mesh: Option<&MeshSource>| -> Option<std::time::SystemTime> {
         let (ColliderShape::Auto | ColliderShape::MeshFromRenderer, Some(MeshSource::Asset { asset })) =
@@ -705,6 +707,7 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             rb = rb.lock_rotations();
         }
         let handle = rapier.insert_body(rb);
+        inserted.push(handle);
         let (b, offset) = collider_builder(&key, e, root.as_deref());
         let collider = rapier.insert_collider(b.translation(rv(offset)), Some(handle));
         bodies.insert(
@@ -785,6 +788,15 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
         // New colliders only enter rapier's query structures during a step; run collision
         // detection now so the character controller and ray casts see them this tick.
         st.rapier.detect_collisions(&(), &());
+        // That pass takes in what changed about each body without the simulation's islands, so
+        // a body added once the world is running would never be given one: rapier's step then
+        // fails its own checks (a panic in a development build). Touching the body marks it
+        // changed again, and the step, which does know the islands, takes it in properly.
+        for handle in inserted {
+            if let Some(body) = st.rapier.bodies.get_mut(handle) {
+                body.wake_up(true);
+            }
+        }
     }
 }
 

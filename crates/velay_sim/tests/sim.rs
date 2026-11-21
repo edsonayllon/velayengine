@@ -658,3 +658,32 @@ fn an_external_velocity_pushes_a_character() {
     assert!((head + 1.0).abs() < 0.3, "into the wind: {head}");
     assert!((tail + 7.0).abs() < 0.3, "with the wind: {tail}");
 }
+
+/// Bodies can join a world that is already running: spawned on a later tick (with other bodies
+/// about, or into an empty world), they fall and land like any other.
+#[test]
+fn a_body_spawned_mid_run_joins_the_simulation() {
+    for with_floor in [true, false] {
+        let (mut w, mut s) = new_world();
+        if with_floor {
+            floor(&mut w);
+        }
+        s.run_ticks(&mut w, 30);
+        let ball = |w: &mut World, name: &str, x: f32| {
+            let mesh = json!({"shape": "sphere", "radius": 0.5});
+            spawn(w, name, json!({"Transform": {"translation": [x, 3, 0]}, "MeshRenderer": {"mesh": mesh}, "RigidBody": {}}))
+        };
+        let first = ball(&mut w, "first", 0.0);
+        s.run_ticks(&mut w, 5);
+        let second = ball(&mut w, "second", 2.0);
+        s.run_ticks(&mut w, 240);
+        for b in [first, second] {
+            let y = pos(&w, b).y;
+            if with_floor {
+                assert!((y - 0.5).abs() < 0.05, "it rests on the floor: {y}");
+            } else {
+                assert!(y < -20.0, "it keeps falling: {y}");
+            }
+        }
+    }
+}
