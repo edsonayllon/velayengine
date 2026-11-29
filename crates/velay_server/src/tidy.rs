@@ -6,8 +6,14 @@
 //!
 //! What stays: the newest few builds of every library (several can be current at once, built
 //! with different features), anything a hot build links to (`.velay/hot/libs`), and anything
-//! touched in the last minutes (a build in progress). What goes: older builds of each library,
-//! and incremental caches nobody has used for a week.
+//! written in the last day (a build in progress, and everything a fresh build made). What goes: older builds of each library,
+//! with the build-script output and fingerprints that went with them, and incremental caches
+//! nobody has used for a week.
+//!
+//! Cargo lays a profile's folder out in one of two ways, and both are tidied. Up to 1.99 every
+//! library is a file in `deps/` named `lib<crate>-<hash>.*`, beside `build/<crate>-<hash>/`
+//! and `.fingerprint/<crate>-<hash>/` folders. From 1.100 each build of a crate is one folder,
+//! `build/<crate>/<hash>/`, holding its libraries, build-script output and fingerprint.
 //!
 //! A project's own hot builds (`.velay/hot/b_*`) are kept the same way by [`prune_hot`]: the
 //! newest few finished game libraries stay, because an unchanged game loads one instead of
@@ -21,6 +27,12 @@ use std::time::{Duration, SystemTime};
 pub const KEEP: usize = 4;
 /// Anything newer is left alone: a build may be writing it.
 const FRESH: Duration = Duration::from_secs(600);
+/// A build of a library (its files in `deps`, its folders in `build` and `.fingerprint`) is only
+/// removed once it has gone unwritten this long. One crate can have many builds current at
+/// once: for the host and the target, in two versions, with and without a feature, its build
+/// script and that script's output. Counting alone took some of those from a build folder made
+/// minutes before; ones a day old that are also past the newest few are the leftovers.
+const SETTLED: Duration = Duration::from_secs(24 * 3600);
 /// Incremental caches unused this long are dropped.
 const STALE: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -62,14 +74,16 @@ pub fn hot_links(projects: &[PathBuf]) -> HashSet<PathBuf> {
 pub fn tidy_target(target: &Path, protect: &HashSet<PathBuf>, dry: bool) -> Report {
     let mut report = Report::default();
     let mut profiles = Vec::new();
+    // A profile's folder has `deps` (the older layout) or `build` (either layout).
+    let is_profile = |p: &Path| p.join("deps").is_dir() || p.join("build").is_dir();
     for e in std::fs::read_dir(target).into_iter().flatten().flatten() {
         let p = e.path();
-        if p.join("deps").is_dir() {
+        if is_profile(&p) {
             profiles.push(p);
         } else if p.is_dir() {
             // A target triple's folder holds its own profiles.
             for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                if f.path().join("deps").is_dir() {
+                if is_profile(&f.path()) {
                     profiles.push(f.path());
                 }
             }
@@ -77,7 +91,70 @@ pub fn tidy_target(target: &Path, protect: &HashSet<PathBuf>, dry: bool) -> Repo
     }
     for profile in profiles {
         report += prune_deps(&profile.join("deps"), KEEP, protect, dry);
+        report += prune_build_folders(&profile.join("build"), KEEP, protect, dry);
+        report += prune_build_folders(&profile.join(".fingerprint"), KEEP, protect, dry);
         report += prune_incremental(&profile.join("incremental"), dry);
+    }
+    report
+}
+
+/// When a build's folder was last written: the newest of the folder, what is in it, and what
+/// is in those (its `out`, its fingerprint). Cargo rewrites a fingerprint when it reuses a
+/// build, so this is when the build was last made or last found current.
+fn last_written(dir: &Path) -> SystemTime {
+    let of = |p: &Path| p.symlink_metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut newest = of(dir);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        newest = newest.max(of(&e.path()));
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                newest = newest.max(of(&f.path()));
+            }
+        }
+    }
+    newest
+}
+
+/// Keeps the newest `keep` builds of each crate among the folders of a profile's `build` or
+/// `.fingerprint`: `<crate>-<hash>/` folders (the older layout: build-script output, and
+/// fingerprints), or `<crate>/<hash>/` folders (the newer one: each is a whole build of the
+/// crate, libraries included). A build with a library a hot build links to stays, and so does
+/// any written in the last day ([`SETTLED`]).
+pub fn prune_build_folders(dir: &Path, keep: usize, protect: &HashSet<PathBuf>, dry: bool) -> Report {
+    let now = SystemTime::now();
+    // crate -> its builds' folders
+    let mut builds: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        match split_hash(&name) {
+            Some((krate, _)) => builds.entry(krate.to_string()).or_default().push(e.path()),
+            // The newer layout: a crate's folder, with a folder for each build of it.
+            None => {
+                let inner = std::fs::read_dir(e.path()).into_iter().flatten().flatten();
+                let hashes = inner.filter(|h| h.file_type().is_ok_and(|t| t.is_dir())).map(|h| h.path());
+                builds.entry(name).or_default().extend(hashes);
+            }
+        }
+    }
+    let protected: Vec<&PathBuf> = protect.iter().collect();
+    let mut report = Report::default();
+    for folders in builds.values() {
+        let mut order: Vec<(SystemTime, &PathBuf)> = folders.iter().map(|f| (last_written(f), f)).collect();
+        order.sort_by_key(|b| std::cmp::Reverse(b.0));
+        for (t, folder) in order.into_iter().skip(keep) {
+            let recent = now.duration_since(t).unwrap_or_default() < SETTLED;
+            let linked = std::fs::canonicalize(folder).is_ok_and(|c| protected.iter().any(|p| p.starts_with(&c)));
+            if recent || linked {
+                continue;
+            }
+            let size = folder_size(folder);
+            if dry || std::fs::remove_dir_all(folder).is_ok() {
+                report += size;
+            }
+        }
     }
     report
 }
@@ -120,7 +197,9 @@ pub fn prune_hot(hot: &Path, keep: usize, using: Option<&Path>) -> Report {
 /// One build of a library: when it was last written, and its files with their sizes.
 type Build = (SystemTime, Vec<(PathBuf, u64)>);
 
-/// Keeps the newest `keep` builds (by hash) of each library in a `deps` folder.
+/// Keeps the newest `keep` builds (by hash) of each library in a `deps` folder, and any written
+/// in the last day ([`SETTLED`]): a crate built for the host and the target, or in two versions,
+/// has more than a few current at once.
 pub fn prune_deps(deps: &Path, keep: usize, protect: &HashSet<PathBuf>, dry: bool) -> Report {
     let now = SystemTime::now();
     // name -> hash -> (newest mtime, files)
@@ -132,20 +211,24 @@ pub fn prune_deps(deps: &Path, keep: usize, protect: &HashSet<PathBuf>, dry: boo
         let t = meta.modified().unwrap_or(now);
         let slot = libs.entry(name.to_string()).or_default().entry(hash.to_string()).or_insert((SystemTime::UNIX_EPOCH, Vec::new()));
         slot.0 = slot.0.max(t);
-        slot.1.push((e.path(), meta.len()));
+        // A build's debug symbols can be a folder (`<name>-<hash>.dSYM` on macOS): it counts
+        // as everything in it.
+        let size = if meta.is_dir() { folder_size(&e.path()).bytes } else { meta.len() };
+        slot.1.push((e.path(), size));
     }
     let mut report = Report::default();
     for builds in libs.values() {
         let mut order: Vec<_> = builds.values().collect();
         order.sort_by_key(|b| std::cmp::Reverse(b.0));
         for (t, files) in order.into_iter().skip(keep) {
-            let recent = now.duration_since(*t).unwrap_or_default() < FRESH;
+            let recent = now.duration_since(*t).unwrap_or_default() < SETTLED;
             let linked = files.iter().any(|(p, _)| std::fs::canonicalize(p).is_ok_and(|c| protect.contains(&c)));
             if recent || linked {
                 continue;
             }
             for (p, size) in files {
-                if dry || std::fs::remove_file(p).is_ok() {
+                let gone = dry || if p.is_dir() { std::fs::remove_dir_all(p).is_ok() } else { std::fs::remove_file(p).is_ok() };
+                if gone {
                     report.files += 1;
                     report.bytes += size;
                 }
@@ -206,7 +289,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("velay_tidy_{}", std::process::id()));
         let deps = dir.join("debug/deps");
         std::fs::create_dir_all(&deps).unwrap();
-        let old = SystemTime::now() - Duration::from_secs(3600);
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
         let mut made = Vec::new();
         for i in 0..7u64 {
             let p = deps.join(format!("libvelay_core-{:016x}.rlib", i + 1));
@@ -225,6 +308,89 @@ mod tests {
         let r = tidy_target(&dir, &protect, false);
         assert_eq!(r, Report { files: 2, bytes: 200 });
         assert!(made[0].exists() && !made[1].exists() && !made[2].exists() && made[6].exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Sets when a file or folder was last written.
+    fn aged(p: &Path, at: SystemTime) {
+        let f = std::fs::File::options().read(true).write(!p.is_dir()).open(p).unwrap();
+        f.set_modified(at).unwrap();
+    }
+
+    /// The older layout's other folders: each old library's build-script output and
+    /// fingerprint go with it, and a debug-symbols folder in `deps` goes like a file.
+    #[test]
+    fn build_script_output_fingerprints_and_symbol_folders_go_with_old_builds() {
+        let dir = std::env::temp_dir().join(format!("velay_tidy_scripts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = dir.join("debug");
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let mut made = Vec::new();
+        for i in 0..6u64 {
+            let at = old - Duration::from_secs(60 * (6 - i));
+            let name = format!("wgpu-{:016x}", i + 1);
+            for (sub, file) in [("build", "out/shaders.bin"), (".fingerprint", "invoked.timestamp")] {
+                let f = profile.join(sub).join(&name).join(file);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(&f, vec![0u8; 50]).unwrap();
+                for p in [f.as_path(), f.parent().unwrap(), &profile.join(sub).join(&name)] {
+                    aged(p, at);
+                }
+            }
+            let sym = profile.join("deps").join(format!("game-{:016x}.dSYM", i + 1));
+            std::fs::create_dir_all(sym.join("Contents")).unwrap();
+            std::fs::write(sym.join("Contents/info"), vec![0u8; 30]).unwrap();
+            aged(&sym, at);
+            made.push((profile.join("build").join(&name), profile.join(".fingerprint").join(&name), sym));
+        }
+        let r = tidy_target(&dir, &HashSet::new(), false);
+        // The two oldest of six go, in all three places: 2 x (50 + 50 + 30) bytes.
+        assert_eq!(r.bytes, 260, "{r:?}");
+        for (i, (build, print, sym)) in made.iter().enumerate() {
+            assert_eq!([build.exists(), print.exists(), sym.exists()], [i >= 2; 3], "build {i}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Cargo 1.100's layout: each build of a crate is a folder, `build/<crate>/<hash>/`. The
+    /// newest few stay, a build whose library a hot build links to stays, the rest go whole.
+    #[test]
+    fn the_newer_layouts_old_builds_go_whole() {
+        let dir = std::env::temp_dir().join(format!("velay_tidy_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let krate = dir.join("debug/build/velay_core");
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let mut made = Vec::new();
+        for i in 0..7u64 {
+            let build = krate.join(format!("{:016x}", i + 1));
+            let lib = build.join("out").join(format!("libvelay_core-{:016x}.rlib", i + 1));
+            std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(build.join("fingerprint")).unwrap();
+            std::fs::write(&lib, vec![0u8; 100]).unwrap();
+            std::fs::write(build.join("fingerprint/lib"), vec![0u8; 10]).unwrap();
+            let at = old - Duration::from_secs(60 * (7 - i));
+            for p in [lib.as_path(), &build.join("fingerprint/lib"), &build.join("out"), &build.join("fingerprint"), &build] {
+                aged(p, at);
+            }
+            made.push((build, lib));
+        }
+        // The oldest build's library is what a hot build links to.
+        let protect: HashSet<PathBuf> = [std::fs::canonicalize(&made[0].1).unwrap()].into();
+        let dry = tidy_target(&dir, &protect, true);
+        assert_eq!(dry, Report { files: 4, bytes: 220 }, "seven builds: four kept, one linked, two to go");
+        assert!(made.iter().all(|(b, _)| b.exists()), "a dry run removes nothing");
+        assert_eq!(tidy_target(&dir, &protect, false), dry);
+        let left: Vec<bool> = made.iter().map(|(b, _)| b.exists()).collect();
+        assert_eq!(left, [true, false, false, true, true, true, true]);
+        // Builds made in the last day are never touched, however many there are: they are the
+        // newest, so the older ones give way to them, all but the linked one.
+        for i in 10..20u64 {
+            std::fs::create_dir_all(krate.join(format!("{i:016x}/out"))).unwrap();
+        }
+        tidy_target(&dir, &protect, false);
+        assert!((10..20u64).all(|i| krate.join(format!("{i:016x}")).exists()));
+        let left: Vec<bool> = made.iter().map(|(b, _)| b.exists()).collect();
+        assert_eq!(left, [true, false, false, false, false, false, false]);
         std::fs::remove_dir_all(dir).ok();
     }
 

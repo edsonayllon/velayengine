@@ -191,7 +191,9 @@ fn tidy(dry: bool) -> velay_server::tidy::Report {
 }
 
 /// Tidies the build folders in the background, at most once a day, so building games doesn't
-/// slowly fill the disk.
+/// slowly fill the disk. Every command that stays open calls it (the hub, the studio, the
+/// server, a play or view window), so it runs however Velay is used. The day is only marked
+/// done once a tidy has finished: a command that closes sooner leaves it to the next.
 fn tidy_daily() {
     let stamp = velay_platform::velay_home().join("tidied");
     let due = std::fs::metadata(&stamp)
@@ -201,10 +203,10 @@ fn tidy_daily() {
     if !due {
         return;
     }
-    let _ = std::fs::create_dir_all(velay_platform::velay_home());
-    let _ = std::fs::write(&stamp, "");
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let r = tidy(false);
+        let _ = std::fs::create_dir_all(velay_platform::velay_home());
+        let _ = std::fs::write(&stamp, "");
         if r.files > 0 {
             log::info!("tidied the build folders: {} files, {:.1} GB", r.files, r.bytes as f64 / 1e9);
         }
@@ -220,6 +222,10 @@ pub fn run(game: Game) {
 }
 
 fn run_cli(game: Game, args: Args) -> Result<()> {
+    // The commands that stay open keep the build folders tidy while they run.
+    if matches!(args.cmd.as_str(), "studio" | "serve" | "mcp" | "view" | "play" | "web") && !args.has("capture") {
+        tidy_daily();
+    }
     match args.cmd.as_str() {
         "new" => {
             let dir = args.positional.first().context("usage: velay new <dir>")?;
@@ -284,13 +290,17 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
         }
         "tidy" => {
             let dry = args.has("dry-run");
-            let r = tidy(dry);
-            println!(
-                "{} {} files, {:.1} GB",
-                if dry { "would remove" } else { "removed" },
-                r.files,
-                r.bytes as f64 / 1e9
-            );
+            let did = if dry { "would remove" } else { "removed" };
+            // Folder by folder, so it shows where the space was.
+            let (targets, projects) = build_folders();
+            let protect = velay_server::tidy::hot_links(&projects);
+            let mut all = velay_server::tidy::Report::default();
+            for t in &targets {
+                let r = velay_server::tidy::tidy_target(t, &protect, dry);
+                println!("{}: {did} {} files, {:.1} GB", t.display(), r.files, r.bytes as f64 / 1e9);
+                all += r;
+            }
+            println!("{did} {} files, {:.1} GB in all", all.files, all.bytes as f64 / 1e9);
             Ok(())
         }
         "view" => {
