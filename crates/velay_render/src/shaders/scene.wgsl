@@ -58,6 +58,9 @@ struct Frame {
 // The sky prefiltered by GGX: mip = roughness * (levels - 1) (ibl.rs).
 @group(0) @binding(7) var env_cube: texture_cube<f32>;
 @group(0) @binding(8) var env_sampler: sampler;
+// The slow fields veined stone is drawn from (`veined`).
+@group(0) @binding(12) var vein_noise: texture_3d<f32>;
+@group(0) @binding(13) var vein_sampler: sampler;
 const ENV_LEVELS: f32 = 6.0;
 // Material maps (glTF conventions). The water pass binds only 0 and 1 (the mirrored view).
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
@@ -292,37 +295,6 @@ fn map_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
 
 // ----- veined stone (Material::veins) -----
 
-fn hash3(p: vec3f) -> f32 {
-    var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
-    q += dot(q, q.yxz + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-// Smooth value noise, 0..1.
-fn noise3(p: vec3f) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    return mix(
-        mix(mix(hash3(i), hash3(i + vec3f(1.0, 0.0, 0.0)), u.x),
-            mix(hash3(i + vec3f(0.0, 1.0, 0.0)), hash3(i + vec3f(1.0, 1.0, 0.0)), u.x), u.y),
-        mix(mix(hash3(i + vec3f(0.0, 0.0, 1.0)), hash3(i + vec3f(1.0, 0.0, 1.0)), u.x),
-            mix(hash3(i + vec3f(0.0, 1.0, 1.0)), hash3(i + vec3f(1.0, 1.0, 1.0)), u.x), u.y),
-        u.z);
-}
-
-fn fbm3(p: vec3f) -> f32 {
-    var sum = 0.0;
-    var amp = 0.5;
-    var q = p;
-    for (var k = 0; k < 4; k++) {
-        sum += amp * noise3(q);
-        q = q * 2.03 + vec3f(17.1, 3.7, 9.2);
-        amp *= 0.5;
-    }
-    return sum;
-}
-
 // One family of veins: sheets through the stone, bent by `warp`, cut by the surface into lines.
 // 1 on a vein, falling to 0 within `width` of it (in units of the family's own spacing).
 fn vein_lines(across: f32, warp: f32, width: f32) -> f32 {
@@ -332,14 +304,18 @@ fn vein_lines(across: f32, warp: f32, width: f32) -> f32 {
 
 // `base` with veins through it at `p` (a point in the solid pattern, in vein spacings): a few
 // strong wandering veins, a finer fainter set across them, and a slight clouding of the stone.
+// The slow fields these are cut from come ready-made in `vein_noise`, one sample for all four:
+// how far the main veins wander (r) and the fine ones (g), where veins show and where they fade
+// out, as they do in real stone (b), and the clouding (a). It repeats every VEIN_REACH units.
+const VEIN_REACH: f32 = 2.0;
 fn veined(base: vec3f, p: vec3f, veins: vec4f) -> vec3f {
-    let warp = fbm3(p * 1.3) * 1.6;
+    let field = textureSampleLevel(vein_noise, vein_sampler, p / VEIN_REACH, 0.0);
+    let warp = field.r * 1.5;
     let main = vein_lines(dot(p, vec3f(0.55, 0.38, 0.27)), warp, 0.07);
-    let fine = vein_lines(dot(p, vec3f(-0.9, 0.7, 1.6)), fbm3(p * 2.9 + 40.0) * 1.2, 0.05);
-    // Veins fade in and out along their length, as they do in real stone.
-    let presence = smoothstep(0.35, 0.6, noise3(p * 0.9 + 11.0));
+    let fine = vein_lines(dot(p, vec3f(-0.9, 0.7, 1.6)), field.g * 1.05, 0.05);
+    let presence = smoothstep(0.35, 0.6, field.b);
     let line = max(main * mix(0.45, 1.0, presence), fine * 0.35 * presence);
-    let cloud = fbm3(p * 0.7 + 5.0) - 0.5;
+    let cloud = field.a * 0.94 - 0.5;
     // Around a vein the stone is stained a little way out.
     let stain = vein_lines(dot(p, vec3f(0.55, 0.38, 0.27)), warp, 0.35) * 0.12;
     let stone = base * (1.0 + cloud * 0.10 * veins.a);

@@ -330,6 +330,9 @@ pub struct Renderer {
     ui: UiPass,
     /// The sky prefiltered for specular reflections (rebaked when the sky changes).
     env_cube: crate::ibl::EnvCube,
+    /// The fields veined stone is drawn from, and how they are read.
+    vein_noise: wgpu::TextureView,
+    vein_sampler: wgpu::Sampler,
     ssao: crate::ssao::Ssao,
     particles: crate::particles::Particles,
     /// The ray-traced scene, on devices with ray queries.
@@ -379,6 +382,95 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, dynamic: bool) ->
         },
         count: None,
     }
+}
+
+/// How many texels across the vein noise is, and how far it reaches in the stone's own
+/// measure before it repeats (`scene.wgsl` has the same reach).
+const VEIN_NOISE_SIZE: u32 = 64;
+
+/// The four slow fields veined stone is drawn from, in one 3D texture that repeats: in red how
+/// far the main veins wander, in green how far the fine ones do, in blue where veins show and
+/// where they fade out, in alpha the stone's clouding. The scene shader takes one filtered
+/// sample of this and cuts the veins' lines from it. It used to work the fields out for every
+/// pixel, thirteen noises of eight hashes each, which on a phone was a third of the frame.
+///
+/// Each field is noise summed over octaves on a lattice that wraps, so the texture repeats
+/// without a seam. The lattice sizes are whole numbers of cells across the texture, chosen
+/// close to the frequencies the shader used.
+fn vein_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, wgpu::Sampler) {
+    let n = VEIN_NOISE_SIZE;
+    // A random value at a lattice point; the lattice is `cells` across and wraps.
+    let at = |x: i32, y: i32, z: i32, cells: i32, seed: u32| -> f32 {
+        let wrap = |v: i32| v.rem_euclid(cells) as u32;
+        let mut h = wrap(x).wrapping_mul(0x9E37_79B1) ^ wrap(y).wrapping_mul(0x85EB_CA6B) ^ wrap(z).wrapping_mul(0xC2B2_AE35) ^ seed.wrapping_mul(0x27D4_EB2F);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        h = h.wrapping_mul(0x297A_2D39);
+        h ^= h >> 15;
+        (h >> 8) as f32 / 16_777_216.0
+    };
+    // Smooth value noise at `p` (0..1 across the texture) on a lattice of `cells`.
+    let noise = |p: [f32; 3], cells: i32, seed: u32| -> f32 {
+        let q = p.map(|c| c * cells as f32);
+        let i = q.map(|c| c.floor() as i32);
+        let u = [0, 1, 2].map(|k| {
+            let f = q[k] - q[k].floor();
+            f * f * (3.0 - 2.0 * f)
+        });
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let corner = |dx: i32, dy: i32, dz: i32| at(i[0] + dx, i[1] + dy, i[2] + dz, cells, seed);
+        lerp(
+            lerp(lerp(corner(0, 0, 0), corner(1, 0, 0), u[0]), lerp(corner(0, 1, 0), corner(1, 1, 0), u[0]), u[1]),
+            lerp(lerp(corner(0, 0, 1), corner(1, 0, 1), u[0]), lerp(corner(0, 1, 1), corner(1, 1, 1), u[0]), u[1]),
+            u[2],
+        )
+    };
+    // Octaves, each twice as fine and half as strong: 0..(1 - 0.5^octaves).
+    let fbm = |p: [f32; 3], cells: i32, octaves: u32, seed: u32| -> f32 {
+        (0..octaves).map(|k| 0.5f32.powi(k as i32 + 1) * noise(p, cells << k, seed + k)).sum()
+    };
+    let mut texels = Vec::with_capacity((n * n * n * 4) as usize);
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                let p = [x, y, z].map(|c| (c as f32 + 0.5) / n as f32);
+                // The texture reaches two of the stone's units: 3 cells across it is 1.5 a unit.
+                let main = fbm(p, 3, 4, 10) / 0.9375;
+                let fine = fbm(p, 6, 3, 20) / 0.875;
+                let presence = noise(p, 2, 30);
+                let cloud = fbm(p, 2, 4, 40) / 0.9375;
+                texels.extend([main, fine, presence, cloud].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+            }
+        }
+    }
+    let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vein noise"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        &texels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
+        size,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("vein noise"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    (texture.create_view(&Default::default()), sampler)
 }
 
 impl Renderer {
@@ -483,10 +575,28 @@ impl Renderer {
                 count: None,
             });
         }
+        // The slow fields veined stone is drawn from (see `vein_noise`).
+        frame_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 12,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        });
+        frame_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 13,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
             entries: &frame_entries,
         });
+        let (vein_noise, vein_sampler) = vein_noise(device, &gpu.queue);
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow"),
             entries: &[
@@ -747,6 +857,8 @@ impl Renderer {
         Renderer {
             ui,
             res,
+            vein_noise,
+            vein_sampler,
             frame_layout,
             shadow_layout,
             scene_pipeline,
@@ -2195,6 +2307,8 @@ impl Renderer {
                         resource: wgpu::BindingResource::Sampler(&self.env_cube.sampler),
                     },
             ];
+            entries.push(wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.vein_noise) });
+            entries.push(wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.vein_sampler) });
             if let Some(rt) = &self.rt {
                 entries.push(wgpu::BindGroupEntry { binding: 9, resource: rt.tlas.as_binding() });
             }
