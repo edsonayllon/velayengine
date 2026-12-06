@@ -173,6 +173,10 @@ struct Bucket {
     /// Material set id ([`Resources::material_set`]).
     set: u32,
     skinned: bool,
+    /// Its surfaces may leave pixels out (a stippled opacity, a cut-out texture): they are drawn
+    /// with the shader that can discard. Everything else is drawn with the opaque variant, which
+    /// lets the GPU skip what is hidden.
+    cut: bool,
     /// World-space UI panels: unlit, so the trace pass leaves them out and traces the surface
     /// behind them (a label lying on a face would otherwise take the face's light a hair's
     /// breadth above it, and show as a patch).
@@ -192,7 +196,7 @@ struct Draw {
 #[derive(Default)]
 struct Scratch {
     buckets: Vec<Bucket>,
-    bucket_of: FxHashMap<(u32, u16, u32), u32>,
+    bucket_of: FxHashMap<(u32, u16, u32, bool), u32>,
     order: Vec<u32>,
     instances: Vec<InstanceData>,
     /// World bounding sphere per instance (xyz center, w radius) and whether it casts shadows.
@@ -293,6 +297,9 @@ pub struct Renderer {
     shadow_layout: wgpu::BindGroupLayout,
     scene_pipeline: wgpu::RenderPipeline,
     skinned_pipeline: wgpu::RenderPipeline,
+    /// The scene pipelines for surfaces that never leave a pixel out (see `Bucket::cut`).
+    scene_opaque_pipeline: wgpu::RenderPipeline,
+    skinned_opaque_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_skinned_pipeline: wgpu::RenderPipeline,
@@ -386,10 +393,19 @@ impl Renderer {
         } else {
             ("", include_str!("shaders/rt_off.wgsl"))
         };
+        let scene_source = include_str!("shaders/scene.wgsl");
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
+            source: wgpu::ShaderSource::Wgsl(format!("{enable}{common}\n{scene_source}\n{rt_source}").into()),
+        });
+        // The same shader for surfaces that never leave a pixel out (no stipple, no cut-out, no
+        // clip plane): with no `discard` in it, a tile-based GPU (every phone, Apple silicon)
+        // works out which surface is in front before it shades anything, so what is hidden
+        // behind opaque stone costs nothing. With `discard`, everything drawn is shaded.
+        let scene_opaque_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene (opaque)"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{enable}{common}\n{}\n{rt_source}", include_str!("shaders/scene.wgsl")).into(),
+                format!("{enable}{common}\n{}\n{rt_source}", without_cut_away(scene_source)).into(),
             ),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -516,12 +532,12 @@ impl Renderer {
             })
         };
 
-        let scene = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+        let scene = |module: &wgpu::ShaderModule, entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&scene_pl),
                 vertex: wgpu::VertexState {
-                    module: &scene_shader,
+                    module,
                     entry_point: Some(entry),
                     buffers,
                     compilation_options: Default::default(),
@@ -530,7 +546,7 @@ impl Renderer {
                 depth_stencil: depth(true, wgpu::CompareFunction::Less),
                 multisample: msaa,
                 fragment: Some(wgpu::FragmentState {
-                    module: &scene_shader,
+                    module,
                     entry_point: Some("fs_main"),
                     targets: &[Some(HDR_FORMAT.into())],
                     compilation_options: Default::default(),
@@ -539,7 +555,8 @@ impl Renderer {
                 cache: None,
             })
         };
-        let scene_pipeline = scene("vs_main", &[Some(vertex_layout.clone())]);
+        let scene_pipeline = scene(&scene_shader, "vs_main", &[Some(vertex_layout.clone())]);
+        let scene_opaque_pipeline = scene(&scene_opaque_shader, "vs_main", &[Some(vertex_layout.clone())]);
         let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("water"),
             layout: Some(&water_pl),
@@ -606,7 +623,9 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let skinned_pipeline = scene("vs_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())]);
+        let skinned_pipeline = scene(&scene_shader, "vs_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())]);
+        let skinned_opaque_pipeline =
+            scene(&scene_opaque_shader, "vs_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())]);
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky"),
             layout: Some(&frame_pl),
@@ -732,6 +751,8 @@ impl Renderer {
             shadow_layout,
             scene_pipeline,
             skinned_pipeline,
+            scene_opaque_pipeline,
+            skinned_opaque_pipeline,
             sky_pipeline,
             shadow_pipeline,
             shadow_skinned_pipeline,
@@ -897,7 +918,7 @@ impl Renderer {
         let mut last_mesh: Option<(&MeshSource, Option<u32>)> = None;
         let mut last_tex: Option<(&str, u32)> = None;
         let mut last_set: Option<(Maps, u32)> = None;
-        let mut last_bucket: ((u32, u16, u32), u32) = ((u32::MAX, 0, 0), 0);
+        let mut last_bucket: ((u32, u16, u32, bool), u32) = ((u32::MAX, 0, 0, false), 0);
         // Renderers and transforms are usually stored in the same entity order (spawned
         // together), so the transform is found by walking a cursor instead of hashing.
         let t_ents = transforms.entities();
@@ -1138,7 +1159,8 @@ impl Renderer {
                 let pm = &part.material;
                 let set = if use_asset { pm.set } else { s.part_sets[pi] };
                 let normal_scale = if pm.normal == FLAT_NORMAL { 0.0 } else { pm.normal_scale };
-                let key = (model_id, pi as u16, set);
+                let cut = cutoff > 0.0 || left_out > 0.0;
+                let key = (model_id, pi as u16, set, cut);
                 let b = if last_bucket.0 == key {
                     last_bucket.1
                 } else if let Some(&b) = s.bucket_of.get(&key) {
@@ -1149,6 +1171,7 @@ impl Renderer {
                         part: pi as u16,
                         set,
                         skinned: part.skinned,
+                        cut,
                         panel: false,
                         items: Vec::new(),
                     });
@@ -1219,11 +1242,12 @@ impl Renderer {
             let radius = 0.5 * (m.x_axis.truncate().length().powi(2) + m.z_axis.truncate().length().powi(2)).sqrt();
             lo = lo.min(center - radius);
             hi = hi.max(center + radius);
-            let key = (model_id, 0u16, set);
+            // A panel's picture is cut out along its alpha.
+            let key = (model_id, 0u16, set, true);
             let b = match s.bucket_of.get(&key) {
                 Some(&b) => b,
                 None => {
-                    s.buckets.push(Bucket { model: model_id, part: 0, set, skinned: false, panel: true, items: Vec::new() });
+                    s.buckets.push(Bucket { model: model_id, part: 0, set, skinned: false, cut: true, panel: true, items: Vec::new() });
                     let b = (s.buckets.len() - 1) as u32;
                     s.bucket_of.insert(key, b);
                     b
@@ -1259,7 +1283,7 @@ impl Renderer {
             s.buckets = keep;
             s.bucket_of.clear();
             for (i, b) in s.buckets.iter().enumerate() {
-                s.bucket_of.insert((b.model, b.part, b.set), i as u32);
+                s.bucket_of.insert((b.model, b.part, b.set, b.cut), i as u32);
             }
             s.order = (0..s.buckets.len() as u32).collect();
         }
@@ -1331,8 +1355,14 @@ impl Renderer {
         height: u32,
     ) {
         let device = &gpu.device;
-        let width = width.max(1);
-        let height = height.max(1);
+        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
+        // The scene is drawn at a share of the target's size (`Environment::render_scale`) and
+        // scaled up by the tone-mapping pass; sprites and the screen UI are drawn after that, at
+        // the target's own size. Channel views are always drawn in full.
+        let (out_width, out_height) = (width.max(1), height.max(1));
+        let scale = if self.debug == DebugView::Lit { env.render_scale.clamp(0.25, 1.0) } else { 1.0 };
+        let width = ((out_width as f32 * scale).round() as u32).max(1);
+        let height = ((out_height as f32 * scale).round() as u32).max(1);
         self.ensure_targets(device, width, height);
         // Non-blocking: lets finished staging chunks come back for reuse.
         let _ = device.poll(wgpu::PollType::Poll);
@@ -1345,7 +1375,6 @@ impl Renderer {
             self.timer.begin_frame();
             self.draw_panels(gpu, world);
         }
-        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
         // Traced light, where the world asks for it and the device can (channel views show the
         // surface, not the light).
         let rt = &env.ray_tracing;
@@ -1399,7 +1428,12 @@ impl Renderer {
             ],
             clip_plane: [0.0; 4],
             water: [0.0; 4],
-            viewport: [width as f32, height as f32, if trace_size.is_some() { 1.0 } else { 0.0 }, 0.0],
+            viewport: [
+                width as f32,
+                height as f32,
+                if trace_size.is_some() { 1.0 } else { 0.0 },
+                if env.soft_shadows { 0.0 } else { 1.0 },
+            ],
             rt: [0.0; 4],
             counts: [0, SHADOW_SIZE, 0, 0],
             lights: [GpuLight::default(); MAX_LIGHTS],
@@ -1582,7 +1616,13 @@ impl Renderer {
                 // its edge) never shows in its own reflection.
                 mf.clip_plane = n.extend(-d - 0.02).into();
                 mf.water[3] = 1.0;
-                mf.viewport = [size.0 as f32, size.1 as f32, 0.0, 0.0];
+                // Its own size, no traced texture to read, and the frame's choice of shadow filter.
+                mf.viewport = [size.0 as f32, size.1 as f32, 0.0, frame.viewport[3]];
+                // No traced light in the mirrored view. It has no traced texture to look up, so
+                // every fragment would cast its own rays inside a multisampled pass: several
+                // times the cost of the whole frame, for a rippled reflection that fades toward
+                // the viewer's feet. The reflection is lit as a world without ray tracing is.
+                (mf.rt[0], mf.rt[2]) = (0.0, 0.0);
                 mirror_frame = Some((mf, size));
             }
         }
@@ -1870,13 +1910,18 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, frame_bg, &[]);
-            let mut skinned_bound: Option<bool> = None;
+            let mut pipeline_bound: Option<(bool, bool)> = None;
             let mut tex_bound = u32::MAX;
             for d in &s.pass_draws[0] {
                 let b = &s.buckets[d.bucket as usize];
-                if skinned_bound != Some(b.skinned) {
-                    pass.set_pipeline(if b.skinned { &self.skinned_pipeline } else { &self.scene_pipeline });
-                    skinned_bound = Some(b.skinned);
+                if pipeline_bound != Some((b.skinned, b.cut)) {
+                    pass.set_pipeline(match (b.skinned, b.cut) {
+                        (false, false) => &self.scene_opaque_pipeline,
+                        (true, false) => &self.skinned_opaque_pipeline,
+                        (false, true) => &self.scene_pipeline,
+                        (true, true) => &self.skinned_pipeline,
+                    });
+                    pipeline_bound = Some((b.skinned, b.cut));
                 }
                 if tex_bound != b.set {
                     pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
@@ -1993,7 +2038,7 @@ impl Renderer {
                 multiview_mask: None,
             }));
             let layer = crate::ui::Layer::Behind;
-            self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, width, height, &self.timer);
+            self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, out_width, out_height, &self.timer);
             ui_counts = self.ui.screen_counts();
             // The quads go to the GPU before the next layer rewrites the buffer they share.
             gpu.queue.submit([std::mem::replace(
@@ -2004,7 +2049,9 @@ impl Renderer {
         }
         self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
         // ----- sprites over the finished image, in exact colours, under the screen UI -----
-        if self.ui.draw_sprites(gpu, &mut self.res, world, view_proj, &mut enc, target, format, width, height, &self.timer)
+        if self
+            .ui
+            .draw_sprites(gpu, &mut self.res, world, view_proj, &mut enc, target, format, out_width, out_height, &self.timer)
             > 0
         {
             // Their quads go to the GPU before the UI rewrites the buffer they share.
@@ -2016,7 +2063,7 @@ impl Renderer {
         }
         // ----- screen-space UI over the finished image -----
         let layer = if backdrop { crate::ui::Layer::Front } else { crate::ui::Layer::All };
-        self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, width, height, &self.timer);
+        self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, out_width, out_height, &self.timer);
         if ends_frame {
             self.timer.resolve(&mut enc);
         }
@@ -2218,6 +2265,42 @@ impl Renderer {
         image
     }
 
+    /// Draws the same frame `frames` times back to back, offscreen and without reading the
+    /// pixels back, and returns each frame's GPU times (empty where the GPU can't time passes).
+    /// One capture of a GPU that was idle a moment ago says little about what a frame costs a
+    /// game that draws sixty a second; a run of them, with the first few set aside, does.
+    pub fn bench(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        view: &View,
+        width: u32,
+        height: u32,
+        frames: u32,
+    ) -> Vec<crate::GpuTimes> {
+        let device = &gpu.device;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bench"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view_tex = tex.create_view(&Default::default());
+        let mut times = Vec::new();
+        for _ in 0..frames {
+            self.render(gpu, world, view, &view_tex, format, width, height);
+            self.timer.wait(device);
+            times.extend(self.timer.take());
+        }
+        self.stats.gpu_ms = times.last().map(|g| g.frame_ms);
+        times
+    }
+
     /// After a capture: waits for its frame's timestamps, so the stats are that frame's.
     fn finish_timing(&mut self, device: &wgpu::Device) {
         self.timer.wait(device);
@@ -2340,8 +2423,17 @@ fn geometry_key(e: EntityId) -> String {
     format!("geometry:{}", e.0)
 }
 
+/// The scene shader with its cut-away block left out (between the `<cut-away>` marks): the
+/// variant with no `discard` in it, for surfaces that never leave a pixel out.
+fn without_cut_away(source: &str) -> String {
+    let (open, close) = ("// <cut-away>", "// </cut-away>");
+    let (a, b) = (source.find(open).expect("the scene shader marks its cut-away block"), source.find(close).expect("and where it ends"));
+    assert!(a < b, "the scene shader's cut-away block ends after it begins");
+    format!("{}{}", &source[..a], &source[b + close.len()..])
+}
+
 fn empty_bucket() -> Bucket {
-    Bucket { model: 0, part: 0, set: 0, skinned: false, panel: false, items: Vec::new() }
+    Bucket { model: 0, part: 0, set: 0, skinned: false, cut: false, panel: false, items: Vec::new() }
 }
 
 /// The shader's code for a debug view (`frame.sky_params.z`; see `debug_channel` in scene.wgsl).

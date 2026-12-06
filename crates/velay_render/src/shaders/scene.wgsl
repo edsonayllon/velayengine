@@ -42,6 +42,7 @@ struct Frame {
     sky_params: vec4f,     // x 1 if there is a band, y sun disc size (0 = none)
     clip_plane: vec4f,     // discard where dot(xyz, p) + w < 0 (the mirrored view); 0 = none
     water: vec4f,          // x reflection strength, y ripple, z seconds, w 1 in the mirrored view
+    // w 1 for the cheap shadow filter (`Environment::soft_shadows` off).
     viewport: vec4f,       // xy target size in pixels, z 1 if traced light comes from the
                            // trace pass's texture (else, in the mirrored view, from the pixel)
     rt: vec4f,             // traced light: x 1 if the sun's shadow is traced, y tangent of the
@@ -229,6 +230,16 @@ fn pcf(uv: vec2f, z: f32, layer: u32) -> f32 {
     return sum / 2704.0;
 }
 
+// A 3x3 tent from 4 bilinear comparison taps: a quarter of `pcf`'s reads, a little harder at the
+// edge. For devices where the soft filter costs too much on every lit pixel.
+fn pcf_fast(uv: vec2f, z: f32, layer: u32) -> f32 {
+    let h = 0.5 / f32(frame.counts.y);
+    return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(-h, -h), layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(h, -h), layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(-h, h), layer, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(h, h), layer, z));
+}
+
 fn sample_cascade(c: u32, world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
     // Normal offset scaled to the cascade's texel size, larger at grazing angles where acne starts.
     let texel = frame.cascade_texel[c];
@@ -237,6 +248,9 @@ fn sample_cascade(c: u32, world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
     let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
         return 1.0;
+    }
+    if (frame.viewport.w > 0.5) {
+        return pcf_fast(uv, ndc.z, c);
     }
     return pcf(uv, ndc.z, c);
 }
@@ -388,6 +402,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     }
 
     let albedo = inst.base_color * tex;
+    // <cut-away>
+    // Everything between these two marks is left out of the shader's opaque variant, which draws
+    // the surfaces that never leave a pixel out (`Renderer::new`): a fragment shader that can
+    // discard makes a tile-based GPU shade surfaces that end up hidden.
+    //
     // Below full opacity the surface is an even stipple: each pixel is kept or left out by a
     // fixed screen pattern, and multisampling blends the result.
     let left_out = inst.veins_shape.y;
@@ -400,6 +419,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     if (albedo.a < inst.params.w || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
         discard;
     }
+    // </cut-away>
     var base = albedo.rgb;
     if (inst.veins.a > 0.0) {
         base = veined(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
@@ -453,6 +473,10 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         let l = to_l / max(d, 1e-4);
         let range = lt.pos_range.w;
         var atten = clamp(1.0 - pow(d / range, 4.0), 0.0, 1.0);
+        if (atten <= 0.0) {
+            // Out of this light's reach: most pixels are, for most lights.
+            continue;
+        }
         atten = atten * atten / (d * d + 1.0);
         if (lt.kind.x > 1.5) {
             let cd = dot(-l, normalize(lt.dir_cos.xyz));

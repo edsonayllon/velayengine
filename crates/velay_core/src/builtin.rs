@@ -749,6 +749,18 @@ pub struct Environment {
     /// default; see [`RayTracing`]). Elsewhere the world draws as it does without it.
     #[serde(skip_serializing_if = "RayTracing::is_default")]
     pub ray_tracing: RayTracing,
+    /// The share of the screen's width and height the 3D scene is drawn at (0.25 to 1; 1 is
+    /// every pixel). Below 1 the scene is drawn smaller and scaled up, while the screen UI stays
+    /// at full sharpness: the first thing to lower where a device can't hold its frame rate,
+    /// since a phone's screen has several times the pixels its GPU can light well. 0.7 halves
+    /// the pixels and is hard to tell from 1 on a phone held at arm's length.
+    #[serde(skip_serializing_if = "is_one")]
+    pub render_scale: f32,
+    /// The sun's shadow edges filtered wide and smooth (16 reads of the shadow map per pixel).
+    /// Off, they are filtered with 4: a little harder at the edge and much cheaper, for devices
+    /// where every pixel counts. No effect on shadows that are ray traced.
+    #[serde(skip_serializing_if = "is_true")]
+    pub soft_shadows: bool,
 }
 
 /// Ray-traced light ([`Environment::ray_tracing`]). Rays are cast per pixel against the meshes
@@ -884,8 +896,14 @@ impl Default for Environment {
             ssao_radius: 0.5,
             passthrough: false,
             ray_tracing: RayTracing::default(),
+            render_scale: 1.0,
+            soft_shadows: true,
         }
     }
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// Free-form labels, for queries like "every entity tagged `enemy`".
