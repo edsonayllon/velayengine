@@ -105,6 +105,10 @@ pub(crate) struct Live {
     pub rec: Mutex<Recording>,
     /// The frames the game drew lately, for `perf.stats`.
     pub frames: Mutex<FrameLog>,
+    /// A measurement of the game's frames is under way (`perf.frames`): the game leaves off
+    /// publishing its world meanwhile, so the copy it takes ten times a second isn't in the
+    /// frames being measured.
+    pub measuring: std::sync::atomic::AtomicBool,
 }
 
 /// Every tick the running game took since it attached: the input, and the live ops applied
@@ -177,6 +181,12 @@ impl LiveLink {
 
     /// The op batches agents applied since the last call, oldest first. The game applies each
     /// with `velay_core::ops::apply_batch` before its next tick.
+    /// Whether the game's frames are being measured just now: it then holds back the world
+    /// copies it publishes for readers, which would show in the measurement.
+    pub fn measuring(&self) -> bool {
+        self.live.measuring.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn take_ops(&self) -> Vec<Vec<Op>> {
         std::mem::take(&mut *lock(&self.live.queue))
     }
@@ -1486,12 +1496,18 @@ impl Engine {
         });
         if let Some(live) = live {
             let frames = p.get("frames").and_then(Value::as_u64).unwrap_or(240).clamp(10, 600) as usize;
+            use std::sync::atomic::Ordering;
+            // The game stops copying its world for readers while it is measured, and is given a
+            // moment for a copy already under way to finish before the frames count.
+            live.measuring.store(true, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(150));
             lock(&live.frames).clear();
             let started = Instant::now();
             // A game at one frame a second still gets its say, within a minute.
             while lock(&live.frames).len() < frames && started.elapsed().as_secs() < 60 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            live.measuring.store(false, Ordering::Relaxed);
             let mut summary = lock(&live.frames).summary();
             summary["live"] = json!(true);
             summary["asked"] = json!(frames);

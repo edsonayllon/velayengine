@@ -149,8 +149,9 @@ impl FrameLog {
         self.ring.len()
     }
 
-    /// `{frames, total, window_s, fps, interval_ms, cpu_ms, gpu_ms, gpu_stages, gpu_timing}`
-    /// over the frames kept; each `*_ms` is `{p50, p95, max}`.
+    /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, gpu_ms, gpu_stages, gpu_timing}`
+    /// over the frames kept; each `*_ms` is `{p50, p95, max}`, and `late` counts the frames that
+    /// took over half as long again as the usual one.
     pub fn summary(&self) -> Value {
         let pct = |mut v: Vec<f32>| -> Value {
             if v.is_empty() {
@@ -162,6 +163,14 @@ impl FrameLog {
         };
         let intervals: Vec<f32> = self.ring.iter().filter_map(|f| f.interval_ms).collect();
         let window_ms: f64 = intervals.iter().map(|&x| x as f64).sum();
+        // Frames that took half as long again as the usual one: on a display that shows a frame
+        // every refresh, each is a refresh missed, which is what a player sees as a stutter.
+        let usual = {
+            let mut v = intervals.clone();
+            v.sort_unstable_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let late = intervals.iter().filter(|&&x| usual > 0.0 && x > usual * 1.5).count();
         let timed: Vec<&velay_render::GpuTimes> = self.ring.iter().filter_map(|f| f.gpu.as_ref()).collect();
         // Stages in the order frames first ran them; a frame without a stage counts it as 0.
         let mut names: Vec<&'static str> = Vec::new();
@@ -188,6 +197,7 @@ impl FrameLog {
             "window_s": round3(window_ms / 1000.0),
             "fps": if window_ms > 0.0 { round3(intervals.len() as f64 * 1000.0 / window_ms) } else { 0.0 },
             "interval_ms": pct(intervals),
+            "late": late,
             "cpu_ms": pct(self.ring.iter().map(|f| f.cpu_ms).collect()),
             "gpu_ms": pct(timed.iter().map(|g| g.frame_ms).collect()),
             "gpu_stages": stages,
