@@ -38,10 +38,16 @@ pub struct Spec<'a> {
     pub build: u32,
     pub min_os: &'a str,
     pub orientation: Orientation,
-    /// Extra linker flags for the Rust staticlib (frameworks, system libs).
-    pub link_flags: Vec<String>,
+    /// The developer team that signs device builds (`DEVELOPMENT_TEAM`); none leaves the
+    /// project unsigned, to have its team picked in Xcode.
+    pub team_id: Option<&'a str>,
     /// Sign-in providers turned on (`apple`, `game_center`): entitlements and `Auth.providers`.
     pub sign_in: Vec<String>,
+    /// The game's `CloudSave` syncs through iCloud: the key-value store entitlement.
+    pub cloud_save: bool,
+    /// The StoreKit configuration file beside the host sources (`Host/<name>`), if the project
+    /// has one: listed in the project and set on its scheme.
+    pub storekit: Option<&'a str>,
 }
 
 /// `Velay Demo!` → `VelayDemo` (Xcode products become Swift module names).
@@ -62,12 +68,21 @@ import QuartzCore
 import StoreKit
 import AuthenticationServices
 import GameKit
+import AVFoundation
+
+/// A dev build keeps the screen awake: it is there to be measured and inspected from a desk,
+/// and a device that locks itself closes the game and the engine server with it.
+let velayKeepAwake = false
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        true
+        application.isIdleTimerDisabled = velayKeepAwake
+        // Sound that keeps to the ring/silent switch and plays alongside the player's own music:
+        // the manners of a game, not of a music player.
+        try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        return true
     }
 }
 
@@ -81,6 +96,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.rootViewController = GameViewController()
         window.makeKeyAndVisible()
         self.window = window
+    }
+
+    // Leaving the foreground (the app switcher, a call, the lock button) and coming back: the
+    // game is told, stops being ticked and drawn while away, and picks up where it was.
+    func sceneWillResignActive(_ scene: UIScene) {
+        (window?.rootViewController?.view as? GameView)?.setActive(false)
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        (window?.rootViewController?.view as? GameView)?.setActive(true)
     }
 }
 
@@ -135,6 +160,7 @@ final class GameView: UIView {
         }
         services = VelayServices()
         sendTextScale()
+        sendSafeArea()
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
         addGestureRecognizer(hover)
         let link = CADisplayLink(target: self, selector: #selector(tick))
@@ -146,6 +172,26 @@ final class GameView: UIView {
     private func sendTextScale() {
         let s = UIFontMetrics.default.scaledValue(for: 100, compatibleWith: traitCollection) / 100
         velay_embed_set_text_scale(game, Float(s))
+    }
+
+    /// The app left the foreground or came back: the game is told first (it saves on its last
+    /// tick), then the display link that ticks and draws it is stopped or started.
+    func setActive(_ active: Bool) {
+        guard game != nil else { return }
+        velay_embed_set_active(game, active ? 1 : 0)
+        link?.isPaused = !active
+    }
+
+    /// The margins the camera island, the rounded corners and the home indicator take, in pixels:
+    /// the game draws to the edges and keeps what is read or touched inside them.
+    private func sendSafeArea() {
+        let i = safeAreaInsets
+        velay_embed_set_safe_area(game, Float(i.top * scale), Float(i.right * scale), Float(i.bottom * scale), Float(i.left * scale))
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        sendSafeArea()
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -810,8 +856,9 @@ let velayAutoImmersive = ProcessInfo.processInfo.environment["VELAY_AUTO_IMMERSI
 "#;
 
 /// The Swift host for a platform: iOS's UIKit app, or visionOS's SwiftUI app with the immersive
-/// space; both with the same StoreKit and iCloud services.
-pub fn app_swift(platform: Platform, sign_in: &[String]) -> String {
+/// space; both with the same StoreKit and iCloud services. A `dev` build's iOS host keeps the
+/// screen awake.
+pub fn app_swift(platform: Platform, sign_in: &[String], dev: bool) -> String {
     let swift = match platform {
         Platform::Ios => APP_SWIFT.to_string(),
         Platform::VisionOs => {
@@ -820,12 +867,20 @@ pub fn app_swift(platform: Platform, sign_in: &[String]) -> String {
         }
     };
     let list: Vec<String> = sign_in.iter().map(|p| format!("{p:?}")).collect();
-    swift.replace("let velaySignIn: [String] = []", &format!("let velaySignIn: [String] = [{}]", list.join(", ")))
+    swift
+        .replace("let velaySignIn: [String] = []", &format!("let velaySignIn: [String] = [{}]", list.join(", ")))
+        .replace("let velayKeepAwake = false", &format!("let velayKeepAwake = {dev}"))
 }
 
-/// `App.entitlements` for the sign-in providers turned on, or `None` without any.
-pub fn entitlements(sign_in: &[String]) -> Option<String> {
+/// `App.entitlements` for the sign-in providers turned on and for iCloud saves, or `None`
+/// when the app needs none.
+pub fn entitlements(sign_in: &[String], cloud_save: bool) -> Option<String> {
     let mut keys = String::new();
+    if cloud_save {
+        keys.push_str(
+            "\t<key>com.apple.developer.ubiquity-kvstore-identifier</key>\n\t<string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>\n",
+        );
+    }
     if sign_in.iter().any(|p| p == "apple") {
         keys.push_str("\t<key>com.apple.developer.applesignin</key>\n\t<array><string>Default</string></array>\n");
     }
@@ -854,6 +909,8 @@ void velay_embed_store_result(void *game, const char *json);
 void velay_embed_tick(void *game);
 void velay_embed_hover(void *game, uint32_t kind, int32_t phase, float x, float y);
 void velay_embed_set_text_scale(void *game, float scale);
+void velay_embed_set_safe_area(void *game, float top, float right, float bottom, float left);
+void velay_embed_set_active(void *game, uint32_t active);
 const char *velay_embed_accessibility(void *game, float scale);
 int velay_embed_render_eye(void *game, void *texture, const float *eye, float left, float right, float top,
                            float bottom, uint32_t width, uint32_t height, uint32_t pixel_format);
@@ -908,9 +965,9 @@ pub fn info_plist(s: &Spec) -> String {
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>{version}</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>{build}</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.games</string>
 	<key>LSRequiresIPhoneOS</key>
@@ -938,8 +995,141 @@ pub fn info_plist(s: &Spec) -> String {
 </plist>
 "#,
         name = xml_escape(s.display_name),
-        version = xml_escape(s.version),
-        build = s.build,
+    )
+}
+
+/// `lib/Link.xcconfig`: what the game's library needs linked, kept out of the project file so
+/// the project is the same whether or not the library has been built yet (it can then be
+/// committed, and a CI step that builds the library changes nothing a repository tracks).
+pub fn link_xcconfig(flags: &[String]) -> String {
+    let mut line = String::from("OTHER_LDFLAGS = $(inherited) \"$(PROJECT_DIR)/lib/libvelay_game.a\"");
+    for f in flags {
+        line.push(' ');
+        line.push_str(f);
+    }
+    format!("// Written by `velay export` with the game's library. Not for hand edits.\n{line}\n")
+}
+
+/// `Host/PrivacyInfo.xcprivacy`: the privacy manifest the App Store asks every app for. The
+/// engine tracks nobody and collects nothing; of the APIs Apple wants a reason for, it uses two
+/// through the Rust standard library: file timestamps (reading its own files in the app's
+/// container, C617.1) and the system's uptime clock (timing its own frames, 35F9.1). A game that
+/// adds an SDK which collects data must add that SDK's own manifest.
+pub const PRIVACY_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>C617.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
+"#;
+
+/// `<product>.xcodeproj/xcshareddata/xcschemes/<product>.xcscheme`: the one shared scheme, which
+/// `xcodebuild -scheme` and CI services that archive the project need. Running from Xcode uses
+/// the project's StoreKit configuration, when it has one.
+pub fn scheme(s: &Spec) -> String {
+    let product = &s.product;
+    let reference = format!(
+        r#"<BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "VE0000000000000000000501"
+               BuildableName = "{product}.app"
+               BlueprintName = "{product}"
+               ReferencedContainer = "container:{product}.xcodeproj">
+            </BuildableReference>"#
+    );
+    let storekit = s
+        .storekit
+        .map(|name| {
+            format!(
+                "\n      <StoreKitConfigurationFileReference\n         identifier = \"../../Host/{name}\">\n      </StoreKitConfigurationFileReference>"
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Scheme
+   LastUpgradeVersion = "1500"
+   version = "1.7">
+   <BuildAction
+      parallelizeBuildables = "YES"
+      buildImplicitDependencies = "YES">
+      <BuildActionEntries>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            {reference}
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+   <TestAction
+      buildConfiguration = "Debug"
+      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
+      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
+      shouldUseLaunchSchemeArgsEnv = "YES">
+   </TestAction>
+   <LaunchAction
+      buildConfiguration = "Debug"
+      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
+      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
+      launchStyle = "0"
+      useCustomWorkingDirectory = "NO"
+      ignoresPersistentStateOnLaunch = "NO"
+      debugDocumentVersioning = "YES"
+      debugServiceExtension = "internal"
+      allowLocationSimulation = "YES">
+      <BuildableProductRunnable
+         runnableDebuggingMode = "0">
+            {reference}
+      </BuildableProductRunnable>{storekit}
+   </LaunchAction>
+   <ProfileAction
+      buildConfiguration = "Release"
+      shouldUseLaunchSchemeArgsEnv = "YES"
+      savedToolIdentifier = ""
+      useCustomWorkingDirectory = "NO"
+      debugDocumentVersioning = "YES">
+      <BuildableProductRunnable
+         runnableDebuggingMode = "0">
+            {reference}
+      </BuildableProductRunnable>
+   </ProfileAction>
+   <AnalyzeAction
+      buildConfiguration = "Debug">
+   </AnalyzeAction>
+   <ArchiveAction
+      buildConfiguration = "Release"
+      revealArchiveInOrganizer = "YES">
+   </ArchiveAction>
+</Scheme>
+"#
     )
 }
 
@@ -1018,22 +1208,16 @@ pub fn pbxproj(s: &Spec) -> String {
             ),
         ),
     };
-    let mut ldflags = vec!["\"$(PROJECT_DIR)/lib/libvelay_game.a\"".to_string()];
-    ldflags.extend(s.link_flags.iter().map(|f| format!("\"{f}\"")));
-    let ldflags = ldflags.join(",\n\t\t\t\t\t");
     let target_settings = |debug: bool| {
         format!(
             r#"				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_STYLE = Automatic;{entitlements}
+				CODE_SIGN_STYLE = Automatic;{entitlements}{team}
 				CURRENT_PROJECT_VERSION = {build};
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Host/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = {version};
-				OTHER_LDFLAGS = (
-					{ldflags},
-				);
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle}";
 				PRODUCT_NAME = {product};
 				SDKROOT = {sdk};
@@ -1046,7 +1230,8 @@ pub fn pbxproj(s: &Spec) -> String {
             bundle = s.bundle_id,
             product = s.product,
             opt = if debug { "-Onone" } else { "-O" },
-            entitlements = if entitlements(&s.sign_in).is_some() {
+            team = s.team_id.map(|t| format!("\n\t\t\t\tDEVELOPMENT_TEAM = {t};")).unwrap_or_default(),
+            entitlements = if entitlements(&s.sign_in, s.cloud_save).is_some() {
                 "\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"
             } else {
                 ""
@@ -1083,6 +1268,7 @@ pub fn pbxproj(s: &Spec) -> String {
 		VE0000000000000000000101 /* App.swift in Sources */ = {{isa = PBXBuildFile; fileRef = VE0000000000000000000201 /* App.swift */; }};
 		VE0000000000000000000102 /* Assets.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = VE0000000000000000000203 /* Assets.xcassets */; }};
 		VE0000000000000000000103 /* project in Resources */ = {{isa = PBXBuildFile; fileRef = VE0000000000000000000204 /* project */; }};
+		VE0000000000000000000104 /* PrivacyInfo.xcprivacy in Resources */ = {{isa = PBXBuildFile; fileRef = VE0000000000000000000209 /* PrivacyInfo.xcprivacy */; }};
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -1093,6 +1279,8 @@ pub fn pbxproj(s: &Spec) -> String {
 		VE0000000000000000000205 /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
 		VE0000000000000000000206 /* libvelay_game.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; path = lib/libvelay_game.a; sourceTree = "<group>"; }};
 		VE0000000000000000000207 /* {product}.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = {product}.app; sourceTree = BUILT_PRODUCTS_DIR; }};
+		VE0000000000000000000208 /* Link.xcconfig */ = {{isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Link.xcconfig; path = lib/Link.xcconfig; sourceTree = "<group>"; }};
+		VE0000000000000000000209 /* PrivacyInfo.xcprivacy */ = {{isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; }};{storekit_ref}
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1112,6 +1300,7 @@ pub fn pbxproj(s: &Spec) -> String {
 				VE0000000000000000000402 /* Host */,
 				VE0000000000000000000204 /* project */,
 				VE0000000000000000000206 /* libvelay_game.a */,
+				VE0000000000000000000208 /* Link.xcconfig */,
 				VE0000000000000000000403 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -1123,6 +1312,7 @@ pub fn pbxproj(s: &Spec) -> String {
 				VE0000000000000000000202 /* Velay-Bridging-Header.h */,
 				VE0000000000000000000203 /* Assets.xcassets */,
 				VE0000000000000000000205 /* Info.plist */,
+				VE0000000000000000000209 /* PrivacyInfo.xcprivacy */,{storekit_child}
 			);
 			path = Host;
 			sourceTree = "<group>";
@@ -1190,6 +1380,7 @@ pub fn pbxproj(s: &Spec) -> String {
 			files = (
 				VE0000000000000000000102 /* Assets.xcassets in Resources */,
 				VE0000000000000000000103 /* project in Resources */,
+				VE0000000000000000000104 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
@@ -1223,6 +1414,7 @@ pub fn pbxproj(s: &Spec) -> String {
 		}};
 		VE0000000000000000000903 /* Debug */ = {{
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = VE0000000000000000000208 /* Link.xcconfig */;
 			buildSettings = {{
 {target_debug}
 			}};
@@ -1230,6 +1422,7 @@ pub fn pbxproj(s: &Spec) -> String {
 		}};
 		VE0000000000000000000904 /* Release */ = {{
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = VE0000000000000000000208 /* Link.xcconfig */;
 			buildSettings = {{
 {target_release}
 			}};
@@ -1261,6 +1454,13 @@ pub fn pbxproj(s: &Spec) -> String {
 	rootObject = VE0000000000000000000701 /* Project object */;
 }}
 "#,
+        storekit_ref = s
+            .storekit
+            .map(|name| format!(
+                "\n\t\tVE0000000000000000000210 /* {name} */ = {{isa = PBXFileReference; lastKnownFileType = text; path = \"{name}\"; sourceTree = \"<group>\"; }};"
+            ))
+            .unwrap_or_default(),
+        storekit_child = s.storekit.map(|name| format!("\n\t\t\t\tVE0000000000000000000210 /* {name} */,")).unwrap_or_default(),
         proj_debug = project_settings(true),
         proj_release = project_settings(false),
         target_debug = target_settings(true),
@@ -1283,7 +1483,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("velay_xros_check_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("App.swift"), app_swift(Platform::VisionOs, &["apple".into(), "game_center".into()])).unwrap();
+        std::fs::write(dir.join("App.swift"), app_swift(Platform::VisionOs, &["apple".into(), "game_center".into()], false)).unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
         let out = std::process::Command::new("xcrun")
             .args(["--sdk", "xrsimulator", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
@@ -1307,7 +1507,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("velay_swift_check_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("App.swift"), app_swift(Platform::Ios, &["apple".into(), "game_center".into()])).unwrap();
+        std::fs::write(dir.join("App.swift"), app_swift(Platform::Ios, &["apple".into(), "game_center".into()], true)).unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
         let out = std::process::Command::new("xcrun")
             .args(["--sdk", "iphonesimulator", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
@@ -1337,18 +1537,41 @@ mod tests {
             build: 1,
             min_os: "15.0",
             orientation: Orientation::Landscape,
-            link_flags: vec!["-lc++".into()],
+            team_id: None,
             sign_in: Vec::new(),
+            cloud_save: false,
+            storekit: None,
         };
         let p = pbxproj(&spec);
         assert_eq!(p.matches('{').count(), p.matches('}').count());
+        assert!(!p.contains("DEVELOPMENT_TEAM"), "no team, so the project is left for Xcode to sign");
+        let team = pbxproj(&Spec { team_id: Some("ABCDE12345"), ..spec.clone() });
+        assert_eq!(team.matches("DEVELOPMENT_TEAM = ABCDE12345;").count(), 2, "both configurations are signed by the team");
+        assert_eq!(team.matches('{').count(), team.matches('}').count());
         assert!(p.contains("IPHONEOS_DEPLOYMENT_TARGET = 15.0"));
         assert!(!p.contains("CODE_SIGN_ENTITLEMENTS"), "no sign-in, no entitlements to provision");
         let signed = Spec { sign_in: vec!["apple".into(), "game_center".into()], ..spec.clone() };
         assert!(pbxproj(&signed).contains("CODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"));
-        let e = entitlements(&signed.sign_in).unwrap();
+        let e = entitlements(&signed.sign_in, false).unwrap();
+        // iCloud saves are an entitlement of their own, with or without sign-in.
+        let cloud = Spec { cloud_save: true, ..spec.clone() };
+        assert!(pbxproj(&cloud).contains("CODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"));
+        assert!(entitlements(&[], true).unwrap().contains("com.apple.developer.ubiquity-kvstore-identifier"));
+        // The project never names the linker flags (they are in lib/Link.xcconfig), and takes
+        // its versions into Info.plist from its own build settings: building the library or
+        // stamping a version in CI changes no file a repository tracks.
+        assert!(!p.contains("OTHER_LDFLAGS") && p.contains("baseConfigurationReference"));
+        assert!(info_plist(&spec).contains("$(MARKETING_VERSION)") && info_plist(&spec).contains("$(CURRENT_PROJECT_VERSION)"));
+        assert!(link_xcconfig(&["-framework".into(), "Metal".into()]).contains("libvelay_game.a\" -framework Metal"));
+        // A StoreKit file is listed in the project and set on the scheme's Run action.
+        let shop = Spec { storekit: Some("Shop.storekit"), ..spec.clone() };
+        let (with, without) = (pbxproj(&shop), scheme(&spec));
+        assert!(with.contains("Shop.storekit") && with.matches('{').count() == with.matches('}').count());
+        assert!(scheme(&shop).contains("identifier = \"../../Host/Shop.storekit\"") && !without.contains("StoreKit"));
+        assert!(p.contains("PrivacyInfo.xcprivacy in Resources") && PRIVACY_MANIFEST.contains("NSPrivacyTracking"));
         assert!(e.contains("com.apple.developer.applesignin") && e.contains("com.apple.developer.game-center"));
-        assert!(app_swift(Platform::Ios, &signed.sign_in).contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#));
+        assert!(app_swift(Platform::Ios, &signed.sign_in, true).contains("let velayKeepAwake = true"));
+        assert!(app_swift(Platform::Ios, &signed.sign_in, false).contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#));
         assert!(info_plist(&spec).contains("UIInterfaceOrientationLandscapeLeft"));
         let scenes = |p: &str| {
             let at = p.find("UIApplicationSupportsMultipleScenes").unwrap();

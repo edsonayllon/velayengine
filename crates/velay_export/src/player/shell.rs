@@ -181,6 +181,7 @@ impl App {
         let view = self.look.as_ref().map_or_else(|| r.session.view(), Look::view);
         r.screen.render(&r.session.world, &view);
         r.session.rendered(&mut r.screen.renderer);
+        self.input.frame_drawn();
     }
 }
 

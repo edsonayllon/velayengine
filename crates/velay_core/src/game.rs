@@ -75,6 +75,24 @@ pub struct HostState {
     /// Minutes the player's clock is ahead of UTC (negative west of Greenwich), daylight saving
     /// included, so a game can show dates in local time. 0 when the host doesn't say.
     pub utc_offset_minutes: i32,
+    /// How far in from the screen's top, right, bottom and left edges (in pixels of
+    /// [`Input::screen`]) something of the device is in the way: a camera island or notch,
+    /// rounded corners, the home indicator. The game draws to the edges all the same, and keeps
+    /// what must be read or touched inside these margins. All zero when the host doesn't say or
+    /// nothing is in the way.
+    pub safe_area: [u32; 4],
+    /// How long the host's frames are taking, in milliseconds: the median time from one drawn
+    /// frame to the next over the last second or two, refreshed about once a second. 16 or 17
+    /// at sixty frames a second, 33 at thirty. A game that can draw itself more cheaply lowers
+    /// its detail when this stays above what it wants (and should be slow to: a few long frames
+    /// while a scene loads are not a slow device). 0 when the host doesn't measure it, which
+    /// includes every headless run, so tests never depend on how fast the machine draws.
+    pub frame_ms: u16,
+    /// The game is leaving the foreground: the player switched away, a call came in, the device
+    /// is locking. The host runs one last tick with this set, so the game can put what it holds
+    /// in its save, and then neither ticks nor draws it until it is back (it may never be: a
+    /// system can end a game in the background without a word). False in the foreground.
+    pub backgrounded: bool,
 }
 
 impl HostState {
@@ -509,7 +527,7 @@ mod tests {
         let json = serde_json::to_value(Input::default()).unwrap();
         assert!(json.get("host").is_none(), "{json}");
         let input: Input = serde_json::from_value(serde_json::json!({"host": {"utc_offset_minutes": -300}})).unwrap();
-        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300 });
+        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300, safe_area: [0; 4], frame_ms: 0, backgrounded: false });
         assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);
     }
 }

@@ -205,6 +205,12 @@ impl Session {
         self.accum = 0.0;
     }
 
+    /// Writes the game's local save now, if it has changed (it is otherwise written at the start
+    /// of the next tick, which a game leaving the foreground may never get).
+    pub fn flush_save(&mut self) {
+        let _ = self.save.pump(&mut self.world);
+    }
+
     /// One fixed tick regardless of the clock (smoke tests, XR frame pacing).
     pub fn step(&mut self, input: Input) {
         self.dev_before();
@@ -735,6 +741,33 @@ macro_rules! entry_points {
             y: f32,
         ) {
             unsafe { $crate::player::embed::hover_raw(handle, kind, phase, x, y) }
+        }
+
+        /// The margins of the screen the device covers (a camera island, the home indicator), in
+        /// pixels from the top, right, bottom and left edges.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_safe_area(
+            handle: *mut ::std::ffi::c_void,
+            top: f32,
+            right: f32,
+            bottom: f32,
+            left: f32,
+        ) {
+            unsafe { $crate::player::embed::set_safe_area_raw(handle, top, right, bottom, left) }
+        }
+
+        /// The app left the foreground (`active` 0) or came back to it (1).
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_active(handle: *mut ::std::ffi::c_void, active: u32) {
+            unsafe { $crate::player::embed::set_active_raw(handle, active != 0) }
         }
 
         /// The player's text size (Dynamic Type) as a multiple of the designed size.

@@ -158,6 +158,9 @@ pub struct ExportOptions {
     pub out: Option<PathBuf>,
     /// Generate the project files only (runner crate, Xcode project, manifest) without compiling.
     pub generate_only: bool,
+    /// iOS and visionOS: build the game's library and stage its files beside the Xcode project,
+    /// but leave building the app to Xcode (a CI service that archives the project itself).
+    pub lib_only: bool,
     /// After building, launch the result briefly to check it starts (where the host can run it).
     pub smoke: bool,
     /// Cargo `-j` jobs (other builds may share the machine).
@@ -232,7 +235,7 @@ pub fn export(project: &Path, target: Target, opts: ExportOptions) -> Result<Exp
 
 /// One-line help for every target, for the CLI.
 pub const HELP: &str = "\
-velay export <target> [--release] [--dev] [--out DIR] [--generate-only] [--smoke]
+velay export <target> [--release] [--dev] [--out DIR] [--generate-only] [--lib-only] [--smoke]
 
 TARGETS
   macos          Name.app for Apple silicon (Metal), ad-hoc signed

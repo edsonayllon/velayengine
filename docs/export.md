@@ -13,8 +13,10 @@ velay export --help           # all targets and flags
 ```
 
 Flags: `--release` (optimized), `--out DIR` (default `<project>/dist`), `--generate-only`
-(write the Xcode project / manifest / runner without compiling), `--smoke` (run the result
-briefly where the host can), `--jobs N` (cargo `-j`, default 3).
+(write the Xcode project / manifest / runner without compiling), `--lib-only` (iOS and visionOS:
+build the game's library and stage its files beside the Xcode project, and leave building the
+app to Xcode), `--smoke` (run the result briefly where the host can), `--jobs N` (cargo `-j`,
+default 3).
 
 ## Status
 
@@ -62,6 +64,9 @@ renders N frames offscreen and exits 0 (no window).
 | `version`, `build` | `0.1.0`, `1` | marketing version, build number / versionCode |
 | `icon` | generated | square PNG, 1024² recommended; opaque |
 | `orientation` | `landscape` | `landscape`, `portrait`, `any` (iOS, Android) |
+| `team_id` | none | Apple developer Team ID: signs `ios` and `visionos` device builds |
+| `cloud_save` | `false` | Apple: the iCloud key-value entitlement, so `CloudSave` syncs between the player's devices |
+| `storekit` | none | Apple: a `.storekit` file in the project, set on the Xcode scheme so purchases can be tried without App Store Connect |
 | `game` | stock game | game crate to build in |
 | `steam_app_id` | none (480 in scripts) | Steam |
 | `min_os` | macOS 11, iOS 15, visionOS 1, Android API 29 | deployment targets |
@@ -110,8 +115,23 @@ a 640×360 capture takes about a second.
 Prerequisites: Xcode with the iOS SDK, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
 Output: `dist/ios*/<Product>.xcodeproj` with `Host/App.swift` (UIKit app, scene delegate, a
 `CAMetalLayer` view driven by `CADisplayLink`), `lib/libvelay_game.a`, `project/` (folder
-reference), and the built `.app` under `build/`. For a device: open the project in Xcode,
-choose a team under Signing & Capabilities, run. **App Store screenshots must not show any
+reference), and the built `.app` under `build/`. For a device: set `export.team_id` to your
+Apple developer Team ID and the build is signed for it (Xcode must be signed in to that
+account), then `xcrun devicectl device install app --device <name> <the .app>`. Without a
+team id, open the project in Xcode, choose a team under Signing & Capabilities, run.
+
+**Keeping the project in a repository, for a CI service that archives it** (Xcode Cloud).
+`velay export ios --generate-only --out .` writes `ios/<Product>.xcodeproj` and `ios/Host/` into
+the project: commit them, and ignore `ios/lib/`, `ios/project/` and `ios/build/`. The project is
+written the same every time (each file only when it differs), names no linker flags (they are in
+`lib/Link.xcconfig`, made with the library), takes its versions into `Info.plist` from the
+`MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` build settings, and has one shared scheme. So a
+CI step runs `velay export ios --release --lib-only --out .` to build the library, stamps the
+version into the project file, and lets the service archive the scheme; `git diff --exit-code ios`
+after the export catches an engine that has moved on from the committed project. A `--dev` export
+differs (its host keeps the screen awake), so keep those in `dist/`. The host includes a privacy
+manifest (`Host/PrivacyInfo.xcprivacy`: no tracking, nothing collected, and the two reasons the
+Rust standard library needs). **App Store screenshots must not show any
 purchase UI** (store screens, prices, buy buttons); hide it with a screenshot-only switch.
 
 ### visionOS

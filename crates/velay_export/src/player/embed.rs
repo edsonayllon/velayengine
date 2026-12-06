@@ -17,6 +17,8 @@
 //!                              uint32_t w, uint32_t h, uint32_t mtl_pixel_format);
 //! void  velay_embed_hover(void *h, uint32_t kind, int32_t phase, float x, float y); // Pencil/trackpad
 //! void  velay_embed_set_text_scale(void *h, float scale);  // Dynamic Type
+//! void  velay_embed_set_safe_area(void *h, float top, float right, float bottom, float left);  // pixels
+//! void  velay_embed_set_active(void *h, uint32_t active);  // 0 leaving the foreground, 1 back
 //! const char *velay_embed_accessibility(void *h);  // the VoiceOver tree (JSON)
 //! const char *velay_embed_store_take(void *h);   // store, cloud and haptic requests (JSON)
 //! void  velay_embed_store_result(void *h, const char *json);  // StoreKit / iCloud results
@@ -93,6 +95,7 @@ impl Embedded {
         let view = self.session.view();
         self.screen.render(&self.session.world, &view);
         self.session.rendered(&mut self.screen.renderer);
+        self.input.frame_drawn();
     }
 
     /// Button presses (and the game's own `haptic` events) since the last frame, as haptic
@@ -121,6 +124,30 @@ impl Embedded {
         } else {
             self.input.pointers.moved(id, k, [x, y]);
         }
+    }
+
+    /// The app left the foreground or came back (`HostState::backgrounded`). Leaving, the game
+    /// gets one last tick that says so, and its save is written at once: nothing promises it
+    /// will run again. Coming back, its clock starts afresh, so the time away isn't played
+    /// through in a rush.
+    pub fn set_active(&mut self, active: bool) {
+        if self.input.host.backgrounded == !active {
+            return;
+        }
+        self.input.host.backgrounded = !active;
+        if active {
+            self.session.reset_clock();
+        } else {
+            let input = self.input.next_tick();
+            self.session.step(input);
+            self.session.flush_save();
+        }
+    }
+
+    /// The margins of the screen something of the device covers (`HostState::safe_area`), in
+    /// pixels from the top, right, bottom and left edges.
+    pub fn set_safe_area(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
+        self.input.host.safe_area = [top, right, bottom, left].map(|v| v.max(0.0).round() as u32);
     }
 
     /// The player's text size (Dynamic Type) as a multiple of the designed size.
@@ -335,6 +362,24 @@ pub unsafe fn touch_raw(h: *mut c_void, phase: u32, id: u64, x: f32, y: f32) {
 pub unsafe fn hover_raw(h: *mut c_void, kind: u32, phase: i32, x: f32, y: f32) {
     // SAFETY: caller guarantee; null is ignored.
     unsafe { with(h, |e| e.hover(kind, phase, x, y)) }
+}
+
+/// C entry: [`Embedded::set_active`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn set_active_raw(h: *mut c_void, active: bool) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.set_active(active)) }
+}
+
+/// C entry: [`Embedded::set_safe_area`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn set_safe_area_raw(h: *mut c_void, top: f32, right: f32, bottom: f32, left: f32) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.set_safe_area(top, right, bottom, left)) }
 }
 
 /// C entry: [`Embedded::set_text_scale`].

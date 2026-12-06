@@ -11,6 +11,7 @@
 //!     "build": 7,
 //!     "icon": "assets/icon.png",
 //!     "orientation": "landscape",
+//!     "team_id": "ABCDE12345",
 //!     "game": { "path": "../lanterns_game", "package": "lanterns_game", "expr": "lanterns_game::GAME" },
 //!     "steam_app_id": 480
 //!   }
@@ -87,6 +88,19 @@ pub struct ExportConfig {
     pub icon: Option<String>,
     /// Allowed orientation on phones and tablets.
     pub orientation: Orientation,
+    /// The Apple developer team that signs builds for devices (its ten-character Team ID, from
+    /// the developer account's Membership page). With it, `ios` and `visionos` builds are
+    /// signed automatically and install on a device; without it they are built unsigned and
+    /// the team is picked in Xcode.
+    pub team_id: Option<String>,
+    /// Sync the game's `CloudSave` through iCloud on Apple devices: adds the iCloud key-value
+    /// entitlement, so the App ID needs the iCloud capability. Without it the game's `CloudSave`
+    /// stays on the device.
+    pub cloud_save: bool,
+    /// A StoreKit configuration file (`.storekit`), relative to the project: the products the
+    /// game sells, so purchases can be tried in the simulator and on a device from Xcode without
+    /// an App Store Connect record. It is copied beside the Xcode project and set on its scheme.
+    pub storekit: Option<String>,
     /// A game crate to build in place of the stock game (`velay::standard_game`).
     pub game: Option<GameCrate>,
     /// Steam App ID for the `steam` target (480 is Valve's public test app, Spacewar).
@@ -134,6 +148,9 @@ impl Default for ExportConfig {
             build: 1,
             icon: None,
             orientation: Orientation::default(),
+            team_id: None,
+            cloud_save: false,
+            storekit: None,
             game: None,
             steam_app_id: None,
             meta_app_id: None,

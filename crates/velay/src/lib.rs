@@ -73,8 +73,10 @@ COMMANDS
                               compiles, the game starts and runs those ticks, or it fails
   capture [--out F] [--session S|--branch B] [--width W] [--height H]
                               Render the world to a PNG
-  call <method> [json|@file]  Call an engine method (e.g. world.query '{}'); @file.json or @- reads
-                              the params from a file or stdin
+  call <method> [json|@file] [--addr HOST:PORT]
+                              Call an engine method (e.g. world.query '{}'); @file.json or @- reads
+                              the params from a file or stdin; --addr calls another server, such as
+                              a dev build running on a device (port 7878)
   status                      Show the server status
   doctor                      what this machine can build and run on, as JSON: toolchains,
                               attached devices and simulators, blockers, recorded proofs
@@ -161,7 +163,7 @@ impl Args {
 }
 
 fn is_switch(name: &str) -> bool {
-    matches!(name, "in-process" | "help" | "release" | "generate-only" | "smoke" | "dark" | "hover" | "no-build")
+    matches!(name, "in-process" | "help" | "release" | "generate-only" | "lib-only" | "smoke" | "dark" | "hover" | "no-build")
 }
 
 /// Runs the Velay command line for `game`. Call this from your game's `main`.
@@ -495,7 +497,12 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 Some(s) => serde_json::from_str(s).context("params must be JSON (or @file.json to read a file)")?,
                 None => json!({}),
             };
-            let mut client = Client::for_project(&args.project_root()?, true)?;
+            // `--addr host:port` calls a server that isn't this project's own: a dev build of
+            // the game running on a device (`velay export --dev`, port 7878).
+            let mut client = match args.flag("addr") {
+                Some(addr) => Client::connect(addr)?,
+                None => Client::for_project(&args.project_root()?, true)?,
+            };
             let r = client.call(method, params)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
             Ok(())
@@ -559,6 +566,7 @@ fn export(args: &Args) -> Result<()> {
         release: args.has("release"),
         out: args.flag("out").map(PathBuf::from),
         generate_only: args.has("generate-only"),
+        lib_only: args.has("lib-only"),
         smoke: args.has("smoke"),
         jobs: args.flag("jobs").and_then(|j| j.parse().ok()),
         dev: args.has("dev"),
@@ -588,6 +596,7 @@ fn web(args: &Args) -> Result<()> {
             release: args.has("release"),
             out: args.flag("out").map(PathBuf::from),
             generate_only: false,
+            lib_only: false,
             smoke: false,
             jobs: args.flag("jobs").and_then(|j| j.parse().ok()),
             dev: false,

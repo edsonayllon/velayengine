@@ -89,12 +89,35 @@ pub struct InputState {
     /// What the host says about itself (full screen, the local time zone), sent with every
     /// tick. The platform's shell keeps it current; what it doesn't know stays at its default.
     pub host: velay_core::HostState,
+    /// When the last frame was drawn, and the times between recent frames in milliseconds,
+    /// for [`velay_core::HostState::frame_ms`].
+    drawn: Option<web_time::Instant>,
+    paces: Vec<f32>,
 }
 
 impl InputState {
     /// No keys or touches, on a `width`×`height` pixel screen.
     pub fn new(width: f32, height: f32) -> InputState {
         InputState { screen: (width, height), ..Default::default() }
+    }
+
+    /// A frame was drawn: keeps `host.frame_ms` (the median time between frames) current. The
+    /// figure is refreshed once about a second of frames has gone by, so it changes rarely and
+    /// a recorded session stays small.
+    pub fn frame_drawn(&mut self) {
+        let now = web_time::Instant::now();
+        if let Some(last) = self.drawn.replace(now) {
+            let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            // A gap of seconds is the app coming back from the background, not a slow frame.
+            if ms < 2000.0 {
+                self.paces.push(ms);
+            }
+        }
+        if self.paces.len() >= 20 && self.paces.iter().sum::<f32>() >= 1000.0 {
+            self.paces.sort_unstable_by(f32::total_cmp);
+            self.host.frame_ms = self.paces[self.paces.len() / 2].round().clamp(1.0, u16::MAX as f32) as u16;
+            self.paces.clear();
+        }
     }
 
     /// A key went down (`true`) or up.
@@ -361,7 +384,7 @@ mod tests {
     #[test]
     fn a_trackpad_and_the_hosts_facts_reach_the_tick() {
         let mut s = InputState::new(1000.0, 500.0);
-        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120 };
+        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120, safe_area: [141, 0, 102, 0], frame_ms: 17, backgrounded: false };
         s.mouse_moved(10.0, 20.0);
         s.wheel(10.0, 20.0, 0.0, 40.0);
         s.pan(10.0, 20.0, 3.0, -5.0);
@@ -369,7 +392,16 @@ mod tests {
         let i = s.next_tick();
         let p = i.pointer(0).unwrap();
         assert_eq!((p.scroll, p.pan, p.pinch), ([0.0, 40.0], [3.0, -5.0], 0.25));
-        assert_eq!(i.host, velay_core::HostState { fullscreen: true, utc_offset_minutes: 120 });
+        assert_eq!(
+            i.host,
+            velay_core::HostState {
+                fullscreen: true,
+                utc_offset_minutes: 120,
+                safe_area: [141, 0, 102, 0],
+                frame_ms: 17,
+                backgrounded: false
+            }
+        );
         // The gestures are taken once; the host's facts stay.
         let i = s.next_tick();
         assert_eq!((i.pointer(0).unwrap().pan, i.pointer(0).unwrap().pinch), ([0.0, 0.0], 0.0));

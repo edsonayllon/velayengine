@@ -93,7 +93,8 @@ fn plist(entries: &[(&str, String)]) -> String {
 }
 
 /// iOS and visionOS: a generated Xcode project around the runner staticlib, built with
-/// `xcodebuild` (unsigned; the simulator needs no signing, devices are signed from Xcode).
+/// `xcodebuild` (the simulator needs no signing; a device build is signed when `export.team_id`
+/// is set, and otherwise left unsigned to be signed from Xcode).
 pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     let (platform, sim) = match ctx.target {
         Target::Ios => (Platform::Ios, false),
@@ -113,24 +114,46 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         build: c.build,
         min_os,
         orientation: c.orientation,
-        link_flags: default_link_flags(),
+        team_id: c.team_id.as_deref(),
         sign_in: c.sign_in.clone(),
+        cloud_save: c.cloud_save,
+        storekit: None,
     };
+    // The project's StoreKit configuration, by its file name beside the host sources.
+    let storekit = match &c.storekit {
+        Some(rel) => {
+            let from = ctx.project.join(rel);
+            let name = from.file_name().and_then(|n| n.to_str()).with_context(|| format!("export.storekit {rel:?} names no file"))?;
+            let bytes = std::fs::read(&from).with_context(|| format!("reading export.storekit ({})", from.display()))?;
+            Some((name.to_string(), bytes))
+        }
+        None => None,
+    };
+    spec.storekit = storekit.as_ref().map(|(name, _)| name.as_str());
     let out = &ctx.out;
     let proj = out.join(format!("{product}.xcodeproj"));
-    // Keep `build/` (xcodebuild's incremental state); regenerate everything else.
-    for p in ["Host", PROJECT_DIR] {
-        util::remove(&out.join(p))?;
-    }
+    // The project is written in place, each file only when it differs, so exporting again
+    // changes nothing that hasn't changed and the project can be kept in a repository (with
+    // `lib/`, `project/` and `build/` ignored: the game's library, its staged files and
+    // xcodebuild's own state, which are made again on every machine).
+    util::remove(&out.join(PROJECT_DIR))?;
     bundle::stage_project(&ctx.project, &out.join(PROJECT_DIR))?;
-    util::write(&out.join("Host/App.swift"), xcode::app_swift(platform, &c.sign_in))?;
-    if let Some(e) = xcode::entitlements(&c.sign_in) {
-        util::write(&out.join("Host/App.entitlements"), e)?;
+    util::write_if_changed(&out.join("Host/App.swift"), &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev))?;
+    match xcode::entitlements(&c.sign_in, c.cloud_save) {
+        Some(e) => util::write_if_changed(&out.join("Host/App.entitlements"), &e)?,
+        None => util::remove(&out.join("Host/App.entitlements"))?,
     }
-    util::write(&out.join("Host/Velay-Bridging-Header.h"), xcode::BRIDGING_HEADER)?;
+    util::write_if_changed(&out.join("Host/Velay-Bridging-Header.h"), xcode::BRIDGING_HEADER)?;
+    util::write_if_changed(&out.join("Host/PrivacyInfo.xcprivacy"), xcode::PRIVACY_MANIFEST)?;
+    if let Some((name, bytes)) = &storekit {
+        let to = out.join("Host").join(name);
+        if std::fs::read(&to).ok().as_deref() != Some(bytes.as_slice()) {
+            util::write(&to, bytes)?;
+        }
+    }
     let assets = out.join("Host/Assets.xcassets");
     for (rel, json) in xcode::asset_catalog(platform) {
-        util::write(&assets.join(rel), json)?;
+        util::write_if_changed(&assets.join(rel), json)?;
     }
     for (rel, size, opaque) in xcode::icon_pngs(platform) {
         if opaque {
@@ -139,13 +162,33 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
             image::RgbaImage::new(size, size).save(assets.join(rel))?;
         }
     }
+    // A device build is signed here when the project names its team; otherwise it is left
+    // unsigned for a team to be picked in Xcode. The simulator needs no signing.
+    let signed = !sim && c.team_id.is_some();
     let notes = vec![
-        format!("Open {} in Xcode, pick your team under Signing & Capabilities, and run on a device.", proj.display()),
+        if signed {
+            "Signed for your team: install it with `xcrun devicectl device install app --device <name> <the .app>`.".to_string()
+        } else {
+            format!(
+                "Open {} in Xcode, pick your team under Signing & Capabilities, and run on a device (or set export.team_id to sign here).",
+                proj.display()
+            )
+        },
         "App Store screenshots must not show purchase UI (see docs/export.md).".into(),
     ];
+    util::write_if_changed(&out.join("Host/Info.plist"), &xcode::info_plist(&spec))?;
+    util::write_if_changed(&proj.join("project.pbxproj"), &xcode::pbxproj(&spec))?;
+    util::write_if_changed(
+        &proj.join(format!("xcshareddata/xcschemes/{product}.xcscheme")),
+        &xcode::scheme(&spec),
+    )?;
+    // The project reads its linker flags from here. Until the library is built it holds the
+    // flags every build needs, so the project opens and reads cleanly.
+    let link = out.join("lib/Link.xcconfig");
+    if !link.exists() {
+        util::write(&link, xcode::link_xcconfig(&default_link_flags()))?;
+    }
     if ctx.opts.generate_only {
-        util::write(&out.join("Host/Info.plist"), xcode::info_plist(&spec))?;
-        util::write_if_changed(&proj.join("project.pbxproj"), &xcode::pbxproj(&spec))?;
         return Ok(ExportReport { target: ctx.target, artifact: proj, notes });
     }
 
@@ -161,9 +204,12 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     build.cmd.env(env, min_os);
     let (lib, flags) = build.run_staticlib(ctx.target)?;
     util::write(&out.join("lib/libvelay_game.a"), std::fs::read(&lib)?)?;
-    spec.link_flags = merge_link_flags(&flags);
-    util::write(&out.join("Host/Info.plist"), xcode::info_plist(&spec))?;
-    util::write_if_changed(&proj.join("project.pbxproj"), &xcode::pbxproj(&spec))?;
+    util::write_if_changed(&link, &xcode::link_xcconfig(&merge_link_flags(&flags)))?;
+    if ctx.opts.lib_only {
+        // The library and the game's files are in place; whoever archives the project (Xcode,
+        // or a CI service running its own `xcodebuild`) takes it from here.
+        return Ok(ExportReport { target: ctx.target, artifact: proj, notes });
+    }
 
     let sdk = match (platform, sim) {
         (Platform::Ios, false) => "iphoneos",
@@ -172,16 +218,20 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         (Platform::VisionOs, true) => "xrsimulator",
     };
     let config = if ctx.opts.release { "Release" } else { "Debug" };
-    util::run(
-        Command::new("xcodebuild")
-            .arg("-project")
-            .arg(&proj)
-            .args(["-target", &product, "-configuration", config, "-sdk", sdk, "-arch", "arm64"])
-            .arg(format!("SYMROOT={}", out.join("build").display()))
-            .args(["CODE_SIGNING_ALLOWED=NO", "build"])
-            .current_dir(out),
-        mins(20),
-    )?;
+    let mut xcodebuild = Command::new("xcodebuild");
+    xcodebuild
+        .arg("-project")
+        .arg(&proj)
+        .args(["-target", &product, "-configuration", config, "-sdk", sdk, "-arch", "arm64"])
+        .arg(format!("SYMROOT={}", out.join("build").display()));
+    if signed {
+        // Lets Xcode make or refresh the development profile for this bundle id and the
+        // devices registered with the team, as its own Run button does.
+        xcodebuild.arg("-allowProvisioningUpdates");
+    } else {
+        xcodebuild.arg("CODE_SIGNING_ALLOWED=NO");
+    }
+    util::run(xcodebuild.arg("build").current_dir(out), mins(20))?;
     let app = out.join("build").join(format!("{config}-{sdk}")).join(format!("{product}.app"));
     anyhow::ensure!(app.exists(), "xcodebuild finished but {} is missing", app.display());
     if ctx.opts.smoke && sim {
