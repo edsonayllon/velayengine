@@ -74,6 +74,17 @@ pub fn write_icon(root: &Path, cfg: &ExportConfig, size: u32, path: &Path) -> Re
     img.save(path).with_context(|| format!("writing icon {}", path.display()))
 }
 
+/// Writes the icon as a PNG with no alpha channel, for an Xcode asset catalog: App Store Connect
+/// turns away an app icon whose file has one, even when every pixel in it is opaque. Whatever
+/// the icon's own alpha said is dropped, so a see-through icon shows the colour underneath.
+pub fn write_opaque_icon(root: &Path, cfg: &ExportConfig, size: u32, path: &Path) -> Result<()> {
+    let img = image::DynamicImage::ImageRgba8(icon(root, cfg, size)?).into_rgb8();
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    img.save(path).with_context(|| format!("writing icon {}", path.display()))
+}
+
 /// A procedural icon: warm sky gradient, sun, and a green hill. Opaque (stores reject alpha).
 pub fn default_icon(size: u32) -> RgbaImage {
     let s = size as f32;
@@ -119,6 +130,16 @@ mod tests {
         assert_eq!(files, vec!["velay.json", "world.json", "assets/sub/a.ogg"]);
         assert!(dest.join(MANIFEST).exists());
         assert!(!dest.join(".velay").exists());
+    }
+
+    #[test]
+    fn an_app_icon_is_written_without_an_alpha_channel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Assets.xcassets/AppIcon.appiconset/icon-1024.png");
+        write_opaque_icon(tmp.path(), &ExportConfig::default(), 64, &path).unwrap();
+        let img = image::open(&path).unwrap();
+        assert_eq!(img.color(), image::ColorType::Rgb8, "the App Store turns away an icon with an alpha channel");
+        assert_eq!((img.width(), img.height()), (64, 64));
     }
 
     #[test]

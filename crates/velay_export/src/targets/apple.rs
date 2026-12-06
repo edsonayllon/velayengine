@@ -157,7 +157,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     }
     for (rel, size, opaque) in xcode::icon_pngs(platform) {
         if opaque {
-            bundle::write_icon(&ctx.project, c, size, &assets.join(rel))?;
+            bundle::write_opaque_icon(&ctx.project, c, size, &assets.join(rel))?;
         } else {
             image::RgbaImage::new(size, size).save(assets.join(rel))?;
         }
