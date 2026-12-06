@@ -5,6 +5,10 @@
 use crate::events::Events;
 use crate::util::{sorted, world_pose};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::FromFileError;
 use kira::track::{SpatialTrackBuilder, SpatialTrackHandle};
 use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Tween};
 use serde::{Deserialize, Serialize};
@@ -35,6 +39,12 @@ pub struct AudioSource {
     /// down. A few percent either way, chosen per play, keeps a sound that repeats often (a
     /// footstep, a hammer blow) from sounding like a loop.
     pub pitch: f32,
+    /// Plays the file straight from disk, a little at a time, instead of decoding all of it
+    /// into memory first: for music and other long files (three minutes of stereo is about
+    /// 70 MB decoded, and decoding it holds the game up on the tick it starts). Short sounds
+    /// played often are better left off: they are decoded once and kept.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
 }
 impl Component for AudioSource {
     const NAME: &'static str = "AudioSource";
@@ -51,6 +61,7 @@ impl Default for AudioSource {
             autoplay: true,
             play_on_event: String::new(),
             pitch: 1.0,
+            stream: false,
         }
     }
 }
@@ -103,8 +114,34 @@ pub fn allow_audio(world: &mut World) {
     }
 }
 
+/// A sound that is playing: decoded whole, or streamed from its file.
+enum Sound {
+    Whole(StaticSoundHandle),
+    #[cfg(not(target_arch = "wasm32"))]
+    Streamed(StreamingSoundHandle<FromFileError>),
+}
+
+impl Sound {
+    fn stop(&mut self) {
+        match self {
+            Sound::Whole(h) => h.stop(Tween::default()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Sound::Streamed(h) => h.stop(Tween::default()),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        let state = match self {
+            Sound::Whole(h) => h.state(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Sound::Streamed(h) => h.state(),
+        };
+        state == kira::sound::PlaybackState::Stopped
+    }
+}
+
 struct Playing {
-    sound: StaticSoundHandle,
+    sound: Sound,
     // Kept alive for the sound's lifetime: dropping a track handle removes the track.
     track: Option<SpatialTrackHandle>,
 }
@@ -205,12 +242,57 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
 
     for e in start {
         let s = sources.get(e).unwrap().clone();
-        let data = match st.cache.get(&s.asset) {
-            Some(d) => d.clone(),
-            None => {
-                let path =
-                    velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset);
-                match load_sound(&path) {
+        let path = velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset);
+        let pitch = (s.pitch != 1.0 && s.pitch > 0.0).then(|| s.pitch.clamp(0.25, 4.0) as f64);
+        let Device { manager, listener } = &mut *dev;
+        // A spatial sound plays on a track of its own, placed at its entity.
+        let mut track = None;
+        if s.spatial {
+            let pos = world_pose(&transforms, &parents, e).translation;
+            let builder = SpatialTrackBuilder::new().distances((1.0, s.max_distance.max(1.1)));
+            match manager.add_spatial_sub_track(listener.id(), pos, builder) {
+                Ok(t) => track = Some(t),
+                Err(err) => {
+                    log::warn!("audio: {err}");
+                    continue;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let streamed = s.stream;
+        #[cfg(target_arch = "wasm32")]
+        let streamed = false;
+        let sound = if streamed {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                match StreamingSoundData::from_file(&path) {
+                    Ok(data) => {
+                        let mut data = data.volume(volume_db(s.volume));
+                        if let Some(rate) = pitch {
+                            data = data.playback_rate(rate);
+                        }
+                        if s.looping {
+                            data = data.loop_region(..);
+                        }
+                        match &mut track {
+                            Some(t) => t.play(data).ok().map(Sound::Streamed),
+                            None => manager.play(data).ok().map(Sound::Streamed),
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("audio: can't load {}: {err}", path.display());
+                        continue;
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
+        } else {
+            let data = match st.cache.get(&s.asset) {
+                Some(d) => d.clone(),
+                None => match load_sound(&path) {
                     Ok(d) => {
                         st.cache.insert(s.asset.clone(), d.clone());
                         d
@@ -219,30 +301,21 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
                         log::warn!("audio: can't load {}: {err}", path.display());
                         continue;
                     }
-                }
+                },
+            };
+            let mut data = data.volume(volume_db(s.volume));
+            if let Some(rate) = pitch {
+                data = data.playback_rate(rate);
+            }
+            if s.looping {
+                data = data.loop_region(..);
+            }
+            match &mut track {
+                Some(t) => t.play(data).ok().map(Sound::Whole),
+                None => manager.play(data).ok().map(Sound::Whole),
             }
         };
-        let mut data = data.volume(volume_db(s.volume));
-        if s.pitch != 1.0 && s.pitch > 0.0 {
-            data = data.playback_rate(s.pitch.clamp(0.25, 4.0) as f64);
-        }
-        if s.looping {
-            data = data.loop_region(..);
-        }
-        let Device { manager, listener } = &mut *dev;
-        let played = if s.spatial {
-            let pos = world_pose(&transforms, &parents, e).translation;
-            let builder = SpatialTrackBuilder::new().distances((1.0, s.max_distance.max(1.1)));
-            match manager.add_spatial_sub_track(listener.id(), pos, builder) {
-                Ok(mut track) => track.play(data).ok().map(|sound| Playing { sound, track: Some(track) }),
-                Err(err) => {
-                    log::warn!("audio: {err}");
-                    None
-                }
-            }
-        } else {
-            manager.play(data).ok().map(|sound| Playing { sound, track: None })
-        };
+        let played = sound.map(|sound| Playing { sound, track });
         // Said in the log, because whoever is building the game may not be able to hear it.
         match &played {
             Some(_) => log::debug!("audio: playing {} at volume {:.2}", s.asset, s.volume),
@@ -258,12 +331,12 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
     st.playing.retain(|&e, list| {
         if !sources.contains(e) {
             for p in list.iter_mut() {
-                p.sound.stop(Tween::default());
+                p.sound.stop();
             }
             return false;
         }
         let pos = world_pose(&transforms, &parents, e).translation;
-        list.retain(|p| p.sound.state() != kira::sound::PlaybackState::Stopped);
+        list.retain(|p| !p.sound.stopped());
         for p in list.iter_mut() {
             if let Some(t) = &mut p.track {
                 t.set_position(pos, Tween::default());
@@ -315,6 +388,32 @@ fn unheard_events(ev: &Events, last_tick: u64, seen: usize, now: u64) -> (Vec<&c
 
 #[cfg(test)]
 mod event_tests {
+
+    /// A long file is opened for streaming without being decoded whole: a second of silence
+    /// written as a WAV is enough to show the file is found and understood.
+    #[test]
+    fn a_file_can_be_opened_for_streaming() {
+        let path = std::env::temp_dir().join(format!("velay_stream_{}.wav", std::process::id()));
+        let (rate, frames) = (8000u32, 8000u32);
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        wav.resize(wav.len() + frames as usize * 2, 0);
+        std::fs::write(&path, wav).unwrap();
+        let opened = StreamingSoundData::from_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(opened.is_ok(), "{:?}", opened.err().map(|e| e.to_string()));
+    }
     use super::*;
     use crate::events::Event;
 
