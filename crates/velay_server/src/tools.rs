@@ -283,6 +283,24 @@ fn builtin_json() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "perf.frames",
+            "description": "What a frame costs the GPU, measured properly: draws the target (a session, branch or the trunk) `frames` times \
+    back to back without reading pixels back, sets the first fifth aside while the GPU warms, and returns gpu_ms and each stage in gpu_stages \
+    as {min, p50, p95}. One capture of an idle GPU can read several times too high; use this to budget a frame, to compare two versions of \
+    a scene, or to find the stage a cost is in. Give it the size the player's screen really is (a phone is about 1200x2600). channel draws an \
+    unlit view instead (base_color, normal, ...): if that is as slow as lit, the cost is in geometry and overdraw, not lighting. \
+    On a running dev build (session 'device') it measures the game as it draws on the device instead: it forgets the frames kept, waits \
+    for `frames` new ones (default 240) and returns what perf.stats frames does (fps, interval_ms, cpu_ms, gpu_ms, gpu_stages), so a reading \
+    taken right after changing the world holds nothing from before the change.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "width": {"type": "integer"}, "height": {"type": "integer"},
+                "frames": {"type": "integer", "description": "How many frames to draw (default 120)"},
+                "cameras": {"type": "array", "items": {"type": "object"}, "description": "One camera (default: the world's active camera)"},
+                "ui": {"type": "boolean", "description": "false leaves the screen UI out"},
+                "channel": {"type": "string", "description": "lit (default), base_color, normal, roughness, occlusion, silhouette or metallic"}
+            }))}
+        },
+        {
             "name": "logs.tail",
             "description": "Recent engine log lines (errors, merges, builds, GPU info). contains filters lines.",
             "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}, "contains": {"type": "string"}}}

@@ -62,6 +62,7 @@ fn tools_cover_every_dispatch() {
         "code.build",
         "code.reload",
         "perf.stats",
+        "perf.frames",
         "physics.debug",
     ] {
         assert!(names.contains(&n), "{n} missing from engine.tools");

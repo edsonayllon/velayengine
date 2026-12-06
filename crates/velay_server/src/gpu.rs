@@ -31,6 +31,9 @@ struct Job {
     height: u32,
     /// Also capture the first view's ID buffer, and a solo ID buffer per entity set.
     inspect: Option<Vec<Vec<EntityId>>>,
+    /// Above zero: draw the first view this many times back to back and return only the frames'
+    /// GPU times (`Renderer::bench`), no images.
+    bench: u32,
     reply: mpsc::Sender<Result<Rendered>>,
 }
 
@@ -71,6 +74,16 @@ impl GpuWorker {
                         renderer.refresh_asset(key);
                     }
                     renderer.debug_scale = job.scale;
+                    if let (true, Some((view, debug))) = (job.bench > 0, job.views.first()) {
+                        renderer.debug = *debug;
+                        let times = renderer.bench(&gpu, &job.world, view, job.width, job.height, job.bench);
+                        renderer.debug = DebugView::Lit;
+                        if let Ok(mut e) = errors_out.lock() {
+                            *e = renderer.asset_errors();
+                        }
+                        let gpu_times = times.into_iter().map(Some).collect();
+                        return Ok(Rendered { images: Vec::new(), gpu: gpu_times, stats: renderer.stats, ids: None });
+                    }
                     if let (Some(sets), Some((view, _))) = (&job.inspect, job.views.first()) {
                         let t0 = std::time::Instant::now();
                         let (img, ids) =
@@ -127,7 +140,18 @@ impl GpuWorker {
     ) -> Result<Rendered> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(Job { world, views, refresh, scale, width, height, inspect: None, reply })
+            .send(Job { world, views, refresh, scale, width, height, inspect: None, bench: 0, reply })
+            .map_err(|_| anyhow!("the GPU thread has stopped"))?;
+        rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
+    }
+
+    /// Draws `world` from `view` `frames` times back to back, showing `debug`, and returns each
+    /// frame's GPU times in `Rendered::gpu` (no images). Blocks until the GPU thread has done it.
+    pub fn bench(&self, world: World, view: View, debug: DebugView, width: u32, height: u32, frames: u32) -> Result<Rendered> {
+        let (reply, rx) = mpsc::channel();
+        let views = vec![(view, debug)];
+        self.tx
+            .send(Job { world, views, refresh: Vec::new(), scale: 1.0, width, height, inspect: None, bench: frames.max(1), reply })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
         rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
     }
@@ -145,7 +169,7 @@ impl GpuWorker {
         let (reply, rx) = mpsc::channel();
         let views = vec![(view, DebugView::Lit)];
         self.tx
-            .send(Job { world, views, refresh: Vec::new(), scale: 1.0, width, height, inspect: Some(solo), reply })
+            .send(Job { world, views, refresh: Vec::new(), scale: 1.0, width, height, inspect: Some(solo), bench: 0, reply })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
         rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
     }

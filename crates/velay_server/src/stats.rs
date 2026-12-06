@@ -139,6 +139,16 @@ impl FrameLog {
         self.gpu_timing = gpu_timing;
     }
 
+    /// Forgets the frames kept, so the next summary covers only frames drawn from now on.
+    pub fn clear(&mut self) {
+        self.ring.clear();
+    }
+
+    /// How many frames are kept.
+    pub fn len(&self) -> usize {
+        self.ring.len()
+    }
+
     /// `{frames, total, window_s, fps, interval_ms, cpu_ms, gpu_ms, gpu_stages, gpu_timing}`
     /// over the frames kept; each `*_ms` is `{p50, p95, max}`.
     pub fn summary(&self) -> Value {

@@ -728,6 +728,7 @@ impl Engine {
             "code.reload" => self.code_reload(p),
             "engine.status" => Ok(self.status()),
             "perf.stats" => Ok(self.perf()),
+            "perf.frames" => self.perf_frames(p),
             "engine.tools" => Ok(json!(
                 self.tools()
                     .into_iter()
@@ -1470,6 +1471,83 @@ impl Engine {
             "images": images, "width": width, "height": height, "target": t.label(),
             "encode_ms": round3(t1.elapsed().as_secs_f64() * 1000.0),
             "total_ms": round3(t0.elapsed().as_secs_f64() * 1000.0), "stats": serde_json::to_value(stats)?,
+        }))
+    }
+
+    /// `perf.frames`: what a frame of the target costs the GPU, measured over a run of frames
+    /// drawn back to back (the first fifth set aside while the GPU warms).
+    fn perf_frames(&self, p: Value) -> Result<Value> {
+        // A running game (a dev build's `device` session) is measured as it draws: the frames it
+        // has kept are forgotten, then it is left to draw `frames` more, so the answer holds
+        // nothing from before the call (a change just made to the world, say).
+        let live = p.get("session").and_then(Value::as_str).and_then(|name| {
+            let cell = rd(&self.sessions).get(name).cloned()?;
+            lock(&cell.session).live.clone()
+        });
+        if let Some(live) = live {
+            let frames = p.get("frames").and_then(Value::as_u64).unwrap_or(240).clamp(10, 600) as usize;
+            lock(&live.frames).clear();
+            let started = Instant::now();
+            // A game at one frame a second still gets its say, within a minute.
+            while lock(&live.frames).len() < frames && started.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let mut summary = lock(&live.frames).summary();
+            summary["live"] = json!(true);
+            summary["asked"] = json!(frames);
+            return Ok(summary);
+        }
+        let t: Target = serde_json::from_value(p.clone())?;
+        let (specs, width, height) = Self::capture_params(&p, 960, 540)?;
+        let frames = p.get("frames").and_then(Value::as_u64).unwrap_or(120).clamp(10, 2000) as u32;
+        let channel = p.get("channel").and_then(Value::as_str).unwrap_or("lit");
+        let debug = match channel {
+            "lit" => velay_render::DebugView::Lit,
+            "base_color" => velay_render::DebugView::BaseColor,
+            "normal" => velay_render::DebugView::Normal,
+            "roughness" => velay_render::DebugView::Roughness,
+            "occlusion" => velay_render::DebugView::Occlusion,
+            "silhouette" => velay_render::DebugView::Silhouette,
+            "metallic" => velay_render::DebugView::Metallic,
+            other => bail!("no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette or metallic"),
+        };
+        let mut world = self.clone_world(&t)?;
+        if p.get("ui").and_then(Value::as_bool) == Some(false) {
+            velay_ui::strip_screen_ui(&mut world);
+        }
+        let view = Self::views(&world, &specs)?.into_iter().next().context("no camera to draw from")?;
+        let r = self.gpu()?.bench(world, view, debug, width, height, frames)?;
+        let times: Vec<velay_render::GpuTimes> = r.gpu.into_iter().flatten().collect();
+        if times.is_empty() {
+            return Ok(json!({"frames": frames, "gpu_timing": false, "note": "this GPU can't time passes", "stats": serde_json::to_value(r.stats)?}));
+        }
+        let steady = &times[times.len() / 5..];
+        let spread = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            json!({"min": round3(v[0]), "p50": round3(v[v.len() / 2]), "p95": round3(v[(v.len() * 95 / 100).min(v.len() - 1)])})
+        };
+        let mut names: Vec<&'static str> = Vec::new();
+        for g in steady {
+            for s in &g.stages {
+                if !names.contains(&s.name) {
+                    names.push(s.name);
+                }
+            }
+        }
+        let stages: Vec<Value> = names
+            .iter()
+            .map(|name| {
+                let of = |g: &velay_render::GpuTimes| g.stages.iter().filter(|s| s.name == *name).map(|s| s.ms as f64).sum::<f64>();
+                let mut row = spread(steady.iter().map(of).collect());
+                row["stage"] = json!(name);
+                row
+            })
+            .collect();
+        Ok(json!({
+            "frames": times.len(), "measured": steady.len(), "width": width, "height": height, "channel": channel,
+            "target": t.label(), "gpu_timing": true,
+            "gpu_ms": spread(steady.iter().map(|g| g.frame_ms as f64).collect()),
+            "gpu_stages": stages, "stats": serde_json::to_value(r.stats)?,
         }))
     }
 
