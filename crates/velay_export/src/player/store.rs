@@ -203,6 +203,7 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
         let mut products = s.products.clone();
         let mut status = s.status.clone();
         let mut pending = s.pending.clone();
+        let mut listed = s.listed;
         // Finished ones leave the list as they go out.
         for r in &s.requests {
             if let StoreRequest::Finish(t) = r {
@@ -250,6 +251,7 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                 }
                 StoreResult::Owned { owned: o, restored } => {
                     owned = o;
+                    listed = true;
                     if restored {
                         status = format!("restored {}", owned.len());
                         events.push(("restored".into(), Some(e), json!({"owned": owned})));
@@ -265,11 +267,11 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                 }
             }
         }
-        if owned != s.owned || products != s.products || status != s.status || pending != s.pending {
+        if owned != s.owned || products != s.products || status != s.status || pending != s.pending || listed != s.listed {
             ops.push(Op::Patch {
                 entity: e.into(),
                 component: "Store".into(),
-                value: json!({"owned": owned, "products": products, "status": status, "pending": pending}),
+                value: json!({"owned": owned, "products": products, "status": status, "pending": pending, "listed": listed}),
             });
         }
     }
@@ -306,6 +308,20 @@ mod tests {
             .unwrap();
         w.set_json(e, "CloudSave", json!({"values": {"level": 3}})).unwrap();
         (w, e)
+    }
+
+    /// Until the platform has listed what is owned, an empty list means "not known"; once it
+    /// has, the game can tell a product that isn't owned from one it hasn't heard about.
+    #[test]
+    fn the_store_says_when_it_has_listed_what_is_owned() {
+        let (mut w, e) = world();
+        let (mut host, mut st) = (ChannelHost::default(), Services::default());
+        pump(&mut w, &mut host, &mut st);
+        assert!(!w.get::<Store>(e).unwrap().listed);
+        host.push_json(r#"{"type":"owned","owned":[],"restored":false}"#);
+        pump(&mut w, &mut host, &mut st);
+        let s = w.get::<Store>(e).unwrap();
+        assert!(s.listed && s.owned.is_empty());
     }
 
     /// StoreKit's consumable: the receipt lands in `pending`, `finish` goes back to the host and

@@ -2040,6 +2040,11 @@ pub struct Store {
     pub pending: Vec<StorePending>,
     /// Test store: purchases so far (numbers its transactions, deterministically).
     pub test_bought: u32,
+    /// The platform's store has said what the player owns at least once this run (written by
+    /// the store). Until it has, an empty `owned` only means "not known yet": a game that
+    /// remembers a purchase should keep it. Once it has, a product missing from `owned` is not
+    /// owned (never bought, or refunded).
+    pub listed: bool,
 }
 component!(Store, "Store");
 
