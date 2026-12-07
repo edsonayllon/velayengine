@@ -247,3 +247,83 @@ fn ssao_darkens_where_objects_meet() {
     assert!(at(&on, foot) + 12.0 < at(&on, open), "SSAO darkens the foot: {} vs {}", at(&on, foot), at(&on, open));
     assert!((at(&on, open) - at(&off, open)).abs() < 4.0, "and leaves open floor alone");
 }
+
+/// `edge_samples`: the scene drawn with 4, 2 or 1 samples a pixel is the same scene (contact
+/// shadows and the water's mirror included, which read or draw into the same targets); fewer
+/// samples only leave its edges rougher. Going back to 4 gives the first picture again.
+#[test]
+fn edge_samples_change_the_edges_and_nothing_else() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let shot = |r: &mut Renderer, samples: u32| {
+        let w = garden(json!({"edge_samples": samples, "ssao": 0.6, "bloom": 0.0}), json!({}));
+        r.capture(&gpu, &w, &shade_view(), 320, 200).unwrap()
+    };
+    let four = shot(&mut r, 4);
+    // Pixels that differ by more than a little, as a share of the picture.
+    let changed = |a: &image::RgbaImage, b: &image::RgbaImage| {
+        let n = a.pixels().zip(b.pixels()).filter(|(p, q)| (0..3).any(|k| p[k].abs_diff(q[k]) > 12)).count();
+        n as f32 / (a.width() * a.height()) as f32
+    };
+    for samples in [2, 1] {
+        let fewer = shot(&mut r, samples);
+        let share = changed(&four, &fewer);
+        // The edges moved (unless this device can't do 2 and drew 4 again), the surfaces didn't.
+        assert!(share < 0.04, "{samples} samples changed {share} of the picture");
+        if samples == 1 {
+            assert!(share > 0.0, "one sample a pixel draws the edges as four do");
+        }
+        let (a, b) = (mean(&four, 0, 0, 320, 200), mean(&fewer, 0, 0, 320, 200));
+        assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1.5), "{samples} samples: {a:?} vs {b:?}");
+    }
+    assert_eq!(shot(&mut r, 4), four, "back at four samples");
+    // Anything else counts as four.
+    assert_eq!(shot(&mut r, 3), four);
+}
+
+/// A point light lights what its range reaches and nothing else, however many lights there are:
+/// each surface is given only the lights whose range touches its bounds. Six lamps here, so
+/// lights past the fourth are among them.
+#[test]
+fn point_lights_reach_their_range_and_no_further() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let world = |lamps: &[([f32; 3], f32)]| {
+        let mut ops = vec![
+            json!({"op": "spawn", "name": "env", "components": {"Environment": {
+                "sky_zenith": [0, 0, 0], "sky_horizon": [0, 0, 0], "ground": [0, 0, 0], "ambient_intensity": 0.0, "bloom": 0.0}}}),
+            json!({"op": "spawn", "name": "near", "components": {"Transform": {"translation": [-2, 0, 0]},
+                "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 0.8}, "material": {"base_color": [0.9, 0.9, 0.9, 1], "roughness": 1.0}}}}),
+            json!({"op": "spawn", "name": "far", "components": {"Transform": {"translation": [2, 0, 0]},
+                "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 0.8}, "material": {"base_color": [0.9, 0.9, 0.9, 1], "roughness": 1.0}}}}),
+            json!({"op": "spawn", "name": "camera", "components": {"Transform": {"translation": [0, 0, 7]}, "Camera": {"fov_y_deg": 45}}}),
+        ];
+        for (i, (at, range)) in lamps.iter().enumerate() {
+            ops.push(json!({"op": "spawn", "name": format!("lamp{i}"), "components": {"Transform": {"translation": at},
+                "Light": {"kind": "point", "intensity": 30.0, "range": range}}}));
+        }
+        let ops: Vec<Op> = serde_json::from_value(Value::Array(ops)).unwrap();
+        let mut w = World::new();
+        apply_batch(&mut w, &ops).unwrap();
+        w
+    };
+    let shot = |r: &mut Renderer, lamps: &[([f32; 3], f32)]| {
+        let w = world(lamps);
+        r.capture(&gpu, &w, &View::for_world(&w), 320, 200).unwrap()
+    };
+    let dark = shot(&mut r, &[]);
+    // Five lamps too far from everything to light it, and one in front of the near ball whose
+    // range stops short of the far one.
+    let mut lamps = vec![([0.0, 40.0, 0.0], 3.0); 5];
+    lamps.push(([-2.0, 0.0, 2.0], 2.5));
+    let lit = shot(&mut r, &lamps);
+    let (near_dark, far_dark) = (mean(&dark, 40, 60, 120, 140), mean(&dark, 200, 60, 280, 140));
+    let (near_lit, far_lit) = (mean(&lit, 40, 60, 120, 140), mean(&lit, 200, 60, 280, 140));
+    assert!(near_lit[0] > near_dark[0] + 40.0, "the near ball is lit: {near_dark:?} -> {near_lit:?}");
+    assert_eq!(far_lit, far_dark, "the far ball is out of the lamp's range");
+    // The same lamp with a range that takes in both balls lights both, the far one less.
+    lamps[5].1 = 12.0;
+    let wide = shot(&mut r, &lamps);
+    let far_wide = mean(&wide, 200, 60, 280, 140);
+    assert!(far_wide[0] > far_dark[0] + 2.0 && far_wide[0] < near_lit[0], "{far_dark:?} -> {far_wide:?}");
+}

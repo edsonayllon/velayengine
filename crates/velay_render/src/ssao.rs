@@ -65,10 +65,17 @@ pub(crate) struct Ssao {
 }
 
 impl Ssao {
-    pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat) -> Ssao {
+    pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat, multisampled: bool) -> Ssao {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ssao"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ssao.wgsl").into()),
+            // The scene's depth is a multisampled texture unless edges are drawn with one sample.
+            source: wgpu::ShaderSource::Wgsl(
+                if multisampled {
+                    include_str!("shaders/ssao.wgsl").into()
+                } else {
+                    include_str!("shaders/ssao.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d").into()
+                },
+            ),
         });
         let f = wgpu::ShaderStages::FRAGMENT;
         let uniform_entry = wgpu::BindGroupLayoutEntry {
@@ -91,7 +98,7 @@ impl Ssao {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
+                        multisampled,
                     },
                     count: None,
                 },

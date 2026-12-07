@@ -26,7 +26,11 @@ impl Gpu {
         .context("no GPU adapter found")?;
         let (ray_features, experimental) = Gpu::ray_query(&adapter);
         let ray_query = !ray_features.is_empty();
-        let mut wanted = wgpu::Features::PRIMITIVE_INDEX | wgpu::Features::TIMESTAMP_QUERY;
+        // TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES lets the scene be drawn with 2 samples a pixel
+        // where the GPU can (`Environment::edge_samples`); 1 and 4 need nothing.
+        let mut wanted = wgpu::Features::PRIMITIVE_INDEX
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         // The usual limits, lowered to what this adapter has: a simulator's GPU offers less
         // than the defaults in places (15 inter-stage variables, not 16), and asking for more
         // than it has fails the whole device.

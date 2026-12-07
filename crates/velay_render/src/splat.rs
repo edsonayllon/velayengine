@@ -331,6 +331,8 @@ pub(crate) struct Splats {
     clouds: FxHashMap<EntityId, Cloud>,
     layout: wgpu::BindGroupLayout,
     pub pipeline: wgpu::RenderPipeline,
+    pl: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
     depth: Vec<(f32, u32)>,
     counts: Vec<u32>,
     order: Vec<u32>,
@@ -339,6 +341,52 @@ pub(crate) struct Splats {
 }
 
 impl Splats {
+    fn pipeline(
+        device: &wgpu::Device,
+        pl: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        hdr: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        msaa: u32,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("splats"),
+            layout: Some(pl),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// Rebuilds the pipeline for scene targets with `msaa` samples a pixel.
+    pub fn set_samples(&mut self, device: &wgpu::Device, hdr: wgpu::TextureFormat, depth: wgpu::TextureFormat, msaa: u32) {
+        self.pipeline = Self::pipeline(device, &self.pl, &self.shader, hdr, depth, msaa);
+    }
+
     pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat, depth: wgpu::TextureFormat, msaa: u32) -> Splats {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -375,42 +423,14 @@ impl Splats {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("splats"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = Self::pipeline(device, &pl, &shader, hdr, depth, msaa);
         Splats {
             assets: FxHashMap::default(),
             clouds: FxHashMap::default(),
             layout,
             pipeline,
+            pl,
+            shader,
             depth: Vec::new(),
             counts: Vec::new(),
             order: Vec::new(),

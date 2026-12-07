@@ -93,3 +93,42 @@ fn veins_run_through_a_material() {
     let share = dark as f32 / veined.len() as f32;
     assert!(share > 0.005 && share < 0.25, "veins cover {share} of the stone");
 }
+
+/// Entities whose geometry is the same share one model, so they are one draw; each keeps its
+/// own place and colour, and the model stays while any of them uses it.
+#[test]
+fn like_geometry_is_shared_and_drawn_at_once() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let shape = |name: &str, x: f32| {
+        json!({"op": "spawn", "name": name, "components": {
+            "Transform": {"translation": [x, 0, 0]},
+            "MeshRenderer": {"material": {"base_color": [1, 0, 0, 1], "unlit": true}},
+        }})
+    };
+    let mut w = world(shape("a", -1.0));
+    let ops: Vec<Op> = serde_json::from_value(json!([shape("b", 0.0), shape("c", 1.0)])).unwrap();
+    apply_batch(&mut w, &ops).unwrap();
+    let ids = ["a", "b", "c"].map(|n| w.find(n).unwrap());
+    let view = View::for_world(&w);
+    // Each entity has its own version number: sharing goes by what the arrays hold.
+    for (i, e) in ids.iter().enumerate() {
+        w.insert(*e, square(0.25, 10 + i as u64));
+    }
+    let three = red_pixels(&r.capture(&gpu, &w, &view, 320, 320).unwrap());
+    assert_eq!(r.stats.draw_calls, 1, "three like shapes, one draw: {:?}", r.stats);
+    assert_eq!(r.stats.instances, 3);
+
+    // One of them changes shape: it leaves the others' model alone and gets its own.
+    w.insert(ids[1], square(0.4, 20));
+    let grown = red_pixels(&r.capture(&gpu, &w, &view, 320, 320).unwrap());
+    assert_eq!(r.stats.draw_calls, 2, "{:?}", r.stats);
+    assert!(grown > three, "{grown} vs {three}");
+
+    // Two go away; the one left still draws from the model they shared.
+    w.despawn(ids[0]);
+    w.despawn(ids[1]);
+    let one = red_pixels(&r.capture(&gpu, &w, &view, 320, 320).unwrap());
+    assert_eq!(r.stats.draw_calls, 1);
+    assert!(one > 100 && (one as f32 - three as f32 / 3.0).abs() < three as f32 * 0.05, "{one} vs a third of {three}");
+}

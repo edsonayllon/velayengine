@@ -402,7 +402,11 @@ impl Screen {
                 label: Some("velay-player"),
                 // Timestamp queries time each pass on the GPU (`perf.stats` frames in dev builds);
                 // free to enable, and left off where the adapter lacks them.
-                required_features: adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | ray_features),
+                // And 2 samples a pixel for edges where the GPU can (`Environment::edge_samples`).
+                required_features: adapter.features()
+                    & (wgpu::Features::TIMESTAMP_QUERY
+                        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                        | ray_features),
                 experimental_features: experimental,
                 // Whatever the adapter offers: mobile GPUs and the iOS simulator fall short of
                 // the desktop defaults (e.g. 15 inter-stage variables, not 16).

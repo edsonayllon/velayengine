@@ -86,4 +86,26 @@ fn windowed_frames_report_a_frame_or_two_late_without_waiting() {
     }
     r.render(&gpu, &w, &view, &target, format, 320, 180);
     assert!(r.stats.gpu_ms.is_some_and(|ms| ms > 0.0), "{:?}", r.stats);
+
+    // With nothing moving, the shadow maps drawn for an earlier frame are kept...
+    assert_eq!((r.stats.shadow_passes, r.stats.shadow_draw_calls), (0, 0), "{:?}", r.stats);
+    // ...a caster that moves has the maps it falls in drawn again, and only those...
+    let mut moved = world(0.0, 0.0);
+    let ops: Vec<Op> = serde_json::from_value(json!([
+        {"op": "patch", "entity": "box", "component": "Transform", "value": {"translation": [0.5, 0.5, 0]}},
+    ]))
+    .unwrap();
+    apply_batch(&mut moved, &ops).unwrap();
+    r.render(&gpu, &moved, &view, &target, format, 320, 180);
+    assert!(r.stats.shadow_passes >= 1 && r.stats.shadow_draw_calls >= 1, "{:?}", r.stats);
+    r.render(&gpu, &moved, &view, &target, format, 320, 180);
+    assert_eq!(r.stats.shadow_passes, 0, "{:?}", r.stats);
+    // ...and so does a camera that moves, since the maps are fitted to what it sees.
+    let mut turned = view.clone();
+    turned.eye.x += 1.0;
+    r.render(&gpu, &moved, &turned, &target, format, 320, 180);
+    assert!(r.stats.shadow_passes >= 1, "{:?}", r.stats);
+    // A capture is a picture by itself: it draws them whatever is kept.
+    r.capture(&gpu, &moved, &turned, 320, 180).unwrap();
+    assert_eq!(r.stats.shadow_passes, 4, "{:?}", r.stats);
 }

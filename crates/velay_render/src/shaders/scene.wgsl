@@ -176,7 +176,9 @@ fn v_smith(nv: f32, nl: f32, a: f32) -> f32 {
 }
 
 fn f_schlick(f0: vec3f, vh: f32) -> vec3f {
-    return f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    let m = 1.0 - vh;
+    let m2 = m * m;
+    return f0 + (1.0 - f0) * (m2 * m2 * m);
 }
 
 fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
@@ -194,6 +196,26 @@ fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) ->
     let spec = d_ggx(nh, a) * v_smith(nv, nl, a) * f;
     let kd = (1.0 - f) * (1.0 - metallic);
     return (kd * base / PI + spec) * nl;
+}
+
+// What a point or spot light adds to a surface at `world_pos`: nothing beyond its range.
+fn point_light(lt: Light, world_pos: vec3f, n: vec3f, v: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+    let to_l = lt.pos_range.xyz - world_pos;
+    let d2 = dot(to_l, to_l);
+    let range2 = lt.pos_range.w * lt.pos_range.w;
+    if (d2 >= range2) {
+        return vec3f(0.0);
+    }
+    let l = to_l * inverseSqrt(max(d2, 1e-8));
+    // (1 - (d / range)^4)^2 / (d^2 + 1), from the squared distance.
+    let q = d2 / range2;
+    var atten = 1.0 - q * q;
+    atten = atten * atten / (d2 + 1.0);
+    if (lt.kind.x > 1.5) {
+        let cd = dot(-l, normalize(lt.dir_cos.xyz));
+        atten *= smoothstep(lt.dir_cos.w, mix(lt.dir_cos.w, 1.0, 0.2), cd);
+    }
+    return brdf(n, v, l, base, metallic, rough) * lt.color_intensity.rgb * lt.color_intensity.w * atten;
 }
 
 // Skin: wrapped diffuse minus Lambert, the light that travels under the skin past the
@@ -274,10 +296,10 @@ fn map_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
     if (depth > frame.cascade_splits[count - 1u]) {
         return 1.0;
     }
-    var c = 0u;
-    while (c + 1u < count && depth > frame.cascade_splits[c]) {
-        c++;
-    }
+    // The cascade this depth falls in: one past each split it lies beyond (worked out without a
+    // loop, which for every lit pixel cost more than it looks).
+    let past = vec3u(vec3f(depth) > frame.cascade_splits.xyz);
+    let c = min(past.x + past.y + past.z, count - 1u);
     var s = sample_cascade(c, world_pos, n, nl);
     // Blend into the next cascade (or out to unshadowed past the last) so seams don't show.
     let end = frame.cascade_splits[c];
@@ -346,15 +368,29 @@ fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, oc
 
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4f {
+    // This shader is built in several variants (`scene_variant` in renderer.rs): a block between
+    // `<if name>` marks is left out of a variant that has no use for it, and one between
+    // `<unless name>` marks stands in for it there. Code that is there but never run still costs
+    // a GPU time on every pixel (it works out both sides of an `if`), so a frame is drawn with
+    // the variant that holds only what it uses.
+    //
     // Every map is read up front, in uniform control flow (sampling needs screen derivatives).
     let tex = textureSample(base_tex, base_sampler, i.uv);
+    // <if maps>
     let emissive_tex_c = textureSample(emissive_tex, base_sampler, i.uv).rgb;
-    // Per pixel: glTF ORM times the material factors. A material without maps samples white.
+    // Per pixel: glTF ORM times the material factors.
     let orm = textureSample(orm_tex, base_sampler, i.uv).rgb;
     let nmap = textureSample(normal_tex, base_sampler, i.uv).xyz * 2.0 - 1.0;
+    // </if maps>
+    // <unless maps>
+    // A material with no maps but its colour: what the blank ones would have read.
+    let emissive_tex_c = vec3f(1.0);
+    let orm = vec3f(1.0);
+    // </unless maps>
     let inst = instances[i.inst];
     let geo_n = normalize(i.normal);
     var n = geo_n;
+    // <if maps>
     // The normal map bends the surface within the tangent frame (MikkTSpace: the frame is
     // interpolated, not renormalized per vertex, and the bitangent is rebuilt here).
     let strength = inst.figure.z;
@@ -367,21 +403,23 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
             n = normalize(ts.x * i.tangent.xyz + ts.y * b + ts.z * i.normal);
         }
     }
+    // </if maps>
     let v = view_dir(i.world_pos);
     if (dot(geo_n, v) < 0.0) {
         n = -n; // two-sided lighting for planes and open meshes
     }
+    // <if debug>
     let debug = u32(frame.sky_params.z);
     var curv = 0.0;
     if (debug == 5u) {
         curv = length(fwidth(n)) / max(length(fwidth(i.world_pos)), 1e-5);
     }
+    // </if debug>
 
     let albedo = inst.base_color * tex;
-    // <cut-away>
-    // Everything between these two marks is left out of the shader's opaque variant, which draws
-    // the surfaces that never leave a pixel out (`Renderer::new`): a fragment shader that can
-    // discard makes a tile-based GPU shade surfaces that end up hidden.
+    // <if cut>
+    // Left out of the variants that draw surfaces which never leave a pixel out: a fragment
+    // shader that can discard makes a tile-based GPU shade surfaces that end up hidden.
     //
     // Below full opacity the surface is an even stipple: each pixel is kept or left out by a
     // fixed screen pattern, and multisampling blends the result.
@@ -395,7 +433,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     if (albedo.a < inst.params.w || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
         discard;
     }
-    // </cut-away>
+    // </if cut>
     var base = albedo.rgb;
     if (inst.veins.a > 0.0) {
         base = veined(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
@@ -404,9 +442,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     let occlusion = orm.r;
     let metallic = inst.emissive_metallic.w * orm.b;
     let rough = clamp(inst.params.x * orm.g, 0.03, 1.0);
+    // <if debug>
     if (debug > 0u) {
         return debug_channel(debug, base, n, rough, metallic, occlusion, curv);
     }
+    // </if debug>
     if (inst.params.y > 0.5 && inst.params.y < 1.5) {
         return vec4f(base + emissive, 1.0);
     }
@@ -418,13 +458,16 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
     let traced = rt_light(i.world_pos, n, i.clip.xy);
     var color = vec3f(0.0);
+    // <if painted>
     if (frame.sun_dir.w > 0.5 && painted) {
         let l = -frame.sun_dir.xyz;
         let ndl = dot(n, l);
         let t = max(ndl, 0.0) * select(0.0, sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x), ndl > 0.0);
         let tone = 0.5 * smoothstep(0.08, 0.12, t) + 0.42 * smoothstep(0.40, 0.44, t);
         color += base * frame.sun_color.rgb * tone * (1.0 / PI) * 1.6;
-    } else if (frame.sun_dir.w > 0.5) {
+    } else
+    // </if painted>
+    if (frame.sun_dir.w > 0.5) {
         let l = -frame.sun_dir.xyz;
         let ndl = dot(n, l);
         if (ndl > 0.0 || (sss > 0.0 && ndl > -0.6)) {
@@ -434,6 +477,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     }
     let slot = u32(inst.figure.y);
     var amb = frame.sky_zenith.w;
+    // <if figures>
     if (slot > 0u && slot <= MAX_FIGURES) {
         // The figure's own key and rim: unshadowed painter's light that only this figure receives.
         let fg = frame.figures[slot - 1u];
@@ -442,29 +486,23 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         color += brdf(n, v, fg.rim_dir.xyz, base, metallic, rough) * fg.rim_color.rgb * fg.rim_dir.w;
         amb *= fg.key_color.w;
     }
-    for (var k = 0u; k < min(frame.counts.x, MAX_LIGHTS); k++) {
-        let lt = frame.lights[k];
-        let to_l = lt.pos_range.xyz - i.world_pos;
-        let d = length(to_l);
-        let l = to_l / max(d, 1e-4);
-        let range = lt.pos_range.w;
-        var atten = clamp(1.0 - pow(d / range, 4.0), 0.0, 1.0);
-        if (atten <= 0.0) {
-            // Out of this light's reach: most pixels are, for most lights.
-            continue;
-        }
-        atten = atten * atten / (d * d + 1.0);
-        if (lt.kind.x > 1.5) {
-            let cd = dot(-l, normalize(lt.dir_cos.xyz));
-            atten *= smoothstep(lt.dir_cos.w, mix(lt.dir_cos.w, 1.0, 0.2), cd);
-        }
-        color += brdf(n, v, l, base, metallic, rough) * lt.color_intensity.rgb * lt.color_intensity.w * atten;
+    // </if figures>
+    // <if lights>
+    // The point and spot lights whose range reaches this instance (`Instance::veins_shape.z`).
+    var reached = u32(inst.veins_shape.z);
+    while (reached != 0u) {
+        let k = firstTrailingBit(reached);
+        reached &= reached - 1u;
+        color += point_light(frame.lights[k], i.world_pos, n, v, base, metallic, rough);
     }
+    // </if lights>
 
     // Ambient: diffuse from the sky hemisphere, specular from the sky in the reflected direction.
     let f0 = mix(vec3f(0.04), base, metallic);
     let nv = max(dot(n, v), 1e-4);
-    let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    let gz = 1.0 - nv;
+    let gz2 = gz * gz;
+    let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * (gz2 * gz2 * gz);
     let hemi = ambient_light(n);
     let r = reflect(-v, n);
     // Specular light: the sky blurred to this roughness. With an `ambient_color`, rough surfaces

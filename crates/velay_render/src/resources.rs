@@ -181,6 +181,9 @@ struct Slot {
 pub(crate) struct Resources {
     models: Vec<Option<GpuModel>>,
     free_models: Vec<u32>,
+    /// Goes up whenever a model id comes to mean other geometry (a model added, replaced or
+    /// dropped), for whoever keeps something drawn from models between frames.
+    pub model_epoch: u64,
     textures: Vec<Option<GpuTexture>>,
     free_textures: Vec<u32>,
     /// Render-target textures by key (world-space UI panels, keyed by entity).
@@ -326,6 +329,7 @@ impl Resources {
         let mut r = Resources {
             models: Vec::new(),
             free_models: Vec::new(),
+            model_epoch: 0,
             textures: Vec::new(),
             free_textures: Vec::new(),
             targets: FxHashMap::default(),
@@ -357,6 +361,16 @@ impl Resources {
         let id = r.material_set(device, [WHITE, FLAT_NORMAL, WHITE, WHITE]);
         debug_assert_eq!(id, DEFAULT_SET);
         r
+    }
+
+    /// Whether a set of material maps holds anything beyond the base colour's (a normal, an
+    /// occlusion/roughness/metal or an emissive map): where it doesn't, the scene shader's
+    /// variant that reads none of them draws the same picture.
+    pub fn set_has_maps(&self, set: u32) -> bool {
+        self.sets
+            .get(set as usize)
+            .and_then(|s| s.as_ref())
+            .is_none_or(|(maps, _)| maps[1] != FLAT_NORMAL || maps[2] != WHITE || maps[3] != WHITE)
     }
 
     /// The bind group id for a combination of maps, created on first use. Sets are dropped when
@@ -507,6 +521,7 @@ impl Resources {
     /// Drops a mesh registered under `key` (see [`Resources::register`]) and frees what it held.
     pub fn unregister(&mut self, key: &str) {
         let Some(id) = self.assets.remove(key).and_then(|s| s.id) else { return };
+        self.model_epoch += 1;
         if let Some(old) = self.models[id as usize].take() {
             for t in old.textures {
                 self.free_texture(t);
@@ -615,6 +630,7 @@ impl Resources {
 
     fn insert_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &ModelData, from_asset: bool) -> u32 {
         let (m, morphs) = self.upload_model(device, queue, data, from_asset);
+        self.model_epoch += 1;
         let id = match self.free_models.pop() {
             Some(id) => {
                 self.models[id as usize] = Some(m);
@@ -660,6 +676,7 @@ impl Resources {
                 self.free_texture(t);
             }
             let (m, morphs) = self.upload_model(device, queue, data, old.from_asset);
+            self.model_epoch += 1;
             self.models[id as usize] = Some(m);
             self.set_morphs(device, id, morphs);
         }

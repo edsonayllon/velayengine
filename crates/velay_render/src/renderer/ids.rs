@@ -14,7 +14,7 @@ use super::{DEPTH_FORMAT, Draw, InstanceData, Renderer, storage_entry, uniform_e
 use crate::{Gpu, View, shadow};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use std::collections::BTreeMap;
 use velay_core::{EntityId, World};
 
@@ -288,7 +288,7 @@ impl Renderer {
         self.gather(gpu, world, None);
         let aspect = width as f32 / height as f32;
         let view_proj = view.proj_matrix(aspect) * view.view_matrix();
-        self.cull(&shadow::frustum_planes(view_proj), None, None);
+        self.cull(&shadow::frustum_planes(view_proj), None, None, Vec4::ZERO);
         // The camera list is the only one the ID pass draws, so it is all that is reserved.
         self.reserve_buffers(&gpu.device, self.scratch.pass_indices[0].len());
         let s = &self.scratch;
@@ -352,7 +352,7 @@ impl Renderer {
             }
             let count = pass.indices.len() as u32 - first;
             if count > 0 {
-                pass.draws.push(Draw { bucket: d.bucket, first, count });
+                pass.draws.push(Draw { bucket: d.bucket, first, count, clipped: false });
             }
         }
         // Ordered after any frame already submitted, so it never changes what that frame drew.

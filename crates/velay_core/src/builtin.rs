@@ -761,6 +761,12 @@ pub struct Environment {
     /// where every pixel counts. No effect on shadows that are ray traced.
     #[serde(skip_serializing_if = "is_true")]
     pub soft_shadows: bool,
+    /// Samples a pixel for smoothing the edges of the 3D scene: 4 (the default), 2 or 1 (none).
+    /// Fewer cost less wherever many small triangles meet, which on a phone is most of a detailed
+    /// scene's cost, and leave edges rougher; a `render_scale` below 1 softens them again. Other
+    /// values count as 4, and 2 falls back to 4 on a device that can't do it.
+    #[serde(skip_serializing_if = "is_four")]
+    pub edge_samples: u32,
 }
 
 /// Ray-traced light ([`Environment::ray_tracing`]). Rays are cast per pixel against the meshes
@@ -898,12 +904,16 @@ impl Default for Environment {
             ray_tracing: RayTracing::default(),
             render_scale: 1.0,
             soft_shadows: true,
+            edge_samples: 4,
         }
     }
 }
 
 fn is_true(v: &bool) -> bool {
     *v
+}
+fn is_four(v: &u32) -> bool {
+    *v == 4
 }
 
 /// Free-form labels, for queries like "every entity tagged `enemy`".
@@ -1136,13 +1146,19 @@ pub struct Reflection {
     pub ripple: f32,
     /// Size of the mirrored image as a fraction of the screen (0.25..1; 0.5 = half resolution).
     pub resolution: f32,
+    /// Samples a pixel for smoothing the mirrored image's edges: 4, 2 or 1, or 0 (the default)
+    /// for the scene's own (`Environment::edge_samples`). The mirrored image is small, rippled
+    /// and faint, so its edges show little, while its triangles are small enough on it that the
+    /// samples cost more there than anywhere: 1 is the setting for a device short of time.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub edge_samples: u32,
     pub visible: bool,
 }
 component!(Reflection, "Reflection");
 
 impl Default for Reflection {
     fn default() -> Self {
-        Reflection { strength: 0.85, ripple: 0.3, resolution: 0.5, visible: true }
+        Reflection { strength: 0.85, ripple: 0.3, resolution: 0.5, edge_samples: 0, visible: true }
     }
 }
 

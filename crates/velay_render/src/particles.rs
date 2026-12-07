@@ -71,7 +71,7 @@ pub(crate) struct Particles {
 }
 
 impl Particles {
-    pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat) -> Particles {
+    pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat, multisampled: bool) -> Particles {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("particles"),
             entries: &[
@@ -91,7 +91,7 @@ impl Particles {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
+                        multisampled,
                     },
                     count: None,
                 },
@@ -99,7 +99,14 @@ impl Particles {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/particles.wgsl").into()),
+            // The scene's depth is a multisampled texture unless edges are drawn with one sample.
+            source: wgpu::ShaderSource::Wgsl(
+                if multisampled {
+                    include_str!("shaders/particles.wgsl").into()
+                } else {
+                    include_str!("shaders/particles.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d").into()
+                },
+            ),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("particles"),
