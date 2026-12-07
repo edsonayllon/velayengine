@@ -1407,6 +1407,7 @@ impl Engine {
                             far: 1000.0,
                             shift: [0.0; 2],
                             frame: [0.0; 4],
+                            depth_of_field: cam.as_ref().map(|c| c.depth_of_field).unwrap_or_default(),
                         }
                     }
                 })

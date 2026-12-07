@@ -596,8 +596,75 @@ pub struct Camera {
     /// pinned UI and `view.inspect` follow it.
     #[serde(skip_serializing_if = "is_zero4")]
     pub frame: [f32; 4],
+    /// A lens that holds its subject sharp and lets what lies behind it go soft (off by
+    /// default; see [`DepthOfField`]).
+    #[serde(skip_serializing_if = "DepthOfField::is_off")]
+    pub depth_of_field: DepthOfField,
 }
 component!(Camera, "Camera");
+
+/// A camera lens focused on a subject ([`Camera::depth_of_field`]): everything from the camera
+/// to the far side of the subject is drawn sharp, and what lies behind it is blurred, more the
+/// further back it is, the way a portrait lens leaves a background. Small bright things back
+/// there (lamps, glints, a low sun through leaves) spread into soft discs of light, which
+/// photographers call bokeh. It quiets a background so the eye rests on the subject.
+///
+/// Only what is behind the subject blurs. What stands in front of it stays sharp, so nothing
+/// ever softens the subject's own edges. Perspective cameras only; it is left out of headsets,
+/// of mixed reality, and of the channel views. Sprites and screen UI are drawn sharp.
+///
+/// Particles ([`ParticleEmitter`]) behind the subject are blurred too, each by its own distance:
+/// a far spark is spread into a disc and dimmed to give the same light. A few small bright
+/// particles drifting far behind the subject (pollen, fireflies, embers) are how a scene with
+/// no lamps in it gets bokeh. Something out of focus in front of such a particle dims its disc
+/// as it covers it; something in focus cuts it cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct DepthOfField {
+    /// How wide a point of light at the horizon is spread, as a share of the picture's height:
+    /// the strength of the blur. 0 (the default) is off; 0.02 is a gentle softening, 0.05 a
+    /// strong one. Being a share of the picture, it looks the same at every resolution.
+    pub blur: f32,
+    /// How far in front of the camera the subject is, in metres: usually the distance to what
+    /// the camera looks at, kept up to date as the camera moves.
+    pub distance: f32,
+    /// How far behind `distance` things stay sharp, in metres: the subject's depth (about its
+    /// radius). Past that the blur grows smoothly: something twice as far away as the end of
+    /// the sharp zone gets half of `blur`, and the horizon gets all of it.
+    pub depth: f32,
+}
+
+impl Default for DepthOfField {
+    fn default() -> Self {
+        DepthOfField { blur: 0.0, distance: 10.0, depth: 1.0 }
+    }
+}
+
+impl DepthOfField {
+    /// Whether these settings blur nothing.
+    pub fn is_off(&self) -> bool {
+        self.blur <= 0.0
+    }
+
+    /// The distance in front of the camera at which the blur begins, in metres.
+    pub fn sharp_to(&self) -> f32 {
+        (self.distance + self.depth).max(1e-3)
+    }
+
+    /// How blurred something `z` metres in front of the camera is drawn: the width of the disc
+    /// one of its points is spread into, as a share of the picture's height. 0 up to the far
+    /// side of the subject, rising towards `blur` at the horizon, as a real lens's does.
+    pub fn blur_at(&self, z: f32) -> f32 {
+        if self.is_off() || z <= 0.0 {
+            return 0.0;
+        }
+        self.blur.min(MAX_BLUR) * (1.0 - self.sharp_to() / z).clamp(0.0, 1.0)
+    }
+}
+
+/// The widest [`DepthOfField::blur`] that is drawn, as a share of the picture's height: wider
+/// discs than this would show the samples they are made from.
+pub const MAX_BLUR: f32 = 0.06;
 
 impl Camera {
     /// The lens for a screen `aspect` (width over height): the vertical field of view of the
@@ -678,6 +745,7 @@ impl Default for Camera {
             active: true,
             shift: [0.0; 2],
             frame: [0.0; 4],
+            depth_of_field: DepthOfField::default(),
         }
     }
 }

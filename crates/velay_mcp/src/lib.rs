@@ -38,7 +38,10 @@ Built-in components: Transform {translation:[x,y,z], rotation:[pitch,yaw,roll] d
 scale}, MeshRenderer {mesh:{shape:cube|sphere|plane|capsule|cylinder|cone|torus,...} or \
 {asset:path}, material:{base_color:[r,g,b,a], metallic, roughness, emissive:[r,g,b], unlit, tint (on an asset, tint and emissive alone keep its own part materials and textures, multiplying by tint and adding emissive; any other field replaces them)}}, \
 Light {kind:directional|point|spot, color, intensity, range, spot_angle_deg, disc (sun disc size, 0 hides)}, \
-FigureLight {} on a character (a painter's warm key and rim that light only that figure; key, rim, fill 0..1 ambient share), Camera {fov_y_deg, ortho_height (above 0: orthographic, the screen's height in world units)}, \
+FigureLight {} on a character (a painter's warm key and rim that light only that figure; key, rim, fill 0..1 ambient share), Camera {fov_y_deg, ortho_height (above 0: orthographic, the screen's height in world units), \
+depth_of_field {blur (0 off; 0.02 gentle to 0.05 strong), distance (m to the subject), depth (m behind it kept sharp)}: the background behind \
+the subject goes soft and its lights spread into discs (bokeh), the subject and all in front of it stay sharp; \
+particles back there become discs too, so a few small bright additive ones far behind the subject give bokeh where there are no lamps}, \
 Environment {sky_zenith, sky_horizon, ground, ambient_intensity, fog_color, fog_density, \
 exposure, painterly 0..1, bloom, bloom_radius 0..1, bloom_threshold, vignette, ambient_color (else ambient is the sky), \
 ambient_sky_mix, sky_band (a third sky colour), sky_band_height}, Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \

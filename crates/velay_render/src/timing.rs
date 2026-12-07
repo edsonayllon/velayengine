@@ -44,7 +44,7 @@ pub struct GpuTimes {
 /// The GPU time one stage adds to the frame, over all its passes (e.g. the four shadow cascades).
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct StageTime {
-    /// `panels`, `shadow`, `mirror`, `main`, `ssao`, `bloom`, `tonemap`, `painterly` or `ui`.
+    /// `panels`, `shadow`, `mirror`, `main`, `ssao`, `dof`, `bloom`, `tonemap`, `painterly` or `ui`.
     pub name: &'static str,
     /// Milliseconds: each pass counts from the later of its start and the end of the passes
     /// before it, so time two overlapping passes share counts once, for the earlier one.

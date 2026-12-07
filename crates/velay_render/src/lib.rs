@@ -4,6 +4,7 @@
 //! ([`Renderer::capture`]), so what an agent sees is exactly what ships.
 
 mod assets;
+mod dof;
 mod gpu;
 mod ibl;
 mod particles;

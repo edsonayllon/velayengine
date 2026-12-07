@@ -433,6 +433,7 @@ pub struct Renderer {
     vein_noise: wgpu::TextureView,
     vein_sampler: wgpu::Sampler,
     ssao: crate::ssao::Ssao,
+    dof: crate::dof::Dof,
     particles: crate::particles::Particles,
     /// The ray-traced scene, on devices with ray queries.
     rt: Option<SceneTlas>,
@@ -877,6 +878,7 @@ impl Renderer {
             debug_scale: 1.0,
             env_cube: crate::ibl::EnvCube::new(device),
             ssao: crate::ssao::Ssao::new(device, HDR_FORMAT, true),
+            dof: crate::dof::Dof::new(device, HDR_FORMAT, DEFAULT_SAMPLES),
             particles: crate::particles::Particles::new(device, HDR_FORMAT, true),
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
             trace: ray_tracing.then(|| TracePass::new(device)),
@@ -971,6 +973,8 @@ impl Renderer {
             self.ssao = crate::ssao::Ssao::new(device, HDR_FORMAT, samples > 1);
             self.particles = crate::particles::Particles::new(device, HDR_FORMAT, samples > 1);
         }
+        // Depth of field weighs every sample of a pixel's depth, so it is built for their number.
+        self.dof = crate::dof::Dof::new(device, HDR_FORMAT, samples);
         self.samples = samples;
     }
 
@@ -1000,6 +1004,7 @@ impl Renderer {
         let depth = tex("depth", DEPTH_FORMAT, samples, ra | wgpu::TextureUsages::TEXTURE_BINDING);
         self.ssao.resize(device, &depth, w, h);
         self.particles.resize(device, &depth);
+        self.dof.resize(device, &hdr_resolve, &depth, w, h);
         let hdr_msaa = (samples > 1).then(|| tex("hdr msaa", HDR_FORMAT, samples, ra));
         self.targets = Some(Targets { size: (w, h), samples, hdr_msaa, hdr_resolve, depth });
     }
@@ -1736,6 +1741,17 @@ impl Renderer {
             )
         };
 
+        // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
+        let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
+        let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
+        // A lens's blur is for a flat picture seen through one camera: not for a headset's eyes,
+        // the room behind a mixed-reality scene, a plan drawn without perspective, or a channel.
+        let dof_on = !view.depth_of_field.is_off()
+            && self.debug == DebugView::Lit
+            && !view.is_ortho()
+            && !passthrough
+            && self.stereo.is_none();
+
         // ----- particles: one uniform per emitter, farthest first -----
         let particle_count = if self.debug == DebugView::Lit {
             let transforms = world.view::<Transform>();
@@ -1765,6 +1781,15 @@ impl Renderer {
                     ambient: amb * env.ambient_intensity,
                     fog_color: Vec3::from_array(env.fog_color),
                     fog_density: env.fog_density,
+                    // The lens spreads a particle behind its subject into a disc, as it does the
+                    // scene: `blur` is the disc's width as a share of the picture's height, and
+                    // the picture is `2 / proj[1][1]` metres tall a metre in front of the camera.
+                    lens: if dof_on {
+                        let blur = view.depth_of_field.blur.min(velay_core::MAX_BLUR);
+                        [view.depth_of_field.sharp_to(), blur * 2.0 / view.proj_matrix(aspect).y_axis.y]
+                    } else {
+                        [0.0; 2]
+                    },
                 },
                 &emitters,
             )
@@ -2111,9 +2136,6 @@ impl Renderer {
         // Contact shadows rebuild positions from a perspective depth: left out of an
         // orthographic view.
         let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
-        // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
-        let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
-        let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
         let targets = self.targets.as_ref().unwrap();
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2134,11 +2156,15 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth,
-                    // Kept only when SSAO or particles read it (on tile GPUs, storing MSAA depth
-                    // isn't free).
+                    // Kept only when SSAO, depth of field or particles read it (on tile GPUs,
+                    // storing MSAA depth isn't free).
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if ssao_on || particle_count > 0 { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: if ssao_on || dof_on || particle_count > 0 {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -2235,6 +2261,12 @@ impl Renderer {
                 },
                 &self.timer,
             );
+        }
+
+        // ----- the background out of focus, before the particles (each spread by its own blur) -----
+        if dof_on {
+            let lens = crate::dof::DofParams { near: view.near, far: view.far, lens: view.depth_of_field };
+            self.dof.run(&gpu.queue, &mut enc, &targets.hdr_resolve, &lens, &self.timer);
         }
 
         // ----- particles over the lit frame, before it is exposed and bloomed -----

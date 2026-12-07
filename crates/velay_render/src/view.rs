@@ -1,6 +1,6 @@
 use glam::{Mat4, Quat, Vec3};
 
-use velay_core::{Camera, Transform, World, global_transforms, look_rotation};
+use velay_core::{Camera, DepthOfField, Transform, World, global_transforms, look_rotation};
 
 /// Where the picture is taken from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +20,8 @@ pub struct View {
     /// The rectangle of the screen the picture is framed in, in UI units (`Camera::frame`); all
     /// zero for the whole screen.
     pub frame: [f32; 4],
+    /// The lens's focus (`Camera::depth_of_field`); off unless the view is a world's camera.
+    pub depth_of_field: DepthOfField,
 }
 
 impl View {
@@ -33,6 +35,7 @@ impl View {
             far: 1000.0,
             shift: [0.0; 2],
             frame: [0.0; 4],
+            depth_of_field: DepthOfField::default(),
         }
     }
 
@@ -52,6 +55,7 @@ impl View {
             far: cam.far,
             shift: cam.shift,
             frame: cam.frame,
+            depth_of_field: cam.depth_of_field,
         })
     }
 
@@ -101,6 +105,7 @@ impl View {
             far,
             shift: [-cx / half_w.max(1e-4), -cy / half_h.max(1e-4)],
             frame: [0.0; 4],
+            depth_of_field: DepthOfField::default(),
         }
     }
 

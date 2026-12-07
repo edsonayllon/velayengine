@@ -6,6 +6,10 @@
 //! The cards read the main pass's depth to hide behind nearer surfaces and to fade where they
 //! meet one. Nothing is kept per particle: the shader places each from its slot number and the
 //! emitter, whose `age` is the cloud's clock.
+//!
+//! Under a camera with a depth of field, a particle behind the lens's subject is spread into a
+//! disc as wide as the blur at its own distance, and dimmed so it gives the same light: a far
+//! spark becomes a soft round of light, as a far lamp does (`dof.rs`).
 
 use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
@@ -58,6 +62,9 @@ pub(crate) struct ParticleFrame {
     pub ambient: Vec3,
     pub fog_color: Vec3,
     pub fog_density: f32,
+    /// The camera's depth of field: how far in front of the camera its blur begins (metres), and
+    /// how wide a disc a point is spread into for every metre beyond that (metres). Zeros: no lens.
+    pub lens: [f32; 2],
 }
 
 pub(crate) struct Particles {
@@ -87,7 +94,8 @@ impl Particles {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    // The vertex stage reads it too, for how much of a blurred particle shows.
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -223,8 +231,8 @@ impl Particles {
                 color: p.color,
                 color_end: p.color_end,
                 sun_dir: f.sun_dir.extend(if p.blend == ParticleBlend::Additive { 1.0 } else { 0.0 }).into(),
-                sun_color: f.sun_color.extend(0.0).into(),
-                ambient: f.ambient.extend(0.0).into(),
+                sun_color: f.sun_color.extend(f.lens[0]).into(),
+                ambient: f.ambient.extend(f.lens[1]).into(),
                 fog: f.fog_color.extend(f.fog_density.max(0.0)).into(),
             };
             self.staging.extend_from_slice(bytemuck::bytes_of(&u));

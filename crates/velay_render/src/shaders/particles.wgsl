@@ -19,8 +19,8 @@ struct Emitter {
     color: vec4f,
     color_end: vec4f,
     sun_dir: vec4f,    // the way the sun's light travels; w 1 if additive
-    sun_color: vec4f,  // rgb * intensity
-    ambient: vec4f,    // rgb sky light
+    sun_color: vec4f,  // rgb * intensity; w: how far in front of the camera a lens's blur begins (m)
+    ambient: vec4f,    // rgb sky light; w: the width of a point's blur for each metre beyond that (m)
     fog: vec4f,        // rgb, w density
 }
 
@@ -34,6 +34,21 @@ struct Out {
     // x distance in front of the camera, y per-particle random, z size in metres
     @location(2) info: vec3f,
     @location(3) world: vec3f,
+    // x: how much of the card's width is a lens's blur, 0 (in focus) towards 1. y: how much of
+    // a blurred particle shows past the blurred things in front of it, 0..1.
+    @location(4) blur: vec2f,
+}
+
+// How far in front of the camera the scene is at a pixel.
+fn scene_depth(at: vec2i) -> f32 {
+    let size = vec2i(textureDimensions(depth_tex));
+    let d = textureLoad(depth_tex, clamp(at, vec2i(0), size - vec2i(1)), 0);
+    // A negative near marks an orthographic view: its depth is linear from near to far.
+    let near = abs(e.proj.x);
+    if (e.proj.x < 0.0) {
+        return near + d * (e.proj.y - near);
+    }
+    return near * e.proj.y / (e.proj.y - d * (e.proj.y - near));
 }
 
 fn pcg(v: u32) -> u32 {
@@ -114,7 +129,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
         pos = w0 + (wv + e.wind.xyz) * age + 0.5 * e.gravity.xyz * age * age;
     }
 
-    let size = mix(e.size.x, e.size.y, u) * (0.7 + 0.6 * rnd(slot, life_no, 6u));
+    let own = mix(e.size.x, e.size.y, u) * (0.7 + 0.6 * rnd(slot, life_no, 6u));
+    // Behind a lens's subject, the particle is spread over a disc as wide as the blur there.
+    let centre = e.view_proj * vec4f(pos, 1.0);
+    let disc = e.ambient.w * max(centre.w - e.sun_color.w, 0.0);
+    let size = own + disc;
     let corner = vec2f(f32(vi & 1u), f32((vi >> 1u) & 1u)) * 2.0 - 1.0;
     // Each card is turned its own way and keeps turning slowly, so the cloud never shows a grid.
     let turn = rnd(slot, life_no, 7u) * 6.2831853 + (rnd(slot, 0u, 10u) - 0.5) * age * 0.8;
@@ -124,13 +143,34 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     var col = mix(e.color, e.color_end, u);
     // In over the first tenth of its life and out over the last third, whatever the colours say.
     col.a *= smoothstep(0.0, 0.1, u) * (1.0 - smoothstep(0.66, 1.0, u));
+    // Spread wider, it is as much fainter: the same light over the larger card.
+    col.a *= (own * own) / max(size * size, 1e-8);
     o.clip = e.view_proj * vec4f(world, 1.0);
     o.uv = corner;
     o.color = col;
+    // Something out of focus in front of a blurred particle doesn't cut its disc along an edge
+    // (the edge isn't sharp either): it dims the whole disc, by how much of it is covered. Five
+    // points across the disc say how much. What is in focus still cuts it cleanly, in `fs_main`.
+    var shows = 1.0;
+    if (disc > 0.0) {
+        shows = 0.0;
+        let screen = vec2f(textureDimensions(depth_tex));
+        for (var k = 0; k < 5; k++) {
+            let at = vec2f(f32(k & 1) * 2.0 - 1.0, f32((k >> 1) & 1) * 2.0 - 1.0) * select(0.3, 0.0, k == 4);
+            let c = e.view_proj * vec4f(pos + (e.cam_right.xyz * at.x + e.cam_up.xyz * at.y) * size, 1.0);
+            let px = vec2i((c.xy / c.w * vec2f(0.5, -0.5) + 0.5) * screen);
+            let z = scene_depth(px);
+            shows += select(0.0, 0.2, z >= centre.w || z <= e.sun_color.w);
+        }
+    }
+    o.blur = vec2f(disc / max(size, 1e-6), shows);
     o.info = vec3f(o.clip.w, rnd(slot, life_no, 11u), size);
     o.world = pos;
     return o;
 }
+
+// The mean opacity of a puff over its card's disc, as a share of an even disc's.
+const PUFF_FILL: f32 = 0.45;
 
 fn hash2(p: vec2f) -> f32 {
     return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
@@ -152,23 +192,26 @@ fn fs_main(i: Out) -> @location(0) vec4f {
     // A soft puff with a broken edge, different for every particle.
     let n = noise(i.uv * 2.3 + i.info.y * 37.0) * 0.6 + noise(i.uv * 5.1 - i.info.y * 91.0) * 0.4;
     let fall = 1.0 - sqrt(r2);
-    var alpha = i.color.a * smoothstep(0.0, 0.75, fall * (0.55 + 0.9 * n));
+    // Out of focus it is the lens's own shape: an even disc with a clean rim. A puff's mean
+    // opacity over its card is a little under half an even disc's, so the disc is laid on that
+    // much fainter and the particle gives the same light at any blur.
+    let puff = smoothstep(0.0, 0.75, fall * (0.55 + 0.9 * n));
+    let even = smoothstep(0.0, 0.08, fall) * PUFF_FILL;
+    var alpha = i.color.a * mix(puff, even, i.blur.x);
 
     // Hidden behind nearer surfaces, and fading where the card meets one.
-    let size = vec2i(textureDimensions(depth_tex));
-    let px = clamp(vec2i(i.clip.xy), vec2i(0), size - vec2i(1));
-    let d = textureLoad(depth_tex, px, 0);
-    // A negative near marks an orthographic view: its depth is linear from near to far.
     let near = abs(e.proj.x);
-    var scene_z = near * e.proj.y / (e.proj.y - d * (e.proj.y - near));
-    if (e.proj.x < 0.0) {
-        scene_z = near + d * (e.proj.y - near);
-    }
+    let scene_z = scene_depth(vec2i(i.clip.xy));
     let gap = scene_z - i.info.x;
-    if (gap <= 0.0) {
+    // A blurred particle against a part of the scene that is blurred too shows by how much of
+    // its whole disc is clear (`vs_main`), with no edge cut into it.
+    let soft_cut = i.blur.x > 0.0 && scene_z > e.sun_color.w;
+    if (gap <= 0.0 && !soft_cut) {
         discard;
     }
-    alpha *= clamp(gap / max(e.proj.z, 1e-3), 0.0, 1.0);
+    let cut = select(0.0, clamp(gap / max(e.proj.z, 1e-3), 0.0, 1.0), gap > 0.0);
+    // (Once the blur is half the card's width, nothing of the edge is left.)
+    alpha *= select(cut, mix(cut, i.blur.y, smoothstep(0.0, 0.5, i.blur.x)), soft_cut);
     // And fading as the camera passes through it, instead of a card filling the screen.
     alpha *= smoothstep(near * 2.0, near * 2.0 + max(i.info.z * 0.5, 0.2), i.info.x);
     if (alpha <= 0.002) {

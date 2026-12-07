@@ -356,7 +356,17 @@ impl Orbit {
     fn view(&self) -> View {
         let rot = Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0);
         let eye = self.target + rot * Vec3::new(0.0, 0.0, self.distance);
-        View { eye, rotation: rot, fov_y_deg: 50.0, ortho_height: 0.0, near: 0.05, far: 2000.0, shift: [0.0; 2], frame: [0.0; 4] }
+        View {
+            eye,
+            rotation: rot,
+            fov_y_deg: 50.0,
+            ortho_height: 0.0,
+            near: 0.05,
+            far: 2000.0,
+            shift: [0.0; 2],
+            frame: [0.0; 4],
+            depth_of_field: Default::default(),
+        }
     }
 
     fn from_view(v: &View, focus: f32) -> Orbit {
