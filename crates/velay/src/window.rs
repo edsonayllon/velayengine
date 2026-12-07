@@ -137,6 +137,7 @@ pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
         // The play window doesn't report its frame pace: a game being built is judged on the
         // device it ships to.
         frame_ms: 0,
+        frames_late: 0,
         backgrounded: false,
     }
 }

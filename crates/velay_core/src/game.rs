@@ -88,6 +88,13 @@ pub struct HostState {
     /// while a scene loads are not a slow device). 0 when the host doesn't measure it, which
     /// includes every headless run, so tests never depend on how fast the machine draws.
     pub frame_ms: u16,
+    /// How many of the host's frames came late, of every hundred, over the same second or two:
+    /// a frame is late when it took nearly twice as long as the median one (it missed its turn
+    /// on the screen; a few milliseconds of unevenness between draws don't count). The median hides
+    /// them (a game missing every third refresh still has a median of 17 ms), and they are what
+    /// a player sees as a stutter, so a game that can draw itself more cheaply watches this as
+    /// well as `frame_ms`. 0 when every frame is on time, and when the host doesn't measure.
+    pub frames_late: u8,
     /// The game is leaving the foreground: the player switched away, a call came in, the device
     /// is locking. The host runs one last tick with this set, so the game can put what it holds
     /// in its save, and then neither ticks nor draws it until it is back (it may never be: a
@@ -527,7 +534,7 @@ mod tests {
         let json = serde_json::to_value(Input::default()).unwrap();
         assert!(json.get("host").is_none(), "{json}");
         let input: Input = serde_json::from_value(serde_json::json!({"host": {"utc_offset_minutes": -300}})).unwrap();
-        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300, safe_area: [0; 4], frame_ms: 0, backgrounded: false });
+        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300, safe_area: [0; 4], frame_ms: 0, frames_late: 0, backgrounded: false });
         assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);
     }
 }

@@ -101,7 +101,8 @@ impl InputState {
         InputState { screen: (width, height), ..Default::default() }
     }
 
-    /// A frame was drawn: keeps `host.frame_ms` (the median time between frames) current. The
+    /// A frame was drawn: keeps `host.frame_ms` (the median time between frames) and
+    /// `host.frames_late` (the share that missed their turn) current. The
     /// figure is refreshed once about a second of frames has gone by, so it changes rarely and
     /// a recorded session stays small.
     pub fn frame_drawn(&mut self) {
@@ -115,7 +116,12 @@ impl InputState {
         }
         if self.paces.len() >= 20 && self.paces.iter().sum::<f32>() >= 1000.0 {
             self.paces.sort_unstable_by(f32::total_cmp);
-            self.host.frame_ms = self.paces[self.paces.len() / 2].round().clamp(1.0, u16::MAX as f32) as u16;
+            let median = self.paces[self.paces.len() / 2];
+            self.host.frame_ms = median.round().clamp(1.0, u16::MAX as f32) as u16;
+            // A frame that missed its turn took about two of the usual; draws that merely came
+            // a few milliseconds apart from even (which a steady picture is full of) don't count.
+            let late = self.paces.iter().filter(|ms| **ms > median * 1.75).count();
+            self.host.frames_late = (late * 100 / self.paces.len()).min(100) as u8;
             self.paces.clear();
         }
     }
@@ -384,7 +390,7 @@ mod tests {
     #[test]
     fn a_trackpad_and_the_hosts_facts_reach_the_tick() {
         let mut s = InputState::new(1000.0, 500.0);
-        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120, safe_area: [141, 0, 102, 0], frame_ms: 17, backgrounded: false };
+        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120, safe_area: [141, 0, 102, 0], frame_ms: 17, frames_late: 0, backgrounded: false };
         s.mouse_moved(10.0, 20.0);
         s.wheel(10.0, 20.0, 0.0, 40.0);
         s.pan(10.0, 20.0, 3.0, -5.0);
@@ -399,6 +405,7 @@ mod tests {
                 utc_offset_minutes: 120,
                 safe_area: [141, 0, 102, 0],
                 frame_ms: 17,
+                frames_late: 0,
                 backgrounded: false
             }
         );

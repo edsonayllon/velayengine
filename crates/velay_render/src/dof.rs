@@ -7,10 +7,24 @@ use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
 
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Samples in the disc each blurred pixel is averaged over. 16 leave a lamp's disc ragged and 32
-/// a little rough at the rim; each 16 cost about a tenth of the effect's time, most of which is
-/// keeping the depth and the three passes themselves.
+/// Samples in the disc each blurred pixel is averaged over, at the lens's finest
+/// (`DepthOfField::samples` asks for fewer). 16 leave a lamp's disc ragged and 32 a little rough
+/// at the rim. On a phone the three passes cost about four, three and three tenths of a
+/// millisecond at 48 (halving the image, the disc, laying it back), and the disc's share follows
+/// its samples: half of them is half of it.
 const TAPS: usize = 48;
+/// The fewest and the most samples a disc is drawn with.
+const TAPS_RANGE: (usize, usize) = (8, 64);
+
+/// The number of samples a disc is drawn with when `wanted` are asked for (0: the finest).
+/// The samples a disc is drawn with until a lens says otherwise.
+pub(crate) fn default_taps() -> usize {
+    TAPS
+}
+
+fn taps_for(wanted: u32) -> usize {
+    if wanted == 0 { TAPS } else { (wanted as usize).clamp(TAPS_RANGE.0, TAPS_RANGE.1) }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -42,28 +56,32 @@ pub(crate) struct Dof {
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     sized: Option<Sized>,
+    /// What it was built for: the disc's samples, the depth's samples a pixel, the lit image's format.
+    taps: usize,
+    samples: u32,
+    hdr: wgpu::TextureFormat,
 }
 
 /// `TAPS` points spread evenly over the unit disc, as WGSL: a sunflower's spiral, each point
 /// the golden angle round from the last and a little further out.
-fn taps_wgsl() -> String {
-    let points: Vec<String> = (0..TAPS)
+fn taps_wgsl(taps: usize) -> String {
+    let points: Vec<String> = (0..taps)
         .map(|k| {
-            let (a, r) = (k as f32 * 2.399_963_2, ((k as f32 + 0.5) / TAPS as f32).sqrt());
+            let (a, r) = (k as f32 * 2.399_963_2, ((k as f32 + 0.5) / taps as f32).sqrt());
             format!("vec2f({:.5}, {:.5})", a.cos() * r, a.sin() * r)
         })
         .collect();
-    format!("array<vec2f, {TAPS}>({})", points.join(", "))
+    format!("array<vec2f, {taps}>({})", points.join(", "))
 }
 
-/// The shader for a scene depth of `samples` samples a pixel.
-fn source(samples: u32) -> String {
+/// The shader for a scene depth of `samples` samples a pixel and a disc of `taps` samples.
+fn source(samples: u32, taps: usize) -> String {
     let mut s = include_str!("shaders/dof.wgsl")
         .replace("const SAMPLES: i32 = 1;", &format!("const SAMPLES: i32 = {samples};"))
-        .replace("const TAP_COUNT: i32 = 1;", &format!("const TAP_COUNT: i32 = {TAPS};"))
-        .replace("array<vec2f, 1>(vec2f(0.0))", &taps_wgsl())
+        .replace("const TAP_COUNT: i32 = 1;", &format!("const TAP_COUNT: i32 = {taps};"))
+        .replace("array<vec2f, 1>(vec2f(0.0))", &taps_wgsl(taps))
         // Evenly spread, each of the points has a `1 / TAPS` share of the disc's area.
-        .replace("const TAP_GAP: f32 = 1.0;", &format!("const TAP_GAP: f32 = {:.5};", (std::f32::consts::PI / TAPS as f32).sqrt()));
+        .replace("const TAP_GAP: f32 = 1.0;", &format!("const TAP_GAP: f32 = {:.5};", (std::f32::consts::PI / taps as f32).sqrt()));
     if samples <= 1 {
         // With one sample the depth is an ordinary texture, and the sample index reads as its mip.
         s = s.replace("texture_depth_multisampled_2d", "texture_depth_2d");
@@ -72,10 +90,12 @@ fn source(samples: u32) -> String {
 }
 
 impl Dof {
-    pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat, samples: u32) -> Dof {
+    /// For a scene depth of `samples` samples a pixel, with discs of `taps` samples
+    /// ([`taps_for`]).
+    pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat, samples: u32, taps: usize) -> Dof {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("dof"),
-            source: wgpu::ShaderSource::Wgsl(source(samples).into()),
+            source: wgpu::ShaderSource::Wgsl(source(samples, taps).into()),
         });
         let f = wgpu::ShaderStages::FRAGMENT;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -183,7 +203,27 @@ impl Dof {
             uniform,
             sampler,
             sized: None,
+            taps,
+            samples,
+            hdr,
         }
+    }
+
+    /// Draws discs with the number of samples the lens asks for from now on
+    /// (`DepthOfField::samples`). True if that changed anything: the work textures then have to
+    /// be made again ([`Dof::resize`]).
+    pub fn set_taps(&mut self, device: &wgpu::Device, wanted: u32) -> bool {
+        let taps = taps_for(wanted);
+        if taps == self.taps {
+            return false;
+        }
+        *self = Dof::new(device, self.hdr, self.samples, taps);
+        true
+    }
+
+    /// The samples its discs are drawn with.
+    pub fn taps(&self) -> usize {
+        self.taps
     }
 
     /// (Re)creates the half-resolution work textures for a `w`×`h` frame whose lit image is
@@ -270,9 +310,9 @@ mod tests {
     /// The shader the host writes its numbers into is valid for every count of depth samples.
     #[test]
     fn every_variant_of_the_shader_is_valid() {
-        for samples in [1, 2, 4] {
-            let src = source(samples);
-            assert!(src.contains(&format!("const TAP_COUNT: i32 = {TAPS};")) && !src.contains("array<vec2f, 1>"));
+        for (samples, taps) in [(1, TAPS), (2, 24), (4, TAPS_RANGE.0), (2, TAPS_RANGE.1)] {
+            let src = source(samples, taps);
+            assert!(src.contains(&format!("const TAP_COUNT: i32 = {taps};")) && !src.contains("array<vec2f, 1>"));
             let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)

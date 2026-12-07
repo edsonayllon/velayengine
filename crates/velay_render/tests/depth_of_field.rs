@@ -35,7 +35,7 @@ fn stage(edge_samples: u32) -> World {
 /// The camera four metres in front of the ball, focused on it (or not at all).
 fn lens(blur: f32) -> View {
     let mut v = View::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 50.0);
-    v.depth_of_field = DepthOfField { blur, distance: 4.0, depth: 1.0 };
+    v.depth_of_field = DepthOfField { blur, distance: 4.0, depth: 1.0, samples: 0 };
     v
 }
 
@@ -115,14 +115,14 @@ fn a_lens_that_is_off_draws_the_same_picture() {
     .unwrap();
     apply_batch(&mut world, &ops).unwrap();
     let view = View::from_world(&world).unwrap();
-    assert_eq!(view.depth_of_field, DepthOfField { blur: 0.05, distance: 4.0, depth: 1.0 });
+    assert_eq!(view.depth_of_field, DepthOfField { blur: 0.05, distance: 4.0, depth: 1.0, samples: 0 });
     let soft = r.capture(&gpu, &world, &view, W, H).unwrap();
     assert_ne!(plain.as_raw(), soft.as_raw());
 }
 
 #[test]
 fn blur_grows_from_the_far_side_of_the_subject_to_the_horizon() {
-    let lens = DepthOfField { blur: 0.04, distance: 10.0, depth: 2.0 };
+    let lens = DepthOfField { blur: 0.04, distance: 10.0, depth: 2.0, samples: 0 };
     assert_eq!(lens.blur_at(3.0), 0.0);
     assert_eq!(lens.blur_at(12.0), 0.0);
     assert!((lens.blur_at(24.0) - 0.02).abs() < 1e-6);

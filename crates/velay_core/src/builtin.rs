@@ -632,11 +632,17 @@ pub struct DepthOfField {
     /// radius). Past that the blur grows smoothly: something twice as far away as the end of
     /// the sharp zone gets half of `blur`, and the horizon gets all of it.
     pub depth: f32,
+    /// How many samples each blurred pixel's disc is drawn with. 0 (the default) is the finest
+    /// the engine has (48); 24 costs half as much for the disc and leaves a bright lamp's disc a
+    /// little rough at its rim, which a small or weak device may well prefer. Kept between 8
+    /// and 64.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub samples: u32,
 }
 
 impl Default for DepthOfField {
     fn default() -> Self {
-        DepthOfField { blur: 0.0, distance: 10.0, depth: 1.0 }
+        DepthOfField { blur: 0.0, distance: 10.0, depth: 1.0, samples: 0 }
     }
 }
 

@@ -878,7 +878,7 @@ impl Renderer {
             debug_scale: 1.0,
             env_cube: crate::ibl::EnvCube::new(device),
             ssao: crate::ssao::Ssao::new(device, HDR_FORMAT, true),
-            dof: crate::dof::Dof::new(device, HDR_FORMAT, DEFAULT_SAMPLES),
+            dof: crate::dof::Dof::new(device, HDR_FORMAT, DEFAULT_SAMPLES, crate::dof::default_taps()),
             particles: crate::particles::Particles::new(device, HDR_FORMAT, true),
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
             trace: ray_tracing.then(|| TracePass::new(device)),
@@ -974,7 +974,7 @@ impl Renderer {
             self.particles = crate::particles::Particles::new(device, HDR_FORMAT, samples > 1);
         }
         // Depth of field weighs every sample of a pixel's depth, so it is built for their number.
-        self.dof = crate::dof::Dof::new(device, HDR_FORMAT, samples);
+        self.dof = crate::dof::Dof::new(device, HDR_FORMAT, samples, self.dof.taps());
         self.samples = samples;
     }
 
@@ -1537,6 +1537,13 @@ impl Renderer {
         let height = ((out_height as f32 * scale).round() as u32).max(1);
         self.set_samples(device, env.edge_samples);
         self.ensure_targets(device, width, height);
+        // A lens that asks for discs of another number of samples has its passes built again.
+        if !view.depth_of_field.is_off()
+            && self.dof.set_taps(device, view.depth_of_field.samples)
+            && let Some(t) = &self.targets
+        {
+            self.dof.resize(device, &t.hdr_resolve, &t.depth, t.size.0, t.size.1);
+        }
         // Non-blocking: lets finished staging chunks come back for reuse.
         let _ = device.poll(wgpu::PollType::Poll);
 
