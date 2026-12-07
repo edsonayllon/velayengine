@@ -17,6 +17,8 @@
 //!                              uint32_t w, uint32_t h, uint32_t mtl_pixel_format);
 //! void  velay_embed_hover(void *h, uint32_t kind, int32_t phase, float x, float y); // Pencil/trackpad
 //! void  velay_embed_set_text_scale(void *h, float scale);  // Dynamic Type
+//! void  velay_embed_set_max_fps(void *h, float hz);  // the most the device can show now
+//! float velay_embed_frame_rate(void *h);             // what to set the display link to
 //! void  velay_embed_set_safe_area(void *h, float top, float right, float bottom, float left);  // pixels
 //! void  velay_embed_set_active(void *h, uint32_t active);  // 0 leaving the foreground, 1 back
 //! const char *velay_embed_accessibility(void *h);  // the VoiceOver tree (JSON)
@@ -25,6 +27,7 @@
 //! ```
 
 use super::input::{InputState, TouchPhase};
+use super::pace::Pacer;
 use super::{Bundle, Screen, Session};
 use anyhow::{Context, Result};
 use std::ffi::{CStr, c_char, c_void};
@@ -46,6 +49,11 @@ pub struct Embedded {
     haptic_tick: u64,
     /// The last `velay_embed_accessibility` reply, kept alive until the next call.
     a11y_out: std::ffi::CString,
+    /// Whether a frame rate above 60 is kept, from how the frames come; the clock it is told
+    /// the time by, and when the last frame was drawn on it.
+    pacer: Pacer,
+    clock: web_time::Instant,
+    last_frame: Option<f64>,
 }
 
 impl Embedded {
@@ -84,6 +92,14 @@ impl Embedded {
             rig: None,
             haptic_tick: 0,
             a11y_out: Default::default(),
+            pacer: {
+                let mut pacer = Pacer::default();
+                // For measuring a device at its fast rate whether or not it holds it.
+                pacer.pin(std::env::var("VELAY_PIN_FPS").is_ok_and(|v| v == "1"));
+                pacer
+            },
+            clock: web_time::Instant::now(),
+            last_frame: None,
         })
     }
 
@@ -94,6 +110,13 @@ impl Embedded {
         self.haptics();
         let view = self.session.view();
         self.screen.render(&self.session.world, &view);
+        // How the frames are coming decides whether a rate above 60 is kept.
+        let now = self.clock.elapsed().as_secs_f64();
+        if let Some(last) = self.last_frame.replace(now) {
+            let changed = self.pacer.frame((now - last) as f32, now);
+            self.apply_rate(changed);
+        }
+        self.session.set_pace(self.pacer.rate(), self.pacer.cap(), self.pacer.falls());
         self.session.rendered(&mut self.screen.renderer);
         self.input.frame_drawn();
     }
@@ -137,6 +160,10 @@ impl Embedded {
         self.input.host.backgrounded = !active;
         if active {
             self.session.reset_clock();
+            let now = self.clock.elapsed().as_secs_f64();
+            self.last_frame = None;
+            let changed = self.pacer.resumed(now);
+            self.apply_rate(changed);
         } else {
             let input = self.input.next_tick();
             self.session.step(input);
@@ -148,6 +175,32 @@ impl Embedded {
     /// pixels from the top, right, bottom and left edges.
     pub fn set_safe_area(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
         self.input.host.safe_area = [top, right, bottom, left].map(|v| v.max(0.0).round() as u32);
+    }
+
+    /// The most frames a second the device can show now, as the host knows it: the screen's
+    /// rate up to what the game asks for (`export.max_fps`), or 60 while the device is in Low
+    /// Power Mode or hot. Above 60 the game is ticked and drawn that often while the device
+    /// holds it ([`Pacer`]).
+    pub fn set_max_fps(&mut self, hz: f32) {
+        let now = self.clock.elapsed().as_secs_f64();
+        let changed = self.pacer.set_cap(hz, now);
+        self.apply_rate(changed);
+    }
+
+    /// The frames a second to show now: the host sets its display link to this.
+    pub fn frame_rate(&self) -> f32 {
+        self.pacer.rate()
+    }
+
+    /// Ticks the game at a rate the pacer has just changed to, and says so in the log.
+    fn apply_rate(&mut self, changed: Option<f32>) {
+        let Some(rate) = changed else { return };
+        self.session.set_tick_hz(rate);
+        log::info!(
+            "frame rate: {rate} a second (the device can show {}; given up {} times)",
+            self.pacer.cap(),
+            self.pacer.falls()
+        );
     }
 
     /// The player's text size (Dynamic Type) as a multiple of the designed size.
@@ -380,6 +433,27 @@ pub unsafe fn set_active_raw(h: *mut c_void, active: bool) {
 pub unsafe fn set_safe_area_raw(h: *mut c_void, top: f32, right: f32, bottom: f32, left: f32) {
     // SAFETY: caller guarantee; null is ignored.
     unsafe { with(h, |e| e.set_safe_area(top, right, bottom, left)) }
+}
+
+/// C entry: [`Embedded::set_max_fps`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn set_max_fps_raw(h: *mut c_void, hz: f32) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.set_max_fps(hz)) }
+}
+
+/// C entry: [`Embedded::frame_rate`]; 60 for a null handle.
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn frame_rate_raw(h: *mut c_void) -> f32 {
+    if h.is_null() {
+        return super::pace::BASE_HZ;
+    }
+    // SAFETY: caller guarantee.
+    unsafe { (*(h as *mut Embedded)).frame_rate() }
 }
 
 /// C entry: [`Embedded::set_text_scale`].

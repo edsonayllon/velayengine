@@ -118,6 +118,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         sign_in: c.sign_in.clone(),
         cloud_save: c.cloud_save,
         storekit: None,
+        max_fps: c.max_fps,
     };
     // The project's StoreKit configuration, by its file name beside the host sources.
     let storekit = match &c.storekit {
@@ -138,7 +139,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     // xcodebuild's own state, which are made again on every machine).
     util::remove(&out.join(PROJECT_DIR))?;
     bundle::stage_project(&ctx.project, &out.join(PROJECT_DIR))?;
-    util::write_if_changed(&out.join("Host/App.swift"), &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev))?;
+    util::write_if_changed(&out.join("Host/App.swift"), &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev, c.max_fps))?;
     match xcode::entitlements(&c.sign_in, c.cloud_save) {
         Some(e) => util::write_if_changed(&out.join("Host/App.entitlements"), &e)?,
         None => util::remove(&out.join("Host/App.entitlements"))?,

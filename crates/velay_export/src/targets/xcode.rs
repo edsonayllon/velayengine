@@ -48,6 +48,8 @@ pub struct Spec<'a> {
     /// The StoreKit configuration file beside the host sources (`Host/<name>`), if the project
     /// has one: listed in the project and set on its scheme.
     pub storekit: Option<&'a str>,
+    /// The most frames a second the game asks the screen for (`export.max_fps`).
+    pub max_fps: u32,
 }
 
 /// `Velay Demo!` → `VelayDemo` (Xcode products become Swift module names).
@@ -73,6 +75,8 @@ import AVFoundation
 /// A dev build keeps the screen awake: it is there to be measured and inspected from a desk,
 /// and a device that locks itself closes the game and the engine server with it.
 let velayKeepAwake = false
+/// The most frames a second the game asks the screen for (`export.max_fps` in velay.json).
+let velayMaxFps = 60
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -166,6 +170,41 @@ final class GameView: UIView {
         let link = CADisplayLink(target: self, selector: #selector(tick))
         link.add(to: .main, forMode: .common)
         self.link = link
+        // The frame rate: the game is told the most this device can show now, and the link is
+        // set to what the game then asks for (`applyFrameRate`). That changes with Low Power
+        // Mode and with heat, so both are watched. (They may be posted on any thread.)
+        sendMaxFps()
+        applyFrameRate()
+        let center = NotificationCenter.default
+        for name in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.sendMaxFps() }
+        }
+    }
+
+    /// The display link's rate as it was last set.
+    private var linkRate: Float = 0
+
+    /// Tells the game the most frames a second this device can show now: what the game asks for
+    /// (`export.max_fps`) up to the screen's own rate, and no more than 60 in Low Power Mode
+    /// (the screen is held to 60 then) or once the device is hot enough to be slowed down.
+    private func sendMaxFps() {
+        var fps = min(velayMaxFps, window?.screen.maximumFramesPerSecond ?? 60)
+        let device = ProcessInfo.processInfo
+        if device.isLowPowerModeEnabled || device.thermalState == .serious || device.thermalState == .critical {
+            fps = 60
+        }
+        velay_embed_set_max_fps(game, Float(max(fps, 60)))
+    }
+
+    /// Sets the display link to the rate the game wants now: the most the device can show, or
+    /// 60 while it isn't holding more (the game falls back by itself, and tries again later).
+    /// The rate is always set outright: left to itself a link runs at 120 on an iPad Pro, and
+    /// on an iPhone too once the Info.plist allows it, which would draw each tick twice.
+    private func applyFrameRate() {
+        let want = velay_embed_frame_rate(game)
+        guard want != linkRate, want >= 1, let link else { return }
+        linkRate = want
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(want, 60), maximum: want, preferred: want)
     }
 
     /// Dynamic Type: the player's text size, as a multiple of the designed size.
@@ -232,6 +271,7 @@ final class GameView: UIView {
 
     @objc private func tick() {
         velay_embed_frame(game)
+        applyFrameRate()
         services?.pump(game)
     }
 
@@ -858,7 +898,7 @@ let velayAutoImmersive = ProcessInfo.processInfo.environment["VELAY_AUTO_IMMERSI
 /// The Swift host for a platform: iOS's UIKit app, or visionOS's SwiftUI app with the immersive
 /// space; both with the same StoreKit and iCloud services. A `dev` build's iOS host keeps the
 /// screen awake.
-pub fn app_swift(platform: Platform, sign_in: &[String], dev: bool) -> String {
+pub fn app_swift(platform: Platform, sign_in: &[String], dev: bool, max_fps: u32) -> String {
     let swift = match platform {
         Platform::Ios => APP_SWIFT.to_string(),
         Platform::VisionOs => {
@@ -870,6 +910,7 @@ pub fn app_swift(platform: Platform, sign_in: &[String], dev: bool) -> String {
     swift
         .replace("let velaySignIn: [String] = []", &format!("let velaySignIn: [String] = [{}]", list.join(", ")))
         .replace("let velayKeepAwake = false", &format!("let velayKeepAwake = {dev}"))
+        .replace("let velayMaxFps = 60", &format!("let velayMaxFps = {}", max_fps.clamp(60, 120)))
 }
 
 /// `App.entitlements` for the sign-in providers turned on and for iCloud saves, or `None`
@@ -909,6 +950,8 @@ void velay_embed_store_result(void *game, const char *json);
 void velay_embed_tick(void *game);
 void velay_embed_hover(void *game, uint32_t kind, int32_t phase, float x, float y);
 void velay_embed_set_text_scale(void *game, float scale);
+void velay_embed_set_max_fps(void *game, float hz);
+float velay_embed_frame_rate(void *game);
 void velay_embed_set_safe_area(void *game, float top, float right, float bottom, float left);
 void velay_embed_set_active(void *game, uint32_t active);
 const char *velay_embed_accessibility(void *game, float scale);
@@ -936,9 +979,11 @@ pub fn info_plist(s: &Spec) -> String {
         ],
     };
     let orient: String = orient.iter().map(|o| format!("\t\t<string>{o}</string>\n")).collect();
+    // Without this key an iPhone holds every display link to 60 frames a second.
+    let fast = if s.max_fps > 60 { "\t<key>CADisableMinimumFrameDurationOnPhone</key>\n\t<true/>\n" } else { "" };
     let platform_keys = match s.platform {
         Platform::Ios => format!(
-            "\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>UIRequiresFullScreen</key>\n\t<true/>\n\
+            "{fast}\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>UIRequiresFullScreen</key>\n\t<true/>\n\
              \t<key>UIStatusBarHidden</key>\n\t<true/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
              \t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n{orient}\t</array>\n\
              \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient}\t</array>\n"
@@ -1483,7 +1528,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("velay_xros_check_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("App.swift"), app_swift(Platform::VisionOs, &["apple".into(), "game_center".into()], false)).unwrap();
+        std::fs::write(dir.join("App.swift"), app_swift(Platform::VisionOs, &["apple".into(), "game_center".into()], false, 60)).unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
         let out = std::process::Command::new("xcrun")
             .args(["--sdk", "xrsimulator", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
@@ -1507,7 +1552,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("velay_swift_check_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("App.swift"), app_swift(Platform::Ios, &["apple".into(), "game_center".into()], true)).unwrap();
+        std::fs::write(dir.join("App.swift"), app_swift(Platform::Ios, &["apple".into(), "game_center".into()], true, 120)).unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
         let out = std::process::Command::new("xcrun")
             .args(["--sdk", "iphonesimulator", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
@@ -1541,6 +1586,7 @@ mod tests {
             sign_in: Vec::new(),
             cloud_save: false,
             storekit: None,
+            max_fps: 60,
         };
         let p = pbxproj(&spec);
         assert_eq!(p.matches('{').count(), p.matches('}').count());
@@ -1570,9 +1616,14 @@ mod tests {
         assert!(scheme(&shop).contains("identifier = \"../../Host/Shop.storekit\"") && !without.contains("StoreKit"));
         assert!(p.contains("PrivacyInfo.xcprivacy in Resources") && PRIVACY_MANIFEST.contains("NSPrivacyTracking"));
         assert!(e.contains("com.apple.developer.applesignin") && e.contains("com.apple.developer.game-center"));
-        assert!(app_swift(Platform::Ios, &signed.sign_in, true).contains("let velayKeepAwake = true"));
-        assert!(app_swift(Platform::Ios, &signed.sign_in, false).contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#));
+        assert!(app_swift(Platform::Ios, &signed.sign_in, true, 60).contains("let velayKeepAwake = true"));
+        assert!(app_swift(Platform::Ios, &signed.sign_in, false, 60).contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#));
         assert!(info_plist(&spec).contains("UIInterfaceOrientationLandscapeLeft"));
+        // More than 60 frames a second is asked for: the key an iPhone needs, and the host's limit.
+        let fast = Spec { max_fps: 120, ..spec.clone() };
+        assert!(info_plist(&fast).contains("CADisableMinimumFrameDurationOnPhone") && !info_plist(&spec).contains("CADisableMinimumFrameDuration"));
+        assert!(app_swift(Platform::Ios, &[], false, 120).contains("let velayMaxFps = 120"));
+        assert!(app_swift(Platform::Ios, &[], false, 60).contains("let velayMaxFps = 60"));
         let scenes = |p: &str| {
             let at = p.find("UIApplicationSupportsMultipleScenes").unwrap();
             p[at..].lines().nth(1).unwrap().trim().to_string()

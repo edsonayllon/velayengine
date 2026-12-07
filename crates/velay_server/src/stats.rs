@@ -118,6 +118,18 @@ pub struct FrameSample {
     /// A timed frame's GPU time, when one came back since the last sample (they arrive a frame
     /// or two late, so this isn't always this frame's).
     pub gpu: Option<velay_render::GpuTimes>,
+    /// The frame rate the player was asking for at this frame, where it chooses one
+    /// (`export.max_fps` above 60): the rate, the most the host allows, and how many times the
+    /// fast rate has been given up so far.
+    pub pace: Option<FramePace>,
+}
+
+/// See [`FrameSample::pace`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FramePace {
+    pub hz: f32,
+    pub cap: f32,
+    pub falls: u32,
 }
 
 /// The last [`FRAMES`] frames of a running game, for `perf.stats`.
@@ -149,7 +161,7 @@ impl FrameLog {
         self.ring.len()
     }
 
-    /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, gpu_ms, gpu_stages, gpu_timing}`
+    /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, gpu_ms, gpu_stages, gpu_timing, pace}`
     /// over the frames kept; each `*_ms` is `{p50, p95, max}`, and `late` counts the frames that
     /// took over half as long again as the usual one.
     pub fn summary(&self) -> Value {
@@ -202,6 +214,9 @@ impl FrameLog {
             "gpu_ms": pct(timed.iter().map(|g| g.frame_ms).collect()),
             "gpu_stages": stages,
             "gpu_timing": self.gpu_timing,
+            // What the player asks for now (the last frame's): `hz` under `cap` means it gave
+            // the fast rate up, `falls` times since it started.
+            "pace": self.ring.back().and_then(|f| f.pace).map(|p| json!({"hz": p.hz, "cap": p.cap, "falls": p.falls})),
         })
     }
 }
@@ -218,10 +233,10 @@ mod tests {
     #[test]
     fn a_frame_log_reports_rate_and_percentiles_over_its_window() {
         let mut log = FrameLog::default();
-        log.push(FrameSample { interval_ms: None, cpu_ms: 1.0, gpu: None }, true);
+        log.push(FrameSample { interval_ms: None, cpu_ms: 1.0, gpu: None, pace: None }, true);
         for i in 0..99 {
             let gpu = if i % 2 == 0 { timed(10.0 + i as f32 * 0.01, 6.0) } else { None };
-            log.push(FrameSample { interval_ms: Some(1000.0 / 72.0), cpu_ms: 2.0, gpu }, true);
+            log.push(FrameSample { interval_ms: Some(1000.0 / 72.0), cpu_ms: 2.0, gpu, pace: None }, true);
         }
         let s = log.summary();
         assert_eq!(s["frames"], 100);
@@ -231,7 +246,7 @@ mod tests {
         assert_eq!(s["gpu_stages"][0]["stage"], "main");
         assert_eq!(s["gpu_stages"][0]["p95"], 6.0);
         for _ in 0..FRAMES {
-            log.push(FrameSample { interval_ms: Some(16.0), cpu_ms: 1.0, gpu: None }, false);
+            log.push(FrameSample { interval_ms: Some(16.0), cpu_ms: 1.0, gpu: None, pace: None }, false);
         }
         let s = log.summary();
         assert_eq!((s["frames"].as_u64(), s["total"].as_u64()), (Some(FRAMES as u64), Some(100 + FRAMES as u64)));

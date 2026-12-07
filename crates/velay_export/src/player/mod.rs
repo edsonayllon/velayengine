@@ -24,6 +24,7 @@ pub mod dev;
 pub mod embed;
 mod input;
 pub mod look;
+pub mod pace;
 #[cfg(target_vendor = "apple")]
 pub mod metal_eye;
 #[cfg(not(target_os = "visionos"))]
@@ -108,6 +109,11 @@ pub struct Session {
     schedule: Schedule,
     t0: Instant,
     accum: f64,
+    /// Ticks a second (`Time::dt` is one over it): 60 unless the host set it for a faster screen.
+    tick_hz: f32,
+    /// What a host that chooses its frame rate is asking for (`pace::Pacer`): the rate, the
+    /// most allowed, and the times the fast rate was given up. For a dev build's frame log.
+    pace: Option<(f32, f32, u32)>,
     /// Dev builds (`velay export --dev`): the embedded engine server's link to this game.
     #[cfg(feature = "dev")]
     dev: Option<dev::Dev>,
@@ -151,6 +157,8 @@ impl Session {
             schedule: (game.schedule)(),
             t0: Instant::now(),
             accum: 0.0,
+            tick_hz: 60.0,
+            pace: None,
             #[cfg(feature = "dev")]
             dev,
             store: None,
@@ -197,6 +205,23 @@ impl Session {
             self.accum = now;
         }
         self.dev_after();
+    }
+
+    /// Ticks the game `hz` times a second from now on (60 until this is called): what a host
+    /// calls when it draws faster than 60 frames a second, so each frame shows a new tick. The
+    /// tick stays fixed-step; only its length changes, and a restart keeps it.
+    pub fn set_tick_hz(&mut self, hz: f32) {
+        if !hz.is_finite() {
+            return;
+        }
+        self.tick_hz = hz.clamp(30.0, 240.0);
+        self.apply_tick_hz();
+    }
+
+    fn apply_tick_hz(&mut self) {
+        if let Some(t) = self.world.resource_mut::<Time>() {
+            t.dt = 1.0 / self.tick_hz;
+        }
     }
 
     /// Restarts the fixed-step clock without touching the world (after a splash or a pause).
@@ -317,8 +342,14 @@ impl Session {
     pub fn rendered(&mut self, _renderer: &mut Renderer) {
         #[cfg(feature = "dev")]
         if let Some(d) = &mut self.dev {
-            d.frame(_renderer);
+            let pace = self.pace.map(|(hz, cap, falls)| velay_server::FramePace { hz, cap, falls });
+            d.frame(_renderer, pace);
         }
+    }
+
+    /// Notes what the host's frame-rate choice stands at, for a dev build's frame log.
+    pub fn set_pace(&mut self, hz: f32, cap: f32, falls: u32) {
+        self.pace = Some((hz, cap, falls));
     }
 
     /// The embedded dev server's address, in dev builds.
@@ -334,6 +365,7 @@ impl Session {
     pub fn restart(&mut self) {
         self.schedule = (self.game.schedule)();
         self.world = start_world(self.game, &self.saved, self.root.as_deref());
+        self.apply_tick_hz();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.net = Default::default();
@@ -774,6 +806,29 @@ macro_rules! entry_points {
             unsafe { $crate::player::embed::set_active_raw(handle, active != 0) }
         }
 
+        /// The most frames a second the device can show now: the screen's rate (no more than
+        /// the game asks for), or 60 while it is in Low Power Mode or hot. Above 60 the game is
+        /// ticked and drawn that often for as long as the device holds it.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_max_fps(handle: *mut ::std::ffi::c_void, hz: f32) {
+            unsafe { $crate::player::embed::set_max_fps_raw(handle, hz) }
+        }
+
+        /// The frames a second the game wants shown now: what `velay_embed_set_max_fps` allows,
+        /// or 60 while the device isn't holding more. The host sets its display link to it.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_frame_rate(handle: *mut ::std::ffi::c_void) -> f32 {
+            unsafe { $crate::player::embed::frame_rate_raw(handle) }
+        }
+
         /// The player's text size (Dynamic Type) as a multiple of the designed size.
         ///
         /// # Safety
@@ -911,5 +966,23 @@ mod tests {
         assert_eq!(a.world.hash(), c.world.hash());
         a.restart();
         assert_eq!(a.world.resource::<Time>().unwrap().tick, 0);
+    }
+
+    #[test]
+    fn a_faster_screen_shortens_the_tick_and_a_restart_keeps_it() {
+        let mut w = World::new();
+        (standard_game().setup)(&mut w);
+        let b =
+            Bundle::from_json(r#"{"name":"t"}"#, Some(&serde_json::to_string(&w.snapshot()).unwrap()), None).unwrap();
+        let mut s = Session::new(standard_game(), &b).unwrap();
+        assert!((s.dt() - 1.0 / 60.0).abs() < 1e-7);
+        s.set_tick_hz(120.0);
+        for _ in 0..120 {
+            s.step(Input::default());
+        }
+        let t = *s.world.resource::<Time>().unwrap();
+        assert!((t.dt - 1.0 / 120.0).abs() < 1e-9 && (t.elapsed - 1.0).abs() < 1e-4, "{t:?}");
+        s.restart();
+        assert!((s.dt() - 1.0 / 120.0).abs() < 1e-9);
     }
 }

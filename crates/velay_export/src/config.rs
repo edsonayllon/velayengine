@@ -101,6 +101,12 @@ pub struct ExportConfig {
     /// game sells, so purchases can be tried in the simulator and on a device from Xcode without
     /// an App Store Connect record. It is copied beside the Xcode project and set on its scheme.
     pub storekit: Option<String>,
+    /// The most frames a second the game is drawn at on a phone or tablet: 60, or 120 to use a
+    /// 120 Hz screen where the device has one. Above 60 the game is also ticked that often on
+    /// such a device (`Time::dt` is the display's frame, not 1/60), so its own code has to take
+    /// its time steps from `Time` and not from a constant. A device with a 60 Hz screen runs
+    /// exactly as it does at 60.
+    pub max_fps: u32,
     /// A game crate to build in place of the stock game (`velay::standard_game`).
     pub game: Option<GameCrate>,
     /// Steam App ID for the `steam` target (480 is Valve's public test app, Spacewar).
@@ -151,6 +157,7 @@ impl Default for ExportConfig {
             team_id: None,
             cloud_save: false,
             storekit: None,
+            max_fps: 60,
             game: None,
             steam_app_id: None,
             meta_app_id: None,
