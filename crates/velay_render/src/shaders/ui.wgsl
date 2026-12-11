@@ -284,6 +284,28 @@ const BLEED_RUN: f32 = 0.14;
 // Layers a bled fill dries in: each stops at its own frayed edge.
 const BLEED_LAYERS: u32 = 6u;
 
+// Glazes inside a crisp wash: how much more pigment lies at this pixel, 0 up. Two sheets laid over
+// the body, each a band of slow noise with its own crisp edge where it dried and a faint darker
+// water line along it; where they overlap the pigment deepens a step. Two, and faint: three
+// sheets with strong lines made too many layers of colour, which pulled the eye off the digits.
+// Scaled to the panel, so the sheets are broad enough to stay on a face seen from arm's length.
+fn glazed(i: VsOut, s: u32) -> f32 {
+    let short = 2.0 * min(i.half_size.x, i.half_size.y);
+    let u = i.local / short;
+    var more = 0.0;
+    for (var k = 0u; k < 2u; k++) {
+        let freq = 1.3 + 0.55 * f32(k);
+        let n = sfbm(u * freq + vec2f(3.1, 7.7) * f32(k), s + 61u + k);
+        let at = 0.5 + 0.04 * f32(k);
+        // About a pixel and a half of noise: the slope of sfbm is about its frequency.
+        let px = max(1.5 * freq / short, 1e-4);
+        let sheet = smoothstep(at - px, at + px, n);
+        let line = sheet * (1.0 - smoothstep(0.0, 6.0 * px, n - at));
+        more += 0.11 * sheet + 0.14 * line;
+    }
+    return more;
+}
+
 // Wet paint (`bleed`): x how much of it covers this pixel, y the tide line where the last layer
 // dried, z the distance to the edge the layers share. The body is the quad's shape drawn inside
 // its box; broad lobes move its whole edge in and out, then each layer frays on its own, so the
@@ -300,7 +322,9 @@ fn bled(i: VsOut, amount: f32, s: u32) -> vec3f {
     // How crisply it dries (`crisp`, in `twig0.x`): soft paint frays over a wide band; a crisp
     // watercolor edge frays within a few pixels of one wandering line.
     let crisp = i.twig0.x;
-    let fray = mix(0.3, 0.12, crisp) * run;
+    // Not a single cut either: a crisp wash still frays a little, so its edge looks wet, not
+    // cut from paper.
+    let fray = mix(0.3, 0.2, crisp) * run;
     if (d0 < -run) {
         return vec3f(1.0, 0.0, d0);
     }
@@ -623,15 +647,10 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
             }
             let crisp = i.twig0.x;
             if (crisp > 0.0) {
-                // What says watercolor once the edge is crisp: pigment drifted to the rim as the
-                // wash dried, darker there and fading toward the middle; uneven where the wet
-                // paint settled; and granulated into the paper's tooth, fine enough to stay calm
-                // under a digit, coarse enough to survive a face seen from arm's length.
-                let short = 2.0 * min(i.half_size.x, i.half_size.y);
-                let rim = exp(min(d, 0.0) / (0.08 * short));
-                let wet = sfbm(i.local / short * 2.4 + vec2f(5.3, 1.7), seed + 70u);
+                // What says watercolor inside a crisp wash: water lines where a second glaze
+                // dried over the first, and pigment granulated into the paper's tooth.
                 let tooth = sfbm(i.local / 7.0, seed + 90u);
-                let more = crisp * (0.45 * rim + 0.30 * (wet - 0.5) + 0.22 * (tooth - 0.5));
+                let more = crisp * (glazed(i, seed) + 0.16 * (tooth - 0.5));
                 c = vec4f(1.0 - (1.0 - c.rgb) * max(1.0 + more, 0.0), c.a);
             }
         } else {
