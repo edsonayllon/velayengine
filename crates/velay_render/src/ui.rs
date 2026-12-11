@@ -1341,7 +1341,7 @@ impl UiPass {
     }
 
     /// Whether a layout built at `built` can still be trusted (see [`LAID_FRESH`]).
-    fn fresh(&self, built: std::time::Instant) -> bool {
+    fn fresh(&self, built: web_time::Instant) -> bool {
         !self.watch_files || built.elapsed() < LAID_FRESH
     }
 
