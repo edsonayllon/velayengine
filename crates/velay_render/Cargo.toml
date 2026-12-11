@@ -24,6 +24,13 @@ base64.workspace = true
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_materials_unlit"] }
 flate2 = "1"
 velay_ui.workspace = true
+# KTX2 textures with Basis Universal payloads (`KHR_texture_basisu`). Its default transcoder set:
+# a smaller one (UASTC alone) fails to compile upstream.
+basisu_c_sys = { version = "0.9.1", optional = true }
+
+[features]
+# Decode KTX2 (Basis Universal) textures in glTF: what XR runtimes' controller models use.
+ktx2 = ["dep:basisu_c_sys"]
 
 [dev-dependencies]
 serde_json.workspace = true

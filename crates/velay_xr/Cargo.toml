@@ -18,3 +18,5 @@ log.workspace = true
 [target.'cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))'.dependencies]
 openxr = "0.22"
 ash = "0.38"
+# A runtime's controller models carry KTX2 (Basis Universal) textures.
+velay_render = { workspace = true, features = ["ktx2"] }

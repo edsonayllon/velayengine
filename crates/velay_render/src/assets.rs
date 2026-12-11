@@ -256,6 +256,9 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
             }
             gltf::image::Source::Uri { uri, .. } => read_uri(uri, base)?,
         };
+        if crate::ktx2::is_ktx2(&bytes) {
+            return crate::ktx2::decode(&bytes).with_context(|| format!("cannot decode KTX2 image {}", img.index()));
+        }
         Ok(image::load_from_memory(&bytes).with_context(|| format!("cannot decode image {}", img.index()))?.to_rgba8())
     };
     let mut load_image = |img: gltf::image::Image<'_>, linear: bool, images: &mut Vec<AssetImage>| -> Result<usize> {

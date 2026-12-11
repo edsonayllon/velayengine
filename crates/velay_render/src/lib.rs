@@ -7,6 +7,7 @@ mod assets;
 mod dof;
 mod gpu;
 mod ibl;
+mod ktx2;
 mod particles;
 mod post;
 mod renderer;
