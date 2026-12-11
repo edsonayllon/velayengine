@@ -464,7 +464,9 @@ impl Screen {
             .context("the window surface is not supported by this GPU")?;
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&gpu.device, &config);
-        let renderer = Renderer::new(&gpu);
+        let mut renderer = Renderer::new(&gpu);
+        // A shipped native game's files don't change under it; the web's arrive late.
+        renderer.set_watch_files(cfg!(feature = "dev") || cfg!(target_arch = "wasm32"));
         log::info!("player on {}", gpu.adapter_name());
         Ok(Screen { gpu, surface: Some(surface), config, renderer })
     }
@@ -757,6 +759,7 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
     let mut opts = velay_xr::XrOptions::desktop(bundle.name.clone());
     opts.asset_root = bundle.root.clone();
     opts.refresh_hz = bundle.refresh_hz;
+    opts.watch_files = cfg!(feature = "dev");
     #[cfg(target_os = "android")]
     {
         opts.android_vm = app.vm_as_ptr();

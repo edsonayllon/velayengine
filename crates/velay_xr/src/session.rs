@@ -502,6 +502,7 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     let xg = unsafe { create_gpu(&instance, system, opts.android_sdk_version)? };
     log::info!("XR on {}", xg.gpu.adapter_name());
     let mut renderer = Renderer::new(&xg.gpu);
+    renderer.set_watch_files(opts.watch_files);
     if let Some(root) = opts.asset_root.clone() {
         renderer.set_asset_root(root);
     }
@@ -534,6 +535,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     let mut models = crate::models::Models::new(opts.asset_root.clone());
     // The rate frames come at, as the app was last told (`XrApp::refresh_rate`).
     let mut told_hz = 0.0f32;
+    // The CPU's share of each frame, for the slow-frame log (`SlowFrames`).
+    let mut slow = SlowFrames::default();
     let mut models_now = true;
     if available.fb_display_refresh_rate {
         match session.enumerate_display_refresh_rates() {
@@ -614,7 +617,9 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
             continue;
         }
 
+        slow.frame_done(told_hz);
         let frame = waiter.wait().map_err(xr_err("wait frame"))?;
+        slow.start();
         stream.begin().map_err(xr_err("begin frame"))?;
         session.sync_actions(&[(&actions.set).into()]).map_err(xr_err("sync actions"))?;
         let input_rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(app.world())));
@@ -641,6 +646,7 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         }
         last_input = input.clone();
         app.update(input);
+        slow.mark(Stage::Update);
         for request in app.host_requests() {
             match request {
                 velay_core::HostRequest::Rumble { strength, seconds, hand } => {
@@ -690,7 +696,10 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         }
         let drawn = if let [left, right] = eyes.as_slice() {
             let targets = [&sc.eye_views[image][0], &sc.eye_views[image][1]];
+            slow.mark(Stage::Acquire);
             renderer.render_stereo(&xg.gpu, world, [left, right], targets, sc.format, sc.width, sc.height);
+            slow.mark(Stage::Render);
+            slow.panels = (renderer.stats.panel_ms, renderer.stats.panels_redrawn, renderer.stats.ui_layouts);
             true
         } else {
             false
@@ -769,5 +778,69 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 stream.end(frame.predicted_display_time, blend, &[&layer]).map_err(xr_err("end frame"))?;
             }
         }
+    }
+}
+
+/// The parts of a frame's CPU time the slow-frame log tells apart.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Input and the game's tick (`XrApp::update`).
+    Update,
+    /// Locating the eyes and waiting for the swapchain image.
+    Acquire,
+    /// Recording and submitting both eyes (`Renderer::render_stereo`).
+    Render,
+}
+
+/// Logs a frame whose CPU work (from the runtime letting it start to the next wait) took
+/// longer than the display allows, split by [`Stage`], at most once a second: a game that
+/// drops frames on a headset says where on the CPU the time went, in any build.
+#[derive(Default)]
+struct SlowFrames {
+    start: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+    /// Milliseconds spent in each stage this frame.
+    ms: [f32; 3],
+    logged: Option<std::time::Instant>,
+    /// Of the render: milliseconds spent on world-space panels, how many were drawn again, and
+    /// the UI layouts built.
+    panels: (f32, u32, u32),
+}
+
+impl SlowFrames {
+    fn start(&mut self) {
+        let now = std::time::Instant::now();
+        self.start = Some(now);
+        self.last = Some(now);
+        self.ms = [0.0; 3];
+        self.panels = (0.0, 0, 0);
+    }
+
+    fn mark(&mut self, stage: Stage) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last {
+            self.ms[stage as usize] += (now - last).as_secs_f32() * 1000.0;
+        }
+        self.last = Some(now);
+    }
+
+    fn frame_done(&mut self, hz: f32) {
+        let Some(start) = self.start.take() else { return };
+        if hz <= 0.0 {
+            return;
+        }
+        let total = start.elapsed().as_secs_f32() * 1000.0;
+        let budget = 1000.0 / hz;
+        if total <= budget || self.logged.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+            return;
+        }
+        self.logged = Some(std::time::Instant::now());
+        let [update, acquire, render] = self.ms;
+        let rest = total - update - acquire - render;
+        let (panel_ms, redrawn, layouts) = self.panels;
+        log::info!(
+            "XR slow frame: {total:.1} ms of {budget:.1} (update {update:.1}, acquire {acquire:.1}, render {render:.1} \
+             of which panels {panel_ms:.1} with {redrawn} redrawn and {layouts} laid out, rest {rest:.1})"
+        );
     }
 }

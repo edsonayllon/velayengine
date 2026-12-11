@@ -155,6 +155,12 @@ pub struct FrameStats {
     /// were because nothing in them changed.
     pub panels_redrawn: u32,
     pub panels_kept: u32,
+    /// CPU time spent laying out and drawing world-space panels this frame, in milliseconds
+    /// (part of `cpu_ms`).
+    pub panel_ms: f32,
+    /// UI layouts built this frame (world-space panels and the screen's layers); the rest were
+    /// kept from earlier frames.
+    pub ui_layouts: u32,
     /// CPU time spent in [`Renderer::render`] (gather, cull, upload, encode), in milliseconds.
     pub cpu_ms: f32,
     /// GPU time of a frame, first pass start to last pass end, in milliseconds (the stages are in
@@ -409,6 +415,8 @@ pub struct Renderer {
     direct_msaa: Option<((u32, u32), u32, wgpu::TextureFormat, wgpu::TextureView)>,
     /// Whether the last frame was drawn straight into its target ([`Renderer::drew_direct`]).
     direct: bool,
+    /// CPU time the last frame's world-space panels took (`FrameStats::panel_ms`).
+    panel_ms: f32,
     kit: PipelineKit,
     /// Samples a pixel the scene is drawn with now: 1, 2 or 4.
     samples: u32,
@@ -874,6 +882,7 @@ impl Renderer {
             direct_catchers: FxHashMap::default(),
             direct_msaa: None,
             direct: false,
+            panel_ms: 0.0,
             kit,
             samples: DEFAULT_SAMPLES,
             two_samples,
@@ -1004,6 +1013,15 @@ impl Renderer {
         // Depth of field weighs every sample of a pixel's depth, so it is built for their number.
         self.dof = crate::dof::Dof::new(device, HDR_FORMAT, samples, self.dof.taps());
         self.samples = samples;
+    }
+
+    /// Whether the files the game reads can change while it runs (default on): an editor's or a
+    /// development build's hot reload, or the web's late arrivals. Off, laid-out UI is kept
+    /// until something in the world it is laid out from changes, instead of being laid out
+    /// again every half second in case a picture or font changed on disk. A shipped native
+    /// game turns it off.
+    pub fn set_watch_files(&mut self, on: bool) {
+        self.ui.watch_files = on;
     }
 
     /// Whether the last frame was drawn straight into its target, tone mapped as it was shaded,
@@ -1621,7 +1639,9 @@ impl Renderer {
         let ends_frame = self.stereo.is_none() || second_eye;
         if !second_eye {
             self.timer.begin_frame();
+            let panels_started = web_time::Instant::now();
             self.draw_panels(gpu, world);
+            self.panel_ms = panels_started.elapsed().as_secs_f32() * 1000.0;
         }
         // Traced light, where the world asks for it and the device can (channel views show the
         // surface, not the light).
@@ -2519,6 +2539,8 @@ impl Renderer {
         let front = self.ui.screen_counts();
         (stats.ui_quads, stats.ui_draw_calls) = (ui_counts.0 + front.0, ui_counts.1 + front.1);
         (stats.panels_redrawn, stats.panels_kept) = self.ui.take_panel_counts();
+        stats.panel_ms = self.panel_ms;
+        stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
         self.stats = stats;
@@ -2791,6 +2813,10 @@ impl Renderer {
         s.shadow_draw_calls += first.shadow_draw_calls;
         s.shadow_passes += first.shadow_passes;
         s.mirror_draw_calls += first.mirror_draw_calls;
+        // The panels are drawn with the first eye.
+        s.panels_redrawn += first.panels_redrawn;
+        s.panels_kept += first.panels_kept;
+        s.ui_layouts += first.ui_layouts;
         s.cpu_ms += first.cpu_ms;
     }
 

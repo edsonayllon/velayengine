@@ -71,6 +71,9 @@ pub struct XrOptions {
     /// The display refresh rate to ask for, in Hz (Quest offers 72, 80, 90 and 120); the
     /// fastest offered rate up to it is used. Default 90.
     pub refresh_hz: Option<f32>,
+    /// Whether the game's files can change while it runs (`Renderer::set_watch_files`): on for
+    /// a development build's hot reload, off for a shipped one. Default on.
+    pub watch_files: bool,
 }
 
 impl XrOptions {
@@ -83,6 +86,7 @@ impl XrOptions {
             android_activity: std::ptr::null_mut(),
             android_sdk_version: 0,
             refresh_hz: None,
+            watch_files: true,
         }
     }
 }

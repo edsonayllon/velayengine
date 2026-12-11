@@ -1021,3 +1021,68 @@ fn a_picture_shades_between_two_tints_and_softens() {
     let (m, s) = (soft.get_pixel(360, 360).0, sharp.get_pixel(360, 360).0);
     assert!((0..3).all(|c| m[c].abs_diff(s[c]) < 40), "the same picture in the middle: {m:?} and {s:?}");
 }
+
+/// A shipped game (`Renderer::set_watch_files(false)`) keeps a world-space panel's layout until
+/// something it is laid out from changes; while files can change, it is laid out again every
+/// half second in case a picture or font did.
+#[test]
+fn a_shipped_game_lays_a_panel_out_only_when_it_changes() {
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 1.3), glam::Vec3::ZERO, 45.0);
+    let mut w = world(json!([
+        {"op": "spawn", "name": "sign", "components": {"Transform": {"translation": [0, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 256}}},
+        {"op": "spawn", "name": "digit", "components": {"Parent": {"entity": "sign"},
+            "UiText": {"text": "5", "font_size": 120, "color": [0.1, 0.1, 0.3, 1]}}},
+    ]));
+    for watch in [false, true] {
+        let mut r = Renderer::new(&gpu);
+        r.set_watch_files(watch);
+        r.capture(&gpu, &w, &view, 160, 160).unwrap();
+        assert!(r.stats.ui_layouts >= 1, "the first frame lays the panel out");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        r.capture(&gpu, &w, &view, 160, 160).unwrap();
+        assert_eq!(r.stats.ui_layouts > 0, watch, "after half a second, watching files: {watch}");
+    }
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    r.capture(&gpu, &w, &view, 160, 160).unwrap();
+    let digit = w.resolve(&velay_core::EntityRef::Name("digit".into())).unwrap();
+    let t = w.get::<velay_core::UiText>(digit).unwrap();
+    w.insert(digit, velay_core::UiText { text: "8".into(), ..t });
+    r.capture(&gpu, &w, &view, 160, 160).unwrap();
+    assert!(r.stats.ui_layouts > 0, "a changed digit is laid out again");
+}
+
+/// A world-space panel is laid out again when something in it changes, not when another panel
+/// does: a digit written on one face of a cube leaves the other faces' layouts as they were.
+#[test]
+fn a_change_in_one_panel_leaves_the_others_laid_out() {
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 3.0), glam::Vec3::ZERO, 45.0);
+    let mut w = world(json!([
+        {"op": "spawn", "name": "left", "components": {"Transform": {"translation": [-0.6, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 128}}},
+        {"op": "spawn", "name": "a", "components": {"Parent": {"entity": "left"}, "UiText": {"text": "1", "font_size": 120, "color": [0, 0, 0, 1]}}},
+        {"op": "spawn", "name": "right", "components": {"Transform": {"translation": [0.6, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 128}}},
+        {"op": "spawn", "name": "b", "components": {"Parent": {"entity": "right"}, "UiText": {"text": "2", "font_size": 120, "color": [0, 0, 0, 1]}}},
+    ]));
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert!(r.stats.ui_layouts >= 2, "both panels are laid out at first");
+    let a = w.resolve(&velay_core::EntityRef::Name("a".into())).unwrap();
+    let t = w.get::<velay_core::UiText>(a).unwrap();
+    w.insert(a, velay_core::UiText { text: "7".into(), ..t });
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!(
+        (r.stats.panels_redrawn, r.stats.ui_layouts),
+        (1, 1),
+        "only the panel that changed (the screen has no UI)"
+    );
+    // A panel that gains an element is laid out again.
+    let right = w.resolve(&velay_core::EntityRef::Name("right".into())).unwrap();
+    let c = w.spawn();
+    w.insert(c, velay_core::Parent { entity: right });
+    w.insert(c, velay_core::UiText { text: "3".into(), font_size: 60.0, ..Default::default() });
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!(r.stats.panels_redrawn, 1, "the right panel, with its new element");
+}

@@ -201,6 +201,8 @@ impl Atlas {
 }
 
 pub(crate) struct UiPass {
+    /// Whether files a layout reads can change while the game runs (see [`LAID_FRESH`]).
+    pub watch_files: bool,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: FxHashMap<(wgpu::TextureFormat, Blend), wgpu::RenderPipeline>,
@@ -236,10 +238,15 @@ pub(crate) struct UiPass {
     laid: FxHashMap<(Option<EntityId>, Layer), Laid>,
     /// Bumped when the glyph atlas starts over: quads built before it point at stale glyphs.
     atlas_epoch: u64,
+    /// The UI entities of each world-space panel (and of the screen, under `None`), in id
+    /// order, and the key they were found under (`UiPass::ui_members`).
+    members: Option<(u64, Members)>,
     /// How many panels were drawn and how many were left as they were, since the last
     /// [`UiPass::take_panel_counts`].
     panels_redrawn: u32,
     panels_kept: u32,
+    /// Layouts built since the counts were last taken (`FrameStats::ui_layouts`).
+    layouts: u32,
     buffer: wgpu::Buffer,
     capacity: u64,
 }
@@ -358,10 +365,17 @@ enum Source {
     Kept(EntityId),
 }
 
-/// How long a kept layout is trusted. Pictures and fonts are read from files that can change
-/// under a running game (hot reload) or arrive late (the web), and nothing in the world says
-/// so; laying out again this often picks them up.
+/// How long a kept layout is trusted while files can change (`Renderer::set_watch_files`).
+/// Pictures and fonts are read from files that can change under a running game (hot reload)
+/// or arrive late (the web), and nothing in the world says so; laying out again this often
+/// picks them up. A shipped game's files don't change, and it keeps a layout until something
+/// it is laid out from does: on a headset, laying every panel out again twice a second cost
+/// 3.6 ms of an 8.3 ms frame.
 const LAID_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The UI entities each layout is made from, in id order: a world-space panel's under its
+/// entity, the screen's under `None`.
+type Members = FxHashMap<Option<EntityId>, Vec<EntityId>>;
 
 /// Which of the screen's UI a draw covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -484,6 +498,7 @@ impl UiPass {
                 full: false,
             },
             fonts: Fonts::default(),
+            watch_files: true,
             quads: Vec::new(),
             batches: Vec::new(),
             clip: None,
@@ -499,8 +514,10 @@ impl UiPass {
             panel_drawn: FxHashMap::default(),
             laid: FxHashMap::default(),
             atlas_epoch: 0,
+            members: None,
             panels_redrawn: 0,
             panels_kept: 0,
+            layouts: 0,
             buffer: Self::make_buffer(device, capacity),
             capacity,
         }
@@ -1128,6 +1145,11 @@ impl UiPass {
         out
     }
 
+    /// The layouts built since this was last called.
+    pub fn take_layouts(&mut self) -> u32 {
+        std::mem::take(&mut self.layouts)
+    }
+
     /// Forgets what a panel's texture holds (it was recreated), so the next draw fills it.
     pub fn forget_panel(&mut self, panel: EntityId) {
         self.panel_drawn.remove(&panel.0);
@@ -1234,7 +1256,7 @@ impl UiPass {
         // without laying it out to find that out.
         let key = self.ui_key(world, Some(panel), Layer::All, w as f32, h as f32);
         if self.panel_drawn.contains_key(&panel.0)
-            && self.laid.get(&(Some(panel), Layer::All)).is_some_and(|l| l.key == key && l.built.elapsed() < LAID_FRESH)
+            && self.laid.get(&(Some(panel), Layer::All)).is_some_and(|l| l.key == key && self.fresh(l.built))
         {
             self.panels_kept += 1;
             return false;
@@ -1293,7 +1315,7 @@ impl UiPass {
         let key = self.ui_key(world, panel, layer, fw, fh);
         if let Some(kept) = self.laid.get(&(panel, layer))
             && kept.key == key
-            && kept.built.elapsed() < LAID_FRESH
+            && self.fresh(kept.built)
         {
             // The same UI as last time: its quads, as they were.
             self.quads.clone_from(&kept.quads);
@@ -1318,38 +1340,91 @@ impl UiPass {
         }
     }
 
+    /// Whether a layout built at `built` can still be trusted (see [`LAID_FRESH`]).
+    fn fresh(&self, built: std::time::Instant) -> bool {
+        !self.watch_files || built.elapsed() < LAID_FRESH
+    }
+
     /// What a layout depends on, folded into one number: the stamps of every UI component's
     /// storage (see `SparseSet::stamp`), the parts of buttons that are drawn, the target's size
     /// and the glyph atlas's epoch. Two frames with the same key lay out the same.
-    fn ui_key(&self, world: &World, panel: Option<EntityId>, layer: Layer, fw: f32, fh: f32) -> u64 {
+    fn ui_key(&mut self, world: &World, panel: Option<EntityId>, layer: Layer, fw: f32, fh: f32) -> u64 {
         use std::hash::{Hash, Hasher};
         use velay_core::{Parent, UiPin, UiScroll, UiSettings, UiStack, UiWorld};
         let mut h = rustc_hash::FxHasher::default();
         (panel, layer, fw.to_bits(), fh.to_bits(), self.atlas_epoch).hash(&mut h);
-        (
-            world.view::<UiPanel>().stamp(),
-            world.view::<UiText>().stamp(),
-            world.view::<UiImage>().stamp(),
-            world.view::<UiScroll>().stamp(),
-            world.view::<UiStack>().stamp(),
-            world.view::<UiWorld>().stamp(),
-            world.view::<Parent>().stamp(),
-            world.view::<UiSettings>().stamp(),
-            world.view::<UiKeep>().stamp(),
-        )
-            .hash(&mut h);
-        // Pinned elements follow the world: the camera and what they're pinned to.
-        let pins = world.view::<UiPin>();
-        pins.stamp().hash(&mut h);
-        if !pins.is_empty() {
-            (world.view::<velay_core::Transform>().stamp(), world.view::<velay_core::Camera>().stamp()).hash(&mut h);
+        world.view::<UiSettings>().stamp().hash(&mut h);
+        if let Some(root) = panel {
+            world.view::<UiWorld>().stamp_of(root).hash(&mut h);
         }
-        // Buttons are written every tick (hover and press), so their stamp always moves; what
-        // is drawn of them is the focus ring.
-        for (e, b) in world.view::<UiButton>().iter() {
-            (e, b.focused, b.enabled, b.focus_width.to_bits(), b.focus_color.map(f32::to_bits)).hash(&mut h);
+        // A layout is made from its own elements only (a world-space panel's, or the screen's):
+        // what changes in another panel (a digit on one face of a cube, a clock ticking beside
+        // it) leaves it as it was.
+        let (texts, panels, images) = (world.view::<UiText>(), world.view::<UiPanel>(), world.view::<UiImage>());
+        let (scrolls, stacks, parents) = (world.view::<UiScroll>(), world.view::<UiStack>(), world.view::<Parent>());
+        let (keeps, buttons) = (world.view::<UiKeep>(), world.view::<UiButton>());
+        for &e in self.ui_members(world).get(&panel).map_or(&[][..], Vec::as_slice) {
+            e.hash(&mut h);
+            (texts.stamp_of(e), panels.stamp_of(e), images.stamp_of(e), scrolls.stamp_of(e)).hash(&mut h);
+            (stacks.stamp_of(e), parents.stamp_of(e), keeps.stamp_of(e)).hash(&mut h);
+            // Buttons are written every tick (hover and press); what is drawn of them is the
+            // focus ring.
+            if let Some(b) = buttons.get(e) {
+                (b.focused, b.enabled, b.focus_width.to_bits(), b.focus_color.map(f32::to_bits)).hash(&mut h);
+            }
+        }
+        if panel.is_none() {
+            // Pinned elements follow the world: the camera and what they're pinned to.
+            let pins = world.view::<UiPin>();
+            pins.stamp().hash(&mut h);
+            if !pins.is_empty() {
+                (world.view::<velay_core::Transform>().stamp(), world.view::<velay_core::Camera>().stamp())
+                    .hash(&mut h);
+            }
         }
         h.finish()
+    }
+
+    /// Every world-space panel's UI entities (those whose nearest `UiWorld` ancestor it is), and
+    /// the screen's (those with none) under `None`, in id order: found again only when an
+    /// entity gains or loses UI, or something moves. The UI storages' own stamps move with
+    /// every edit (buttons are written every tick), so the check is on which entities they hold.
+    fn ui_members(&mut self, world: &World) -> &Members {
+        use std::hash::{Hash, Hasher};
+        use velay_core::{Parent, UiScroll, UiStack, UiWorld};
+        let mut h = rustc_hash::FxHasher::default();
+        world.view::<UiText>().entities().hash(&mut h);
+        world.view::<UiPanel>().entities().hash(&mut h);
+        world.view::<UiImage>().entities().hash(&mut h);
+        world.view::<UiScroll>().entities().hash(&mut h);
+        world.view::<UiStack>().entities().hash(&mut h);
+        world.view::<UiKeep>().entities().hash(&mut h);
+        world.view::<UiButton>().entities().hash(&mut h);
+        world.view::<UiWorld>().entities().hash(&mut h);
+        world.view::<Parent>().stamp().hash(&mut h);
+        let key = h.finish();
+        if self.members.as_ref().is_none_or(|m| m.0 != key) {
+            let mut ids: Vec<EntityId> = world
+                .view::<UiText>()
+                .entities()
+                .iter()
+                .chain(world.view::<UiPanel>().entities())
+                .chain(world.view::<UiImage>().entities())
+                .chain(world.view::<UiScroll>().entities())
+                .chain(world.view::<UiStack>().entities())
+                .chain(world.view::<UiKeep>().entities())
+                .chain(world.view::<UiButton>().entities())
+                .copied()
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut members = Members::default();
+            for e in ids {
+                members.entry(velay_ui::panel_of(world, e)).or_default().push(e);
+            }
+            self.members = Some((key, members));
+        }
+        &self.members.as_ref().unwrap().1
     }
 
     /// Lays the UI out into quads, starting the glyph atlas over if it filled.
@@ -1364,6 +1439,7 @@ impl UiPass {
         fw: f32,
         fh: f32,
     ) {
+        self.layouts += 1;
         if !self.build(gpu, res, world, panel, layer, fw, fh) {
             // The atlas filled: start it over with only this frame's glyphs. Panels drawn from
             // the old atlas keep their textures; they're drawn again when they next change.

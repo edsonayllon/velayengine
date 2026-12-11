@@ -13,11 +13,24 @@ pub struct SparseSet<T> {
     sparse: FxHashMap<EntityId, u32>,
     /// See [`SparseSet::stamp`].
     stamp: u64,
+    /// The stamp each slot of `dense` took when it was last written (see
+    /// [`SparseSet::stamp_of`]).
+    stamps: Vec<u64>,
+    /// The stamp of the last write that may have reached every slot (`values_mut`,
+    /// `iter_mut`).
+    bulk: u64,
 }
 
 impl<T> Default for SparseSet<T> {
     fn default() -> Self {
-        SparseSet { dense: Vec::new(), entities: Vec::new(), sparse: FxHashMap::default(), stamp: 0 }
+        SparseSet {
+            dense: Vec::new(),
+            entities: Vec::new(),
+            sparse: FxHashMap::default(),
+            stamp: 0,
+            stamps: Vec::new(),
+            bulk: 0,
+        }
     }
 }
 
@@ -51,24 +64,36 @@ impl<T> SparseSet<T> {
         self.stamp
     }
 
+    /// As [`SparseSet::stamp`], for one entity's component: it changes whenever that component
+    /// may have (0 when the entity has none). Equal stamps mean an equal component, so whoever
+    /// derives something from a few entities (one world-space panel's layout) can keep it while
+    /// other entities' components change.
+    pub fn stamp_of(&self, e: EntityId) -> u64 {
+        self.sparse.get(&e).map_or(0, |&i| self.stamps[i as usize].max(self.bulk))
+    }
+
     fn touch(&mut self) {
         self.stamp = NEXT_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn get_mut(&mut self, e: EntityId) -> Option<&mut T> {
         self.touch();
-        self.sparse.get(&e).map(|&i| &mut self.dense[i as usize])
+        let &i = self.sparse.get(&e)?;
+        self.stamps[i as usize] = self.stamp;
+        Some(&mut self.dense[i as usize])
     }
 
     /// Inserts or replaces, returning the previous value.
     pub fn insert(&mut self, e: EntityId, value: T) -> Option<T> {
         self.touch();
         if let Some(&i) = self.sparse.get(&e) {
+            self.stamps[i as usize] = self.stamp;
             return Some(std::mem::replace(&mut self.dense[i as usize], value));
         }
         self.sparse.insert(e, self.dense.len() as u32);
         self.dense.push(value);
         self.entities.push(e);
+        self.stamps.push(self.stamp);
         None
     }
 
@@ -81,6 +106,7 @@ impl<T> SparseSet<T> {
             self.sparse.insert(moved, i as u32);
         }
         self.entities.swap_remove(i);
+        self.stamps.swap_remove(i);
         Some(self.dense.swap_remove(i))
     }
 
@@ -95,6 +121,7 @@ impl<T> SparseSet<T> {
 
     pub fn values_mut(&mut self) -> &mut [T] {
         self.touch();
+        self.bulk = self.stamp;
         &mut self.dense
     }
 
@@ -104,6 +131,7 @@ impl<T> SparseSet<T> {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
         self.touch();
+        self.bulk = self.stamp;
         self.entities.iter().copied().zip(self.dense.iter_mut())
     }
 }
@@ -159,5 +187,36 @@ impl<T: Component> AnyStorage for SparseSet<T> {
         let v: T = serde_json::from_value(value)?;
         self.insert(e, v);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entity_stamp_moves_only_when_its_component_may_have() {
+        let (a, b) = (EntityId(1), EntityId(2));
+        let mut s = SparseSet::<u32>::default();
+        assert_eq!(s.stamp_of(a), 0, "absent");
+        s.insert(a, 1);
+        s.insert(b, 2);
+        let (sa, sb) = (s.stamp_of(a), s.stamp_of(b));
+        assert!(sa != 0 && sb != 0 && sa != sb);
+        *s.get_mut(b).unwrap() = 3;
+        assert_eq!(s.stamp_of(a), sa, "writing b leaves a's stamp");
+        assert_ne!(s.stamp_of(b), sb);
+        let sb = s.stamp_of(b);
+        // Removing a moves b into a's slot: b keeps its own stamp, and a has none.
+        s.remove(a);
+        assert_eq!((s.stamp_of(a), s.stamp_of(b)), (0, sb));
+        s.insert(a, 1);
+        assert!(s.stamp_of(a) > sb, "back again is a change");
+        // A write that may reach every slot moves every stamp.
+        let before = [s.stamp_of(a), s.stamp_of(b)];
+        for (_, v) in s.iter_mut() {
+            *v += 0;
+        }
+        assert!(s.stamp_of(a) > before[0] && s.stamp_of(b) > before[1]);
     }
 }
