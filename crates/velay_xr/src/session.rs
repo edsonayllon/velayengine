@@ -433,7 +433,10 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 let best = rates.iter().copied().filter(|r| *r <= want + 0.5).fold(0.0f32, f32::max);
                 if best > 0.0 {
                     match session.request_display_refresh_rate(best) {
-                        Ok(()) => log::info!("XR display at {best} Hz (offered {rates:?})"),
+                        Ok(()) => {
+                            log::info!("XR display at {best} Hz (offered {rates:?})");
+                            app.refresh_rate(best);
+                        }
                         Err(e) => log::warn!("XR refresh rate {best} Hz refused: {e}"),
                     }
                 }

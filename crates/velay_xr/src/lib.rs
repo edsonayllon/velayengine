@@ -26,8 +26,14 @@ use velay_core::{Input, World};
 
 /// What the XR loop needs from the game.
 pub trait XrApp {
-    /// Advance the game with this frame's controller input (called once per XR frame).
+    /// Advance the game with this frame's controller input (called once per XR frame). Run
+    /// exactly one tick here: the input's pointer edges (a trigger's `down` and `up`) are set for
+    /// this frame only, so a frame that ran no tick would lose them and one that ran two would
+    /// press twice.
     fn update(&mut self, input: Input);
+    /// The display's refresh rate once the session has chosen it (Hz): frames, and so ticks,
+    /// come this often. Does nothing by default.
+    fn refresh_rate(&mut self, _hz: f32) {}
     /// The world to draw.
     fn world(&self) -> &World;
     /// Called after each frame is drawn (both eyes), with the renderer that drew it: dev builds

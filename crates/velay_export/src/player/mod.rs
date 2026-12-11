@@ -669,8 +669,13 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         android: AndroidApp,
     }
     impl velay_xr::XrApp for App {
+        // One tick per XR frame, at the display's rate: each frame's pointer edges land on
+        // exactly one tick (see `XrApp::update`), as a frame-driven game loop would have them.
         fn update(&mut self, input: Input) {
-            self.session.advance(input);
+            self.session.step(input);
+        }
+        fn refresh_rate(&mut self, hz: f32) {
+            self.session.set_tick_hz(hz);
         }
         fn world(&self) -> &World {
             &self.session.world
