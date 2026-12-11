@@ -455,7 +455,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     <uses-feature android:name="com.oculus.feature.RENDER_MODEL" android:required="false" />
     <uses-permission android:name="com.oculus.permission.RENDER_MODEL" />
     <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
-    <queries>
+{camera}    <queries>
         <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
         <intent>
             <action android:name="org.khronos.openxr.OpenXRRuntimeService" />
@@ -463,6 +463,12 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     </queries>
 "#,
                 passthrough = q.passthrough_required,
+                // The room blur reads the passthrough cameras.
+                camera = if q.headset_camera {
+                    "    <uses-permission android:name=\"android.permission.CAMERA\" />\n    <uses-permission android:name=\"horizonos.permission.HEADSET_CAMERA\" />\n"
+                } else {
+                    ""
+                },
                 boundaryless = if q.boundaryless {
                     "    <uses-feature android:name=\"com.oculus.feature.BOUNDARYLESS_APP\" android:required=\"true\" />\n"
                 } else {
@@ -606,9 +612,11 @@ mod loader_tests {
             boundaryless: true,
             splash: Some("splash.png".into()),
             refresh_hz: Some(120.0),
+            headset_camera: true,
         };
         c.cfg.meta_app_id = Some("123".into());
         let m = manifest(&c, true);
+        assert!(m.contains("horizonos.permission.HEADSET_CAMERA"), "a game that reads the cameras asks for them");
         assert!(m.contains(r#"com.oculus.supportedDevices" android:value="quest3|quest3s""#));
         assert!(m.contains(r#"PASSTHROUGH" android:required="true""#));
         assert!(m.contains(r#"BOUNDARYLESS_APP" android:required="true""#));

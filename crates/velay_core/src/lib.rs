@@ -14,6 +14,7 @@ pub mod component;
 pub mod entity;
 pub mod ext;
 pub mod game;
+pub mod hand;
 pub mod history;
 pub mod mesh;
 pub mod oplog;
@@ -30,7 +31,7 @@ pub use entity::{EntityId, EntityRef};
 pub use ext::{ExtContext, Extension, ToolDef};
 pub use game::{
     AssetRoot, Game, HeadPose, HostRequest, HostState, Input, Pointer, PointerKind, PointerPhase, PointerQueue,
-    PointerRay, Scenario, XrHand, XrPose, input_runs, is_web_url,
+    PointerRay, Scenario, XrHand, XrJoint, XrPose, input_runs, is_web_url,
 };
 pub use history::{CodeSnapshot, Step};
 pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};

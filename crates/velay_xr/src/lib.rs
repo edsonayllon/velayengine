@@ -20,7 +20,11 @@ pub mod controls;
 pub mod rig;
 
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+mod hands;
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 mod models;
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+mod room_blur;
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 mod session;
 

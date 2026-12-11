@@ -355,6 +355,32 @@ pub struct Material {
     /// full opacity casts no shadow.
     #[serde(skip_serializing_if = "is_one")]
     pub opacity: f32,
+    /// Drawn as a see-through silhouette instead of a solid surface: a fill laid over what is
+    /// behind it and an outline along its edges, as a headset draws a tracked hand over the
+    /// real one (see [`Silhouette`]). Only its nearest surface shows; it is lit by nothing and
+    /// casts no shadow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silhouette: Option<Silhouette>,
+}
+
+/// A see-through silhouette ([`Material::silhouette`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Silhouette {
+    /// The fill: linear RGB, and how much it covers what is behind it (alpha, 0 = clear). It is
+    /// shaded by how squarely the surface faces the eye, so a see-through solid keeps its form.
+    pub fill: [f32; 4],
+    /// The outline: linear RGB, and how strongly it shows.
+    pub outline: [f32; 4],
+    /// How wide the outline is, 0..1: the share of the surface turning away from the eye that it
+    /// covers (0.3 is a fine line along a finger).
+    pub outline_width: f32,
+}
+
+impl Default for Silhouette {
+    fn default() -> Self {
+        Silhouette { fill: [0.0, 0.0, 0.0, 0.5], outline: [1.0, 1.0, 1.0, 0.9], outline_width: 0.3 }
+    }
 }
 
 /// The veining of a [`Material`]: thin wandering lines in one colour over the base colour, with
@@ -395,6 +421,7 @@ impl Default for Material {
             alpha_cutoff: 0.0,
             veins: None,
             opacity: 1.0,
+            silhouette: None,
         }
     }
 }
@@ -853,6 +880,27 @@ pub struct Environment {
     /// values count as 4, and 2 falls back to 4 on a device that can't do it.
     #[serde(skip_serializing_if = "is_four")]
     pub edge_samples: u32,
+    /// Passthrough only, on a headset whose cameras the game may read: the real room blurred
+    /// away from a point of focus, as a camera's shallow depth of field does (see [`RoomBlur`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_blur: Option<RoomBlur>,
+}
+
+/// The room out of focus ([`Environment::room_blur`]): sharp around `focus`, blurred further out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct RoomBlur {
+    /// The world point the eyes are on (metres).
+    pub focus: [f32; 3],
+    /// How far around `focus` stays sharp (metres): the room is clear within the angle this
+    /// subtends at the eyes, and blurs out from there.
+    pub radius: f32,
+}
+
+impl Default for RoomBlur {
+    fn default() -> Self {
+        RoomBlur { focus: [0.0; 3], radius: 0.3 }
+    }
 }
 
 /// Ray-traced light ([`Environment::ray_tracing`]). Rays are cast per pixel against the meshes
@@ -991,6 +1039,7 @@ impl Default for Environment {
             render_scale: 1.0,
             soft_shadows: true,
             edge_samples: 4,
+            room_blur: None,
         }
     }
 }

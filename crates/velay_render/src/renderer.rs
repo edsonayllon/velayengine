@@ -234,6 +234,8 @@ struct Scratch {
     mirror_parts: Vec<(u32, u16, u32)>,
     /// Shadow-catcher parts as (model, part, instance), drawn only by the catcher pipeline.
     catcher_parts: Vec<(u32, u16, u32)>,
+    /// Silhouette parts (`Material::silhouette`) as (model, part, instance), drawn last.
+    silhouette_parts: Vec<(u32, u16, u32)>,
     /// The current renderer's material set per part when its material replaces the asset's.
     part_sets: Vec<u32>,
     /// This frame's ray-traced casters: (model, 3x4 world matrix in rows).
@@ -410,6 +412,8 @@ pub struct Renderer {
     lean_shaders: FxHashMap<LeanKey, wgpu::ShaderModule>,
     /// Shadow catchers for a direct frame, by samples and the target's format.
     direct_catchers: FxHashMap<(u32, wgpu::TextureFormat), wgpu::RenderPipeline>,
+    /// Silhouettes' two pipelines (their depth, then their colour), by samples and format.
+    silhouettes: FxHashMap<(u32, wgpu::TextureFormat), (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     /// The multisampled image a direct frame draws into, resolved into the target: its size,
     /// samples and format, and the view.
     direct_msaa: Option<((u32, u32), u32, wgpu::TextureFormat, wgpu::TextureView)>,
@@ -880,6 +884,7 @@ impl Renderer {
             lean: FxHashMap::default(),
             lean_shaders: FxHashMap::default(),
             direct_catchers: FxHashMap::default(),
+            silhouettes: FxHashMap::default(),
             direct_msaa: None,
             direct: false,
             panel_ms: 0.0,
@@ -1100,6 +1105,7 @@ impl Renderer {
         s.painted = false;
         s.mirror_parts.clear();
         s.catcher_parts.clear();
+        s.silhouette_parts.clear();
         let mirror_entity = world.view::<Reflection>().iter().find(|(_, m)| m.visible).map(|(e, m)| (e, m.clone()));
         // Joint 0 is the identity, so a stray zero offset never reads garbage.
         s.joints.push(Mat4::IDENTITY.to_cols_array());
@@ -1292,7 +1298,9 @@ impl Renderer {
                 .max(world_m.y_axis.truncate().length())
                 .max(world_m.z_axis.truncate().length());
             let radius = (lhi - llo).length() * 0.5 * max_scale;
-            let catcher = r.material.shadow_catcher > 0.0;
+            let silhouette = r.material.silhouette.clone();
+            // A silhouette, like a catcher, is no solid surface: no shadow, no rays.
+            let catcher = r.material.shadow_catcher > 0.0 || silhouette.is_some();
             // A catcher only receives shadows, so it doesn't widen the shadow maps' reach.
             if !catcher {
                 lo = lo.min(center - radius);
@@ -1342,6 +1350,24 @@ impl Renderer {
             };
 
             for (pi, part) in model.parts.iter().enumerate() {
+                if let Some(sil) = &silhouette {
+                    if !part.skinned {
+                        let idx = s.instances.len() as u32;
+                        s.instances.push(InstanceData {
+                            rows,
+                            base_color: sil.fill,
+                            emissive_metallic: [0.0; 4],
+                            params: [1.0, 0.0, 0.0, 0.0],
+                            figure: [0.0; 4],
+                            veins: sil.outline,
+                            veins_shape: [sil.outline_width.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                        });
+                        s.spheres.push(sphere);
+                        s.casts.push(false);
+                        s.silhouette_parts.push((model_id, pi as u16, idx));
+                    }
+                    continue;
+                }
                 if catcher {
                     if !part.skinned {
                         let idx = s.instances.len() as u32;
@@ -1947,6 +1973,7 @@ impl Renderer {
             }
             s.pass_indices[CATCHER_PASS].clear();
             s.pass_indices[CATCHER_PASS].extend(s.catcher_parts.iter().map(|p| p.2));
+            s.pass_indices[CATCHER_PASS].extend(s.silhouette_parts.iter().map(|p| p.2));
         }
         // The mirrored view's own number of samples (`Reflection::edge_samples`), with the
         // pipelines for it at hand.
@@ -2021,6 +2048,14 @@ impl Renderer {
             self.direct_catchers
                 .entry((samples, format))
                 .or_insert_with(|| catcher_pipeline(device, kit, samples, format));
+        }
+        if !self.scratch.silhouette_parts.is_empty() {
+            let kit = &self.kit;
+            let samples = self.samples;
+            let target = if direct { format } else { HDR_FORMAT };
+            self.silhouettes
+                .entry((samples, target))
+                .or_insert_with(|| silhouette_pipelines(device, kit, samples, target));
         }
         if direct && self.samples > 1 {
             self.ensure_direct_msaa(device, width, height, format);
@@ -2413,6 +2448,29 @@ impl Renderer {
                         first..first + 1,
                     );
                     stats.draw_calls += 1;
+                }
+            }
+            // Silhouettes over everything: their nearest surface's depth first, then their fill
+            // and outline where that surface is.
+            if !s.silhouette_parts.is_empty() {
+                let (depth, colour) = &self.silhouettes[&(self.samples, if direct { format } else { HDR_FORMAT })];
+                pass.set_bind_group(0, frame_bg, &[]);
+                let after = s.catcher_parts.len();
+                for pipeline in [depth, colour] {
+                    pass.set_pipeline(pipeline);
+                    for (k, &(model, part, _)) in s.silhouette_parts.iter().enumerate() {
+                        let model = res.model(model);
+                        let part = &model.parts[part as usize];
+                        let first = pass_base[CATCHER_PASS] + (after + k) as u32;
+                        pass.set_vertex_buffer(0, model.vertices.slice(..));
+                        pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(
+                            part.first_index..part.first_index + part.index_count,
+                            part.base_vertex,
+                            first..first + 1,
+                        );
+                        stats.draw_calls += 1;
+                    }
                 }
             }
         }
@@ -2960,6 +3018,61 @@ fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> Sc
         cache: None,
     });
     ScenePipelines { sky: sky_pipeline, water: water_pipeline, catcher: catcher_pipeline }
+}
+
+/// A silhouette's two pipelines for `samples` a pixel into `format`: its depth alone (the
+/// nearest of its surfaces), then its fill and outline blended over what is there, only where
+/// that nearest surface is. The colour comes out premultiplied.
+fn silhouette_pipelines(
+    device: &wgpu::Device,
+    kit: &PipelineKit,
+    samples: u32,
+    format: wgpu::TextureFormat,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+    };
+    let msaa = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
+    let make = |label: &str, write_depth: bool, blend: Option<wgpu::BlendState>, mask: wgpu::ColorWrites| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&kit.frame_pl),
+            vertex: wgpu::VertexState {
+                module: &kit.scene_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(vertex_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(write_depth),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &kit.scene_shader,
+                entry_point: Some("fs_silhouette"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: mask })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let over = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    (
+        make("silhouette depth", true, None, wgpu::ColorWrites::empty()),
+        make("silhouette", false, Some(wgpu::BlendState { color: over, alpha: over }), wgpu::ColorWrites::ALL),
+    )
 }
 
 /// The shadow catchers' pipeline for `samples` a pixel, drawing into `format`. Its colour is

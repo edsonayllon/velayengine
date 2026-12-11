@@ -20,3 +20,7 @@ openxr = "0.22"
 ash = "0.38"
 # A runtime's controller models carry KTX2 (Basis Universal) textures.
 velay_render = { workspace = true, features = ["ktx2"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The camera permission's prompt (the room blur).
+jni-sys = "0.3"

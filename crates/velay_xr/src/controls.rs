@@ -76,6 +76,8 @@ pub struct HandState {
     pub stick_click: bool,
     /// The runtime's model of this controller has loaded (`XrHand::MODEL_ASSETS`).
     pub model: bool,
+    /// A bare hand's joints in tracking space (pose and radius), when tracked.
+    pub joints: Option<[(Pose, f32); 26]>,
 }
 
 /// Controller state read this frame.
@@ -175,17 +177,51 @@ impl Controllers {
                 aim,
                 grip,
                 select: h.select,
-                squeeze: h.squeeze,
+                // Bare hands have no grip button: theirs is how far the fingers curl.
+                squeeze: if h.bare { h.joints.as_ref().map_or(0.0, grab_strength) } else { h.squeeze },
                 primary: h.primary,
                 secondary: h.secondary,
                 menu: h.menu,
                 stick: h.stick.to_array(),
                 stick_click: h.stick_click,
                 model: h.model,
+                joints: h.joints.map(|js| {
+                    js.map(|(p, radius)| {
+                        let w = rig.to_world(p);
+                        velay_core::XrJoint {
+                            position: w.position.to_array(),
+                            rotation: w.orientation.to_array(),
+                            radius,
+                        }
+                    })
+                }),
             });
         }
         input
     }
+}
+
+/// The middle, ring and little fingertips' mean distance from the palm, over the wrist-to-middle-knuckle
+/// length, for an open hand (strength 0) and a fist (1). A relaxed open hand is about 1.35, a loose
+/// grab about 0.8 and a fist about 0.4 (measured for the Godot build's Quest export).
+const GRAB_OPEN: f32 = 1.2;
+const GRAB_FIST: f32 = 0.6;
+
+/// How closed a bare hand is, 0 (open) to 1 (a fist), from its joints (OpenXR's order): a grab
+/// or a fist curls the middle, ring and little fingers, which a pinch (the thumb and index) leaves
+/// out, so it can serve as the hand's grip.
+pub fn grab_strength(joints: &[(Pose, f32); 26]) -> f32 {
+    const PALM: usize = 0;
+    const WRIST: usize = 1;
+    const MIDDLE_PROXIMAL: usize = 12;
+    const TIPS: [usize; 3] = [15, 20, 25];
+    let at = |j: usize| joints[j].0.position;
+    let size = at(WRIST).distance(at(MIDDLE_PROXIMAL));
+    if size < 0.01 {
+        return 0.0;
+    }
+    let ratio = TIPS.iter().map(|&t| at(t).distance(at(PALM))).sum::<f32>() / TIPS.len() as f32 / size;
+    ((ratio - GRAB_OPEN) / (GRAB_FIST - GRAB_OPEN)).clamp(0.0, 1.0)
 }
 
 /// Takes the hands, pointers and buttons out of `input` while the session has no input focus
@@ -315,5 +351,25 @@ mod tests {
         let input = leaving(&busy());
         assert!(input.host.backgrounded && input.host.unfocused);
         assert!(input.pointers.is_empty() && input.head.is_some());
+    }
+
+    #[test]
+    fn a_fist_grips_and_an_open_hand_doesnt() {
+        let p =
+            |x: f32, y: f32, z: f32| (Pose { position: Vec3::new(x, y, z), orientation: glam::Quat::IDENTITY }, 0.01);
+        // Wrist at the origin, the middle knuckle 8 cm ahead, the palm halfway.
+        let mut hand = [p(0.0, 0.0, 0.0); 26];
+        hand[0] = p(0.0, 0.0, -0.04);
+        hand[12] = p(0.0, 0.0, -0.08);
+        // Open: fingertips 11 cm past the palm (ratio about 1.4).
+        for t in [15, 20, 25] {
+            hand[t] = p(0.0, 0.0, -0.15);
+        }
+        assert_eq!(grab_strength(&hand), 0.0);
+        // A fist: fingertips curled back to 3 cm from the palm (ratio about 0.4).
+        for t in [15, 20, 25] {
+            hand[t] = p(0.0, -0.03, -0.04);
+        }
+        assert_eq!(grab_strength(&hand), 1.0);
     }
 }

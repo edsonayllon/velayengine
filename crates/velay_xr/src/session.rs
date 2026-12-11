@@ -425,6 +425,7 @@ impl Actions {
                 stick: glam::Vec2::new(stick.x, stick.y),
                 stick_click: button(&self.stick_click, h),
                 model: false,
+                joints: None,
             }
         };
         Controllers {
@@ -446,7 +447,7 @@ fn kind(bare: bool) -> &'static str {
     if bare { "bare hand" } else { "controller" }
 }
 
-fn pose(p: xr::Posef) -> Pose {
+pub(crate) fn pose(p: xr::Posef) -> Pose {
     Pose {
         position: glam::Vec3::new(p.position.x, p.position.y, p.position.z),
         orientation: glam::Quat::from_xyzw(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w),
@@ -472,6 +473,17 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     exts.fb_passthrough = available.fb_passthrough;
     // The runtime's own controller models, for a game to draw (`XrHand::model`).
     exts.fb_render_model = available.fb_render_model;
+    // Bare hands' joints, and the runtime's hand mesh to draw them with.
+    exts.ext_hand_tracking = available.ext_hand_tracking;
+    exts.fb_hand_tracking_mesh = available.ext_hand_tracking && available.fb_hand_tracking_mesh;
+    // The room out of focus (`Environment::room_blur`): a panorama layer, placed in time.
+    exts.khr_composition_layer_equirect2 = available.khr_composition_layer_equirect2;
+    exts.khr_convert_timespec_time = available.khr_convert_timespec_time;
+    let can_blur = available.khr_composition_layer_equirect2 && available.khr_convert_timespec_time;
+    log::info!(
+        "XR room blur {}",
+        if can_blur { "possible" } else { "unavailable (no equirect2 layer or timespec conversion)" }
+    );
     #[cfg(target_os = "android")]
     {
         exts.khr_android_create_instance = true;
@@ -528,11 +540,18 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     // Passthrough is made on first use (only worlds that ask for it pay for the camera feed).
     let mut passthrough: Option<(xr::Passthrough, xr::PassthroughLayerFB)> = None;
     let mut passthrough_failed = false;
+    let mut room_blur = crate::room_blur::RoomBlur::new(opts.android_vm, opts.android_activity);
     let mut was_selected = [false; 2];
     // Which hands are bare, asked again whenever the runtime says a profile changed (a controller
     // put down for hand tracking, or picked up).
     let mut bare = [false; 2];
     let mut models = crate::models::Models::new(opts.asset_root.clone());
+    let mut hands = crate::hands::Hands::new(
+        &session,
+        available.ext_hand_tracking,
+        available.fb_hand_tracking_mesh,
+        opts.asset_root.clone(),
+    );
     // The rate frames come at, as the app was last told (`XrApp::refresh_rate`).
     let mut told_hz = 0.0f32;
     // The CPU's share of each frame, for the slow-frame log (`SlowFrames`).
@@ -613,6 +632,7 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
             }
         }
         if !running {
+            room_blur.idle();
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
@@ -625,6 +645,10 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         let input_rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(app.world())));
         let mut controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time, bare);
         controllers.frame_seconds = frame.predicted_display_period.as_nanos() as f32 * 1e-9;
+        let joints = hands.locate(&instance, &space, frame.predicted_display_time, bare);
+        for (h, j) in joints.into_iter().enumerate() {
+            controllers.hands[h].joints = j;
+        }
         // Ticks follow frames: tell the app the rate whenever the display's changes (the rate it
         // asked for, a runtime that drops to 72 Hz under load, or one that offers no choice).
         if controllers.frame_seconds > 0.0 {
@@ -706,6 +730,16 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         };
         // Read from the world before `app` is borrowed again to log the frame.
         let wants_room = world.view::<velay_core::Environment>().values().first().is_some_and(|e| e.passthrough);
+        // The point of focus, from the world into the tracking space the layer stands in.
+        let blur_focus = world
+            .view::<velay_core::Environment>()
+            .values()
+            .first()
+            .and_then(|e| e.room_blur.clone().filter(|_| e.passthrough && can_blur))
+            .map(|b| {
+                let back = glam::Quat::from_rotation_y(-rig.yaw);
+                (back * (glam::Vec3::from(b.focus) - rig.origin), b.radius)
+            });
         if drawn {
             app.rendered(&mut renderer);
         }
@@ -720,6 +754,14 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
             )
         };
         let layer_views = [proj(0), proj(1)];
+        let vk_format = FORMATS.iter().find(|(_, f)| *f == sc.format).map(|(v, _)| v.as_raw() as u32).unwrap_or(0);
+        room_blur.frame(
+            blur_focus.filter(|_| passthrough.is_some()),
+            &instance,
+            &session,
+            &xg.gpu,
+            (vk_format, sc.format),
+        );
         if wants_room && passthrough.is_none() && !passthrough_failed {
             if available.fb_passthrough {
                 let made = session.create_passthrough(xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION).and_then(|pt| {
@@ -764,14 +806,21 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 // of that header; `raw` outlives the `end` call below.
                 let under: &xr::CompositionLayerBase<'_, xr::Vulkan> =
                     unsafe { &*(&raw as *const xr::sys::CompositionLayerPassthroughFB).cast() };
+                // Premultiplied: what the frame holds wherever it is see-through, since a resolved
+                // edge averages colour with the cleared (0, 0, 0, 0) and blended surfaces (a
+                // see-through hand) lay their colour scaled by their alpha.
                 let layer = xr::CompositionLayerProjection::new()
-                    .layer_flags(
-                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
-                    )
+                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                     .space(&space)
                     .views(&layer_views);
-                stream.end(frame.predicted_display_time, blend, &[under, &layer]).map_err(xr_err("end frame"))?;
+                // The room blurred away from the focus, between the two.
+                if let Some(blur) = room_blur.layer(&space) {
+                    stream
+                        .end(frame.predicted_display_time, blend, &[under, &*blur, &layer])
+                        .map_err(xr_err("end frame"))?;
+                } else {
+                    stream.end(frame.predicted_display_time, blend, &[under, &layer]).map_err(xr_err("end frame"))?;
+                }
             }
             _ => {
                 let layer = xr::CompositionLayerProjection::new().space(&space).views(&layer_views);

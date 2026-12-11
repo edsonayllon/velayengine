@@ -100,12 +100,31 @@ pub struct XrHand {
     /// [`XrHand::MODEL_ASSETS`] for this side, to draw at the `grip` pose (Meta's, through
     /// `XR_FB_render_model`). False for a bare hand and where the runtime has none.
     pub model: bool,
+    /// A bare hand's 26 joints this tick (OpenXR's order: palm, wrist, then each finger from
+    /// its base to its tip), in world space; `None` for a controller or while the hand isn't
+    /// tracked. With the runtime's hand mesh ([`XrHand::MESH_ASSETS`]) they pose a model of the
+    /// hand ([`crate::hand::HandMesh::skin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joints: Option<[XrJoint; 26]>,
+}
+
+/// One joint of a tracked hand: where it is, how it's turned, and how thick the hand is there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct XrJoint {
+    pub position: [f32; 3],
+    /// Quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Metres.
+    pub radius: f32,
 }
 
 impl XrHand {
     /// Where the runtime's controller models are, as asset keys (left, right): a
     /// `MeshSource::Asset` of one draws that controller once [`XrHand::model`] says it loaded.
     pub const MODEL_ASSETS: [&'static str; 2] = ["xr/controller_left.glb", "xr/controller_right.glb"];
+    /// Where the runtime's hand meshes are (left, right), as asset keys: [`crate::hand::HandMesh`]
+    /// bytes, served once the runtime has given them (Meta's, through `XR_FB_hand_tracking_mesh`).
+    pub const MESH_ASSETS: [&'static str; 2] = ["xr/hand_left.mesh", "xr/hand_right.mesh"];
 }
 
 /// Facts about whatever is hosting the game (the play window, the studio, an exported player)

@@ -152,6 +152,11 @@ pub struct QuestConfig {
     /// fastest it offers up to this is used. None: 90. Faster is smoother and leaves each
     /// frame less time; measure the game on the slowest headset in `devices` before raising it.
     pub refresh_hz: Option<f32>,
+    /// The game reads the headset's passthrough cameras (`Environment::room_blur`): the manifest
+    /// asks for `horizonos.permission.HEADSET_CAMERA` (and `android.permission.CAMERA`), which
+    /// the player grants the first time the game wants them. Quest 3 and 3S only; the store's
+    /// data-use answers must say so.
+    pub headset_camera: bool,
 }
 
 impl Default for QuestConfig {
@@ -162,6 +167,7 @@ impl Default for QuestConfig {
             boundaryless: false,
             splash: None,
             refresh_hz: None,
+            headset_camera: false,
         }
     }
 }

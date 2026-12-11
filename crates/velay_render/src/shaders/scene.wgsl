@@ -633,6 +633,22 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
 
 // ----- planar reflection -----
 
+// A see-through silhouette (`Material::silhouette`): its fill (base_color) laid over what is
+// behind, shaded by how squarely each part faces the eye so the shape keeps its form, and its
+// outline (veins, width in veins_shape.x) where the surface turns away. Premultiplied.
+@fragment
+fn fs_silhouette(i: VsOut) -> @location(0) vec4f {
+    let inst = instances[i.inst];
+    let v = normalize(frame.camera_pos.xyz - i.world_pos);
+    let facing = abs(dot(normalize(i.normal), v));
+    let width = max(inst.veins_shape.x, 0.001);
+    let edge = 1.0 - smoothstep(width * 0.55, width, facing);
+    let line = inst.veins.a * edge;
+    let fill = inst.base_color.a * (1.0 - line);
+    let shade = mix(0.6, 1.0, facing);
+    return vec4f(inst.veins.rgb * line + inst.base_color.rgb * shade * fill, line + fill);
+}
+
 // A shadow catcher (`Material::shadow_catcher`): draws nothing of its own, only the sun's shadow
 // on it, as an alpha that the blend state turns into `dst * (1 - a)`. Faces turned from the sun
 // are left alone: the picture under them (a splat world) already paints its own shade there.
