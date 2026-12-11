@@ -142,12 +142,22 @@ pub(crate) struct PanelTarget {
     levels: Vec<wgpu::TextureView>,
     /// Level `i` as a source, for drawing level `i + 1`.
     sources: Vec<wgpu::BindGroup>,
+    /// The full-size level as plain RGBA8 ([`PanelTarget::UI_FORMAT`]), which the UI is drawn
+    /// through.
+    ui: wgpu::TextureView,
 }
 
 impl PanelTarget {
-    /// The full-size level, which the panel's UI is drawn into.
+    /// The format a panel's UI is drawn in: its sRGB-encoded bytes as they are, so the UI pass
+    /// encodes each colour itself and blending happens on encoded values, as on a 2D canvas in a
+    /// browser or Godot. Blended in linear light (an sRGB view) a glyph's antialiased edge comes
+    /// out lighter, and dark text on paper reads thin and grey. The scene and the mip levels
+    /// read the same bytes through the sRGB view.
+    pub const UI_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+    /// The full-size level, which the panel's UI is drawn into, in [`PanelTarget::UI_FORMAT`].
     pub fn top(&self) -> &wgpu::TextureView {
-        &self.levels[0]
+        &self.ui
     }
 }
 
@@ -851,9 +861,15 @@ impl Resources {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
+            view_formats: &[PanelTarget::UI_FORMAT],
         });
         let view = tex.create_view(&Default::default());
+        let ui = tex.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(PanelTarget::UI_FORMAT),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui panel"),
             layout: &self.texture_layout,
@@ -889,7 +905,7 @@ impl Resources {
         let pixel_bind_group = self.pixel_group(device, &view);
         self.textures.push(Some(GpuTexture { bind_group, pixel_bind_group, view, size: (w, h) }));
         let id = (self.textures.len() - 1) as u32;
-        self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources });
+        self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources, ui });
         id
     }
 

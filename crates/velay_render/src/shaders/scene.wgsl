@@ -373,7 +373,7 @@ fn panel_sample(uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
     let size = vec2f(textureDimensions(base_tex, 0));
     let footprint = max(length(dx * size), length(dy * size));
     // The four taps split the footprint in two each way: each covers half of it.
-    let lod = max(log2(max(footprint, 1e-6)) - 1.0, 0.0);
+    let lod = max(log2(max(footprint, 1e-6)) - 2.0, 0.0);
     return (textureSampleLevel(base_tex, base_sampler, uv - 0.125 * dx - 0.375 * dy, lod)
         + textureSampleLevel(base_tex, base_sampler, uv + 0.375 * dx - 0.125 * dy, lod)
         + textureSampleLevel(base_tex, base_sampler, uv + 0.125 * dx + 0.375 * dy, lod)

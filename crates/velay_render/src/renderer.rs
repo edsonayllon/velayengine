@@ -2395,7 +2395,7 @@ impl Renderer {
                 world,
                 e,
                 &view,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
+                crate::resources::PanelTarget::UI_FORMAT,
                 w,
                 h,
                 &self.timer,
