@@ -101,7 +101,7 @@ fn windowed_frames_report_a_frame_or_two_late_without_waiting() {
     r.render(&gpu, &moved, &view, &target, format, 320, 180);
     assert_eq!(r.stats.shadow_passes, 0, "{:?}", r.stats);
     // ...and so does a camera that moves, since the maps are fitted to what it sees.
-    let mut turned = view.clone();
+    let mut turned = view;
     turned.eye.x += 1.0;
     r.render(&gpu, &moved, &turned, &target, format, 320, 180);
     assert!(r.stats.shadow_passes >= 1, "{:?}", r.stats);
