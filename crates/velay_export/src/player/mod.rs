@@ -653,6 +653,9 @@ pub fn android_main(game: Game, app: AndroidApp) {
             None => log::warn!("export.sign_in has google but export.google_client_id is unset"),
         }
     }
+    // A player is heard on every path, the headset's too: without this the XR player's worlds
+    // were made silent, as a headless run's are.
+    velay_sim::enable_audio_output(Some(dir.clone()));
     #[cfg(feature = "xr")]
     {
         if let Err(e) = xr_main(game, &dir, app) {
@@ -661,7 +664,6 @@ pub fn android_main(game: Game, app: AndroidApp) {
     }
     #[cfg(not(feature = "xr"))]
     {
-        velay_sim::enable_audio_output(Some(dir.clone()));
         if let Err(e) = shell::run_android(game, dir, app) {
             log::error!("{e:#}");
         }
