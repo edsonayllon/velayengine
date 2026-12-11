@@ -1486,6 +1486,12 @@ pub struct UiPanel {
     /// paper, slate or cut stone. Its scale is fixed in UI units, so it matches across panels.
     #[serde(skip_serializing_if = "is_zero")]
     pub grain: f32,
+    /// With `bleed`: glazes, 0..1 (0 = one even body). The wash dries as a few broad sheets laid
+    /// over one another, each with a crisp, slightly darker edge, so its pigment deepens in
+    /// steps across the body as watercolor glazed in layers does. The sheets are scaled to the
+    /// panel, broad enough to hold up on a minified world panel.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub glaze: f32,
     /// Clouds the fill like polished stone, 0..1 (0 = flat): folded layers that sink darker
     /// and rise paler, with fine banding where they turn.
     #[serde(skip_serializing_if = "is_zero")]
@@ -1578,6 +1584,7 @@ impl Default for UiPanel {
             rotation: 0.0,
             bleed: 0.0,
             grain: 0.0,
+            glaze: 0.0,
             cloud: 0.0,
             dry: 0.0,
             stroke: 0.0,

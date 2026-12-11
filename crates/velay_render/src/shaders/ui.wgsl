@@ -108,6 +108,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
         o.twig0 = q.radii;
         o.radii = vec4f(-1.0);
     }
+    if (panel) {
+        // A panel's glaze rides in the turn's spare slot (`turn.w`) and on in `twig0.x`.
+        o.twig0 = vec4f(q.turn.w, 0.0, 0.0, 0.0);
+    }
     if (panel && q.uv.w < 0.0) {
         let v = vein_path(o.half_size, u32(q.uv.x));
         o.radii = v.ends;
@@ -321,6 +325,28 @@ fn bled(i: VsOut, amount: f32, s: u32) -> vec3f {
     }
     let tide = clamp(1.0 - abs(last + 0.5) / max(0.004 * short, 0.75), 0.0, 1.0);
     return vec3f(cover / f32(BLEED_LAYERS), tide, d);
+}
+
+// Glazes (`glaze`) inside a bled wash: how much more pigment lies at this pixel, 0 up. Three
+// sheets laid over the body, each a band of slow noise with its own crisp edge where it dried and
+// a thin darker rim along it; where they overlap the pigment deepens in steps, as washes glazed
+// one over another do. Scaled to the panel, so the sheets are broad: they stay on a face seen
+// from across a room, where fine grain would average away.
+fn glazed(i: VsOut, amount: f32, s: u32) -> f32 {
+    let short = 2.0 * min(i.half_size.x, i.half_size.y);
+    let u = i.local / short;
+    var more = 0.0;
+    for (var k = 0u; k < 3u; k++) {
+        let freq = 1.3 + 0.55 * f32(k);
+        let n = sfbm(u * freq + vec2f(3.1, 7.7) * f32(k), s + 61u + k);
+        let at = 0.5 + 0.05 * (f32(k) - 1.0);
+        // About a pixel and a half of noise: the slope of sfbm is about its frequency.
+        let px = max(1.5 * freq / short, 1e-4);
+        let sheet = smoothstep(at - px, at + px, n);
+        let rim = sheet * (1.0 - smoothstep(0.0, 6.0 * px, n - at));
+        more += 0.16 * sheet + 0.22 * rim;
+    }
+    return amount * more;
 }
 
 // A stroke (`stroke`): the distance to a line `weight` pixels thick along the panel's longer
@@ -618,6 +644,12 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
                 // Pigment carried to where the water stopped, and a body that breathes a little.
                 let blot = sfbm(i.local / max(i.half_size.x, i.half_size.y) * 1.4, seed + 40u);
                 c = vec4f(c.rgb * (1.0 - amount * (0.3 * b.y + 0.12 * (blot - 0.5))), c.a);
+            }
+            if (i.twig0.x > 0.0) {
+                // More pigment pulls a wash's colour away from white (a multiplied or laid tint
+                // alike), by the glazes' share.
+                let k = glazed(i, i.twig0.x, seed);
+                c = vec4f(1.0 - (1.0 - c.rgb) * (1.0 + k), c.a);
             }
         } else {
             d = shape(i) + sketch_d;
