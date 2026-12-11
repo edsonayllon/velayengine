@@ -148,6 +148,10 @@ pub struct QuestConfig {
     /// The instant splash Horizon OS shows while the game loads (a PNG, relative to the
     /// project), over passthrough (`com.oculus.ossplash`). None: the system's own.
     pub splash: Option<String>,
+    /// The display rate to ask the headset for, in Hz (Quest 3 offers 72, 80, 90 and 120): the
+    /// fastest it offers up to this is used. None: 90. Faster is smoother and leaves each
+    /// frame less time; measure the game on the slowest headset in `devices` before raising it.
+    pub refresh_hz: Option<f32>,
 }
 
 impl Default for QuestConfig {
@@ -157,6 +161,7 @@ impl Default for QuestConfig {
             passthrough_required: false,
             boundaryless: false,
             splash: None,
+            refresh_hz: None,
         }
     }
 }

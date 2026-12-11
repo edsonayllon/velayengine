@@ -61,6 +61,8 @@ pub struct Bundle {
     pub world: WorldSnapshot,
     /// Folder that project asset paths resolve against, where there is a file system.
     pub root: Option<PathBuf>,
+    /// The headset display rate the project asks for (`export.quest.refresh_hz`).
+    pub refresh_hz: Option<f32>,
 }
 
 impl Bundle {
@@ -70,11 +72,12 @@ impl Bundle {
         let cfg: serde_json::Value = serde_json::from_str(velay_json).context("velay.json is not JSON")?;
         let name = cfg.get("export").and_then(|e| e.get("display_name")).or_else(|| cfg.get("name"));
         let name = name.and_then(|n| n.as_str()).unwrap_or("Velay").to_string();
+        let refresh_hz = cfg.pointer("/export/quest/refresh_hz").and_then(|v| v.as_f64()).map(|v| v as f32);
         let world = match world_json {
             Some(text) => serde_json::from_str(text).context("world.json is not a valid world")?,
             None => World::new().snapshot(),
         };
-        Ok(Bundle { name, world, root })
+        Ok(Bundle { name, world, root, refresh_hz })
     }
 
     /// Loads a project folder (`velay.json`, `world.json`, `assets/`).
@@ -753,6 +756,7 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
     }
     let mut opts = velay_xr::XrOptions::desktop(bundle.name.clone());
     opts.asset_root = bundle.root.clone();
+    opts.refresh_hz = bundle.refresh_hz;
     #[cfg(target_os = "android")]
     {
         opts.android_vm = app.vm_as_ptr();
@@ -1013,6 +1017,9 @@ mod tests {
     fn bundle_parses_without_a_world() {
         let b = Bundle::from_json(r#"{"name":"t","export":{"display_name":"Tee"}}"#, None, None).unwrap();
         assert_eq!(b.name, "Tee");
+        assert_eq!(b.refresh_hz, None, "unset, the headset session asks for its default");
+        let q = Bundle::from_json(r#"{"name":"t","export":{"quest":{"refresh_hz":120}}}"#, None, None).unwrap();
+        assert_eq!(q.refresh_hz, Some(120.0));
         let s = Session::new(standard_game(), &b).unwrap();
         assert_eq!(s.world.entity_count(), 0);
     }

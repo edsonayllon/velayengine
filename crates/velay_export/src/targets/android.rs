@@ -605,6 +605,7 @@ mod loader_tests {
             passthrough_required: true,
             boundaryless: true,
             splash: Some("splash.png".into()),
+            refresh_hz: Some(120.0),
         };
         c.cfg.meta_app_id = Some("123".into());
         let m = manifest(&c, true);
