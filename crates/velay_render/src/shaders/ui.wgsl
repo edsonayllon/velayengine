@@ -632,6 +632,19 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
                 let blot = sfbm(i.local / max(i.half_size.x, i.half_size.y) * 1.4, seed + 40u);
                 c = vec4f(c.rgb * (1.0 - amount * (0.3 * b.y + 0.12 * (blot - 0.5))), c.a);
             }
+            let crisp = i.twig0.x;
+            if (crisp > 0.0) {
+                // What says watercolor once the edge is crisp: pigment drifted to the rim as the
+                // wash dried, darker there and fading toward the middle; uneven where the wet
+                // paint settled; and granulated into the paper's tooth, fine enough to stay calm
+                // under a digit, coarse enough to survive a face seen from arm's length.
+                let short = 2.0 * min(i.half_size.x, i.half_size.y);
+                let rim = exp(min(d, 0.0) / (0.08 * short));
+                let wet = sfbm(i.local / short * 2.4 + vec2f(5.3, 1.7), seed + 70u);
+                let tooth = sfbm(i.local / 7.0, seed + 90u);
+                let more = crisp * (0.45 * rim + 0.30 * (wet - 0.5) + 0.22 * (tooth - 0.5));
+                c = vec4f(1.0 - (1.0 - c.rgb) * max(1.0 + more, 0.0), c.a);
+            }
         } else {
             d = shape(i) + sketch_d;
             if (amount > 0.0) {
