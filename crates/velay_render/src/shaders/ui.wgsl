@@ -340,11 +340,14 @@ fn glazed(i: VsOut, amount: f32, s: u32) -> f32 {
         let freq = 1.3 + 0.55 * f32(k);
         let n = sfbm(u * freq + vec2f(3.1, 7.7) * f32(k), s + 61u + k);
         let at = 0.5 + 0.05 * (f32(k) - 1.0);
-        // About a pixel and a half of noise: the slope of sfbm is about its frequency.
+        // Each sheet fades in over a band of the noise, never a hard pixel edge, and its dried
+        // rim is a faint, wide shade: a crisp dark edge reads as a pen line and pulls the eye
+        // off the digits, which must stay the sharpest marks on the face.
         let px = max(1.5 * freq / short, 1e-4);
-        let sheet = smoothstep(at - px, at + px, n);
-        let rim = sheet * (1.0 - smoothstep(0.0, 6.0 * px, n - at));
-        more += 0.16 * sheet + 0.22 * rim;
+        let soft = max(0.035, 4.0 * px);
+        let sheet = smoothstep(at - soft, at + soft, n);
+        let rim = sheet * (1.0 - smoothstep(0.0, 3.0 * soft, n - at));
+        more += 0.10 * sheet + 0.05 * rim;
     }
     return amount * more;
 }
