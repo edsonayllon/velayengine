@@ -187,8 +187,32 @@ Homebrew's; `velay doctor` shows what was found. Then `velay export quest` and, 
 `adb install -r dist/quest/<slug>.apk`. The game runs in an OpenXR session (`velay_xr`): the
 runtime creates the Vulkan device (`XR_KHR_vulkan_enable2`), wgpu wraps it, each eye renders into
 its layer of the stereo swapchain. The player stands at the world's active camera (yaw only).
-To check on device: `adb logcat -s velay_export velay_xr RustStdoutStderr`. Store builds need a
-release keystore and the Horizon Store's requirements (e.g. `targetSdkVersion`, VRC checks).
+To check on device: `adb logcat -s velay_export velay_xr RustStdoutStderr`.
+
+The manifest's store-facing choices are the game's, under `"export": {"quest": {...}}`:
+`devices` (`com.oculus.supportedDevices`, default `quest2`, `questpro`, `quest3`, `quest3s`),
+`passthrough_required` (a mixed-reality game), `boundaryless` (no guardian to draw first) and
+`splash` (a PNG Horizon OS shows over passthrough while the game loads). Every Quest build is
+focus-aware (the system menu opens over the game, which gets `HostState::unfocused` and no hands
+until it closes), backed up and kept out of the recent apps. `android_target_api` pins
+`targetSdkVersion`; unset, it is the newest platform installed.
+
+The Horizon Store: with `export.meta_app_id` the build ships Meta's Platform SDK loader (a pinned
+Maven Central release, checked and cached like the OpenXR loader; offline, put
+`libovrplatformloader.so` at `<project>/android/` or set `VELAY_META_PLATFORM_LOADER`) and asks
+for the network. The player checks the entitlement at launch (VRC.Quest.Security.1): the game
+gets `entitlement {state, reason}`, `state` being `entitled`, `refused` or `limited` (no answer in
+10 s, a network error, which are tried again every 30 s, or an SDK that didn't start). What to do
+with a refusal is the game's: `HostState::development` says whether it runs from a `--dev` build,
+and a `quit {}` event ends the app. Purchases go through the game's `Store` (`Store.platform` is
+`meta`, so a game can list Meta's SKUs), and an `achievement {id}` event unlocks the Dashboard's
+achievement `id` once the player is entitled.
+
+Store builds: `--release` without `--dev` (no engine server), signed with the game's key
+(`VELAY_ANDROID_KEYSTORE`, `VELAY_ANDROID_KEY_ALIAS`, and the password in
+`VELAY_ANDROID_KEYSTORE_PASS`, which goes to `apksigner` by name and is never printed). `--app-id`,
+`--name`, `--version` and `--build` stand in for `velay.json`'s, so one project makes a dev build
+beside the store's.
 
 ### Windows
 On Windows: `velay export windows` (MSVC toolchain from Visual Studio Build Tools). From macOS

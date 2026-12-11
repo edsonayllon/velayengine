@@ -123,6 +123,42 @@ pub struct ExportConfig {
     /// The game server's OAuth web client id, for Google sign-in on Android (the ID token is
     /// issued for it, so the server can verify it).
     pub google_client_id: Option<String>,
+    /// The Android API level an Android or Quest build targets (`targetSdkVersion`). Unset, the
+    /// newest platform installed in the SDK. A store build pins it: raising it changes how
+    /// Android treats the app, which an update should do on purpose.
+    pub android_target_api: Option<u32>,
+    /// What a `quest` build's manifest says to Horizon OS and the Horizon Store.
+    pub quest: QuestConfig,
+}
+
+/// The Quest manifest's choices (`"export": {"quest": {...}}`). The store reads them: an update
+/// that widens `devices` or drops `passthrough_required` changes the game's listing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuestConfig {
+    /// `com.oculus.supportedDevices`: the headsets the build runs on (`quest2`, `questpro`,
+    /// `quest3`, `quest3s`).
+    pub devices: Vec<String>,
+    /// The game needs passthrough (a mixed-reality game): `com.oculus.feature.PASSTHROUGH` is
+    /// required, so the store offers it only where passthrough works. Optional otherwise.
+    pub passthrough_required: bool,
+    /// A mixed-reality game with no boundary (`com.oculus.feature.BOUNDARYLESS_APP`): Horizon OS
+    /// doesn't ask the player to draw a guardian first.
+    pub boundaryless: bool,
+    /// The instant splash Horizon OS shows while the game loads (a PNG, relative to the
+    /// project), over passthrough (`com.oculus.ossplash`). None: the system's own.
+    pub splash: Option<String>,
+}
+
+impl Default for QuestConfig {
+    fn default() -> Self {
+        QuestConfig {
+            devices: ["quest2", "questpro", "quest3", "quest3s"].map(String::from).to_vec(),
+            passthrough_required: false,
+            boundaryless: false,
+            splash: None,
+        }
+    }
 }
 
 /// Minimum OS versions each export targets.
@@ -164,6 +200,8 @@ impl Default for ExportConfig {
             min_os: MinOs::default(),
             sign_in: Vec::new(),
             google_client_id: None,
+            android_target_api: None,
+            quest: QuestConfig::default(),
         }
     }
 }

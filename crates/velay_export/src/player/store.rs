@@ -42,7 +42,16 @@ pub enum StoreResult {
     /// Everything the player owns (after a restore, at launch, or when a transaction updates).
     Owned { owned: Vec<String>, restored: bool },
     /// The store's verdict on whether this player may run the app (Quest requires the check).
-    Entitlement { entitled: bool, reason: Option<String> },
+    /// `limited`: no verdict for now (no answer in time, a network error, an SDK that didn't
+    /// start), so the game goes on without the store; a later try may still settle it. Neither
+    /// entitled nor limited is a refusal. `reason` is `not_entitled`, `timeout`,
+    /// `network_error` or `init_failed`.
+    Entitlement {
+        entitled: bool,
+        #[serde(default)]
+        limited: bool,
+        reason: Option<String>,
+    },
 }
 
 /// A platform's store.
@@ -51,6 +60,14 @@ pub trait StoreHost {
     fn submit(&mut self, request: &StoreRequest, products: &[String]);
     /// What came back since the last call.
     fn poll(&mut self) -> Vec<StoreResult>;
+    /// Whose store this is ([`Store::platform`]): `meta`, `app_store`, or empty.
+    fn platform(&self) -> &'static str {
+        ""
+    }
+    /// The game earned an achievement (its `achievement {id}` event): `id` is its name in the
+    /// platform's own list. A host without achievements ignores it; one with them unlocks it,
+    /// now or once it can (an unlocked one again is harmless).
+    fn achievement(&mut self, _id: &str) {}
     /// Cloud save values changed in the game (push them out).
     fn cloud_push(&mut self, _values: &BTreeMap<String, Value>) {}
     /// Cloud save values changed elsewhere (pull them in), if any.
@@ -175,6 +192,25 @@ pub struct Services {
     /// The product ids last asked about (asked again when the game's list changes, e.g. after
     /// its server's catalog arrives).
     asked_products: Option<Vec<String>>,
+    /// The ticks whose `achievement` events have gone to the host (all before this one).
+    achievements_to: u64,
+}
+
+/// The `Store.status` and the `entitlement {entitled, state, reason}` event of an entitlement
+/// answer; `state` is `entitled`, `limited` or `refused`.
+fn entitlement(e: EntityId, entitled: bool, limited: bool, reason: Option<String>) -> (String, StoreEvent) {
+    let state = if entitled {
+        "entitled"
+    } else if limited {
+        "limited"
+    } else {
+        "refused"
+    };
+    let status = match &reason {
+        Some(r) if !entitled => format!("{state}: {r}"),
+        _ => state.into(),
+    };
+    (status, ("entitlement".into(), Some(e), json!({"entitled": entitled, "state": state, "reason": reason})))
 }
 
 /// Hands the game's store requests to `host` and turns what came back into ops on `world`.
@@ -182,6 +218,18 @@ pub struct Services {
 pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (Vec<Op>, Vec<StoreEvent>) {
     let mut ops = Vec::new();
     let mut events = Vec::new();
+    // The achievements the game earned since the last pump (`achievement {id}` events).
+    if let Some(log) = world.resource::<velay_sim::Events>() {
+        let from = st.achievements_to;
+        for e in log.events.iter().filter(|e| e.tick >= from && e.kind == "achievement") {
+            if let Some(id) = e.data["id"].as_str() {
+                host.achievement(id);
+            }
+        }
+        if let Some(last) = log.events.back() {
+            st.achievements_to = st.achievements_to.max(last.tick + 1);
+        }
+    }
     let store = world.view::<Store>().iter().find(|(_, s)| !s.test).map(|(e, s)| (e, s.clone()));
     if let Some((e, s)) = &store {
         let ids: Vec<String> = s.products.iter().map(|p| p.id.clone()).collect();
@@ -257,22 +305,38 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                         events.push(("restored".into(), Some(e), json!({"owned": owned})));
                     }
                 }
-                StoreResult::Entitlement { entitled, reason } => {
-                    status = if entitled {
-                        "entitled".into()
-                    } else {
-                        format!("not entitled: {}", reason.clone().unwrap_or_default())
-                    };
-                    events.push(("entitlement".into(), Some(e), json!({"entitled": entitled, "reason": reason})));
+                StoreResult::Entitlement { entitled, limited, reason } => {
+                    let (said, event) = entitlement(e, entitled, limited, reason);
+                    status = said;
+                    events.push(event);
                 }
             }
         }
-        if owned != s.owned || products != s.products || status != s.status || pending != s.pending || listed != s.listed {
+        let platform = host.platform();
+        if owned != s.owned
+            || products != s.products
+            || status != s.status
+            || pending != s.pending
+            || listed != s.listed
+            || platform != s.platform
+        {
             ops.push(Op::Patch {
                 entity: e.into(),
                 component: "Store".into(),
-                value: json!({"owned": owned, "products": products, "status": status, "pending": pending, "listed": listed}),
+                value: json!({"owned": owned, "products": products, "status": status, "pending": pending, "listed": listed,
+                              "platform": platform}),
             });
+        }
+    } else if let Some((e, s)) = world.view::<Store>().iter().next().map(|(e, s)| (e, s.clone())) {
+        // A test store answers purchases inside the simulation, but the platform's word on the
+        // entitlement, and whose store it is, still reach the game.
+        for r in results {
+            if let StoreResult::Entitlement { entitled, limited, reason } = r {
+                events.push(entitlement(e, entitled, limited, reason).1);
+            }
+        }
+        if s.platform != host.platform() {
+            ops.push(Op::Patch { entity: e.into(), component: "Store".into(), value: json!({"platform": host.platform()}) });
         }
     }
     // Cloud save: remote values in, local changes out.
@@ -308,6 +372,85 @@ mod tests {
             .unwrap();
         w.set_json(e, "CloudSave", json!({"values": {"level": 3}})).unwrap();
         (w, e)
+    }
+
+    /// A host that records what it was given and answers with `results`.
+    #[derive(Default)]
+    struct Recorder {
+        achievements: Vec<String>,
+        results: Vec<StoreResult>,
+    }
+
+    impl StoreHost for Recorder {
+        fn submit(&mut self, _request: &StoreRequest, _products: &[String]) {}
+        fn poll(&mut self) -> Vec<StoreResult> {
+            std::mem::take(&mut self.results)
+        }
+        fn achievement(&mut self, id: &str) {
+            self.achievements.push(id.into());
+        }
+    }
+
+    #[test]
+    fn each_achievement_the_game_earns_goes_to_the_host_once() {
+        let (mut w, _) = world();
+        let (mut host, mut st) = (Recorder::default(), Services::default());
+        let earn = |w: &mut World, tick: u64, id: &str| {
+            w.resource_or_default::<velay_sim::Events>().events.push_back(velay_sim::Event {
+                tick,
+                kind: "achievement".into(),
+                entity: None,
+                name: None,
+                data: json!({"id": id}),
+            });
+        };
+        earn(&mut w, 3, "RUNG_10");
+        earn(&mut w, 3, "RUNG_EASY");
+        pump(&mut w, &mut host, &mut st);
+        pump(&mut w, &mut host, &mut st);
+        assert_eq!(host.achievements, ["RUNG_10", "RUNG_EASY"]);
+        earn(&mut w, 4, "RUNG_100");
+        pump(&mut w, &mut host, &mut st);
+        assert_eq!(host.achievements, ["RUNG_10", "RUNG_EASY", "RUNG_100"]);
+    }
+
+    #[test]
+    fn a_test_store_still_hears_the_entitlement_and_the_platform() {
+        let (mut w, e) = world();
+        let mut s = w.get::<Store>(e).unwrap();
+        s.test = true;
+        w.insert(e, s);
+        struct Meta(Vec<StoreResult>);
+        impl StoreHost for Meta {
+            fn submit(&mut self, _: &StoreRequest, _: &[String]) {}
+            fn poll(&mut self) -> Vec<StoreResult> {
+                std::mem::take(&mut self.0)
+            }
+            fn platform(&self) -> &'static str {
+                "meta"
+            }
+        }
+        let mut host = Meta(vec![StoreResult::Entitlement { entitled: false, limited: false, reason: Some("not_entitled".into()) }]);
+        let (_, events) = pump(&mut w, &mut host, &mut Services::default());
+        assert_eq!(events[0].2["state"], "refused");
+        assert_eq!(w.get::<Store>(e).unwrap().platform, "meta");
+    }
+
+    #[test]
+    fn the_entitlement_lands_as_an_event_with_its_state() {
+        let (mut w, e) = world();
+        let (mut host, mut st) = (Recorder::default(), Services::default());
+        for (result, state) in [
+            (StoreResult::Entitlement { entitled: false, limited: true, reason: Some("timeout".into()) }, "limited"),
+            (StoreResult::Entitlement { entitled: false, limited: false, reason: Some("not_entitled".into()) }, "refused"),
+            (StoreResult::Entitlement { entitled: true, limited: false, reason: None }, "entitled"),
+        ] {
+            host.results.push(result);
+            let (_, events) = pump(&mut w, &mut host, &mut st);
+            assert_eq!(events[0].0, "entitlement");
+            assert_eq!(events[0].2["state"], state);
+            assert!(w.get::<Store>(e).unwrap().status.starts_with(state));
+        }
     }
 
     /// Until the platform has listed what is owned, an empty list means "not known"; once it

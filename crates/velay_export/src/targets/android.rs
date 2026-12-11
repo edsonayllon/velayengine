@@ -68,6 +68,16 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
     if quest {
         let loader = openxr_loader(ctx)?;
         std::fs::copy(&loader, libdir.join("libopenxr_loader.so"))?;
+        // The Horizon Store (entitlement, purchases, achievements) through Meta's Platform SDK.
+        if ctx.cfg.meta_app_id.is_some() {
+            let platform = meta_platform_loader(ctx)?;
+            std::fs::copy(&platform, libdir.join("libovrplatformloader.so"))?;
+        }
+        if let Some(splash) = &ctx.cfg.quest.splash {
+            let from = ctx.project.join(splash);
+            std::fs::copy(&from, stage.join("assets").join(SPLASH_ASSET))
+                .with_context(|| format!("copying the Quest splash {}", from.display()))?;
+        }
     }
     if google_sign_in(ctx) {
         dex(ctx, &sdk, &stage)?;
@@ -216,6 +226,53 @@ fn openxr_loader(ctx: &Ctx) -> Result<PathBuf> {
     Ok(so)
 }
 
+/// Meta's Platform SDK for Android this engine binds (its C API), pinned by content.
+const PLATFORM_SDK_VERSION: &str = "77.0.1";
+const PLATFORM_SDK_AAR_SHA256: &str = "3d64b23d4cdfcc88a38758a7b403c5784eacc208b5ab6296e814e77dfa3fc9d3";
+/// Where the Quest splash goes in the APK, as Horizon OS looks for it.
+const SPLASH_ASSET: &str = "vr_splash.png";
+
+/// Meta's Platform SDK loader `.so` for a Quest build with `meta_app_id`:
+/// `$VELAY_META_PLATFORM_LOADER`, `<project>/android/libovrplatformloader.so`, or the pinned
+/// release, downloaded once from Maven Central and checked against its hash.
+fn meta_platform_loader(ctx: &Ctx) -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("VELAY_META_PLATFORM_LOADER")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([ctx.project.join("android/libovrplatformloader.so")])
+        .find(|p| p.exists())
+    {
+        return Ok(p);
+    }
+    let cache = ctx.engine.join("target/velay-export/cache").join(format!("meta-platform-sdk-{PLATFORM_SDK_VERSION}"));
+    let so = cache.join("jni/arm64-v8a/libovrplatformloader.so");
+    if so.exists() {
+        return Ok(so);
+    }
+    let offline = "put libovrplatformloader.so (arm64-v8a) at <project>/android/ or set VELAY_META_PLATFORM_LOADER";
+    std::fs::create_dir_all(&cache)?;
+    let aar = cache.join("platform-sdk.aar");
+    let url = format!(
+        "https://repo1.maven.org/maven2/com/meta/horizon/platform/ovr/android-platform-sdk/{v}/android-platform-sdk-{v}.aar",
+        v = PLATFORM_SDK_VERSION
+    );
+    util::run(Command::new("curl").args(["-fsSL", "--max-time", "120", "-o"]).arg(&aar).arg(&url), mins(3))
+        .with_context(|| format!("couldn't download Meta's Platform SDK; to build offline, {offline}"))?;
+    let got = sha256(&aar)?;
+    if got != PLATFORM_SDK_AAR_SHA256 {
+        util::remove(&aar)?;
+        anyhow::bail!(
+            "the downloaded Platform SDK doesn't match its pinned hash (got {got}); nothing was used. To supply one yourself, {offline}"
+        );
+    }
+    util::run(
+        Command::new("unzip").arg("-qo").arg(&aar).arg("jni/arm64-v8a/libovrplatformloader.so").arg("-d").arg(&cache),
+        mins(1),
+    )?;
+    anyhow::ensure!(so.exists(), "the Platform SDK archive has no arm64-v8a loader");
+    Ok(so)
+}
+
 /// A file's SHA-256, by the system tool (`shasum` on macOS, `sha256sum` on Linux).
 fn sha256(file: &Path) -> Result<String> {
     let out = util::output(Command::new("shasum").args(["-a", "256"]).arg(file), mins(1))
@@ -283,8 +340,9 @@ fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
         mins(2),
     )?;
     let unsigned = work.join("unsigned.apk");
-    let target_sdk =
-        version_key(&platform.file_name().unwrap_or_default().to_string_lossy()).first().copied().unwrap_or(35);
+    let target_sdk = ctx.cfg.android_target_api.map(u64::from).unwrap_or_else(|| {
+        version_key(&platform.file_name().unwrap_or_default().to_string_lossy()).first().copied().unwrap_or(35)
+    });
     util::run(
         Command::new(tools.join("aapt2"))
             .arg("link")
@@ -314,19 +372,27 @@ fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
         mins(2),
     )?;
     let apk = ctx.out.join(format!("{}.apk", ctx.cfg.slug()));
+    // A release key's password goes to apksigner by the variable's name, never on the command
+    // line, which the export prints and the process list shows.
     let (keystore, pass, alias) = match std::env::var_os("VELAY_ANDROID_KEYSTORE") {
-        Some(k) => (
-            PathBuf::from(k),
-            std::env::var("VELAY_ANDROID_KEYSTORE_PASS").context("set VELAY_ANDROID_KEYSTORE_PASS")?,
-            std::env::var("VELAY_ANDROID_KEY_ALIAS").unwrap_or_else(|_| "release".into()),
-        ),
-        None => (debug_keystore()?, "android".into(), "androiddebugkey".into()),
+        Some(k) => {
+            anyhow::ensure!(
+                std::env::var_os("VELAY_ANDROID_KEYSTORE_PASS").is_some(),
+                "set VELAY_ANDROID_KEYSTORE_PASS"
+            );
+            (
+                PathBuf::from(k),
+                "env:VELAY_ANDROID_KEYSTORE_PASS".to_string(),
+                std::env::var("VELAY_ANDROID_KEY_ALIAS").unwrap_or_else(|_| "release".into()),
+            )
+        }
+        None => (debug_keystore()?, "pass:android".into(), "androiddebugkey".into()),
     };
     util::run(
         Command::new(tools.join("apksigner"))
             .args(["sign", "--ks"])
             .arg(&keystore)
-            .args(["--ks-key-alias", &alias, "--ks-pass", &format!("pass:{pass}"), "--out"])
+            .args(["--ks-key-alias", &alias, "--ks-pass", &pass, "--out"])
             .arg(&apk)
             .arg(&aligned),
         mins(3),
@@ -357,8 +423,8 @@ fn debug_keystore() -> Result<PathBuf> {
     Ok(ks)
 }
 
-/// A dev build serves agents over TCP, which Android refuses without this; store builds don't
-/// ask for network access they don't use.
+/// A dev build serves agents over TCP, and Meta's Platform SDK talks to the store, which Android
+/// refuses without this; other store builds don't ask for network access they don't use.
 fn dev_permission(dev: bool) -> &'static str {
     if dev { "    <uses-permission android:name=\"android.permission.INTERNET\" />\n" } else { "" }
 }
@@ -377,13 +443,15 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
         (_, Orientation::Portrait) => "sensorPortrait",
         (_, Orientation::Any) => "fullSensor",
     };
+    let q = &c.quest;
     let (xr_head, xr_app, xr_intent) = if quest {
         (
-            r#"    <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
+            format!(
+                r#"    <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
-    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
-    <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="{passthrough}" />
+{boundaryless}    <uses-feature android:name="oculus.software.handtracking" android:required="false" />
     <uses-feature android:name="com.oculus.feature.RENDER_MODEL" android:required="false" />
     <uses-permission android:name="com.oculus.permission.RENDER_MODEL" />
     <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
@@ -394,15 +462,38 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
         </intent>
     </queries>
 "#,
-            r#"        <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s" />
+                passthrough = q.passthrough_required,
+                boundaryless = if q.boundaryless {
+                    "    <uses-feature android:name=\"com.oculus.feature.BOUNDARYLESS_APP\" android:required=\"true\" />\n"
+                } else {
+                    ""
+                },
+            ),
+            // Focus-aware: the system menu opens over the game, which keeps drawing
+            // (`HostState::unfocused`), instead of the game being suspended.
+            format!(
+                r#"        <meta-data android:name="com.oculus.supportedDevices" android:value="{devices}" />
         <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0" />
-"#,
+        <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
+{splash}"#,
+                devices = xml_escape(&q.devices.join("|")),
+                splash = if q.splash.is_some() {
+                    r#"        <meta-data android:name="com.oculus.ossplash" android:value="true" />
+        <meta-data android:name="com.oculus.ossplash.type" android:value="mono" />
+        <meta-data android:name="com.oculus.ossplash.colorspace" android:value="Rec.709" />
+        <meta-data android:name="com.oculus.ossplash.background" android:value="passthrough-contextual" />
+"#
+                } else {
+                    ""
+                },
+            ),
             r#"                <category android:name="com.oculus.intent.category.VR" />
                 <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
-"#,
+"#
+            .to_string(),
         )
     } else {
-        ("", "", "")
+        (String::new(), String::new(), String::new())
     };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -419,13 +510,14 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
         android:icon="@mipmap/ic_launcher"
         android:hasCode="{has_code}"
         android:extractNativeLibs="false"
+        android:allowBackup="true"
         android:appCategory="game"
         android:isGame="true">
 {xr_app}        <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
             android:launchMode="singleTask"
-            android:screenOrientation="{orientation}"
+{recents}            android:screenOrientation="{orientation}"
             android:resizeableActivity="false"
             android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
@@ -438,7 +530,9 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     </application>
 </manifest>
 "#,
-        dev_net = dev_permission(ctx.opts.dev),
+        dev_net = dev_permission(ctx.opts.dev || (quest && c.meta_app_id.is_some())),
+        // A headset's recent apps would show a 2D thumbnail of an immersive game.
+        recents = if quest { "            android:excludeFromRecents=\"true\"\n" } else { "" },
         has_code = google_sign_in(ctx),
         id = xml_escape(&c.app_id),
         build = c.build,
@@ -496,6 +590,29 @@ mod loader_tests {
             assert!(quest.contains(name), "{name} in the Quest manifest");
         }
         assert!(!manifest(&ctx(&[]), false).contains("com.oculus"), "a phone build names nothing of Meta's");
+        assert!(quest.contains(r#"com.oculus.vr.focusaware" android:value="true""#));
+        assert!(quest.contains(r#"android:excludeFromRecents="true""#) && quest.contains(r#"android:allowBackup="true""#));
+        assert!(quest.contains(r#"android:authorities="org.khronos.openxr.runtime_broker;"#));
+        assert!(quest.contains(r#"PASSTHROUGH" android:required="false""#), "optional unless the game says");
+        assert!(!quest.contains("BOUNDARYLESS") && !quest.contains("ossplash") && !quest.contains("INTERNET"));
+    }
+
+    #[test]
+    fn a_quest_game_chooses_its_devices_passthrough_splash_and_store() {
+        let mut c = ctx(&[]);
+        c.cfg.quest = crate::QuestConfig {
+            devices: vec!["quest3".into(), "quest3s".into()],
+            passthrough_required: true,
+            boundaryless: true,
+            splash: Some("splash.png".into()),
+        };
+        c.cfg.meta_app_id = Some("123".into());
+        let m = manifest(&c, true);
+        assert!(m.contains(r#"com.oculus.supportedDevices" android:value="quest3|quest3s""#));
+        assert!(m.contains(r#"PASSTHROUGH" android:required="true""#));
+        assert!(m.contains(r#"BOUNDARYLESS_APP" android:required="true""#));
+        assert!(m.contains(r#"com.oculus.ossplash.background" android:value="passthrough-contextual""#));
+        assert!(m.contains("android.permission.INTERNET"), "the Platform SDK talks to the store");
     }
 
     /// The Java half compiles against the real `android.jar` and dexes (when a JDK and the

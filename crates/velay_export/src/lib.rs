@@ -32,7 +32,7 @@ mod util;
 #[cfg(feature = "player")]
 pub mod player;
 
-pub use config::{ExportConfig, Orientation};
+pub use config::{ExportConfig, Orientation, QuestConfig};
 
 use anyhow::{Result, bail};
 use std::fmt;
@@ -168,6 +168,12 @@ pub struct ExportOptions {
     /// A dev build: the game embeds the engine server (`VELAY_DEV_ADDR`, default port 7878), so
     /// agents query, capture, inspect and tune it live on the device. Not for the web.
     pub dev: bool,
+    /// In place of `velay.json`'s (`--app-id`, `--name`, `--version`, `--build`): one project
+    /// makes a sideloaded dev build and the store's, or stamps the release's version.
+    pub app_id: Option<String>,
+    pub display_name: Option<String>,
+    pub version: Option<String>,
+    pub build: Option<u32>,
     /// Called by a `--dev --smoke` run while the game is up, with its engine server's address,
     /// the target's name and the project folder: the place for checks against the running game.
     pub on_running: Option<OnRunning>,
@@ -212,7 +218,19 @@ pub fn engine_dir() -> PathBuf {
 pub fn export(project: &Path, target: Target, opts: ExportOptions) -> Result<ExportReport> {
     let project =
         std::fs::canonicalize(project).map_err(|e| anyhow::anyhow!("project folder {}: {e}", project.display()))?;
-    let cfg = ExportConfig::load(&project)?;
+    let mut cfg = ExportConfig::load(&project)?;
+    if let Some(v) = &opts.app_id {
+        cfg.app_id = v.clone();
+    }
+    if let Some(v) = &opts.display_name {
+        cfg.display_name = v.clone();
+    }
+    if let Some(v) = &opts.version {
+        cfg.version = v.clone();
+    }
+    if let Some(v) = opts.build {
+        cfg.build = v;
+    }
     let out_root = opts.out.clone().unwrap_or_else(|| project.join("dist"));
     let out_root = if out_root.is_absolute() { out_root } else { std::env::current_dir()?.join(out_root) };
     let out = out_root.join(target.name());
@@ -236,6 +254,7 @@ pub fn export(project: &Path, target: Target, opts: ExportOptions) -> Result<Exp
 /// One-line help for every target, for the CLI.
 pub const HELP: &str = "\
 velay export <target> [--release] [--dev] [--out DIR] [--generate-only] [--lib-only] [--smoke]
+                      [--app-id ID] [--name NAME] [--version X.Y.Z] [--build N]
 
 TARGETS
   macos          Name.app for Apple silicon (Metal), ad-hoc signed
@@ -252,7 +271,8 @@ TARGETS
 
 The project's world.json and assets/ ship as `project/` inside the build; the game starts in
 play mode. Settings live in velay.json under \"export\" (app_id, display_name, version, build,
-icon, orientation, game, steam_app_id). Output goes to <project>/dist/<target>/.
+icon, orientation, game, steam_app_id); --app-id, --name, --version and --build stand in
+for theirs. Output goes to <project>/dist/<target>/.
 
 --dev embeds the engine server in the game (port 7878, or VELAY_DEV_ADDR), so agents query,
 capture, inspect and tune the running game on the device with `session: \"device\"`.

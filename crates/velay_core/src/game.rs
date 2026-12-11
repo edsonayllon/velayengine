@@ -121,6 +121,9 @@ impl XrHand {
 ///   follows on a later tick.
 /// - `rumble {strength, seconds}`: buzzes the gamepad in use (`strength` 0...1). Nothing
 ///   happens without a pad or a motor.
+/// - `quit {}`: the game ends itself (a store refused this copy, a Quit button). A headset ends
+///   the session and the app; the play window and a phone, where a game doesn't close itself,
+///   carry on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct HostState {
@@ -155,6 +158,16 @@ pub struct HostState {
     /// in its save, and then neither ticks nor draws it until it is back (it may never be: a
     /// system can end a game in the background without a word). False in the foreground.
     pub backgrounded: bool,
+    /// Something of the system's is over the game while it stays on show: in a headset, the
+    /// system menu, a dialog or another app's panel has taken input (the OpenXR session is
+    /// visible but not focused). The game goes on ticking and drawing, but its hands, pointers
+    /// and buttons are withheld until focus is back; a game pauses its clock and saves, as for
+    /// `backgrounded`. False while the game has input.
+    pub unfocused: bool,
+    /// The game runs from a development build (`velay export --dev`, the play window): a game
+    /// may be lenient where a store build must be strict, e.g. only note that a sideloaded copy
+    /// the store doesn't know isn't entitled. False in a store build and in headless runs.
+    pub development: bool,
 }
 
 impl HostState {
@@ -176,6 +189,8 @@ pub enum HostRequest {
     /// tenth when left out). `hand` 0 or 1 buzzes that XR controller (left, right); left out, the
     /// pad in use, or in XR both controllers.
     Rumble { strength: f32, seconds: f32, hand: Option<u8> },
+    /// `quit {}`.
+    Quit,
 }
 
 impl HostRequest {
@@ -190,6 +205,7 @@ impl HostRequest {
                 seconds: data["seconds"].as_f64().unwrap_or(0.1) as f32,
                 hand: data["hand"].as_u64().filter(|h| *h < 2).map(|h| h as u8),
             }),
+            "quit" => Some(HostRequest::Quit),
             _ => None,
         }
     }
@@ -587,6 +603,7 @@ mod tests {
             Some(HostRequest::Rumble { strength: 0.2, seconds: 0.01, hand: Some(1) })
         );
         assert_eq!(read("rumble", &json!({"hand": 7})), Some(HostRequest::Rumble { strength: 1.0, seconds: 0.1, hand: None }));
+        assert_eq!(read("quit", &json!({})), Some(HostRequest::Quit));
         assert_eq!(read("fullscreen", &json!({})), None, "a request missing its value asks for nothing");
         assert_eq!(read("ui_click", &json!({"url": "https://example.com"})), None);
     }
@@ -596,7 +613,7 @@ mod tests {
         let json = serde_json::to_value(Input::default()).unwrap();
         assert!(json.get("host").is_none(), "{json}");
         let input: Input = serde_json::from_value(serde_json::json!({"host": {"utc_offset_minutes": -300}})).unwrap();
-        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300, safe_area: [0; 4], frame_ms: 0, frames_late: 0, backgrounded: false });
+        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300, safe_area: [0; 4], frame_ms: 0, frames_late: 0, backgrounded: false, unfocused: false, development: false });
         assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);
     }
 }

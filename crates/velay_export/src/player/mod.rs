@@ -171,7 +171,7 @@ impl Session {
     /// Runs as many fixed ticks as wall-clock time allows (at most 8, so a stall can't spiral).
     pub fn advance(&mut self, input: Input) {
         self.dev_before();
-        self.world.insert_resource(input);
+        self.world.insert_resource(stamped(input));
         let dt = self.dt();
         let now = self.t0.elapsed().as_secs_f64();
         let mut steps = 0;
@@ -195,7 +195,7 @@ impl Session {
         let now = self.t0.elapsed().as_secs_f64();
         let mut steps = 0;
         while self.accum + dt <= now && steps < 8 {
-            self.world.insert_resource(next());
+            self.world.insert_resource(stamped(next()));
             self.dev_record();
             self.schedule.step(&mut self.world);
             self.accum += dt;
@@ -238,11 +238,17 @@ impl Session {
 
     /// One fixed tick regardless of the clock (smoke tests, XR frame pacing).
     pub fn step(&mut self, input: Input) {
+        let leaving = input.host.backgrounded;
         self.dev_before();
-        self.world.insert_resource(input);
+        self.world.insert_resource(stamped(input));
         self.dev_record();
         self.schedule.step(&mut self.world);
         self.dev_after();
+        // The last tick before the background: what it saved is written now, as the next
+        // tick (which would write it) may never come.
+        if leaving {
+            self.flush_save();
+        }
     }
 
     /// Dev builds: records the input the next tick runs with.
@@ -737,7 +743,10 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         // SAFETY: the VM and activity pointers come from the running NativeActivity.
         match unsafe { meta::MetaStore::init(&id, app.vm_as_ptr(), app.activity_as_ptr()) } {
             Ok(m) => app_state.session.set_store(StoreHostKind::Direct(Box::new(m))),
-            Err(e) => log::error!("Meta Platform SDK: {e}"),
+            Err(e) => {
+                log::error!("Meta Platform SDK: {e}");
+                app_state.session.set_store(StoreHostKind::Direct(Box::new(meta::NoMetaStore::default())));
+            }
         }
     }
     let mut opts = velay_xr::XrOptions::desktop(bundle.name.clone());
@@ -749,6 +758,13 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         opts.android_sdk_version = app.config().sdk_version().max(0) as u32;
     }
     velay_xr::run(&mut app_state, opts)
+}
+
+/// The tick's input with what the player knows of its build: a `--dev` export is a
+/// development build (`HostState::development`).
+fn stamped(mut input: Input) -> Input {
+    input.host.development = cfg!(feature = "dev");
+    input
 }
 
 /// Generates the library entry points a runner crate exports, for game `$game`

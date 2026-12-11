@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn a_trackpad_and_the_hosts_facts_reach_the_tick() {
         let mut s = InputState::new(1000.0, 500.0);
-        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120, safe_area: [141, 0, 102, 0], frame_ms: 17, frames_late: 0, backgrounded: false };
+        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120, safe_area: [141, 0, 102, 0], frame_ms: 17, frames_late: 0, backgrounded: false, unfocused: false, development: false };
         s.mouse_moved(10.0, 20.0);
         s.wheel(10.0, 20.0, 0.0, 40.0);
         s.pan(10.0, 20.0, 3.0, -5.0);
@@ -406,7 +406,9 @@ mod tests {
                 safe_area: [141, 0, 102, 0],
                 frame_ms: 17,
                 frames_late: 0,
-                backgrounded: false
+                backgrounded: false,
+                unfocused: false,
+                development: false
             }
         );
         // The gestures are taken once; the host's facts stay.

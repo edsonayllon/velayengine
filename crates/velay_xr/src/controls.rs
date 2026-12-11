@@ -186,6 +186,30 @@ impl Controllers {
     }
 }
 
+/// Takes the hands, pointers and buttons out of `input` while the session has no input focus
+/// (the system menu is over the game), and says so; the head stays, so the game keeps drawing
+/// where it was.
+// Used by the session loop, which only builds where OpenXR runs.
+#[cfg_attr(not(any(target_os = "android", target_os = "linux", target_os = "windows")), allow(dead_code))]
+pub(crate) fn withhold(input: &mut velay_core::Input) {
+    input.held.clear();
+    input.axes.clear();
+    input.pointers.clear();
+    input.xr_hands.clear();
+    input.host.unfocused = true;
+}
+
+/// The last tick a leaving session gives the game: the last input without its hands, with
+/// `backgrounded` set so the game saves.
+// Used by the session loop, which only builds where OpenXR runs.
+#[cfg_attr(not(any(target_os = "android", target_os = "linux", target_os = "windows")), allow(dead_code))]
+pub(crate) fn leaving(last: &velay_core::Input) -> velay_core::Input {
+    let mut input = last.clone();
+    withhold(&mut input);
+    input.host.backgrounded = true;
+    input
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +275,32 @@ mod tests {
     fn deadzone_hides_drift() {
         let i = Controllers { stick: Vec2::new(0.05, -0.08), ..Default::default() }.input();
         assert_eq!((i.axis("move_x"), i.axis("move_y")), (0.0, 0.0));
+    }
+
+    fn busy() -> velay_core::Input {
+        let mut input = velay_core::Input::default();
+        input.held.insert("jump".into());
+        input.axes.insert("move_x".into(), 0.5);
+        input.pointers.push(velay_core::Pointer::default());
+        input.xr_hands.push(velay_core::XrHand::default());
+        input.head = Some(velay_core::HeadPose { position: [0.0, 1.6, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] });
+        input
+    }
+
+    #[test]
+    fn an_unfocused_session_withholds_the_hands_but_keeps_the_head() {
+        let mut input = busy();
+        withhold(&mut input);
+        assert!(input.held.is_empty() && input.axes.is_empty() && input.pointers.is_empty());
+        assert!(input.xr_hands.is_empty());
+        assert!(input.host.unfocused && !input.host.backgrounded);
+        assert!(input.head.is_some());
+    }
+
+    #[test]
+    fn a_leaving_session_ticks_once_more_backgrounded() {
+        let input = leaving(&busy());
+        assert!(input.host.backgrounded && input.host.unfocused);
+        assert!(input.pointers.is_empty() && input.head.is_some());
     }
 }

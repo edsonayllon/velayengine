@@ -570,6 +570,13 @@ fn export(args: &Args) -> Result<()> {
         smoke: args.has("smoke"),
         jobs: args.flag("jobs").and_then(|j| j.parse().ok()),
         dev: args.has("dev"),
+        app_id: args.flag("app-id").map(String::from),
+        display_name: args.flag("name").map(String::from),
+        version: args.flag("version").map(String::from),
+        build: match args.flag("build") {
+            Some(b) => Some(b.parse().map_err(|_| anyhow::anyhow!("--build wants a whole number, not {b:?}"))?),
+            None => None,
+        },
         on_running: Some(on_target::suite),
     };
     let r = velay_export::export(&args.project_root()?, velay_export::Target::parse(target)?, opts)?;
@@ -601,6 +608,7 @@ fn web(args: &Args) -> Result<()> {
             jobs: args.flag("jobs").and_then(|j| j.parse().ok()),
             dev: false,
             on_running: None,
+            ..Default::default()
         };
         velay_export::export(&root, velay_export::Target::Web, opts)?;
     }

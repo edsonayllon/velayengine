@@ -48,6 +48,10 @@ struct Api {
     get_purchase: Option<unsafe extern "C" fn(Handle) -> Handle>,
     purchase_str_id: Option<unsafe extern "C" fn(Handle) -> *const c_char>,
     consume: Option<unsafe extern "C" fn(*const c_char) -> Request>,
+    /// An error's code, to tell a network error from a refusal (optional, as above).
+    error_code: Option<unsafe extern "C" fn(Handle) -> c_int>,
+    /// Achievements (optional: a loader without them still sells).
+    unlock_achievement: Option<unsafe extern "C" fn(*const c_char) -> Request>,
 }
 
 impl Api {
@@ -95,6 +99,8 @@ impl Api {
             get_purchase: opt!("ovr_Message_GetPurchase"),
             purchase_str_id: opt!("ovr_Purchase_GetPurchaseStrID"),
             consume: opt!("ovr_IAP_ConsumePurchase"),
+            error_code: opt!("ovr_Error_GetCode"),
+            unlock_achievement: opt!("ovr_Achievements_Unlock"),
             init_android: sym!("ovr_PlatformInitializeAndroid"),
             is_viewer_entitled: sym!("ovr_Entitlement_GetIsViewerEntitled"),
             products_by_sku: sym!("ovr_IAP_GetProductsBySKU"),
@@ -127,12 +133,165 @@ enum Pending {
     Products,
     Purchases { restored: bool },
     Checkout(String),
+    Achievement(String),
 }
 
 /// The Meta Platform SDK as a store.
 pub struct MetaStore {
     api: Api,
     pending: BTreeMap<Request, Pending>,
+    check: EntitlementCheck,
+    achievements: Achievements,
+    started: web_time::Instant,
+}
+
+/// The Platform SDK's error code for a network error: it says nothing about the entitlement.
+const NETWORK_ERROR: c_int = 3;
+/// Meta wants the check made within 10 s of launch (VRC.Quest.Security.1); with no answer by
+/// then the game goes on limited.
+const ENTITLEMENT_TIMEOUT: f64 = 10.0;
+/// Seconds between tries while limited by a timeout or a network error, and before an
+/// achievement the store turned down goes again.
+const RETRY_INTERVAL: f64 = 30.0;
+
+/// The entitlement check's rules, apart from the SDK so they can be tested: asked at launch;
+/// an answer without an error is entitled, a network error is limited and asked again, any
+/// other error is a refusal; no answer in [`ENTITLEMENT_TIMEOUT`] is limited, asked again every
+/// [`RETRY_INTERVAL`], and a late answer still counts. Entitled and refused are final.
+#[derive(Debug, Default)]
+struct EntitlementCheck {
+    /// When the request in flight was made (seconds), if one is.
+    asked_at: Option<f64>,
+    /// The request in flight has been reported as timed out.
+    timed_out: bool,
+    retry_at: Option<f64>,
+    settled: bool,
+    entitled: bool,
+}
+
+impl EntitlementCheck {
+    /// The request was made at `now`.
+    fn asked(&mut self, now: f64) {
+        self.asked_at = Some(now);
+        self.timed_out = false;
+        self.retry_at = None;
+    }
+
+    /// The SDK answered: `error` is its code and message.
+    fn answer(&mut self, now: f64, error: Option<(c_int, String)>) -> Option<StoreResult> {
+        if self.settled {
+            return None;
+        }
+        self.asked_at = None;
+        Some(match error {
+            None => {
+                self.settled = true;
+                self.entitled = true;
+                log::info!("Meta entitlement: entitled");
+                StoreResult::Entitlement { entitled: true, limited: false, reason: None }
+            }
+            Some((NETWORK_ERROR, message)) => {
+                log::warn!("Meta entitlement: a network error ({message}); trying again in {RETRY_INTERVAL} s");
+                self.retry_at = Some(now + RETRY_INTERVAL);
+                StoreResult::Entitlement { entitled: false, limited: true, reason: Some("network_error".into()) }
+            }
+            Some((code, message)) => {
+                self.settled = true;
+                log::error!("Meta entitlement: not entitled ({code}: {message})");
+                StoreResult::Entitlement { entitled: false, limited: false, reason: Some("not_entitled".into()) }
+            }
+        })
+    }
+
+    /// The player is entitled (the only state achievements go out in).
+    fn settled_entitled(&self) -> bool {
+        self.settled && self.entitled
+    }
+
+    /// Time passing: a timeout to report, and whether to ask again now.
+    fn tick(&mut self, now: f64) -> (Option<StoreResult>, bool) {
+        if self.settled {
+            return (None, false);
+        }
+        let mut report = None;
+        if let Some(at) = self.asked_at
+            && !self.timed_out
+            && now - at >= ENTITLEMENT_TIMEOUT
+        {
+            log::warn!("Meta entitlement: no answer in {ENTITLEMENT_TIMEOUT} s; going on limited");
+            self.timed_out = true;
+            self.retry_at = Some(now + RETRY_INTERVAL);
+            report = Some(StoreResult::Entitlement { entitled: false, limited: true, reason: Some("timeout".into()) });
+        }
+        let again = self.retry_at.is_some_and(|t| now >= t);
+        (report, again)
+    }
+}
+
+/// Achievements waiting for the store: sent one at a time once the player is entitled; one the
+/// store turned down goes again after [`RETRY_INTERVAL`].
+#[derive(Debug, Default)]
+struct Achievements {
+    queue: Vec<String>,
+    sent: std::collections::BTreeSet<String>,
+    in_flight: Option<String>,
+    retry_at: Option<f64>,
+}
+
+impl Achievements {
+    fn add(&mut self, id: &str) {
+        if !id.is_empty() && !self.sent.contains(id) && self.in_flight.as_deref() != Some(id) && !self.queue.iter().any(|q| q == id) {
+            self.queue.push(id.to_string());
+        }
+    }
+
+    /// The next one to send now, if any.
+    fn next(&mut self, now: f64, entitled: bool) -> Option<String> {
+        if !entitled || self.in_flight.is_some() || self.retry_at.is_some_and(|t| now < t) || self.queue.is_empty() {
+            return None;
+        }
+        self.retry_at = None;
+        let id = self.queue.remove(0);
+        self.in_flight = Some(id.clone());
+        Some(id)
+    }
+
+    fn answered(&mut self, now: f64, id: &str, error: Option<String>) {
+        if self.in_flight.as_deref() == Some(id) {
+            self.in_flight = None;
+        }
+        match error {
+            None => {
+                log::info!("Meta achievement {id} unlocked");
+                self.sent.insert(id.to_string());
+            }
+            Some(e) => {
+                log::warn!("Meta achievement {id}: {e}; trying again in {RETRY_INTERVAL} s");
+                self.queue.push(id.to_string());
+                self.retry_at = Some(now + RETRY_INTERVAL);
+            }
+        }
+    }
+}
+
+/// A Quest store that couldn't start (no loader, a failed init): it tells the game once that the
+/// entitlement is limited, so the game goes on without the store, and sells nothing.
+#[derive(Default)]
+pub struct NoMetaStore {
+    told: bool,
+}
+
+impl StoreHost for NoMetaStore {
+    fn platform(&self) -> &'static str {
+        "meta"
+    }
+    fn submit(&mut self, _request: &StoreRequest, _products: &[String]) {}
+    fn poll(&mut self) -> Vec<StoreResult> {
+        if std::mem::replace(&mut self.told, true) {
+            return Vec::new();
+        }
+        vec![StoreResult::Entitlement { entitled: false, limited: true, reason: Some("init_failed".into()) }]
+    }
 }
 
 fn text(p: *const c_char) -> String {
@@ -188,23 +347,51 @@ impl MetaStore {
         if r != 0 {
             return Err(format!("ovr_PlatformInitializeAndroid failed ({r}); check export.meta_app_id"));
         }
-        let mut s = MetaStore { api, pending: BTreeMap::new() };
-        // SAFETY: the SDK is initialised.
-        let req = unsafe { (s.api.is_viewer_entitled)() };
-        s.pending.insert(req, Pending::Entitlement);
+        let mut s = MetaStore {
+            api,
+            pending: BTreeMap::new(),
+            check: EntitlementCheck::default(),
+            achievements: Achievements::default(),
+            started: web_time::Instant::now(),
+        };
+        s.ask_entitlement();
         let req = unsafe { (s.api.viewer_purchases)() };
         s.pending.insert(req, Pending::Purchases { restored: false });
         Ok(s)
     }
 
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    fn ask_entitlement(&mut self) {
+        // SAFETY: the SDK is initialised (MetaStore only exists after init).
+        let req = unsafe { (self.api.is_viewer_entitled)() };
+        self.pending.insert(req, Pending::Entitlement);
+        let now = self.now();
+        self.check.asked(now);
+    }
+
     /// Turns one SDK message into a result, given what its request was for.
-    fn translate(&self, kind: &Pending, msg: Handle) -> Option<StoreResult> {
+    fn translate(&mut self, kind: &Pending, msg: Handle) -> Option<StoreResult> {
+        let now = self.now();
         let api = &self.api;
         // SAFETY: `msg` is a live message from ovr_PopMessage, freed by the caller afterwards.
         unsafe {
             let error = (api.is_error)(msg).then(|| text((api.error_message)((api.get_error)(msg))));
             Some(match kind {
-                Pending::Entitlement => StoreResult::Entitlement { entitled: error.is_none(), reason: error },
+                Pending::Entitlement => {
+                    let code = match (api.is_error)(msg) {
+                        true => api.error_code.map_or(0, |code| code((api.get_error)(msg))),
+                        false => 0,
+                    };
+                    return self.check.answer(now, error.map(|e| (code, e)));
+                }
+                Pending::Achievement(id) => {
+                    let id = id.clone();
+                    self.achievements.answered(now, &id, error);
+                    return None;
+                }
                 Pending::Checkout(sku) => match error {
                     None => {
                         // The purchase id is the receipt a server checks with Meta's API.
@@ -297,8 +484,33 @@ impl StoreHost for MetaStore {
         }
     }
 
+    fn platform(&self) -> &'static str {
+        "meta"
+    }
+
+    fn achievement(&mut self, id: &str) {
+        if self.api.unlock_achievement.is_none() {
+            log::warn!("Meta achievement {id}: this Platform SDK loader has no ovr_Achievements_Unlock");
+            return;
+        }
+        self.achievements.add(id);
+    }
+
     fn poll(&mut self) -> Vec<StoreResult> {
         let mut out = Vec::new();
+        let now = self.now();
+        let (report, again) = self.check.tick(now);
+        out.extend(report);
+        if again {
+            self.ask_entitlement();
+        }
+        if let (Some(unlock), Some(id)) = (self.api.unlock_achievement, self.achievements.next(now, self.check.settled_entitled()))
+            && let Ok(name) = CString::new(id.as_str())
+        {
+            // SAFETY: the SDK is initialised; `name` outlives the call.
+            let r = unsafe { unlock(name.as_ptr()) };
+            self.pending.insert(r, Pending::Achievement(id));
+        }
         loop {
             // SAFETY: the SDK is initialised; each popped message is freed below.
             let msg = unsafe { (self.api.pop_message)() };
@@ -330,5 +542,72 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("ship Meta's Platform SDK loader"), "{err}");
+    }
+
+    fn state(r: Option<StoreResult>) -> &'static str {
+        match r {
+            Some(StoreResult::Entitlement { entitled: true, .. }) => "entitled",
+            Some(StoreResult::Entitlement { limited: true, .. }) => "limited",
+            Some(StoreResult::Entitlement { .. }) => "refused",
+            _ => "none",
+        }
+    }
+
+    #[test]
+    fn an_answer_without_an_error_is_entitled_and_final() {
+        let mut c = EntitlementCheck::default();
+        c.asked(0.0);
+        assert_eq!(state(c.answer(1.0, None)), "entitled");
+        assert!(c.settled_entitled());
+        assert_eq!(c.tick(100.0), (None, false), "nothing more once settled");
+        assert_eq!(state(c.answer(101.0, Some((7, "late".into())))), "none");
+    }
+
+    #[test]
+    fn an_error_is_a_refusal_but_a_network_error_is_tried_again() {
+        let mut c = EntitlementCheck::default();
+        c.asked(0.0);
+        assert_eq!(state(c.answer(1.0, Some((NETWORK_ERROR, "offline".into())))), "limited");
+        assert_eq!(c.tick(30.0).1, false);
+        assert_eq!(c.tick(31.0).1, true, "asked again after {RETRY_INTERVAL} s");
+        c.asked(31.0);
+        assert_eq!(state(c.answer(32.0, Some((1, "not entitled".into())))), "refused");
+        assert!(!c.settled_entitled());
+        assert_eq!(c.tick(100.0), (None, false));
+    }
+
+    #[test]
+    fn no_answer_in_ten_seconds_is_limited_and_a_late_one_still_counts() {
+        let mut c = EntitlementCheck::default();
+        c.asked(0.0);
+        assert_eq!(c.tick(9.9).0, None);
+        assert_eq!(state(c.tick(10.0).0), "limited");
+        assert_eq!(c.tick(11.0).0, None, "said once");
+        assert_eq!(state(c.answer(12.0, None)), "entitled");
+        assert_eq!(c.tick(45.0), (None, false), "and no retry once it came");
+    }
+
+    #[test]
+    fn achievements_wait_for_the_entitlement_and_go_one_at_a_time() {
+        let mut a = Achievements::default();
+        a.add("RUNG_10");
+        a.add("RUNG_10");
+        a.add("RUNG_EASY");
+        assert_eq!(a.next(0.0, false), None, "not before the player is entitled");
+        assert_eq!(a.next(0.0, true).as_deref(), Some("RUNG_10"));
+        assert_eq!(a.next(0.0, true), None, "one in flight at a time");
+        a.answered(1.0, "RUNG_10", None);
+        a.add("RUNG_10");
+        assert_eq!(a.next(1.0, true).as_deref(), Some("RUNG_EASY"), "an unlocked one isn't sent again");
+        a.answered(2.0, "RUNG_EASY", Some("busy".into()));
+        assert_eq!(a.next(3.0, true), None, "a refused one waits");
+        assert_eq!(a.next(32.0, true).as_deref(), Some("RUNG_EASY"));
+    }
+
+    #[test]
+    fn a_store_that_could_not_start_says_limited_once() {
+        let mut s = NoMetaStore::default();
+        assert_eq!(state(s.poll().pop()), "limited");
+        assert!(s.poll().is_empty());
     }
 }

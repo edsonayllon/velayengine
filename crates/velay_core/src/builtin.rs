@@ -2063,6 +2063,10 @@ pub struct Store {
     /// remembers a purchase should keep it. Once it has, a product missing from `owned` is not
     /// owned (never bought, or refunded).
     pub listed: bool,
+    /// Whose store the platform has (written by the store, a test one included): `meta` on a
+    /// Quest, `app_store` on Apple devices; empty where there is none. A game whose products
+    /// go by other ids in each store lists the ones this store sells.
+    pub platform: String,
 }
 component!(Store, "Store");
 

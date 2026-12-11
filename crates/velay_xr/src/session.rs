@@ -543,28 +543,47 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     let mut swapchain: Option<Swapchain> = None;
     let mut events = xr::EventDataBuffer::new();
     let mut running = false;
+    // The session has input focus (FOCUSED); only VISIBLE while the system menu or a dialog is
+    // over the game, whose input is then withheld (`HostState::unfocused`).
+    let mut focused = false;
+    // The last tick's input, for the last tick a stopping session gives the game.
+    let mut last_input = velay_core::Input::default();
     // The rig is placed once (and on recenter) from the world's camera, not every frame, so a
     // moving game camera doesn't drag the player's head around.
     let mut rig: Option<Rig> = None;
     loop {
         if !app.pump() {
             log::info!("XR: the platform is closing the app");
+            if running {
+                app.update(crate::controls::leaving(&last_input));
+            }
             return Ok(());
         }
         while let Some(event) = instance.poll_event(&mut events).map_err(xr_err("poll"))? {
             match event {
                 xr::Event::SessionStateChanged(e) => {
                     log::info!("XR session {:?}", e.state());
+                    focused = e.state() == xr::SessionState::FOCUSED;
                     match e.state() {
                         xr::SessionState::READY => {
                             session.begin(VIEW_TYPE).map_err(xr_err("begin"))?;
                             running = true;
                         }
                         xr::SessionState::STOPPING => {
+                            // The headset is off or the app is going away: one last tick to
+                            // save in (`HostState::backgrounded`), then no more until it's back.
+                            if running {
+                                app.update(crate::controls::leaving(&last_input));
+                            }
                             session.end().map_err(xr_err("end"))?;
                             running = false;
                         }
-                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => return Ok(()),
+                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                            if running {
+                                app.update(crate::controls::leaving(&last_input));
+                            }
+                            return Ok(());
+                        }
                         _ => {}
                     }
                 }
@@ -603,10 +622,27 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         for (h, loaded) in models.loaded().into_iter().enumerate() {
             controllers.hands[h].model = loaded && !bare[h];
         }
-        app.update(controllers.input_with(&input_rig, was_selected));
+        let mut input = controllers.input_with(&input_rig, was_selected);
+        if !focused {
+            crate::controls::withhold(&mut input);
+            controllers.select = [false; 2];
+        }
+        last_input = input.clone();
+        app.update(input);
         for request in app.host_requests() {
-            if let velay_core::HostRequest::Rumble { strength, seconds, hand } = request {
-                actions.buzz(&session, hand, strength, seconds);
+            match request {
+                velay_core::HostRequest::Rumble { strength, seconds, hand } => {
+                    actions.buzz(&session, hand, strength, seconds);
+                }
+                // The session stops (a last tick to save in), then exits, and the app with it.
+                velay_core::HostRequest::Quit => {
+                    log::info!("XR: the game asked to quit");
+                    if let Err(e) = session.request_exit() {
+                        log::warn!("XR: request_exit: {e}");
+                        return Ok(());
+                    }
+                }
+                _ => {}
             }
         }
         was_selected = controllers.select;
@@ -723,3 +759,4 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         }
     }
 }
+

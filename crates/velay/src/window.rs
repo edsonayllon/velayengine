@@ -116,6 +116,8 @@ pub(crate) fn answer(request: HostRequest, window: Option<&Window>) {
             #[cfg(target_os = "android")]
             let _ = (strength, seconds);
         }
+        // The play window runs the game being made; it stays open.
+        HostRequest::Quit => log::info!("the game asked to quit"),
     }
 }
 
@@ -139,6 +141,9 @@ pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
         frame_ms: 0,
         frames_late: 0,
         backgrounded: false,
+        unfocused: false,
+        // The play window runs the game being made.
+        development: true,
     }
 }
 
