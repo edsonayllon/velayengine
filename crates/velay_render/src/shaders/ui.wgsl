@@ -402,24 +402,8 @@ fn vein_path(h: vec2f, s: u32) -> VeinPath {
     return VeinPath(vec4f(a, b), vein_twig(a, dir, len, 0, s), vein_twig(a, dir, len, 1, s));
 }
 
-// The distance to branch `k` of a vein: it leaves the vein at `twig.xy` heading `twig.zw`,
-// wanders, and tapers out.
-fn twig_d(p: vec2f, twig: vec4f, k: i32, short: f32, weight: f32, s: u32) -> f32 {
-    let reach = short * (0.1 + 0.24 * lattice(vec2i(7, k), s));
-    let rel = p - twig.xy;
-    let u = dot(rel, twig.zw) / reach;
-    let side = dot(rel, vec2f(-twig.w, twig.z));
-    // Most pixels are nowhere near it.
-    if (u < 0.0 || u > 1.0 || abs(side) > 0.3 * reach + weight) {
-        return 1e6;
-    }
-    let v = side - reach * u * (0.22 * wave(u * 2.2, 5 + k, s) + 0.06 * wave(u * 7.0, 7 + k, s));
-    let taper = clamp((1.0 - u) * 3.0, 0.0, 1.0) * clamp(0.65 + 0.35 * wave(u * 6.0, 9 + k, s), 0.2, 1.0);
-    return abs(v) - 0.5 * max(0.6 * weight * taper, 1.0);
-}
-
-// Veins (`veins`): the distance to a crack `weight` pixels thick at its widest that crosses the
-// panel from one side to another, swelling and pinching, with two finer branches that taper out.
+// Veins (`veins`): the distance to a vein `weight` pixels thick at its widest that meanders across
+// the panel from one side to another, swelling and pinching.
 fn veins_d(i: VsOut, weight: f32, s: u32) -> f32 {
     let a = i.radii.xy;
     let len = max(length(i.radii.zw - a), 1.0);
@@ -430,13 +414,14 @@ fn veins_d(i: VsOut, weight: f32, s: u32) -> f32 {
     var y = dot(i.local - a, vec2f(-dir.y, dir.x)) - len * 0.15 * wave(t * 2.3, 0, s);
     var d = 1e6;
     if (abs(y) < len * 0.12 + weight) {
-        y -= len * (0.06 * wave(t * 5.1, 1, s) + 0.03 * wave(t * 11.0, 2, s) + 0.012 * wave(t * 25.0, 3, s) + 0.004 * wave(t * 61.0, 4, s));
+        // A meander, not a fracture: the finest wiggles are kept small, so the line flows.
+        y -= len * (0.06 * wave(t * 5.1, 1, s) + 0.03 * wave(t * 11.0, 2, s) + 0.005 * wave(t * 25.0, 3, s) + 0.0012 * wave(t * 61.0, 4, s));
         let swell = clamp(0.62 + 0.38 * wave(t * 9.0, 12, s), 0.2, 1.0);
         // Never thinner than a pixel, or a fine vein breaks into dots.
         d = abs(y) - 0.5 * max(weight * swell, 1.0);
     }
-    let short = 2.0 * min(i.half_size.x, i.half_size.y);
-    return min(d, min(twig_d(i.local, i.twig0, 0, short, weight, s), twig_d(i.local, i.twig1, 1, short, weight, s)));
+    // No branches: a vein that forks reads as lightning or cracked glass, not as stone.
+    return d;
 }
 
 // Tooth (`grain`), on a display colour: a fine weave lit from one side, as paper under a lamp,
@@ -488,12 +473,16 @@ fn clouded(c: vec3f, q: vec2f, amount: f32, s: u32) -> vec3f {
     let deep = c * 0.5;
     let pale = mix(c, vec3f(0.957, 0.937, 0.902), 0.62);
     let risen = mix(c, pale, 0.22);
-    var o = mix(c, deep, (1.0 - smoothstep(0.35, 0.43, f)) * 0.35);
-    o = mix(o, select(risen, deep, mottle < 0.0), min(abs(mottle) * 0.75, 1.0));
+    // Kept shallow: polished stone is even under what is written on it, and deep folds made
+    // near-black patches on a dark ground, so a digit sat on light here and dark there.
+    var o = mix(c, deep, (1.0 - smoothstep(0.35, 0.43, f)) * 0.15);
+    o = mix(o, select(risen, deep, mottle < 0.0), min(abs(mottle) * 0.3, 1.0));
     o = mix(o, risen, smoothstep(0.56, 0.62, f) * 0.6);
-    let turn = exp(-pow((f - 0.5) / 0.07, 2.0));
+    // The fine pale bands where the layers turn are what read as marble: drawn over a wider
+    // turn and a little stronger than the folds' shading.
+    let turn = exp(-pow((f - 0.5) / 0.12, 2.0));
     let ring = 0.5 + 0.5 * cos(f * 40.0 + w2.x * 4.0);
-    o = mix(o, pale, pow(ring, 10.0) * turn * 0.1);
+    o = mix(o, pale, pow(ring, 10.0) * turn * 0.22);
     return mix(c, o, amount);
 }
 
