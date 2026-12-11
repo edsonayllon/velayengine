@@ -424,6 +424,7 @@ impl Actions {
             select: [select(0), select(1)],
             head: locate(&tracking.head),
             hands: [hand(0), hand(1)],
+            frame_seconds: 0.0,
         }
     }
 }
@@ -581,7 +582,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         stream.begin().map_err(xr_err("begin frame"))?;
         session.sync_actions(&[(&actions.set).into()]).map_err(xr_err("sync actions"))?;
         let input_rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(app.world())));
-        let controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time, bare);
+        let mut controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time, bare);
+        controllers.frame_seconds = frame.predicted_display_period.as_nanos() as f32 * 1e-9;
         app.update(controllers.input_with(&input_rig, was_selected));
         for request in app.host_requests() {
             if let velay_core::HostRequest::Rumble { strength, seconds, hand } = request {

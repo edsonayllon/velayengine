@@ -10,6 +10,7 @@
 //! | right B / left menu | `confirm` |
 //! | each hand's aim pose + trigger (or hand-tracking pinch) | an `xr_aim` pointer (ids 10 left, 11 right) |
 //! | each hand whole: aim and grip poses, trigger, grip, A/X, B/Y, menu, stick | `Input::xr_hands` |
+//! | each hand's thumbstick | its aim pointer's `scroll`: a list under the beam scrolls, as under a wheel |
 //! | the headset | `Input::head` |
 //!
 //! Haptics go the other way: a `rumble` host request with a `hand` buzzes that controller.
@@ -95,10 +96,16 @@ pub struct Controllers {
     pub head: Option<Pose>,
     /// Each hand's own state (left, right).
     pub hands: [HandState; 2],
+    /// How long this frame is on the display (seconds): a stick's scroll is its speed times this.
+    pub frame_seconds: f32,
 }
 
 /// Small stick drift below this is ignored.
 pub const DEADZONE: f32 = 0.15;
+/// A thumbstick scrolls what its beam is on at this many pixels a second at full tilt (a wheel
+/// notch is 40), past [`SCROLL_DEAD`].
+pub const STICK_SCROLL: f32 = 600.0;
+pub const SCROLL_DEAD: f32 = 0.12;
 
 impl Controllers {
     /// The game input for this state.
@@ -131,11 +138,14 @@ impl Controllers {
                 (false, false) => PointerPhase::Hover,
             };
             let dir = w.orientation * Vec3::NEG_Z;
+            let stick = self.hands[hand].stick;
+            let scroll = if stick.length() > SCROLL_DEAD { stick * STICK_SCROLL * self.frame_seconds } else { Vec2::ZERO };
             input.pointers.push(Pointer {
                 id: HAND_POINTER[hand],
                 kind: PointerKind::XrAim,
                 phase,
                 ray: Some(PointerRay { origin: w.position.to_array(), dir: dir.to_array() }),
+                scroll: scroll.to_array(),
                 ..Default::default()
             });
         }
@@ -220,6 +230,18 @@ mod tests {
         let g = Vec3::from(h.grip.expect("the grip pose").position);
         assert!((g - rig.to_world(grip).position).length() < 1e-5);
         assert!(Controllers::default().input_with(&rig, [false, false]).xr_hands.is_empty());
+    }
+
+    #[test]
+    fn a_thumbstick_scrolls_under_its_beam() {
+        let rig = Rig { origin: Vec3::ZERO, yaw: 0.0 };
+        let aim = Pose { position: Vec3::new(0.2, 1.2, -0.3), orientation: glam::Quat::IDENTITY };
+        let pushed = HandState { stick: Vec2::new(0.0, 1.0), ..Default::default() };
+        let c = Controllers { aim: [None, Some(aim)], hands: [HandState::default(), pushed], frame_seconds: 0.01, ..Default::default() };
+        assert_eq!(c.input_with(&rig, [false, false]).pointers[0].scroll, [0.0, STICK_SCROLL * 0.01]);
+        let drift = HandState { stick: Vec2::new(0.1, 0.0), ..Default::default() };
+        let c = Controllers { hands: [HandState::default(), drift], ..c };
+        assert_eq!(c.input_with(&rig, [false, false]).pointers[0].scroll, [0.0, 0.0]);
     }
 
     #[test]
