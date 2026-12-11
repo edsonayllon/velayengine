@@ -73,6 +73,8 @@ pub struct HandState {
     pub menu: bool,
     pub stick: Vec2,
     pub stick_click: bool,
+    /// The runtime's model of this controller has loaded (`XrHand::MODEL_ASSETS`).
+    pub model: bool,
 }
 
 /// Controller state read this frame.
@@ -177,6 +179,7 @@ impl Controllers {
                 menu: h.menu,
                 stick: h.stick.to_array(),
                 stick_click: h.stick_click,
+                model: h.model,
             });
         }
         input

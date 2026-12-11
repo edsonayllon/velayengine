@@ -412,6 +412,7 @@ impl Actions {
                 menu: button(&self.menu, h),
                 stick: glam::Vec2::new(stick.x, stick.y),
                 stick_click: button(&self.stick_click, h),
+                model: false,
             }
         };
         Controllers {
@@ -457,6 +458,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     exts.fb_display_refresh_rate = available.fb_display_refresh_rate;
     // Mixed reality: the room behind the game when a world sets `Environment.passthrough`.
     exts.fb_passthrough = available.fb_passthrough;
+    // The runtime's own controller models, for a game to draw (`XrHand::model`).
+    exts.fb_render_model = available.fb_render_model;
     #[cfg(target_os = "android")]
     {
         exts.khr_android_create_instance = true;
@@ -516,6 +519,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     // Which hands are bare, asked again whenever the runtime says a profile changed (a controller
     // put down for hand tracking, or picked up).
     let mut bare = [false; 2];
+    let mut models = crate::models::Models::new(opts.asset_root.clone());
+    let mut models_now = true;
     if available.fb_display_refresh_rate {
         match session.enumerate_display_refresh_rates() {
             Ok(rates) => {
@@ -568,6 +573,7 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 xr::Event::ReferenceSpaceChangePending(_) => rig = None,
                 xr::Event::InteractionProfileChanged(_) => {
                     bare = actions.bare(&session);
+                    models_now = true;
                     log::info!("XR hands: left {}, right {}", kind(bare[0]), kind(bare[1]));
                 }
                 _ => {}
@@ -584,6 +590,10 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         let input_rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(app.world())));
         let mut controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time, bare);
         controllers.frame_seconds = frame.predicted_display_period.as_nanos() as f32 * 1e-9;
+        models.update(&instance, &session, controllers.frame_seconds, std::mem::take(&mut models_now));
+        for (h, loaded) in models.loaded().into_iter().enumerate() {
+            controllers.hands[h].model = loaded && !bare[h];
+        }
         app.update(controllers.input_with(&input_rig, was_selected));
         for request in app.host_requests() {
             if let velay_core::HostRequest::Rumble { strength, seconds, hand } = request {

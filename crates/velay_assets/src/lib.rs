@@ -278,18 +278,23 @@ fn read_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>> {
     read(&p).with_context(|| format!("cannot read {}", p.display()))
 }
 
+/// Texture extensions that name a texture's image only inside themselves.
+const IMAGE_EXTENSIONS: [&str; 2] = ["EXT_texture_webp", "KHR_texture_basisu"];
+
 /// Rewrites what the `gltf` crate can't parse into plain glTF, and returns the input untouched
-/// when there is nothing to rewrite. Today that is `EXT_texture_webp`: generators such as
-/// TRELLIS.2 name a texture's image only inside the extension and mark it required, which the
-/// parser rejects. The extension's image becomes the texture's `source` (the renderer decodes
-/// WebP), and the extension is dropped from `extensionsRequired`. Works on `.glb` and `.gltf`.
+/// when there is nothing to rewrite: texture extensions that name a texture's image only inside
+/// themselves and are marked required, which the parser rejects. `EXT_texture_webp` (generators
+/// such as TRELLIS.2) and `KHR_texture_basisu` (KTX2: an XR runtime's controller models). The
+/// extension's image becomes the texture's `source`, and the extension is dropped from
+/// `extensionsRequired`; an image the renderer can't decode leaves its material untextured.
+/// Works on `.glb` and `.gltf`.
 pub fn normalize_gltf(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     use std::borrow::Cow;
     let glb = bytes.len() >= 20 && &bytes[0..4] == b"glTF";
     let json_len = if glb { u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize } else { bytes.len() };
     let json_end = if glb { 20 + json_len } else { json_len };
     let Some(json) = bytes.get(if glb { 20 } else { 0 }..json_end) else { return Cow::Borrowed(bytes) };
-    if !json.windows(16).any(|w| w == b"EXT_texture_webp") {
+    if !IMAGE_EXTENSIONS.iter().any(|x| json.windows(x.len()).any(|w| w == x.as_bytes())) {
         return Cow::Borrowed(bytes);
     }
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(json) else { return Cow::Borrowed(bytes) };
@@ -297,7 +302,7 @@ pub fn normalize_gltf(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if let Some(textures) = v.get_mut("textures").and_then(|t| t.as_array_mut()) {
         for t in textures {
             if t.get("source").is_none()
-                && let Some(src) = t.pointer("/extensions/EXT_texture_webp/source").cloned()
+                && let Some(src) = IMAGE_EXTENSIONS.iter().find_map(|x| t.pointer(&format!("/extensions/{x}/source")).cloned())
             {
                 t["source"] = src;
                 changed = true;
@@ -306,7 +311,7 @@ pub fn normalize_gltf(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
     if let Some(req) = v.get_mut("extensionsRequired").and_then(|r| r.as_array_mut()) {
         let before = req.len();
-        req.retain(|e| e != "EXT_texture_webp");
+        req.retain(|e| !IMAGE_EXTENSIONS.iter().any(|x| e == x));
         changed |= req.len() != before;
     }
     if !changed {

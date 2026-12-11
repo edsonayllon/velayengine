@@ -365,7 +365,7 @@ fn dev_permission(dev: bool) -> &'static str {
 
 /// The manifest: NativeActivity loading `libvelay_game.so`, Vulkan required; Quest adds the
 /// OpenXR permissions, runtime-broker queries, head-tracking feature and the VR intent categories,
-/// and asks for passthrough and hand tracking. Horizon OS gives an app neither unless its manifest
+/// and asks for passthrough, hand tracking and the controllers' models. Horizon OS gives an app none unless its manifest
 /// names them: `XR_FB_passthrough` fails to start without the feature, and hands never arrive (no
 /// aim pose, no pinch) without the hand-tracking feature and permission. Both are optional, so the
 /// app still installs where they are off.
@@ -384,6 +384,8 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
     <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
     <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+    <uses-feature android:name="com.oculus.feature.RENDER_MODEL" android:required="false" />
+    <uses-permission android:name="com.oculus.permission.RENDER_MODEL" />
     <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
     <queries>
         <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
@@ -488,6 +490,8 @@ mod loader_tests {
             "oculus.software.handtracking",
             "com.oculus.permission.HAND_TRACKING",
             "com.oculus.handtracking.version",
+            "com.oculus.feature.RENDER_MODEL",
+            "com.oculus.permission.RENDER_MODEL",
         ] {
             assert!(quest.contains(name), "{name} in the Quest manifest");
         }

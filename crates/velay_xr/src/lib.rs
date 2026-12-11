@@ -20,6 +20,8 @@ pub mod controls;
 pub mod rig;
 
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+mod models;
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 mod session;
 
 use velay_core::{Input, World};

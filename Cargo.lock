@@ -6266,6 +6266,7 @@ dependencies = [
  "glam 0.34.2",
  "log",
  "openxr",
+ "velay_assets",
  "velay_core",
  "velay_render",
 ]

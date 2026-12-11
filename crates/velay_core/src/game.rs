@@ -96,6 +96,16 @@ pub struct XrHand {
     /// The thumbstick, -1..1, +x right and +y forward; and pressed in.
     pub stick: [f32; 2],
     pub stick_click: bool,
+    /// The runtime's own model of this controller has loaded: a glTF at
+    /// [`XrHand::MODEL_ASSETS`] for this side, to draw at the `grip` pose (Meta's, through
+    /// `XR_FB_render_model`). False for a bare hand and where the runtime has none.
+    pub model: bool,
+}
+
+impl XrHand {
+    /// Where the runtime's controller models are, as asset keys (left, right): a
+    /// `MeshSource::Asset` of one draws that controller once [`XrHand::model`] says it loaded.
+    pub const MODEL_ASSETS: [&'static str; 2] = ["xr/controller_left.glb", "xr/controller_right.glb"];
 }
 
 /// Facts about whatever is hosting the game (the play window, the studio, an exported player)
