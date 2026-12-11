@@ -33,6 +33,14 @@ pub trait XrApp {
     /// Called after each frame is drawn (both eyes), with the renderer that drew it: dev builds
     /// log its CPU and GPU times. Does nothing by default.
     fn rendered(&mut self, _renderer: &mut velay_render::Renderer) {}
+    /// Handles the platform's own events, once every turn of the loop, also while the session
+    /// waits to start. On Android this must drain the activity's lifecycle events: the Java side
+    /// waits for the app thread to take each one (start, resume, window created), so until it
+    /// does the activity never becomes ready and the runtime holds the session at `IDLE`.
+    /// Returns false when the platform is closing the app, which ends the session.
+    fn pump(&mut self) -> bool {
+        true
+    }
 }
 
 /// Session settings.

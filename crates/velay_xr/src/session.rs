@@ -449,6 +449,10 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     // moving game camera doesn't drag the player's head around.
     let mut rig: Option<Rig> = None;
     loop {
+        if !app.pump() {
+            log::info!("XR: the platform is closing the app");
+            return Ok(());
+        }
         while let Some(event) = instance.poll_event(&mut events).map_err(xr_err("poll"))? {
             match event {
                 xr::Event::SessionStateChanged(e) => {

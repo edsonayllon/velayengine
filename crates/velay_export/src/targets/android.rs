@@ -364,7 +364,11 @@ fn dev_permission(dev: bool) -> &'static str {
 }
 
 /// The manifest: NativeActivity loading `libvelay_game.so`, Vulkan required; Quest adds the
-/// OpenXR permissions, runtime-broker queries, head-tracking feature and the VR intent categories.
+/// OpenXR permissions, runtime-broker queries, head-tracking feature and the VR intent categories,
+/// and asks for passthrough and hand tracking. Horizon OS gives an app neither unless its manifest
+/// names them: `XR_FB_passthrough` fails to start without the feature, and hands never arrive (no
+/// aim pose, no pinch) without the hand-tracking feature and permission. Both are optional, so the
+/// app still installs where they are off.
 pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     let c = &ctx.cfg;
     let orientation = match (quest, c.orientation) {
@@ -378,6 +382,9 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
             r#"    <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
+    <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
     <queries>
         <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
         <intent>
@@ -386,6 +393,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     </queries>
 "#,
             r#"        <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s" />
+        <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0" />
 "#,
             r#"                <category android:name="com.oculus.intent.category.VR" />
                 <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
@@ -470,6 +478,20 @@ mod loader_tests {
     fn google_sign_in_turns_on_the_apks_code() {
         assert!(manifest(&ctx(&[]), false).contains(r#"android:hasCode="false""#));
         assert!(manifest(&ctx(&["google"]), false).contains(r#"android:hasCode="true""#));
+    }
+
+    #[test]
+    fn a_quest_build_asks_for_passthrough_and_hands() {
+        let quest = manifest(&ctx(&[]), true);
+        for name in [
+            "com.oculus.feature.PASSTHROUGH",
+            "oculus.software.handtracking",
+            "com.oculus.permission.HAND_TRACKING",
+            "com.oculus.handtracking.version",
+        ] {
+            assert!(quest.contains(name), "{name} in the Quest manifest");
+        }
+        assert!(!manifest(&ctx(&[]), false).contains("com.oculus"), "a phone build names nothing of Meta's");
     }
 
     /// The Java half compiles against the real `android.jar` and dexes (when a JDK and the

@@ -148,7 +148,7 @@ impl Session {
         let root = bundle.root.clone();
         let world = start_world(game, &saved, root.as_deref());
         #[cfg(feature = "dev")]
-        let dev = dev::Dev::start(game, &world);
+        let dev = dev::Dev::start(game, &world, root.as_deref());
         Ok(Session {
             game,
             saved,
@@ -662,20 +662,47 @@ pub fn android_main(game: Game, app: AndroidApp) {
 /// eye, and controllers drive the same `move_x`/`move_y`/`jump` input as keyboard and touch.
 #[cfg(feature = "xr")]
 pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: AndroidApp) -> Result<()> {
-    struct App(Session);
+    struct App {
+        session: Session,
+        /// The NativeActivity, whose lifecycle events the loop drains each turn (`pump`).
+        #[cfg(target_os = "android")]
+        android: AndroidApp,
+    }
     impl velay_xr::XrApp for App {
         fn update(&mut self, input: Input) {
-            self.0.advance(input);
+            self.session.advance(input);
         }
         fn world(&self) -> &World {
-            &self.0.world
+            &self.session.world
         }
         fn rendered(&mut self, renderer: &mut Renderer) {
-            self.0.rendered(renderer);
+            self.session.rendered(renderer);
+        }
+        #[cfg(target_os = "android")]
+        fn pump(&mut self) -> bool {
+            use winit::platform::android::activity::{InputStatus, MainEvent, PollEvent};
+            let mut open = true;
+            let android = self.android.clone();
+            android.poll_events(Some(std::time::Duration::ZERO), |event| match event {
+                PollEvent::Main(MainEvent::Destroy) => open = false,
+                // Key and touch events reach the game through OpenXR's actions; the activity's
+                // own queue is emptied so the system doesn't wait on it.
+                PollEvent::Main(MainEvent::InputAvailable) => {
+                    if let Ok(mut events) = android.input_events_iter() {
+                        while events.next(|_| InputStatus::Unhandled) {}
+                    }
+                }
+                _ => {}
+            });
+            open
         }
     }
     let bundle = Bundle::load_dir(dir)?;
-    let mut app_state = App(Session::new(game, &bundle)?);
+    let mut app_state = App {
+        session: Session::new(game, &bundle)?,
+        #[cfg(target_os = "android")]
+        android: app.clone(),
+    };
     // The Horizon Store: entitlement check and purchases through the Meta Platform SDK.
     #[cfg(target_os = "android")]
     if let Some(id) = std::fs::read_to_string(dir.join("velay.json"))
@@ -685,7 +712,7 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
     {
         // SAFETY: the VM and activity pointers come from the running NativeActivity.
         match unsafe { meta::MetaStore::init(&id, app.vm_as_ptr(), app.activity_as_ptr()) } {
-            Ok(m) => app_state.0.set_store(StoreHostKind::Direct(Box::new(m))),
+            Ok(m) => app_state.session.set_store(StoreHostKind::Direct(Box::new(m))),
             Err(e) => log::error!("Meta Platform SDK: {e}"),
         }
     }
@@ -697,9 +724,6 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         opts.android_activity = app.activity_as_ptr();
         opts.android_sdk_version = app.config().sdk_version().max(0) as u32;
     }
-    // Keep the activity alive for the whole session.
-    #[cfg(target_os = "android")]
-    let _app = app;
     velay_xr::run(&mut app_state, opts)
 }
 

@@ -38,10 +38,16 @@ pub struct Dev {
 impl Dev {
     /// Starts the server for `game`, with `world` as the live session. Logs and returns `None`
     /// if the port can't be opened: a dev build still plays without it.
-    pub fn start(game: Game, world: &World) -> Option<Dev> {
+    /// `root` is where the bundle is unpacked: the server's copy of the game finds its fonts
+    /// and images there, and captures draw them.
+    pub fn start(game: Game, world: &World, root: Option<&std::path::Path>) -> Option<Dev> {
         let addr = std::env::var("VELAY_DEV_ADDR").unwrap_or_else(|_| "0.0.0.0:7878".into());
         let start = || -> anyhow::Result<Dev> {
-            let engine = Engine::new(game, None)?.shared();
+            let engine = match root {
+                Some(r) => Engine::with_assets(game, r.to_path_buf())?,
+                None => Engine::new(game, None)?,
+            }
+            .shared();
             let link = engine.attach_live(SESSION, world)?;
             let server = velay_server::spawn_server(engine, &addr)?;
             let addr = server.addr.clone();

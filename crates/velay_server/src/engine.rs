@@ -26,6 +26,7 @@ use glam::Vec3;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -260,6 +261,9 @@ impl Notifier {
 /// (`&Engine` / `Arc<Engine>`); every method is safe to call from many threads at once.
 pub struct Engine {
     pub(crate) project: Option<Project>,
+    /// Where the worlds' assets are (fonts, images, models): the project's folder, or the
+    /// unpacked bundle of a dev build on a device. Captures render with it.
+    asset_root: Option<PathBuf>,
     pub(crate) code: RwLock<Arc<GameCode>>,
     pub(crate) trunk: Arc<RwLock<OpLog>>,
     pub(crate) branches: RwLock<BTreeMap<String, Arc<BranchCell>>>,
@@ -404,9 +408,22 @@ fn list_names<V>(m: &BTreeMap<String, V>) -> String {
 impl Engine {
     /// An engine for `game`, loading the trunk from `project` if given.
     pub fn new(game: Game, project: Option<Project>) -> Result<Engine> {
+        let root = project.as_ref().map(|p| p.root.clone());
+        Self::build(game, project, root)
+    }
+
+    /// An engine with no project to load or save whose worlds find their assets in `root`: a
+    /// dev build's server on a device, where the game's bundle is unpacked. Without it the
+    /// game's setup runs with no `AssetRoot` (fonts and images it loads are missing) and
+    /// captures draw no textures.
+    pub fn with_assets(game: Game, root: PathBuf) -> Result<Engine> {
+        Self::build(game, None, Some(root))
+    }
+
+    fn build(game: Game, project: Option<Project>, asset_root: Option<PathBuf>) -> Result<Engine> {
         let mut world = World::new();
-        if let Some(p) = &project {
-            world.insert_resource(velay_core::AssetRoot(p.root.clone()));
+        if let Some(root) = &asset_root {
+            world.insert_resource(velay_core::AssetRoot(root.clone()));
         }
         (game.setup)(&mut world);
         let trunk = match &project {
@@ -420,6 +437,7 @@ impl Engine {
         };
         Ok(Engine {
             project,
+            asset_root,
             code: RwLock::new(Arc::new(GameCode::Static(game))),
             trunk,
             branches: RwLock::default(),
@@ -1366,7 +1384,7 @@ impl Engine {
         if let Some(w) = &*g {
             return Ok(w.clone());
         }
-        match GpuWorker::start(self.project.as_ref().map(|p| p.root.clone())) {
+        match GpuWorker::start(self.asset_root.clone()) {
             Ok(w) => {
                 self.log(format!("GPU ready: {}", w.adapter));
                 let w = Arc::new(w);
