@@ -51,6 +51,51 @@ pub struct Input {
     /// What the host says about itself this tick (full screen, the local time zone).
     #[serde(skip_serializing_if = "HostState::is_unset")]
     pub host: HostState,
+    /// Each XR hand or controller the runtime tracks this tick, left first: its poses and every
+    /// button, for games that do more with a hand than point (`pointers` still has each hand's
+    /// aim ray and select, and `held`/`axes` the standard actions). Empty outside XR.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub xr_hands: Vec<XrHand>,
+}
+
+/// A pose in world space: a position and a rotation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct XrPose {
+    pub position: [f32; 3],
+    /// Quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+}
+
+/// One XR hand this tick: a Touch controller, or a bare hand (hand tracking). Poses are in world
+/// space, placed as the head is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct XrHand {
+    /// 0 the left hand, 1 the right.
+    pub side: u8,
+    /// A bare hand (the runtime's hand tracking), not a controller: it pinches to select and has
+    /// no buttons or stick, and a game may want a wider slop for its taps.
+    pub bare: bool,
+    /// Where it points from, -Z along the ray (a controller's tip, a pinch's ray); `None` while
+    /// it isn't tracked.
+    pub aim: Option<XrPose>,
+    /// Where it is held: a controller's handle (+Y out of the face with the buttons, -Z forward),
+    /// a hand's grip. `None` while it isn't tracked.
+    pub grip: Option<XrPose>,
+    /// The trigger, or a pinch, 0..1.
+    pub select: f32,
+    /// The grip (squeeze) button, 0..1.
+    pub squeeze: f32,
+    /// A on the right controller, X on the left.
+    pub primary: bool,
+    /// B on the right, Y on the left.
+    pub secondary: bool,
+    /// The menu button (the left controller has one; on a bare hand, the runtime's menu pinch).
+    pub menu: bool,
+    /// The thumbstick, -1..1, +x right and +y forward; and pressed in.
+    pub stick: [f32; 2],
+    pub stick_click: bool,
 }
 
 /// Facts about whatever is hosting the game (the play window, the studio, an exported player)
@@ -117,9 +162,10 @@ pub enum HostRequest {
     OpenUrl(String),
     /// `fullscreen {on}`.
     Fullscreen(bool),
-    /// `rumble {strength, seconds}`: `strength` 0...1 (1 when left out), for `seconds` (a
-    /// tenth when left out).
-    Rumble { strength: f32, seconds: f32 },
+    /// `rumble {strength, seconds, hand}`: `strength` 0...1 (1 when left out), for `seconds` (a
+    /// tenth when left out). `hand` 0 or 1 buzzes that XR controller (left, right); left out, the
+    /// pad in use, or in XR both controllers.
+    Rumble { strength: f32, seconds: f32, hand: Option<u8> },
 }
 
 impl HostRequest {
@@ -132,6 +178,7 @@ impl HostRequest {
             "rumble" => Some(HostRequest::Rumble {
                 strength: data["strength"].as_f64().unwrap_or(1.0) as f32,
                 seconds: data["seconds"].as_f64().unwrap_or(0.1) as f32,
+                hand: data["hand"].as_u64().filter(|h| *h < 2).map(|h| h as u8),
             }),
             _ => None,
         }
@@ -523,8 +570,13 @@ mod tests {
         assert_eq!(read("fullscreen", &json!({"on": true})), Some(HostRequest::Fullscreen(true)));
         assert_eq!(
             read("rumble", &json!({"strength": 0.5, "seconds": 0.25})),
-            Some(HostRequest::Rumble { strength: 0.5, seconds: 0.25 })
+            Some(HostRequest::Rumble { strength: 0.5, seconds: 0.25, hand: None })
         );
+        assert_eq!(
+            read("rumble", &json!({"strength": 0.2, "seconds": 0.01, "hand": 1})),
+            Some(HostRequest::Rumble { strength: 0.2, seconds: 0.01, hand: Some(1) })
+        );
+        assert_eq!(read("rumble", &json!({"hand": 7})), Some(HostRequest::Rumble { strength: 1.0, seconds: 0.1, hand: None }));
         assert_eq!(read("fullscreen", &json!({})), None, "a request missing its value asks for nothing");
         assert_eq!(read("ui_click", &json!({"url": "https://example.com"})), None);
     }

@@ -677,6 +677,21 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         fn refresh_rate(&mut self, hz: f32) {
             self.session.set_tick_hz(hz);
         }
+        fn host_requests(&mut self) -> Vec<velay_core::HostRequest> {
+            let w = &self.session.world;
+            let Some(events) = w.resource::<velay_sim::Events>() else { return Vec::new() };
+            let tick = w.resource::<velay_core::Time>().map(|t| t.tick).unwrap_or(0);
+            let mut out: Vec<_> = events
+                .events
+                .iter()
+                .rev()
+                .take_while(|e| e.tick >= tick)
+                .filter(|e| e.tick == tick)
+                .filter_map(|e| velay_core::HostRequest::from_event(&e.kind, &e.data))
+                .collect();
+            out.reverse();
+            out
+        }
         fn world(&self) -> &World {
             &self.session.world
         }

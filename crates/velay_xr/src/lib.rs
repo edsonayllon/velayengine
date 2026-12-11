@@ -34,6 +34,11 @@ pub trait XrApp {
     /// The display's refresh rate once the session has chosen it (Hz): frames, and so ticks,
     /// come this often. Does nothing by default.
     fn refresh_rate(&mut self, _hz: f32) {}
+    /// What the game asked of its host on the tick `update` just ran (`HostRequest`). The XR
+    /// loop answers `rumble` on the controllers (its `hand`, or both). None by default.
+    fn host_requests(&mut self) -> Vec<velay_core::HostRequest> {
+        Vec::new()
+    }
     /// The world to draw.
     fn world(&self) -> &World;
     /// Called after each frame is drawn (both eyes), with the renderer that drew it: dev builds

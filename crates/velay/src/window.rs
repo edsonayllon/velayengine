@@ -110,7 +110,7 @@ pub(crate) fn answer(request: HostRequest, window: Option<&Window>) {
                 set_fullscreen(w, on);
             }
         }
-        HostRequest::Rumble { strength, seconds } => {
+        HostRequest::Rumble { strength, seconds, .. } => {
             #[cfg(not(target_os = "android"))]
             crate::pad::rumble(strength, seconds);
             #[cfg(target_os = "android")]
@@ -950,7 +950,7 @@ mod tests {
         velay_sim::emit(&mut w, "open_url", None, json!({"url": "https://example.com"}));
         assert_eq!(
             host_requests(&w),
-            [HostRequest::Rumble { strength: 1.0, seconds: 0.5 }, HostRequest::OpenUrl("https://example.com".into())]
+            [HostRequest::Rumble { strength: 1.0, seconds: 0.5, hand: None }, HostRequest::OpenUrl("https://example.com".into())]
         );
     }
 

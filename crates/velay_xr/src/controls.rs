@@ -9,11 +9,14 @@
 //! | left grip | `run` |
 //! | right B / left menu | `confirm` |
 //! | each hand's aim pose + trigger (or hand-tracking pinch) | an `xr_aim` pointer (ids 10 left, 11 right) |
+//! | each hand whole: aim and grip poses, trigger, grip, A/X, B/Y, menu, stick | `Input::xr_hands` |
 //! | the headset | `Input::head` |
+//!
+//! Haptics go the other way: a `rumble` host request with a `hand` buzzes that controller.
 
 use crate::rig::{Pose, Rig};
 use glam::{Vec2, Vec3};
-use velay_core::{HeadPose, Input, Pointer, PointerKind, PointerPhase, PointerRay};
+use velay_core::{HeadPose, Input, Pointer, PointerKind, PointerPhase, PointerRay, XrHand, XrPose};
 
 /// The bindings, as OpenXR paths for the Oculus Touch interaction profile.
 pub const TOUCH_PROFILE: &str = "/interaction_profiles/oculus/touch_controller";
@@ -37,6 +40,39 @@ pub const SELECT_TOUCH: [&str; 2] = ["/user/hand/left/input/trigger/value", "/us
 pub const SELECT_SIMPLE: [&str; 2] = ["/user/hand/left/input/select/click", "/user/hand/right/input/select/click"];
 /// Pointer ids for the left and right hand.
 pub const HAND_POINTER: [u32; 2] = [10, 11];
+/// Each hand's grip pose (where it is held).
+pub const GRIP: [&str; 2] = ["/user/hand/left/input/grip/pose", "/user/hand/right/input/grip/pose"];
+/// Each hand's squeeze on Touch.
+pub const SQUEEZE: [&str; 2] = ["/user/hand/left/input/squeeze/value", "/user/hand/right/input/squeeze/value"];
+/// X and A, Y and B on Touch.
+pub const PRIMARY: [&str; 2] = ["/user/hand/left/input/x/click", "/user/hand/right/input/a/click"];
+pub const SECONDARY: [&str; 2] = ["/user/hand/left/input/y/click", "/user/hand/right/input/b/click"];
+/// The menu button: on Touch only the left controller has one; the simple profile (bare hands)
+/// has one on each hand.
+pub const MENU_TOUCH: &str = "/user/hand/left/input/menu/click";
+pub const MENU_SIMPLE: [&str; 2] = ["/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"];
+/// Each thumbstick, and pressing it in.
+pub const STICK: [&str; 2] = ["/user/hand/left/input/thumbstick", "/user/hand/right/input/thumbstick"];
+pub const STICK_CLICK: [&str; 2] = ["/user/hand/left/input/thumbstick/click", "/user/hand/right/input/thumbstick/click"];
+/// Each controller's motor.
+pub const HAPTIC: [&str; 2] = ["/user/hand/left/output/haptic", "/user/hand/right/output/haptic"];
+
+/// One hand's own state this frame, beyond its aim and select.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HandState {
+    /// The runtime reports the simple profile for it: a bare hand.
+    pub bare: bool,
+    /// The grip pose in tracking space, when tracked.
+    pub grip: Option<Pose>,
+    /// The trigger or pinch, and the squeeze, 0..1.
+    pub select: f32,
+    pub squeeze: f32,
+    pub primary: bool,
+    pub secondary: bool,
+    pub menu: bool,
+    pub stick: Vec2,
+    pub stick_click: bool,
+}
 
 /// Controller state read this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -57,6 +93,8 @@ pub struct Controllers {
     pub select: [bool; 2],
     /// The head pose in tracking space, when tracked.
     pub head: Option<Pose>,
+    /// Each hand's own state (left, right).
+    pub hands: [HandState; 2],
 }
 
 /// Small stick drift below this is ignored.
@@ -105,6 +143,32 @@ impl Controllers {
             let w = rig.to_world(h);
             input.head = Some(HeadPose { position: w.position.to_array(), rotation: w.orientation.to_array() });
         }
+        let world = |p: Option<Pose>| {
+            p.map(|p| {
+                let w = rig.to_world(p);
+                XrPose { position: w.position.to_array(), rotation: w.orientation.to_array() }
+            })
+        };
+        for (side, h) in self.hands.iter().enumerate() {
+            let (aim, grip) = (world(self.aim[side]), world(h.grip));
+            // A hand the runtime doesn't track at all isn't listed.
+            if aim.is_none() && grip.is_none() {
+                continue;
+            }
+            input.xr_hands.push(XrHand {
+                side: side as u8,
+                bare: h.bare,
+                aim,
+                grip,
+                select: h.select,
+                squeeze: h.squeeze,
+                primary: h.primary,
+                secondary: h.secondary,
+                menu: h.menu,
+                stick: h.stick.to_array(),
+                stick_click: h.stick_click,
+            });
+        }
         input
     }
 }
@@ -141,6 +205,21 @@ mod tests {
         assert_eq!(c.input_with(&rig, [false, true]).pointers[0].phase, PointerPhase::Held);
         let released = Controllers { select: [false, false], ..c };
         assert_eq!(released.input_with(&rig, [false, true]).pointers[0].phase, PointerPhase::Up);
+    }
+
+    #[test]
+    fn each_tracked_hand_is_listed_whole_in_world_space() {
+        let rig = Rig { origin: Vec3::new(0.0, 0.0, 5.0), yaw: std::f32::consts::FRAC_PI_2 };
+        let grip = Pose { position: Vec3::new(0.1, 1.0, -0.2), orientation: glam::Quat::IDENTITY };
+        let right = HandState { grip: Some(grip), squeeze: 0.8, primary: true, stick: Vec2::new(0.0, 1.0), ..Default::default() };
+        let c = Controllers { aim: [None, Some(grip)], hands: [HandState::default(), right], ..Default::default() };
+        let i = c.input_with(&rig, [false, false]);
+        assert_eq!(i.xr_hands.len(), 1, "an untracked hand isn't listed");
+        let h = i.xr_hands[0];
+        assert_eq!((h.side, h.bare, h.squeeze, h.primary, h.stick), (1, false, 0.8, true, [0.0, 1.0]));
+        let g = Vec3::from(h.grip.expect("the grip pose").position);
+        assert!((g - rig.to_world(grip).position).length() < 1e-5);
+        assert!(Controllers::default().input_with(&rig, [false, false]).xr_hands.is_empty());
     }
 
     #[test]

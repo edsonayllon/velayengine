@@ -246,12 +246,25 @@ struct Actions {
     /// Each hand's aim pose and select (trigger, or a pinch with hand tracking).
     aim: xr::Action<xr::Posef>,
     select: xr::Action<f32>,
+    /// Each hand whole (`Input::xr_hands`): where it's held, the grip, the face buttons, the
+    /// menu, the stick, and its motor.
+    grip: xr::Action<xr::Posef>,
+    squeeze: xr::Action<f32>,
+    primary: xr::Action<bool>,
+    secondary: xr::Action<bool>,
+    menu: xr::Action<bool>,
+    hand_stick: xr::Action<xr::Vector2f>,
+    stick_click: xr::Action<bool>,
+    haptic: xr::Action<xr::Haptic>,
     hands: [xr::Path; 2],
+    /// The simple profile's path: a hand the runtime reports it for is a bare hand.
+    simple: xr::Path,
 }
 
 /// Where the hands and head are each frame: spaces made once per session.
 struct Tracking {
     aim: [xr::Space; 2],
+    grip: [xr::Space; 2],
     head: xr::Space,
 }
 
@@ -265,7 +278,16 @@ impl Actions {
         let a = Actions {
             aim: set.create_action("aim", "Aim", &hands).map_err(xr_err("action"))?,
             select: set.create_action("select", "Select", &hands).map_err(xr_err("action"))?,
+            grip: set.create_action("grip_pose", "Grip pose", &hands).map_err(xr_err("action"))?,
+            squeeze: set.create_action("squeeze", "Squeeze", &hands).map_err(xr_err("action"))?,
+            primary: set.create_action("primary", "A or X", &hands).map_err(xr_err("action"))?,
+            secondary: set.create_action("secondary", "B or Y", &hands).map_err(xr_err("action"))?,
+            menu: set.create_action("menu", "Menu", &hands).map_err(xr_err("action"))?,
+            hand_stick: set.create_action("hand_stick", "Thumbstick", &hands).map_err(xr_err("action"))?,
+            stick_click: set.create_action("stick_click", "Thumbstick click", &hands).map_err(xr_err("action"))?,
+            haptic: set.create_action("haptic", "Haptic", &hands).map_err(xr_err("action"))?,
             hands,
+            simple: instance.string_to_path(controls::SIMPLE_PROFILE).map_err(xr_err("path"))?,
             stick: set.create_action("move", "Move", &[]).map_err(xr_err("action"))?,
             jump: set.create_action("jump", "Jump", &[]).map_err(xr_err("action"))?,
             interact: set.create_action("interact", "Interact", &[]).map_err(xr_err("action"))?,
@@ -287,6 +309,21 @@ impl Actions {
                     xr::Binding::new(&a.aim, p(controls::AIM[1])?),
                     xr::Binding::new(&a.select, p(controls::SELECT_TOUCH[0])?),
                     xr::Binding::new(&a.select, p(controls::SELECT_TOUCH[1])?),
+                    xr::Binding::new(&a.grip, p(controls::GRIP[0])?),
+                    xr::Binding::new(&a.grip, p(controls::GRIP[1])?),
+                    xr::Binding::new(&a.squeeze, p(controls::SQUEEZE[0])?),
+                    xr::Binding::new(&a.squeeze, p(controls::SQUEEZE[1])?),
+                    xr::Binding::new(&a.primary, p(controls::PRIMARY[0])?),
+                    xr::Binding::new(&a.primary, p(controls::PRIMARY[1])?),
+                    xr::Binding::new(&a.secondary, p(controls::SECONDARY[0])?),
+                    xr::Binding::new(&a.secondary, p(controls::SECONDARY[1])?),
+                    xr::Binding::new(&a.menu, p(controls::MENU_TOUCH)?),
+                    xr::Binding::new(&a.hand_stick, p(controls::STICK[0])?),
+                    xr::Binding::new(&a.hand_stick, p(controls::STICK[1])?),
+                    xr::Binding::new(&a.stick_click, p(controls::STICK_CLICK[0])?),
+                    xr::Binding::new(&a.stick_click, p(controls::STICK_CLICK[1])?),
+                    xr::Binding::new(&a.haptic, p(controls::HAPTIC[0])?),
+                    xr::Binding::new(&a.haptic, p(controls::HAPTIC[1])?),
                 ],
             )
             .map_err(xr_err("bindings"))?;
@@ -299,6 +336,12 @@ impl Actions {
                     xr::Binding::new(&a.aim, p(controls::AIM[1])?),
                     xr::Binding::new(&a.select, p(controls::SELECT_SIMPLE[0])?),
                     xr::Binding::new(&a.select, p(controls::SELECT_SIMPLE[1])?),
+                    xr::Binding::new(&a.grip, p(controls::GRIP[0])?),
+                    xr::Binding::new(&a.grip, p(controls::GRIP[1])?),
+                    xr::Binding::new(&a.menu, p(controls::MENU_SIMPLE[0])?),
+                    xr::Binding::new(&a.menu, p(controls::MENU_SIMPLE[1])?),
+                    xr::Binding::new(&a.haptic, p(controls::HAPTIC[0])?),
+                    xr::Binding::new(&a.haptic, p(controls::HAPTIC[1])?),
                 ],
             )
             .map_err(xr_err("simple profile bindings"))?;
@@ -308,12 +351,35 @@ impl Actions {
     fn tracking(&self, session: &xr::Session<xr::Vulkan>) -> Result<Tracking> {
         let space =
             |h: usize| self.aim.create_space(session, self.hands[h], xr::Posef::IDENTITY).map_err(xr_err("aim space"));
+        let grip =
+            |h: usize| self.grip.create_space(session, self.hands[h], xr::Posef::IDENTITY).map_err(xr_err("grip space"));
         Ok(Tracking {
             aim: [space(0)?, space(1)?],
+            grip: [grip(0)?, grip(1)?],
             head: session
                 .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
                 .map_err(xr_err("head space"))?,
         })
+    }
+
+    /// Which hands are bare: the runtime reports the simple profile for a tracked hand.
+    fn bare(&self, session: &xr::Session<xr::Vulkan>) -> [bool; 2] {
+        [0, 1].map(|h| session.current_interaction_profile(self.hands[h]).is_ok_and(|p| p == self.simple))
+    }
+
+    /// Buzzes `hand`'s controller (both with `None`) at `strength` 0..1 for `seconds`.
+    fn buzz(&self, session: &xr::Session<xr::Vulkan>, hand: Option<u8>, strength: f32, seconds: f32) {
+        let vibration = xr::HapticVibration::new()
+            .amplitude(strength.clamp(0.0, 1.0))
+            .duration(xr::Duration::from_nanos((seconds.max(0.0) * 1e9) as i64))
+            .frequency(xr::FREQUENCY_UNSPECIFIED);
+        for h in 0..2 {
+            if hand.is_none_or(|w| w as usize == h)
+                && let Err(e) = self.haptic.apply_feedback(session, self.hands[h], &vibration)
+            {
+                log::warn!("XR haptics on hand {h}: {e}");
+            }
+        }
     }
 
     fn read(
@@ -322,6 +388,7 @@ impl Actions {
         tracking: &Tracking,
         base: &xr::Space,
         time: xr::Time,
+        bare: [bool; 2],
     ) -> Controllers {
         let b = |a: &xr::Action<bool>| a.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or(false);
         let stick = self.stick.state(session, xr::Path::NULL).map(|s| s.current_state).unwrap_or_default();
@@ -330,8 +397,23 @@ impl Actions {
             let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
             l.location_flags.contains(valid).then(|| pose(l.pose))
         };
-        let select =
-            |h: usize| self.select.state(session, self.hands[h]).map(|s| s.current_state > 0.5).unwrap_or(false);
+        let value = |a: &xr::Action<f32>, h: usize| a.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or(0.0);
+        let button = |a: &xr::Action<bool>, h: usize| a.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or(false);
+        let select = |h: usize| value(&self.select, h) > 0.5;
+        let hand = |h: usize| {
+            let stick = self.hand_stick.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or_default();
+            controls::HandState {
+                bare: bare[h],
+                grip: locate(&tracking.grip[h]),
+                select: value(&self.select, h),
+                squeeze: value(&self.squeeze, h),
+                primary: button(&self.primary, h),
+                secondary: button(&self.secondary, h),
+                menu: button(&self.menu, h),
+                stick: glam::Vec2::new(stick.x, stick.y),
+                stick_click: button(&self.stick_click, h),
+            }
+        };
         Controllers {
             stick: glam::Vec2::new(stick.x, stick.y),
             jump: b(&self.jump),
@@ -341,8 +423,13 @@ impl Actions {
             aim: [locate(&tracking.aim[0]), locate(&tracking.aim[1])],
             select: [select(0), select(1)],
             head: locate(&tracking.head),
+            hands: [hand(0), hand(1)],
         }
     }
+}
+
+fn kind(bare: bool) -> &'static str {
+    if bare { "bare hand" } else { "controller" }
 }
 
 fn pose(p: xr::Posef) -> Pose {
@@ -425,6 +512,9 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     let mut passthrough: Option<(xr::Passthrough, xr::PassthroughLayerFB)> = None;
     let mut passthrough_failed = false;
     let mut was_selected = [false; 2];
+    // Which hands are bare, asked again whenever the runtime says a profile changed (a controller
+    // put down for hand tracking, or picked up).
+    let mut bare = [false; 2];
     if available.fb_display_refresh_rate {
         match session.enumerate_display_refresh_rates() {
             Ok(rates) => {
@@ -475,6 +565,10 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 }
                 xr::Event::InstanceLossPending(_) => return Ok(()),
                 xr::Event::ReferenceSpaceChangePending(_) => rig = None,
+                xr::Event::InteractionProfileChanged(_) => {
+                    bare = actions.bare(&session);
+                    log::info!("XR hands: left {}, right {}", kind(bare[0]), kind(bare[1]));
+                }
                 _ => {}
             }
         }
@@ -487,8 +581,13 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         stream.begin().map_err(xr_err("begin frame"))?;
         session.sync_actions(&[(&actions.set).into()]).map_err(xr_err("sync actions"))?;
         let input_rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(app.world())));
-        let controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time);
+        let controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time, bare);
         app.update(controllers.input_with(&input_rig, was_selected));
+        for request in app.host_requests() {
+            if let velay_core::HostRequest::Rumble { strength, seconds, hand } = request {
+                actions.buzz(&session, hand, strength, seconds);
+            }
+        }
         was_selected = controllers.select;
         if !frame.should_render {
             stream.end(frame.predicted_display_time, blend, &[]).map_err(xr_err("end frame"))?;
