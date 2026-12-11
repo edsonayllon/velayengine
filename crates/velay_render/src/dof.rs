@@ -81,7 +81,10 @@ fn source(samples: u32, taps: usize) -> String {
         .replace("const TAP_COUNT: i32 = 1;", &format!("const TAP_COUNT: i32 = {taps};"))
         .replace("array<vec2f, 1>(vec2f(0.0))", &taps_wgsl(taps))
         // Evenly spread, each of the points has a `1 / TAPS` share of the disc's area.
-        .replace("const TAP_GAP: f32 = 1.0;", &format!("const TAP_GAP: f32 = {:.5};", (std::f32::consts::PI / taps as f32).sqrt()));
+        .replace(
+            "const TAP_GAP: f32 = 1.0;",
+            &format!("const TAP_GAP: f32 = {:.5};", (std::f32::consts::PI / taps as f32).sqrt()),
+        );
     if samples <= 1 {
         // With one sample the depth is an ordinary texture, and the sample index reads as its mip.
         s = s.replace("texture_depth_multisampled_2d", "texture_depth_2d");
@@ -228,7 +231,14 @@ impl Dof {
 
     /// (Re)creates the half-resolution work textures for a `w`×`h` frame whose lit image is
     /// `hdr` and whose depth is `depth`.
-    pub fn resize(&mut self, device: &wgpu::Device, hdr: &wgpu::TextureView, depth: &wgpu::TextureView, w: u32, h: u32) {
+    pub fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        hdr: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+    ) {
         let half = [0, 1].map(|_| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -255,8 +265,7 @@ impl Dof {
                 ],
             })
         };
-        self.sized =
-            Some(Sized { height: h, down_bg: bg(hdr), gather_bg: bg(&half[0]), apply_bg: bg(&half[1]), half });
+        self.sized = Some(Sized { height: h, down_bg: bg(hdr), gather_bg: bg(&half[0]), apply_bg: bg(&half[1]), half });
     }
 
     /// Blurs what lies behind the lens's subject in `hdr`, in place.

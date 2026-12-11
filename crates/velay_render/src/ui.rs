@@ -382,7 +382,8 @@ pub(crate) fn has_backdrop(world: &World) -> bool {
     let images = world.view::<UiImage>();
     let is_ui = |e: EntityId| panels.contains(e) || images.contains(e) || world.has::<UiText>(e);
     let root = |e: EntityId| parents.get(e).is_none_or(|p| !is_ui(p.entity));
-    panels.iter().any(|(e, p)| p.z < 0 && p.visible && root(e)) || images.iter().any(|(e, i)| i.z < 0 && i.visible && root(e))
+    panels.iter().any(|(e, p)| p.z < 0 && p.visible && root(e))
+        || images.iter().any(|(e, i)| i.z < 0 && i.visible && root(e))
 }
 
 /// A run of quads with one texture, one mask, one clip rect and one blend.
@@ -493,7 +494,8 @@ impl UiPass {
             kept: Arc::default(),
             pictures: FxHashMap::default(),
             keep_stamp: 0,
-            kept_sampler: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("kept ui"), ..Default::default() }),
+            kept_sampler: device
+                .create_sampler(&wgpu::SamplerDescriptor { label: Some("kept ui"), ..Default::default() }),
             panel_drawn: FxHashMap::default(),
             laid: FxHashMap::default(),
             atlas_epoch: 0,
@@ -803,7 +805,12 @@ impl UiPass {
                         color: linear(im.tint, alpha),
                         // Images carry their turn (radians) in the second colour, with how far
                         // a reveal has got and what they have: 1 a mask, 2 a second tint.
-                        color2: [im.rotation.to_radians(), 0.0, im.reach.clamp(0.0, 1.0), mask.is_some() as u8 as f32 + if shaded { 2.0 } else { 0.0 }],
+                        color2: [
+                            im.rotation.to_radians(),
+                            0.0,
+                            im.reach.clamp(0.0, 1.0),
+                            mask.is_some() as u8 as f32 + if shaded { 2.0 } else { 0.0 },
+                        ],
                         params: [1.0, im.corner_radius * unit, im.soften.max(0.0) * unit, 0.0],
                         // A picture has one corner radius, so its second tint rides here.
                         radii: if shaded { linear(im.tint_to, alpha) } else { NO_RADII },
@@ -847,7 +854,11 @@ impl UiPass {
                         color: [0.0; 4],
                         color2: linear(b.focus_color, opacity),
                         params: [0.0, radius, g, 0.0],
-                        radii: panel.map(|p| panel_radii(p, unit)).filter(|r| r[0] >= 0.0).map(|r| r.map(|x| x + g)).unwrap_or(NO_RADII),
+                        radii: panel
+                            .map(|p| panel_radii(p, unit))
+                            .filter(|r| r[0] >= 0.0)
+                            .map(|r| r.map(|x| x + g))
+                            .unwrap_or(NO_RADII),
                         extra: NO_EXTRA,
                         paint: NO_PAINT,
                         turn: NO_TURN,
@@ -990,7 +1001,17 @@ impl UiPass {
         for (rect, uv) in glyph_quads {
             self.push(
                 Source::Atlas,
-                Quad { rect, uv, color, color2: [0.0; 4], params: [2.0, 0.0, 0.0, 0.0], radii: NO_RADII, extra: NO_EXTRA, paint: NO_PAINT, turn: NO_TURN },
+                Quad {
+                    rect,
+                    uv,
+                    color,
+                    color2: [0.0; 4],
+                    params: [2.0, 0.0, 0.0, 0.0],
+                    radii: NO_RADII,
+                    extra: NO_EXTRA,
+                    paint: NO_PAINT,
+                    turn: NO_TURN,
+                },
             );
         }
         true
@@ -1003,7 +1024,15 @@ impl UiPass {
         let n = self.quads.len() as u32;
         let (clip, blend, mask) = (self.clip, self.blend, self.mask);
         match self.batches.last_mut() {
-            Some(b) if !self.break_batch && b.texture == texture && b.mask == mask && b.clip == clip && b.blend == blend => b.count += 1,
+            Some(b)
+                if !self.break_batch
+                    && b.texture == texture
+                    && b.mask == mask
+                    && b.clip == clip
+                    && b.blend == blend =>
+            {
+                b.count += 1
+            }
             _ => self.batches.push(Batch { blend, texture, mask, first: n, count: 1, clip }),
         }
         self.break_batch = false;
@@ -1058,7 +1087,8 @@ impl UiPass {
                 ids.insert(e, res.sprite_texture_for(&gpu.device, &gpu.queue, &sp.texture));
             }
         }
-        let placed = velay_ui::sprite_quads(world, view_proj, w as f32, h as f32, &mut |path| res.sprite_texture_size(path));
+        let placed =
+            velay_ui::sprite_quads(world, view_proj, w as f32, h as f32, &mut |path| res.sprite_texture_size(path));
         self.quads.clear();
         self.batches.clear();
         (self.clip, self.mask, self.turn, self.blend, self.break_batch) = (None, None, NO_TURN, Blend::Over, false);
@@ -1130,7 +1160,14 @@ impl UiPass {
     /// Draws the kept pictures of the layout just prepared that have changed since they were
     /// last drawn (or never were), each into its own texture in the target's `format`, and
     /// submits each at once (they share the quad and uniform buffers with what follows).
-    fn draw_kept(&mut self, gpu: &Gpu, res: &Resources, format: wgpu::TextureFormat, timer: &GpuTimer, stage: &'static str) {
+    fn draw_kept(
+        &mut self,
+        gpu: &Gpu,
+        res: &Resources,
+        format: wgpu::TextureFormat,
+        timer: &GpuTimer,
+        stage: &'static str,
+    ) {
         let kept = self.kept.clone();
         for k in kept.iter() {
             let fits = self.pictures.get(&k.entity).is_some_and(|p| p.size == k.size && p.format == format);
@@ -1155,14 +1192,20 @@ impl UiPass {
                     layout: &res.texture_layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.kept_sampler) },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.kept_sampler),
+                        },
                     ],
                 });
                 self.pictures.insert(k.entity, KeptPicture { view, bind_group, size: k.size, format, signature: 0 });
             }
             let view = self.pictures[&k.entity].view.clone();
             let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kept ui") });
-            self.paint(gpu, res, &mut enc, &view, format, k.size.0, k.size.1, timer, stage, &k.quads, &k.batches, k.origin, true);
+            self.paint(
+                gpu, res, &mut enc, &view, format, k.size.0, k.size.1, timer, stage, &k.quads, &k.batches, k.origin,
+                true,
+            );
             gpu.queue.submit([enc.finish()]);
             if let Some(p) = self.pictures.get_mut(&k.entity) {
                 p.signature = k.signature;

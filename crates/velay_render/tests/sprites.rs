@@ -269,7 +269,11 @@ fn a_shrunk_sprite_has_no_dark_rim() {
     let mut spawns = vec![sprite("paper", json!({}), json!({"size": [400, 200], "tint": [1, 1, 1, 1]}))];
     for (i, size) in [16.0, 21.0, 48.0].into_iter().enumerate() {
         let x = -120.0 + 120.0 * i as f32;
-        spawns.push(sprite(&format!("disc{i}"), json!({"translation": [x, 0.3, 0]}), json!({"texture": "disc.png", "size": [size, size], "layer": 1})));
+        spawns.push(sprite(
+            &format!("disc{i}"),
+            json!({"translation": [x, 0.3, 0]}),
+            json!({"texture": "disc.png", "size": [size, size], "layer": 1}),
+        ));
     }
     let img = shot(&mut r, &gpu, &world(spawns), "sprites_shrunk.png");
     let darkest = (640 - 190..640 + 190)

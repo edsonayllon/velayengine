@@ -44,7 +44,10 @@ fn shot(r: &mut Renderer, gpu: &velay_render::Gpu, w: &World, name: &str) -> Rgb
 
 /// Mean absolute difference per pixel over the three colour channels.
 fn diff(a: &RgbaImage, b: &RgbaImage) -> f64 {
-    a.pixels().zip(b.pixels()).map(|(x, y)| (0..3).map(|k| (x.0[k] as f64 - y.0[k] as f64).abs()).sum::<f64>()).sum::<f64>()
+    a.pixels()
+        .zip(b.pixels())
+        .map(|(x, y)| (0..3).map(|k| (x.0[k] as f64 - y.0[k] as f64).abs()).sum::<f64>())
+        .sum::<f64>()
         / (a.width() * a.height()) as f64
 }
 
@@ -107,5 +110,8 @@ fn particles_hide_behind_meshes_and_additive_ones_brighten() {
     let sparks = json!({"blend": "additive", "lit": false, "color": [3.0, 1.6, 0.4, 1.0], "color_end": [2.0, 0.4, 0.1, 0.0], "size": [0.2, 0.3]});
     let lit = shot(&mut r, &gpu, &scene(sparks, 4.0, false), "sparks");
     assert!(brightness(&lit) > brightness(&none) + 1.0);
-    assert!(lit.pixels().zip(none.pixels()).all(|(a, b)| (0..3).all(|k| a.0[k] as i32 >= b.0[k] as i32 - 2)), "additive particles darkened a pixel");
+    assert!(
+        lit.pixels().zip(none.pixels()).all(|(a, b)| (0..3).all(|k| a.0[k] as i32 >= b.0[k] as i32 - 2)),
+        "additive particles darkened a pixel"
+    );
 }

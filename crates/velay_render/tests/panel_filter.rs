@@ -20,15 +20,22 @@ fn stripes(gpu: &Gpu, distance: f32, fov: f32) -> (f32, f32) {
     w.insert(cam, Transform::default());
     w.insert(cam, Camera { fov_y_deg: fov, near: 0.01, far: 10.0, ..Default::default() });
     let panel = w.spawn();
-    w.insert(panel, Transform { translation: Vec3::new(0.0, 0.0, -distance), rotation: Quat::IDENTITY, ..Default::default() });
+    w.insert(
+        panel,
+        Transform { translation: Vec3::new(0.0, 0.0, -distance), rotation: Quat::IDENTITY, ..Default::default() },
+    );
     w.insert(panel, UiWorld { size: [0.4, 0.4], pixels_per_metre: TEXELS / 0.4, visible: true, tint: [1.0; 4] });
     // An exact picture of the stripes (a UI rectangle 1 unit tall is antialiased to half grey).
     let dir = std::env::temp_dir().join(format!("velay_panel_filter_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let n = TEXELS as u32;
-    image::RgbaImage::from_fn(n, n, |_, y| if y % 2 == 0 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255; 4]) })
-        .save(dir.join("stripes.png"))
-        .unwrap();
+    image::RgbaImage::from_fn(
+        n,
+        n,
+        |_, y| if y % 2 == 0 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255; 4]) },
+    )
+    .save(dir.join("stripes.png"))
+    .unwrap();
     let img = w.spawn();
     w.insert(img, UiImage { texture: "stripes.png".into(), size: [TEXELS, TEXELS], ..Default::default() });
     w.insert(img, Parent { entity: panel });

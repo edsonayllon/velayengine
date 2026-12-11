@@ -1,0 +1,73 @@
+//! A frame with nothing to finish but the tone curve (a headset's room: passthrough, no bloom)
+//! is drawn straight into its target, tone mapped as it is shaded. It must look as the same
+//! frame drawn through the HDR image and the post pass does.
+
+mod common;
+
+use common::*;
+use glam::Vec3;
+use serde_json::{Value, json};
+use velay_core::{Op, World, ops::apply_batch};
+use velay_render::{Renderer, View};
+
+/// A lit ball and a bright unlit card (paper white, where the tone curve bends) over a shadow
+/// catcher, in passthrough. `env` is merged into the environment.
+fn room(env: Value) -> World {
+    let mut e = json!({"passthrough": true, "bloom": 0.0, "exposure": 1.1});
+    e.as_object_mut().unwrap().extend(env.as_object().unwrap().clone());
+    let ops: Vec<Op> = serde_json::from_value(json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": e}},
+        {"op": "spawn", "name": "sun", "components": {"Light": {"intensity": 3.0, "cast_shadows": true}, "Transform": {"rotation": [-50, 30, 0]}}},
+        {"op": "spawn", "name": "floor", "components": {"MeshRenderer": {"mesh": {"shape": "plane", "size": [6, 6]}, "material": {"shadow_catcher": 1.0}}}},
+        {"op": "spawn", "name": "ball", "components": {"Transform": {"translation": [-0.7, 0.6, 0]}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 0.6}, "material": {"base_color": [0.8, 0.3, 0.2, 1]}}}},
+        {"op": "spawn", "name": "card", "components": {"Transform": {"translation": [0.9, 0.6, 0.3]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [0.8, 1.0, 0.05]}, "material": {"base_color": [0.96, 0.94, 0.9, 1], "unlit": true}}}},
+    ]))
+    .unwrap();
+    let mut w = World::new();
+    apply_batch(&mut w, &ops).unwrap();
+    w
+}
+
+fn view() -> View {
+    View::look_at(Vec3::new(0.0, 1.6, 3.6), Vec3::new(0.0, 0.5, 0.0), 45.0)
+}
+
+#[test]
+fn a_direct_frame_looks_like_one_through_the_post_pass() {
+    let Some(gpu) = gpu() else { return };
+    for samples in [1, 2, 4] {
+        let mut r = Renderer::new(&gpu);
+        let direct = r.capture(&gpu, &room(json!({"edge_samples": samples})), &view(), 320, 240).unwrap();
+        assert!(r.drew_direct(), "a passthrough frame with no bloom is drawn direct ({samples} samples)");
+        // A warm-darks grade of 0 changes nothing, but it is a grade: the HDR path draws it.
+        let graded = room(json!({"edge_samples": samples, "grade": {"warm_darks": 0.0}}));
+        let post = r.capture(&gpu, &graded, &view(), 320, 240).unwrap();
+        assert!(!r.drew_direct(), "a grade keeps the post pass");
+        direct.save(out_dir().join(format!("direct_{samples}.png"))).unwrap();
+        post.save(out_dir().join(format!("direct_post_{samples}.png"))).unwrap();
+        let (mut worst, mut total) = (0i32, 0i64);
+        for (a, b) in direct.pixels().zip(post.pixels()) {
+            for c in 0..4 {
+                let d = (a.0[c] as i32 - b.0[c] as i32).abs();
+                worst = worst.max(d);
+                total += d as i64;
+            }
+        }
+        let mean = total as f64 / (320.0 * 240.0 * 4.0);
+        // Colour is 8 bits a channel either way; the HDR path rounds once more (its
+        // half-float image), and a direct frame resolves its samples after the tone curve,
+        // so edges differ by a little.
+        assert!(mean < 0.5, "{samples} samples: the direct frame differs by {mean:.2} on average");
+        assert!(worst <= 48, "{samples} samples: a pixel differs by {worst}");
+    }
+}
+
+#[test]
+fn bloom_keeps_the_post_pass() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    r.capture(&gpu, &room(json!({"bloom": 0.04})), &view(), 160, 120).unwrap();
+    assert!(!r.drew_direct());
+    r.capture(&gpu, &room(json!({"passthrough": false})), &view(), 160, 120).unwrap();
+    assert!(!r.drew_direct(), "the sky has no direct variant yet");
+}

@@ -170,7 +170,8 @@ fn a_shadow_catcher_takes_the_traced_shadow() {
     let (lit, shade) = (brightness(&maps, &view, IN_SUN), brightness(&maps, &view, shadow));
     assert!(shade < lit * 0.8, "shadow maps: shade {shade} lit {lit}");
     for (resolution, name) in [(0.5, "rt_catcher_half.png"), (1.0, "rt_catcher.png")] {
-        let (traced, _) = capture(&mut r, &gpu, &catcher_scene(json!({"shadows": true, "resolution": resolution})), name);
+        let (traced, _) =
+            capture(&mut r, &gpu, &catcher_scene(json!({"shadows": true, "resolution": resolution})), name);
         assert!(r.stats.traced_instances > 0, "{:?}", r.stats);
         let (t_lit, t_shade) = (brightness(&traced, &view, IN_SUN), brightness(&traced, &view, shadow));
         assert!((t_lit - lit).abs() < 2.0, "resolution {resolution}: lit {lit} -> {t_lit}");

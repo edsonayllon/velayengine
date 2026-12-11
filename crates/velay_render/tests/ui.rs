@@ -320,7 +320,8 @@ fn a_bled_panel_runs_like_wet_paint_inside_its_box() {
         }
     }
     // Where the paint starts on each row: not one straight line, and not a regular wave.
-    let starts: Vec<f32> = (220..500).map(|y| (160..360).find(|&x| red(&bled, x, y) > full * 0.5).unwrap() as f32).collect();
+    let starts: Vec<f32> =
+        (220..500).map(|y| (160..360).find(|&x| red(&bled, x, y) > full * 0.5).unwrap() as f32).collect();
     let mean = starts.iter().sum::<f32>() / starts.len() as f32;
     let spread = (starts.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / starts.len() as f32).sqrt();
     assert!(spread > 3.0, "the outline wanders: it strays {spread} px about its mean");
@@ -384,9 +385,18 @@ fn grain_and_cloud_paint_a_surface_without_a_picture() {
     let mut r = Renderer::new(&gpu);
     // The spread of the red channel inside the panel, and its mean.
     let stats = |img: &image::RgbaImage| {
-        let v: Vec<f32> = (180..540).step_by(3).flat_map(|y| (180..540).step_by(3).map(move |x| (x, y))).map(|(x, y)| red(img, x, y)).collect();
+        let v: Vec<f32> = (180..540)
+            .step_by(3)
+            .flat_map(|y| (180..540).step_by(3).map(move |x| (x, y)))
+            .map(|(x, y)| red(img, x, y))
+            .collect();
         let mean = v.iter().sum::<f32>() / v.len() as f32;
-        (mean, (v.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt(), v.iter().cloned().fold(f32::MAX, f32::min), v.iter().cloned().fold(0.0, f32::max))
+        (
+            mean,
+            (v.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt(),
+            v.iter().cloned().fold(f32::MAX, f32::min),
+            v.iter().cloned().fold(0.0, f32::max),
+        )
     };
     let (flat, flat_spread, ..) = stats(&painted(&mut r, &gpu, [400.0, 400.0], json!({})));
     assert!(flat_spread < 0.01, "a plain panel is flat");
@@ -395,14 +405,22 @@ fn grain_and_cloud_paint_a_surface_without_a_picture() {
     grain.save(out_dir().join("grain.png")).unwrap();
     let (mean, spread, lo, hi) = stats(&grain);
     assert!(spread > 0.8 && spread < 8.0, "a fine tooth, not a pattern: spread {spread}");
-    assert!((mean - flat).abs() < 2.0 && lo < flat - 2.0 && hi > flat + 2.0, "lighter and darker about the colour: {lo}..{hi} around {flat}");
+    assert!(
+        (mean - flat).abs() < 2.0 && lo < flat - 2.0 && hi > flat + 2.0,
+        "lighter and darker about the colour: {lo}..{hi} around {flat}"
+    );
 
     let cloud = painted(&mut r, &gpu, [400.0, 400.0], json!({"cloud": 1.0, "seed": 3}));
     cloud.save(out_dir().join("cloud.png")).unwrap();
     let (_, spread, lo, hi) = stats(&cloud);
-    assert!(spread > 4.0 && lo < flat - 15.0 && hi > flat, "folds sink and rise: {lo}..{hi} around {flat}, spread {spread}");
+    assert!(
+        spread > 4.0 && lo < flat - 15.0 && hi > flat,
+        "folds sink and rise: {lo}..{hi} around {flat}, spread {spread}"
+    );
     // Stone is smooth: neighbouring pixels are close, where grain's are not.
-    let rough = |img: &image::RgbaImage| (200..520).map(|x| (red(img, x, 360) - red(img, x + 1, 360)).abs()).sum::<f32>() / 320.0;
+    let rough = |img: &image::RgbaImage| {
+        (200..520).map(|x| (red(img, x, 360) - red(img, x + 1, 360)).abs()).sum::<f32>() / 320.0
+    };
     assert!(rough(&cloud) < rough(&grain), "cloud {} vs grain {}", rough(&cloud), rough(&grain));
 
     for fields in [json!({"grain": 1.0, "seed": 3}), json!({"cloud": 1.0, "seed": 3})] {
@@ -459,7 +477,11 @@ fn a_stroke_is_a_line_that_wavers_and_breaks_up_like_chalk() {
     assert!(left < ink * 0.9 && left > ink * 0.3, "chalk skips the pits and no more: {left} of {ink}");
     let gaps = (80..640).filter(|&x| (330..390).all(|y| red(&chalk, x, y) < 200.0)).count();
     assert!(gaps > 3, "it breaks up along its length: {gaps} columns with no full chalk");
-    assert_ne!(drawn.as_raw(), painted(&mut r, &gpu, [600.0, 30.0], json!({"stroke": 6.0, "sketch": 1.0, "seed": 6})).as_raw(), "a seed changes it");
+    assert_ne!(
+        drawn.as_raw(),
+        painted(&mut r, &gpu, [600.0, 30.0], json!({"stroke": 6.0, "sketch": 1.0, "seed": 6})).as_raw(),
+        "a seed changes it"
+    );
 }
 
 /// `veins` draws a crack from one side of the panel to another, with branches, and nothing else.
@@ -480,9 +502,17 @@ fn veins_cross_the_panel_from_side_to_side() {
         (160..560).any(|y| lit(&veined, 162, y)),
     ];
     assert_eq!(sides.iter().filter(|s| **s).count(), 2, "from one side to another: {sides:?}");
-    assert!((0..720).all(|k| !lit(&veined, k, 150) && !lit(&veined, k, 570) && !lit(&veined, 150, k) && !lit(&veined, 570, k)), "inside the box");
+    assert!(
+        (0..720)
+            .all(|k| !lit(&veined, k, 150) && !lit(&veined, k, 570) && !lit(&veined, 150, k) && !lit(&veined, 570, k)),
+        "inside the box"
+    );
     assert_eq!(veined.as_raw(), painted(&mut r, &gpu, [400.0, 400.0], json!({"veins": 5.0, "seed": 9})).as_raw());
-    assert_ne!(veined.as_raw(), painted(&mut r, &gpu, [400.0, 400.0], json!({"veins": 5.0, "seed": 10})).as_raw(), "a seed changes it");
+    assert_ne!(
+        veined.as_raw(),
+        painted(&mut r, &gpu, [400.0, 400.0], json!({"veins": 5.0, "seed": 10})).as_raw(),
+        "a seed changes it"
+    );
 }
 
 /// The painted fills are the same picture at any resolution, and leave the panels that don't
@@ -503,7 +533,12 @@ fn painted_fills_scale_with_the_target_and_leave_plain_panels_alone() {
         ]))
     };
     let view = View::look_at(glam::Vec3::new(0.0, 0.0, 5.0), glam::Vec3::ZERO, 45.0);
-    for fields in [json!({"bleed": 1.0, "seed": 2}), json!({"cloud": 1.0, "seed": 2}), json!({"veins": 6.0, "seed": 2}), json!({"stroke": 40.0, "sketch": 1.0, "seed": 2})] {
+    for fields in [
+        json!({"bleed": 1.0, "seed": 2}),
+        json!({"cloud": 1.0, "seed": 2}),
+        json!({"veins": 6.0, "seed": 2}),
+        json!({"stroke": 40.0, "sketch": 1.0, "seed": 2}),
+    ] {
         let w = scene(fields.clone());
         let small = r.capture(&gpu, &w, &view, 360, 360).unwrap();
         let big = r.capture(&gpu, &w, &view, 1440, 1440).unwrap();
@@ -529,7 +564,8 @@ fn painted_fills_scale_with_the_target_and_leave_plain_panels_alone() {
     }
     // A washed panel is drawn by the wash alone: a seed changes nothing in it.
     let washed = r.capture(&gpu, &scene(json!({"wash": 1.0, "corner_radius": 20})), &view, 720, 720).unwrap();
-    let seeded = r.capture(&gpu, &scene(json!({"wash": 1.0, "corner_radius": 20, "seed": 11})), &view, 720, 720).unwrap();
+    let seeded =
+        r.capture(&gpu, &scene(json!({"wash": 1.0, "corner_radius": 20, "seed": 11})), &view, 720, 720).unwrap();
     assert_eq!(washed.as_raw(), seeded.as_raw());
 }
 
@@ -591,7 +627,11 @@ fn panels_and_text_turn_about_their_centres() {
     let stood = r.capture(&gpu, &scene(90.0, 90.0), &head_on(), 720, 720).unwrap();
     stood.save(out_dir().join("ui_turned.png")).unwrap();
     let [x0, y0, x1, y1] = extent(&stood, red);
-    assert!((x1 - x0).abs_diff(60) <= 1 && (y1 - y0).abs_diff(300) <= 1, "the card stands on end: {:?}", [x0, y0, x1, y1]);
+    assert!(
+        (x1 - x0).abs_diff(60) <= 1 && (y1 - y0).abs_diff(300) <= 1,
+        "the card stands on end: {:?}",
+        [x0, y0, x1, y1]
+    );
     assert!((x0 + x1).abs_diff(720) <= 1 && (y0 + y1).abs_diff(720) <= 1, "about its centre");
     let label = extent(&stood, white);
     assert!(label[3] - label[1] > 2 * (label[2] - label[0]), "its label reads down: {label:?}");
@@ -604,17 +644,31 @@ fn panels_and_text_turn_about_their_centres() {
     assert!(lying[2] - lying[0] > 3 * (lying[3] - lying[1]), "{lying:?}");
     assert!(standing[3] - standing[1] > 3 * (standing[2] - standing[0]), "a text block turns by itself: {standing:?}");
     // (The block's centre, which its glyphs sit a little above.)
-    assert!((standing[0] + standing[2]).abs_diff(lying[0] + lying[2]) <= 16 && (standing[1] + standing[3]).abs_diff(lying[1] + lying[3]) <= 16, "about its own centre: {lying:?} to {standing:?}");
+    assert!(
+        (standing[0] + standing[2]).abs_diff(lying[0] + lying[2]) <= 16
+            && (standing[1] + standing[3]).abs_diff(lying[1] + lying[3]) <= 16,
+        "about its own centre: {lying:?} to {standing:?}"
+    );
 
     // A small turn is the same card, a little askew: wider and taller than its box, no more.
     let askew = r.capture(&gpu, &scene(10.0, 0.0), &head_on(), 720, 720).unwrap();
     askew.save(out_dir().join("ui_askew.png")).unwrap();
     let [x0, y0, x1, y1] = extent(&askew, red);
     let (c, s) = (10f32.to_radians().cos(), 10f32.to_radians().sin());
-    assert!(((x1 - x0) as f32 - (300.0 * c + 60.0 * s)).abs() < 3.0 && ((y1 - y0) as f32 - (300.0 * s + 60.0 * c)).abs() < 3.0, "{:?}", [x0, y0, x1, y1]);
+    assert!(
+        ((x1 - x0) as f32 - (300.0 * c + 60.0 * s)).abs() < 3.0
+            && ((y1 - y0) as f32 - (300.0 * s + 60.0 * c)).abs() < 3.0,
+        "{:?}",
+        [x0, y0, x1, y1]
+    );
     // Glyphs stay sharp when turned: as many fully lit pixels, give or take, as lying flat.
     let solid = |img: &image::RgbaImage| img.pixels().filter(|p| white(p.0)).count() as f32;
-    assert!(solid(&askew) > 0.8 * solid(&flat), "turned glyphs keep their weight: {} of {}", solid(&askew), solid(&flat));
+    assert!(
+        solid(&askew) > 0.8 * solid(&flat),
+        "turned glyphs keep their weight: {} of {}",
+        solid(&askew),
+        solid(&flat)
+    );
 
     // Unset is zero, zero isn't written, and upright text sits on whole pixels as before.
     let mut unset = scene(0.0, 0.0);
@@ -682,13 +736,27 @@ fn a_kept_element_is_the_same_picture_drawn_once() {
     let kept = shot(&mut r, &kept_world);
     kept.save(out_dir().join("ui_kept.png")).unwrap();
     // The same inside the board, under the panel multiplied over its corner, and beside it.
-    assert!(worst(&plain, &kept, board) <= 1, "kept and unkept differ by {} levels on the board", worst(&plain, &kept, board));
-    assert!(worst(&plain, &kept, [500, 400, 720, 720]) <= 1, "and by {} beside it", worst(&plain, &kept, [500, 400, 720, 720]));
+    assert!(
+        worst(&plain, &kept, board) <= 1,
+        "kept and unkept differ by {} levels on the board",
+        worst(&plain, &kept, board)
+    );
+    assert!(
+        worst(&plain, &kept, [500, 400, 720, 720]) <= 1,
+        "and by {} beside it",
+        worst(&plain, &kept, [500, 400, 720, 720])
+    );
     let under = kept.get_pixel(420, 330).0;
     let beside = kept.get_pixel(300, 330).0;
-    assert!(under[0] < beside[0] && under[0] > 60, "what is laid over a kept picture blends against it: {under:?} beside {beside:?}");
+    assert!(
+        under[0] < beside[0] && under[0] > 60,
+        "what is laid over a kept picture blends against it: {under:?} beside {beside:?}"
+    );
     // The picture is the board's box: the child that runs past its edge is cut there.
-    assert!(plain.get_pixel(530, 250).0[0] > 150 && kept.get_pixel(530, 250).0[0] < 20, "a kept child is cut at the box");
+    assert!(
+        plain.get_pixel(530, 250).0[0] > 150 && kept.get_pixel(530, 250).0[0] < 20,
+        "a kept child is cut at the box"
+    );
     assert!(kept.get_pixel(495, 250).0[0] > 150, "and drawn up to it");
 
     // The board moves by whole pixels: its picture is laid down again, not drawn again. A
@@ -699,8 +767,16 @@ fn a_kept_element_is_the_same_picture_drawn_once() {
     // pictures go.)
     let moved = shot(&mut r, &board_scene(true, [117.0, 100.0], rose));
     let moved_plain = shot(&mut r, &board_scene(false, [117.0, 100.0], rose));
-    assert_eq!(crop(&moved, 117).as_raw(), crop(&kept, 100).as_raw(), "a kept picture that only moves isn't drawn again");
-    assert_ne!(crop(&moved_plain, 117).as_raw(), crop(&plain, 100).as_raw(), "(unkept, the wash is drawn again where it now is)");
+    assert_eq!(
+        crop(&moved, 117).as_raw(),
+        crop(&kept, 100).as_raw(),
+        "a kept picture that only moves isn't drawn again"
+    );
+    assert_ne!(
+        crop(&moved_plain, 117).as_raw(),
+        crop(&plain, 100).as_raw(),
+        "(unkept, the wash is drawn again where it now is)"
+    );
 
     // Something inside changes: the picture follows.
     let sea = [0.5, 0.7, 0.95, 1.0];
@@ -729,8 +805,17 @@ fn a_kept_element_is_the_same_picture_drawn_once() {
     };
     let faded = shot(&mut r, &faded_world(true));
     let ground = |img: &image::RgbaImage| img.get_pixel(480, 110).0[0] as f32;
-    assert!((ground(&faded) - ground(&kept) * 0.74).abs() < 12.0, "half as opaque over black: {} of {}", ground(&faded), ground(&kept));
-    assert_eq!(extent(&shot(&mut r, &faded_world(false)), |p| p[0] > 8), [u32::MAX, u32::MAX, 0, 0], "a hidden kept element draws nothing");
+    assert!(
+        (ground(&faded) - ground(&kept) * 0.74).abs() < 12.0,
+        "half as opaque over black: {} of {}",
+        ground(&faded),
+        ground(&kept)
+    );
+    assert_eq!(
+        extent(&shot(&mut r, &faded_world(false)), |p| p[0] > 8),
+        [u32::MAX, u32::MAX, 0, 0],
+        "a hidden kept element draws nothing"
+    );
 
     // Not written when absent; nothing to write when present.
     assert_eq!(serde_json::to_value(velay_core::UiKeep {}).unwrap(), json!({}));
@@ -780,7 +865,11 @@ fn a_kept_element_works_inside_a_world_space_panel() {
         let next = r.capture(&gpu, &w, view, 360, 360).unwrap();
         let plain_next = r.capture(&gpu, &scene(false, "8"), view, 360, 360).unwrap();
         assert!(worst(&next, &kept, whole) > 30, "the digit changed");
-        assert!(worst(&next, &plain_next, whole) <= 2, "over the same ground: {} levels", worst(&next, &plain_next, whole));
+        assert!(
+            worst(&next, &plain_next, whole) <= 2,
+            "over the same ground: {} levels",
+            worst(&next, &plain_next, whole)
+        );
     }
 }
 
@@ -792,9 +881,13 @@ fn a_picture_is_revealed_through_its_mask() {
     let Some(gpu) = gpu() else { return };
     let dir = out_dir().join("ui_mask_project");
     std::fs::create_dir_all(dir.join("textures")).unwrap();
-    image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255])).save(dir.join("textures/white.png")).unwrap();
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]))
+        .save(dir.join("textures/white.png"))
+        .unwrap();
     // The mask: left to right, first to last; its lower half never.
-    image::GrayImage::from_fn(256, 64, |x, y| image::Luma([if y < 32 { x as u8 } else { 255 }])).save(dir.join("textures/order.png")).unwrap();
+    image::GrayImage::from_fn(256, 64, |x, y| image::Luma([if y < 32 { x as u8 } else { 255 }]))
+        .save(dir.join("textures/order.png"))
+        .unwrap();
     let mut r = Renderer::new(&gpu);
     r.set_asset_root(dir);
     let scene = |fields: serde_json::Value| {
@@ -823,7 +916,10 @@ fn a_picture_is_revealed_through_its_mask() {
     let most = shot(json!({"mask": "textures/order.png", "mask_region": top, "reach": 0.75}));
     assert!(extent(&most, lit)[2].abs_diff(104 + 384 + 4) <= 3);
     let none = shot(json!({"mask": "textures/order.png", "mask_region": top, "reach": 0.0}));
-    assert!(extent(&none, lit)[2] == 0 || extent(&none, lit)[2] < 104 + 12, "next to nothing shows before the reveal starts");
+    assert!(
+        extent(&none, lit)[2] == 0 || extent(&none, lit)[2] < 104 + 12,
+        "next to nothing shows before the reveal starts"
+    );
     let never = shot(json!({"mask": "textures/order.png", "mask_region": [0.0, 0.625, 1.0, 0.25], "reach": 0.9}));
     assert_eq!(extent(&never, lit)[2], 0, "255 in the mask never shows short of the end");
     // Without a region the whole mask lies over the picture: here its upper half reveals.
@@ -869,7 +965,10 @@ fn centred_text_wraps_evenly_unless_it_fills_its_lines() {
     assert!(first.abs_diff(last) < 80, "even lines by default: {first} and {last}");
     let (filled, first_filled, last_filled) = lines(Some(true));
     filled.save(out_dir().join("ui_fill_lines.png")).unwrap();
-    assert!(first_filled > first + 40 && first_filled <= 421, "the first line fills the width: {first_filled} (even: {first})");
+    assert!(
+        first_filled > first + 40 && first_filled <= 421,
+        "the first line fills the width: {first_filled} (even: {first})"
+    );
     assert!(last_filled + 80 < first_filled, "the last line is what is left: {last_filled}");
     assert_eq!(lines(Some(false)).0.as_raw(), even.as_raw(), "unset is off");
 }
@@ -881,7 +980,9 @@ fn a_picture_shades_between_two_tints_and_softens() {
     let Some(gpu) = gpu() else { return };
     let dir = out_dir().join("ui_tint_project");
     badge(&dir);
-    image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255])).save(dir.join("textures/white.png")).unwrap();
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]))
+        .save(dir.join("textures/white.png"))
+        .unwrap();
     let mut r = Renderer::new(&gpu);
     r.set_asset_root(dir);
     let mut shot = |texture: &str, fields: serde_json::Value| {
@@ -898,7 +999,11 @@ fn a_picture_shades_between_two_tints_and_softens() {
     assert!(at(165, 165)[0] > 240 && at(165, 165)[2] < 60, "the first tint at the top left: {:?}", at(165, 165));
     assert!(at(555, 555)[2] > 240 && at(555, 555)[0] < 60, "the second at the bottom right: {:?}", at(555, 555));
     assert!(at(360, 360)[0].abs_diff(at(360, 360)[2]) < 12, "half and half in the middle: {:?}", at(360, 360));
-    assert!(worst(&shaded, &image::imageops::flip_horizontal(&image::imageops::rotate90(&shaded)), [161, 161, 559, 559]) <= 2, "even along the other diagonal");
+    assert!(
+        worst(&shaded, &image::imageops::flip_horizontal(&image::imageops::rotate90(&shaded)), [161, 161, 559, 559])
+            <= 2,
+        "even along the other diagonal"
+    );
     // With no second tint the picture is its tint throughout.
     let flat = shot("textures/white.png", json!({"tint": [1.0, 0.0, 0.0, 1.0]}));
     assert_eq!(flat.get_pixel(165, 165), flat.get_pixel(555, 555));

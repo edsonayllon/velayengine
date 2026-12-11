@@ -186,7 +186,13 @@ impl TracePass {
         TracePass { trace_layout, blur_layout, trace_pipeline, blur_pipeline, uniform, sized }
     }
 
-    fn targets(device: &wgpu::Device, blur_layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, w: u32, h: u32) -> Sized {
+    fn targets(
+        device: &wgpu::Device,
+        blur_layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        w: u32,
+        h: u32,
+    ) -> Sized {
         let tex = |label, format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -265,14 +271,19 @@ impl TracePass {
                 wgpu::BindGroupEntry { binding: 2, resource: scene.tlas.as_binding() },
             ],
         });
-        for (target, pipeline, bg) in [(&s.raw, &self.trace_pipeline, &trace_bg), (&s.out, &self.blur_pipeline, &s.blur_bg)] {
+        for (target, pipeline, bg) in
+            [(&s.raw, &self.trace_pipeline, &trace_bg), (&s.out, &self.blur_pipeline, &s.blur_bg)]
+        {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("trace"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: timer.pass("trace"),

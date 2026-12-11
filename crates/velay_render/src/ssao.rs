@@ -69,13 +69,11 @@ impl Ssao {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ssao"),
             // The scene's depth is a multisampled texture unless edges are drawn with one sample.
-            source: wgpu::ShaderSource::Wgsl(
-                if multisampled {
-                    include_str!("shaders/ssao.wgsl").into()
-                } else {
-                    include_str!("shaders/ssao.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d").into()
-                },
-            ),
+            source: wgpu::ShaderSource::Wgsl(if multisampled {
+                include_str!("shaders/ssao.wgsl").into()
+            } else {
+                include_str!("shaders/ssao.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d").into()
+            }),
         });
         let f = wgpu::ShaderStages::FRAGMENT;
         let uniform_entry = wgpu::BindGroupLayoutEntry {

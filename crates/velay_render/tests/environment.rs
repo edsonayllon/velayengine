@@ -299,8 +299,10 @@ fn point_lights_reach_their_range_and_no_further() {
             json!({"op": "spawn", "name": "camera", "components": {"Transform": {"translation": [0, 0, 7]}, "Camera": {"fov_y_deg": 45}}}),
         ];
         for (i, (at, range)) in lamps.iter().enumerate() {
-            ops.push(json!({"op": "spawn", "name": format!("lamp{i}"), "components": {"Transform": {"translation": at},
-                "Light": {"kind": "point", "intensity": 30.0, "range": range}}}));
+            ops.push(
+                json!({"op": "spawn", "name": format!("lamp{i}"), "components": {"Transform": {"translation": at},
+                "Light": {"kind": "point", "intensity": 30.0, "range": range}}}),
+            );
         }
         let ops: Vec<Op> = serde_json::from_value(Value::Array(ops)).unwrap();
         let mut w = World::new();

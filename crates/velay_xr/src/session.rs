@@ -80,7 +80,11 @@ unsafe fn create_gpu(xr_instance: &xr::Instance, system: xr::SystemId, sdk_versi
             .context("the XR GPU has no graphics queue")? as u32;
 
         // Timestamp queries time each pass on the GPU (dev builds report them in `perf.stats`).
-        let features = exposed.features & wgpu::Features::TIMESTAMP_QUERY;
+        // Adapter-specific format features let the renderer draw with 2 samples a pixel where
+        // the GPU can (`Environment::edge_samples`): without them it falls back to 4, twice
+        // the tile memory on a mobile headset GPU.
+        let features = exposed.features
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
         let dev_exts: Vec<&'static CStr> = exposed.adapter.required_device_extensions(features);
         let mut phd_features = exposed.adapter.physical_device_features(&dev_exts, features);
         let dev_ext_ptrs: Vec<_> = dev_exts.iter().map(|e| e.as_ptr()).collect();
@@ -164,6 +168,11 @@ fn create_swapchain(
     let views = instance.enumerate_view_configuration_views(system, VIEW_TYPE).map_err(xr_err("view configuration"))?;
     anyhow::ensure!(views.len() == 2, "expected a stereo headset, got {} views", views.len());
     let (width, height) = (views[0].recommended_image_rect_width, views[0].recommended_image_rect_height);
+    log::info!(
+        "XR eye images {width}x{height} (max {}x{})",
+        views[0].max_image_rect_width,
+        views[0].max_image_rect_height
+    );
     let offered = session.enumerate_swapchain_formats().map_err(xr_err("swapchain formats"))?;
     let (vk_format, format) = FORMATS
         .iter()
@@ -351,8 +360,9 @@ impl Actions {
     fn tracking(&self, session: &xr::Session<xr::Vulkan>) -> Result<Tracking> {
         let space =
             |h: usize| self.aim.create_space(session, self.hands[h], xr::Posef::IDENTITY).map_err(xr_err("aim space"));
-        let grip =
-            |h: usize| self.grip.create_space(session, self.hands[h], xr::Posef::IDENTITY).map_err(xr_err("grip space"));
+        let grip = |h: usize| {
+            self.grip.create_space(session, self.hands[h], xr::Posef::IDENTITY).map_err(xr_err("grip space"))
+        };
         Ok(Tracking {
             aim: [space(0)?, space(1)?],
             grip: [grip(0)?, grip(1)?],
@@ -397,8 +407,10 @@ impl Actions {
             let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
             l.location_flags.contains(valid).then(|| pose(l.pose))
         };
-        let value = |a: &xr::Action<f32>, h: usize| a.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or(0.0);
-        let button = |a: &xr::Action<bool>, h: usize| a.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or(false);
+        let value =
+            |a: &xr::Action<f32>, h: usize| a.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or(0.0);
+        let button =
+            |a: &xr::Action<bool>, h: usize| a.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or(false);
         let select = |h: usize| value(&self.select, h) > 0.5;
         let hand = |h: usize| {
             let stick = self.hand_stick.state(session, self.hands[h]).map(|s| s.current_state).unwrap_or_default();
@@ -759,4 +771,3 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         }
     }
 }
-

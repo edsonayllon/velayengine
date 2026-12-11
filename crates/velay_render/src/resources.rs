@@ -9,9 +9,9 @@ use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 // The browser has no `std::time::Instant` (it panics); this is the same type natively.
-use web_time::Instant;
 use velay_core::mesh::MeshData;
 use velay_core::{MeshSource, Primitive};
+use web_time::Instant;
 use wgpu::util::DeviceExt;
 
 /// How often a cached file's modification time is checked. Agents rewrite forged assets in
@@ -323,7 +323,11 @@ impl Resources {
                 fragment: Some(wgpu::FragmentState {
                     module: &mip_shader,
                     entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
@@ -578,7 +582,14 @@ impl Resources {
 
     /// The texture kept under `slot` for the file at project path `key`, loading or reloading
     /// it as needed (white when missing); `bleed` carries colour into its clear texels.
-    fn texture_file(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: &str, path_key: &str, bleed: bool) -> u32 {
+    fn texture_file(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: &str,
+        path_key: &str,
+        bleed: bool,
+    ) -> u32 {
         let key = slot;
         let now = Instant::now();
         if let Some(slot) = self.texture_files.get(key)
@@ -865,7 +876,8 @@ impl Resources {
         });
         // Sampled without sRGB decoding: the panel shader filters encoded values and decodes the
         // result (scene.wgsl `panel_sample`).
-        let view = tex.create_view(&wgpu::TextureViewDescriptor { format: Some(PanelTarget::UI_FORMAT), ..Default::default() });
+        let view = tex
+            .create_view(&wgpu::TextureViewDescriptor { format: Some(PanelTarget::UI_FORMAT), ..Default::default() });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui panel"),
             layout: &self.texture_layout,
@@ -892,7 +904,10 @@ impl Resources {
                     layout: &self.texture_layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mip_sampler) },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.mip_sampler),
+                        },
                     ],
                 })
             })
@@ -921,7 +936,10 @@ impl Resources {
                     view: &t.levels[i + 1],
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1142,7 +1160,12 @@ fn bleed_into_clear(img: &mut image::RgbaImage) {
                 let (mut sum, mut n) = ([0u32; 3], 0u32);
                 for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
                     let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 || !known[(ny as u32 * w + nx as u32) as usize] {
+                    if nx < 0
+                        || ny < 0
+                        || nx >= w as i32
+                        || ny >= h as i32
+                        || !known[(ny as u32 * w + nx as u32) as usize]
+                    {
                         continue;
                     }
                     let p = img.get_pixel(nx as u32, ny as u32).0;

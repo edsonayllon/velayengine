@@ -10,8 +10,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 // The browser has no `std::time::Instant` (it panics); this is the same type natively.
-use web_time::Instant;
 use velay_core::EntityId;
+use web_time::Instant;
 use wgpu::util::DeviceExt;
 
 const POLL: Duration = Duration::from_millis(250);
@@ -383,7 +383,13 @@ impl Splats {
     }
 
     /// Rebuilds the pipeline for scene targets with `msaa` samples a pixel.
-    pub fn set_samples(&mut self, device: &wgpu::Device, hdr: wgpu::TextureFormat, depth: wgpu::TextureFormat, msaa: u32) {
+    pub fn set_samples(
+        &mut self,
+        device: &wgpu::Device,
+        hdr: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        msaa: u32,
+    ) {
         self.pipeline = Self::pipeline(device, &self.pl, &self.shader, hdr, depth, msaa);
     }
 
@@ -604,6 +610,11 @@ impl Splats {
         self.clouds.retain(|_, c| c.seen);
         self.draws.sort_by(|a, b| b.distance.total_cmp(&a.distance));
         total
+    }
+
+    /// Whether no cloud was prepared for this frame.
+    pub fn is_empty(&self) -> bool {
+        self.draws.is_empty()
     }
 
     /// Draws the prepared clouds (inside the main pass, after opaque geometry and the sky).

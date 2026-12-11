@@ -88,7 +88,8 @@ fn veins_run_through_a_material() {
     let plain = middle(&capture(&mut r, &slab(json!(null)), "veins_off.png"));
     assert!(plain.iter().all(|v| *v == plain[0]));
     // Veined, most of it keeps close to the stone's colour and thin dark lines cross it.
-    let veined = middle(&capture(&mut r, &slab(json!({"color": [0.1, 0.1, 0.1], "amount": 1.0, "scale": 1.0})), "veins_on.png"));
+    let veined =
+        middle(&capture(&mut r, &slab(json!({"color": [0.1, 0.1, 0.1], "amount": 1.0, "scale": 1.0})), "veins_on.png"));
     let dark = veined.iter().filter(|v| (**v as i32) < plain[0] as i32 - 60).count();
     let share = dark as f32 / veined.len() as f32;
     assert!(share > 0.005 && share < 0.25, "veins cover {share} of the stone");

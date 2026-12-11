@@ -251,9 +251,15 @@ fn what_is_out_of_focus_dims_a_blurred_particle_and_what_is_in_focus_cuts_it() {
     // A wall twenty metres off is as blurred as the spark nearly is: no edge is cut into the
     // disc, which stays whole and gives less light, by how much of it the wall covers.
     let (soft_left, soft_right) = half_hidden(&mut r, &gpu, Some(20.0), "behind_soft");
-    assert!((0.6..1.6).contains(&(soft_left / soft_right)), "behind a blurred wall the disc is whole: {soft_left} and {soft_right}");
+    assert!(
+        (0.6..1.6).contains(&(soft_left / soft_right)),
+        "behind a blurred wall the disc is whole: {soft_left} and {soft_right}"
+    );
     assert!(soft_right < right * 0.9 && soft_right > right * 0.2, "and dimmer: {soft_right} of {right}");
     // A wall inside the sharp zone hides exactly what is behind it.
     let (sharp_left, sharp_right) = half_hidden(&mut r, &gpu, Some(4.5), "behind_sharp");
-    assert!(sharp_left == 0.0 && sharp_right > right * 0.5, "a sharp wall cuts the disc: {sharp_left} and {sharp_right} of {right}");
+    assert!(
+        sharp_left == 0.0 && sharp_right > right * 0.5,
+        "a sharp wall cuts the disc: {sharp_left} and {sharp_right} of {right}"
+    );
 }

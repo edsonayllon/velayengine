@@ -1,6 +1,6 @@
 use crate::post::{PostFx, PostParams};
-use crate::rt::{SceneTlas, TracePass, TraceParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
+use crate::rt::{SceneTlas, TraceParams, TracePass};
 use crate::shadow::{self, CASCADES, Cascades, SHADOW_SIZE};
 use crate::splat::Splats;
 use crate::ui::UiPass;
@@ -11,8 +11,8 @@ use glam::{Mat4, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 use velay_core::mesh::MeshData;
 use velay_core::{
-    EntityId, Environment, FigureLight, Light, LightKind, MeshRenderer, MeshSource, MorphWeights, Parent, Pose,
-    MeshGeometry, Reflection, Splat, Time, Transform, World, global_transforms, storage::SparseSet,
+    EntityId, Environment, FigureLight, Light, LightKind, MeshGeometry, MeshRenderer, MeshSource, MorphWeights, Parent,
+    Pose, Reflection, Splat, Time, Transform, World, global_transforms, storage::SparseSet,
 };
 
 mod ids;
@@ -330,6 +330,9 @@ struct LeanKey {
     maps: bool,
     /// What this frame uses of the shader's optional parts: `LeanKey::DEBUG` and the rest.
     frame: u8,
+    /// The format drawn into when the pass writes the finished image itself
+    /// (`LeanKey::DIRECT`); `None` for the HDR scene target.
+    out: Option<wgpu::TextureFormat>,
 }
 
 impl LeanKey {
@@ -341,11 +344,14 @@ impl LeanKey {
     const FIGURES: u8 = 4;
     /// Something has a painted material.
     const PAINTED: u8 = 8;
+    /// The main pass draws straight into the target, tone mapped as it shades (see
+    /// `Renderer::direct`): no HDR image and no full-screen pass after it.
+    const DIRECT: u8 = 16;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
-    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 15 };
+    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 15, out: None };
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 6] {
+    fn parts(self) -> [(&'static str, bool); 7] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -353,6 +359,7 @@ impl LeanKey {
             ("lights", self.frame & Self::LIGHTS != 0),
             ("figures", self.frame & Self::FIGURES != 0),
             ("painted", self.frame & Self::PAINTED != 0),
+            ("direct", self.frame & Self::DIRECT != 0),
         ]
     }
 }
@@ -395,6 +402,13 @@ pub struct Renderer {
     /// `LeanKey` with no samples or skinning, which a shader doesn't depend on).
     lean: FxHashMap<LeanKey, wgpu::RenderPipeline>,
     lean_shaders: FxHashMap<LeanKey, wgpu::ShaderModule>,
+    /// Shadow catchers for a direct frame, by samples and the target's format.
+    direct_catchers: FxHashMap<(u32, wgpu::TextureFormat), wgpu::RenderPipeline>,
+    /// The multisampled image a direct frame draws into, resolved into the target: its size,
+    /// samples and format, and the view.
+    direct_msaa: Option<((u32, u32), u32, wgpu::TextureFormat, wgpu::TextureView)>,
+    /// Whether the last frame was drawn straight into its target ([`Renderer::drew_direct`]).
+    direct: bool,
     kit: PipelineKit,
     /// Samples a pixel the scene is drawn with now: 1, 2 or 4.
     samples: u32,
@@ -502,7 +516,10 @@ fn vein_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView,
     // A random value at a lattice point; the lattice is `cells` across and wraps.
     let at = |x: i32, y: i32, z: i32, cells: i32, seed: u32| -> f32 {
         let wrap = |v: i32| v.rem_euclid(cells) as u32;
-        let mut h = wrap(x).wrapping_mul(0x9E37_79B1) ^ wrap(y).wrapping_mul(0x85EB_CA6B) ^ wrap(z).wrapping_mul(0xC2B2_AE35) ^ seed.wrapping_mul(0x27D4_EB2F);
+        let mut h = wrap(x).wrapping_mul(0x9E37_79B1)
+            ^ wrap(y).wrapping_mul(0x85EB_CA6B)
+            ^ wrap(z).wrapping_mul(0xC2B2_AE35)
+            ^ seed.wrapping_mul(0x27D4_EB2F);
         h ^= h >> 15;
         h = h.wrapping_mul(0x2C1B_3C6D);
         h ^= h >> 12;
@@ -556,7 +573,12 @@ fn vein_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView,
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &texels,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
         size,
@@ -601,43 +623,43 @@ impl Renderer {
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let v = wgpu::ShaderStages::VERTEX;
         let mut frame_entries = vec![
-                uniform_entry(0, vf, false),
-                storage_entry(1, vf),
-                storage_entry(2, v),
-                storage_entry(3, v),
-                storage_entry(6, v),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
+            uniform_entry(0, vf, false),
+            storage_entry(1, vf),
+            storage_entry(2, v),
+            storage_entry(3, v),
+            storage_entry(6, v),
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::Cube,
+                    multisampled: false,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::Cube,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ];
         if ray_tracing {
             frame_entries.push(wgpu::BindGroupLayoutEntry {
@@ -738,40 +760,42 @@ impl Renderer {
             && [HDR_FORMAT, DEPTH_FORMAT]
                 .iter()
                 .all(|f| gpu.adapter.get_texture_format_features(*f).flags.sample_count_supported(2));
+        log::info!(
+            "renderer: 2 samples a pixel {}",
+            if two_samples { "available" } else { "not available (falls back to 4)" }
+        );
         // Depth only. `caster`: into a shadow map (pushed back a little against acne);
         // otherwise the camera's own view for the trace pass (as the scene draws it). `cull`:
         // the faces left out (shadow maps and shadow catchers keep both).
-        let depth_only = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], caster: bool, cull: Option<wgpu::Face>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&shadow_pl),
-                vertex: wgpu::VertexState {
-                    module: &shadow_shader,
-                    entry_point: Some(entry),
-                    buffers,
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: cull,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: if caster {
-                        wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
-                    } else {
-                        Default::default()
+        let depth_only =
+            |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], caster: bool, cull: Option<wgpu::Face>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&shadow_pl),
+                    vertex: wgpu::VertexState {
+                        module: &shadow_shader,
+                        entry_point: Some(entry),
+                        buffers,
+                        compilation_options: Default::default(),
                     },
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+                    primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: Default::default(),
+                        bias: if caster {
+                            wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
+                        } else {
+                            Default::default()
+                        },
+                    }),
+                    multisample: Default::default(),
+                    fragment: None,
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         let back = Some(wgpu::Face::Back);
         let shadow_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], true, None);
         let prepass_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false, back);
@@ -779,7 +803,8 @@ impl Renderer {
         let prepass_catcher_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false, None);
         let prepass_skinned_pipeline =
             depth_only("vs_shadow_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())], false, back);
-        let shadow_skinned_pipeline = depth_only("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)], true, None);
+        let shadow_skinned_pipeline =
+            depth_only("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)], true, None);
 
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -846,6 +871,9 @@ impl Renderer {
             other_pipes: FxHashMap::default(),
             lean: FxHashMap::default(),
             lean_shaders: FxHashMap::default(),
+            direct_catchers: FxHashMap::default(),
+            direct_msaa: None,
+            direct: false,
             kit,
             samples: DEFAULT_SAMPLES,
             two_samples,
@@ -976,6 +1004,31 @@ impl Renderer {
         // Depth of field weighs every sample of a pixel's depth, so it is built for their number.
         self.dof = crate::dof::Dof::new(device, HDR_FORMAT, samples, self.dof.taps());
         self.samples = samples;
+    }
+
+    /// Whether the last frame was drawn straight into its target, tone mapped as it was shaded,
+    /// with no HDR image or full-screen pass after the scene (see `render`).
+    pub fn drew_direct(&self) -> bool {
+        self.direct
+    }
+
+    /// The multisampled image a direct frame of `w`×`h` in `format` draws into.
+    fn ensure_direct_msaa(&mut self, device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat) {
+        let samples = self.samples;
+        if self.direct_msaa.as_ref().is_some_and(|d| d.0 == (w, h) && d.1 == samples && d.2 == format) {
+            return;
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("direct msaa"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        self.direct_msaa = Some(((w, h), samples, format, tex.create_view(&Default::default())));
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) {
@@ -1393,7 +1446,16 @@ impl Renderer {
             let b = match s.bucket_of.get(&key) {
                 Some(&b) => b,
                 None => {
-                    s.buckets.push(Bucket { model: model_id, part: 0, set, skinned: false, cut: true, maps: false, panel: true, items: Vec::new() });
+                    s.buckets.push(Bucket {
+                        model: model_id,
+                        part: 0,
+                        set,
+                        skinned: false,
+                        cut: true,
+                        maps: false,
+                        panel: true,
+                        items: Vec::new(),
+                    });
                     let b = (s.buckets.len() - 1) as u32;
                     s.bucket_of.insert(key, b);
                     b
@@ -1495,7 +1557,12 @@ impl Renderer {
                     draws.push(Draw { bucket: b, first, count, clipped: false });
                 }
                 if !across.is_empty() {
-                    draws.push(Draw { bucket: b, first: indices.len() as u32, count: across.len() as u32, clipped: true });
+                    draws.push(Draw {
+                        bucket: b,
+                        first: indices.len() as u32,
+                        count: across.len() as u32,
+                        clipped: true,
+                    });
                     indices.append(&mut across);
                 }
             }
@@ -1874,29 +1941,69 @@ impl Renderer {
                 self.other_pipes.insert(mirror_samples, pipes);
             }
         }
+        // A frame whose finish is only a tone curve per pixel is drawn straight into the target,
+        // tone mapped as each pixel is shaded: no HDR image is stored and read back, and no
+        // full-screen pass follows. On a tile GPU (a headset's, a phone's) that copy cost about
+        // as much as drawing the scene. Anything that needs the whole frame first (bloom, the
+        // painterly passes, a vignette or grade, contact shadows, depth of field, particles, a
+        // mirror, a UI backdrop, splats) or a scaled render keeps the HDR path. Passthrough
+        // only, for now: the sky has no direct variant yet.
+        let direct = passthrough
+            && !backdrop
+            && self.debug == DebugView::Lit
+            && format.is_srgb()
+            && (width, height) == (out_width, out_height)
+            && env.bloom <= 0.0
+            && env.vignette <= 0.0
+            && env.grade == velay_core::Grade::default()
+            && !(env.ssao > 0.0 && !view.is_ortho())
+            && !dof_on
+            && particle_count == 0
+            && mirror_frame.is_none()
+            && self.splats.is_empty();
+        self.direct = direct;
+        let out = direct.then_some(format);
         // The shader variant each bucket is drawn with, made now if this is its first frame.
-        let features = (if self.debug != DebugView::Lit { LeanKey::DEBUG } else { 0 })
+        let features = (if direct { LeanKey::DIRECT } else { 0 })
+            | (if self.debug != DebugView::Lit { LeanKey::DEBUG } else { 0 })
             | (if frame.counts[0] > 0 { LeanKey::LIGHTS } else { 0 })
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
             | (if self.scratch.painted { LeanKey::PAINTED } else { 0 });
-        for (pass, samples) in [(0, self.samples), (REFLECT_PASS, mirror_samples)] {
+        for (pass, samples, out) in [(0, self.samples, out), (REFLECT_PASS, mirror_samples, None)] {
             for d in &self.scratch.pass_draws[pass] {
                 let b = &self.scratch.buckets[d.bucket as usize];
-                let key = LeanKey { samples, skinned: b.skinned, cut: b.cut || d.clipped, maps: b.maps, frame: features };
+                let frame = if out.is_some() { features } else { features & !LeanKey::DIRECT };
+                let key = LeanKey { samples, skinned: b.skinned, cut: b.cut || d.clipped, maps: b.maps, frame, out };
                 if !self.lean.contains_key(&key) {
-                    let shader_key = LeanKey { samples: 0, skinned: false, ..key };
+                    let shader_key = LeanKey { samples: 0, skinned: false, out: None, ..key };
                     let kit = &self.kit;
                     let module = self.lean_shaders.entry(shader_key).or_insert_with(|| {
                         device.create_shader_module(wgpu::ShaderModuleDescriptor {
                             label: Some("scene (variant)"),
                             source: wgpu::ShaderSource::Wgsl(
-                                format!("{}{}\n{}", kit.head, scene_variant(kit.scene_source, shader_key), kit.rt_source).into(),
+                                format!(
+                                    "{}{}\n{}",
+                                    kit.head,
+                                    scene_variant(kit.scene_source, shader_key),
+                                    kit.rt_source
+                                )
+                                .into(),
                             ),
                         })
                     });
                     self.lean.insert(key, lean_pipeline(device, kit, module, key));
                 }
             }
+        }
+        if direct && !self.scratch.catcher_parts.is_empty() {
+            let kit = &self.kit;
+            let samples = self.samples;
+            self.direct_catchers
+                .entry((samples, format))
+                .or_insert_with(|| catcher_pipeline(device, kit, samples, format));
+        }
+        if direct && self.samples > 1 {
+            self.ensure_direct_msaa(device, width, height, format);
         }
 
         // ----- uploads -----
@@ -2027,7 +2134,10 @@ impl Renderer {
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: trace.depth(),
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: self.timer.pass("trace"),
@@ -2042,7 +2152,11 @@ impl Renderer {
                         continue;
                     }
                     if skinned_bound != Some(b.skinned) {
-                        pass.set_pipeline(if b.skinned { &self.prepass_skinned_pipeline } else { &self.prepass_pipeline });
+                        pass.set_pipeline(if b.skinned {
+                            &self.prepass_skinned_pipeline
+                        } else {
+                            &self.prepass_pipeline
+                        });
                         skinned_bound = Some(b.skinned);
                     }
                     draw_bucket(&mut pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
@@ -2076,7 +2190,8 @@ impl Renderer {
                 &TraceParams {
                     inv_view_proj: Mat4::from_cols_array_2d(&frame.inv_view_proj),
                     camera: view.eye,
-                    to_sun: (frame.rt[0] > 0.5).then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2])),
+                    to_sun: (frame.rt[0] > 0.5)
+                        .then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2])),
                     sun_radius: frame.rt[1],
                     shadow_rays: frame.counts[2],
                     ao_radius: (frame.rt[2] > 0.0).then_some(frame.rt[3]),
@@ -2123,7 +2238,14 @@ impl Renderer {
                     if (b.cut || d.clipped) != cut {
                         continue;
                     }
-                    let key = LeanKey { samples: mirror_samples, skinned: b.skinned, cut, maps: b.maps, frame: features };
+                    let key = LeanKey {
+                        samples: mirror_samples,
+                        skinned: b.skinned,
+                        cut,
+                        maps: b.maps,
+                        frame: features & !LeanKey::DIRECT,
+                        out: None,
+                    };
                     if pipeline_bound != Some(key) {
                         pass.set_pipeline(&self.lean[&key]);
                         pipeline_bound = Some(key);
@@ -2146,12 +2268,24 @@ impl Renderer {
         let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
         let targets = self.targets.as_ref().unwrap();
         {
+            // A direct frame draws into the target (through its own multisampled image).
+            let direct_msaa = self.direct_msaa.as_ref().filter(|_| direct && self.samples > 1).map(|d| &d.3);
+            let (color, resolve) = if !direct {
+                (
+                    targets.hdr_msaa.as_ref().unwrap_or(&targets.hdr_resolve),
+                    targets.hdr_msaa.is_some().then_some(&targets.hdr_resolve),
+                )
+            } else if let Some(msaa) = direct_msaa {
+                (msaa, Some(target))
+            } else {
+                (target, None)
+            };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: targets.hdr_msaa.as_ref().unwrap_or(&targets.hdr_resolve),
+                    view: color,
                     depth_slice: None,
-                    resolve_target: targets.hdr_msaa.is_some().then_some(&targets.hdr_resolve),
+                    resolve_target: resolve,
                     ops: wgpu::Operations {
                         // Passthrough: alpha 0 wherever nothing draws, so the room shows there.
                         load: wgpu::LoadOp::Clear(if passthrough {
@@ -2159,7 +2293,7 @@ impl Renderer {
                         } else {
                             wgpu::Color::BLACK
                         }),
-                        store: if targets.hdr_msaa.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        store: if resolve.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2186,7 +2320,14 @@ impl Renderer {
             let mut tex_bound = u32::MAX;
             for d in &s.pass_draws[0] {
                 let b = &s.buckets[d.bucket as usize];
-                let key = LeanKey { samples: self.samples, skinned: b.skinned, cut: b.cut, maps: b.maps, frame: features };
+                let key = LeanKey {
+                    samples: self.samples,
+                    skinned: b.skinned,
+                    cut: b.cut,
+                    maps: b.maps,
+                    frame: features,
+                    out,
+                };
                 if pipeline_bound != Some(key) {
                     pass.set_pipeline(&self.lean[&key]);
                     pipeline_bound = Some(key);
@@ -2233,7 +2374,11 @@ impl Renderer {
             // Shadow catchers last: they darken whatever is drawn where the sun is blocked,
             // splats included (splats can't receive light themselves).
             if !s.catcher_parts.is_empty() {
-                pass.set_pipeline(&self.pipes.catcher);
+                pass.set_pipeline(if direct {
+                    &self.direct_catchers[&(self.samples, format)]
+                } else {
+                    &self.pipes.catcher
+                });
                 // The splat draw bound its own group 0.
                 pass.set_bind_group(0, frame_bg, &[]);
                 for (k, &(model, part, _)) in s.catcher_parts.iter().enumerate() {
@@ -2305,7 +2450,10 @@ impl Renderer {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -2313,7 +2461,18 @@ impl Renderer {
                 multiview_mask: None,
             }));
             let layer = crate::ui::Layer::Behind;
-            self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, out_width, out_height, &self.timer);
+            self.ui.draw(
+                gpu,
+                &mut self.res,
+                world,
+                layer,
+                &mut enc,
+                target,
+                format,
+                out_width,
+                out_height,
+                &self.timer,
+            );
             ui_counts = self.ui.screen_counts();
             // The quads go to the GPU before the next layer rewrites the buffer they share.
             gpu.queue.submit([std::mem::replace(
@@ -2322,12 +2481,22 @@ impl Renderer {
             )
             .finish()]);
         }
-        self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
+        if !direct {
+            self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
+        }
         // ----- sprites over the finished image, in exact colours, under the screen UI -----
-        if self
-            .ui
-            .draw_sprites(gpu, &mut self.res, world, view_proj, &mut enc, target, format, out_width, out_height, &self.timer)
-            > 0
+        if self.ui.draw_sprites(
+            gpu,
+            &mut self.res,
+            world,
+            view_proj,
+            &mut enc,
+            target,
+            format,
+            out_width,
+            out_height,
+            &self.timer,
+        ) > 0
         {
             // Their quads go to the GPU before the UI rewrites the buffer they share.
             gpu.queue.submit([std::mem::replace(
@@ -2404,7 +2573,8 @@ impl Renderer {
                 continue;
             }
             // Smaller levels, so the panel is clean when it's small on screen or seen edge on.
-            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel mips") });
+            let mut enc =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel mips") });
             self.res.build_mips(&mut enc, e.0);
             gpu.queue.submit([enc.finish()]);
         }
@@ -2452,27 +2622,24 @@ impl Renderer {
     fn rebuild_bind_groups(&mut self, device: &wgpu::Device) {
         let frame_bg = |buf: &wgpu::Buffer| {
             let mut entries = vec![
-                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.instance_buf.buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.index_buf.buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.joint_buf.buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: self.res.morph_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.shadow_array),
-                    },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&self.env_cube.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::Sampler(&self.env_cube.sampler),
-                    },
+                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.instance_buf.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.index_buf.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.joint_buf.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.res.morph_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.env_cube.view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.env_cube.sampler) },
             ];
-            entries.push(wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.vein_noise) });
-            entries.push(wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.vein_sampler) });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(&self.vein_noise),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 13,
+                resource: wgpu::BindingResource::Sampler(&self.vein_sampler),
+            });
             if let Some(rt) = &self.rt {
                 entries.push(wgpu::BindGroupEntry { binding: 9, resource: rt.tlas.as_binding() });
             }
@@ -2744,7 +2911,55 @@ fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> Sc
         multiview_mask: None,
         cache: None,
     });
-    let catcher_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let catcher_pipeline = catcher_pipeline(device, kit, samples, HDR_FORMAT);
+    let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sky"),
+        layout: Some(&kit.frame_pl),
+        vertex: wgpu::VertexState {
+            module: &kit.scene_shader,
+            entry_point: Some("vs_sky"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        primitive: Default::default(),
+        depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
+        multisample: msaa,
+        fragment: Some(wgpu::FragmentState {
+            module: &kit.scene_shader,
+            entry_point: Some("fs_sky"),
+            targets: &[Some(HDR_FORMAT.into())],
+            compilation_options: Default::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    ScenePipelines { sky: sky_pipeline, water: water_pipeline, catcher: catcher_pipeline }
+}
+
+/// The shadow catchers' pipeline for `samples` a pixel, drawing into `format`. Its colour is
+/// black, which tone mapping leaves black, so the same shader serves a direct frame.
+fn catcher_pipeline(
+    device: &wgpu::Device,
+    kit: &PipelineKit,
+    samples: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+    };
+    let msaa = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
+    let depth = |write: bool, compare| {
+        Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        })
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("shadow catcher"),
         layout: Some(&kit.frame_pl),
         vertex: wgpu::VertexState {
@@ -2761,7 +2976,7 @@ fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> Sc
             module: &kit.scene_shader,
             entry_point: Some("fs_catcher"),
             targets: &[Some(wgpu::ColorTargetState {
-                format: HDR_FORMAT,
+                format,
                 // Black laid over what is there: the colour is dst * (1 - alpha), which only
                 // darkens, and the alpha is covered by as much. Where the world drew, alpha
                 // is 1 and stays 1; where it drew nothing (a UI backdrop or the room shows
@@ -2784,37 +2999,16 @@ fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> Sc
         }),
         multiview_mask: None,
         cache: None,
-    });
-    let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("sky"),
-        layout: Some(&kit.frame_pl),
-        vertex: wgpu::VertexState {
-            module: &kit.scene_shader,
-            entry_point: Some("vs_sky"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        primitive: Default::default(),
-        depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
-        multisample: msaa,
-        fragment: Some(wgpu::FragmentState {
-            module: &kit.scene_shader,
-            entry_point: Some("fs_sky"),
-            targets: &[Some(HDR_FORMAT.into())],
-            compilation_options: Default::default(),
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
-    ScenePipelines {
-        sky: sky_pipeline,
-        water: water_pipeline,
-        catcher: catcher_pipeline,
-    }
+    })
 }
 
 /// The pipeline that draws meshes with the scene shader's variant `module`, as `key` says.
-fn lean_pipeline(device: &wgpu::Device, kit: &PipelineKit, module: &wgpu::ShaderModule, key: LeanKey) -> wgpu::RenderPipeline {
+fn lean_pipeline(
+    device: &wgpu::Device,
+    kit: &PipelineKit,
+    module: &wgpu::ShaderModule,
+    key: LeanKey,
+) -> wgpu::RenderPipeline {
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -2833,7 +3027,12 @@ fn lean_pipeline(device: &wgpu::Device, kit: &PipelineKit, module: &wgpu::Shader
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(entry),
         layout: Some(&kit.scene_pl),
-        vertex: wgpu::VertexState { module, entry_point: Some(entry), buffers: &buffers, compilation_options: Default::default() },
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(entry),
+            buffers: &buffers,
+            compilation_options: Default::default(),
+        },
         primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
@@ -2846,7 +3045,7 @@ fn lean_pipeline(device: &wgpu::Device, kit: &PipelineKit, module: &wgpu::Shader
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some("fs_main"),
-            targets: &[Some(HDR_FORMAT.into())],
+            targets: &[Some(key.out.unwrap_or(HDR_FORMAT).into())],
             compilation_options: Default::default(),
         }),
         multiview_mask: None,
@@ -3075,27 +3274,56 @@ mod variant_tests {
         let scene = include_str!("shaders/scene.wgsl");
         let tails = [
             ("", include_str!("shaders/rt_off.wgsl").to_string()),
-            ("enable wgpu_ray_query;\n", format!("{}{}", include_str!("shaders/rt_core.wgsl"), include_str!("shaders/rt.wgsl"))),
+            (
+                "enable wgpu_ray_query;\n",
+                format!("{}{}", include_str!("shaders/rt_core.wgsl"), include_str!("shaders/rt.wgsl")),
+            ),
         ];
         let mut seen = 0;
         for (enable, tail) in &tails {
-            for bits in 0..64u8 {
-                let key = LeanKey { samples: 0, skinned: false, cut: bits & 16 != 0, maps: bits & 32 != 0, frame: bits & 15 };
+            for bits in 0..128u8 {
+                let key = LeanKey {
+                    samples: 0,
+                    skinned: false,
+                    cut: bits & 16 != 0,
+                    maps: bits & 32 != 0,
+                    frame: (bits & 15) | if bits & 64 != 0 { LeanKey::DIRECT } else { 0 },
+                    out: None,
+                };
                 let text = format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key));
-                assert!(!text.contains("// <if ") || key.parts().iter().any(|p| p.1), "marks of parts left out are gone");
-                let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|e| panic!("{key:?}: {}", e.emit_to_string(&text)));
+                assert!(
+                    !text.contains("// <if ") || key.parts().iter().any(|p| p.1),
+                    "marks of parts left out are gone"
+                );
+                let module = naga::front::wgsl::parse_str(&text)
+                    .unwrap_or_else(|e| panic!("{key:?}: {}", e.emit_to_string(&text)));
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                     .validate(&module)
                     .unwrap_or_else(|e| panic!("{key:?}: {e:?}"));
                 seen += 1;
             }
         }
-        assert_eq!(seen, 128);
+        assert_eq!(seen, 256);
         // The whole shader has every part, and a variant without a part has none of its code.
         let all = scene_variant(scene, LeanKey::ALL);
-        let none = scene_variant(scene, LeanKey { samples: 0, skinned: false, cut: false, maps: false, frame: 0 });
-        assert!(all.contains("dither < left_out") && all.contains("debug_channel(debug") && all.contains("point_light(frame.lights[k]"));
-        assert!(!none.contains("dither < left_out") && !none.contains("debug_channel(debug") && !none.contains("point_light(frame.lights[k]"));
-        assert!(!none.contains("textureSample(orm_tex") && none.contains("let orm = vec3f(1.0);") && !all.contains("let orm = vec3f(1.0);"));
+        let none =
+            scene_variant(scene, LeanKey { samples: 0, skinned: false, cut: false, maps: false, frame: 0, out: None });
+        assert!(
+            all.contains("dither < left_out")
+                && all.contains("debug_channel(debug")
+                && all.contains("point_light(frame.lights[k]")
+        );
+        assert!(
+            !none.contains("dither < left_out")
+                && !none.contains("debug_channel(debug")
+                && !none.contains("point_light(frame.lights[k]")
+        );
+        assert!(
+            !none.contains("textureSample(orm_tex")
+                && none.contains("let orm = vec3f(1.0);")
+                && !all.contains("let orm = vec3f(1.0);")
+        );
+        // Only a direct variant tone maps as it shades.
+        assert!(!all.contains("tone_neutral(") && !none.contains("tone_neutral("));
     }
 }

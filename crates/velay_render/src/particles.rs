@@ -108,13 +108,13 @@ impl Particles {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
             // The scene's depth is a multisampled texture unless edges are drawn with one sample.
-            source: wgpu::ShaderSource::Wgsl(
-                if multisampled {
-                    include_str!("shaders/particles.wgsl").into()
-                } else {
-                    include_str!("shaders/particles.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d").into()
-                },
-            ),
+            source: wgpu::ShaderSource::Wgsl(if multisampled {
+                include_str!("shaders/particles.wgsl").into()
+            } else {
+                include_str!("shaders/particles.wgsl")
+                    .replace("texture_depth_multisampled_2d", "texture_depth_2d")
+                    .into()
+            }),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("particles"),

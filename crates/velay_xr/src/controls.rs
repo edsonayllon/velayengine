@@ -54,7 +54,8 @@ pub const MENU_TOUCH: &str = "/user/hand/left/input/menu/click";
 pub const MENU_SIMPLE: [&str; 2] = ["/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"];
 /// Each thumbstick, and pressing it in.
 pub const STICK: [&str; 2] = ["/user/hand/left/input/thumbstick", "/user/hand/right/input/thumbstick"];
-pub const STICK_CLICK: [&str; 2] = ["/user/hand/left/input/thumbstick/click", "/user/hand/right/input/thumbstick/click"];
+pub const STICK_CLICK: [&str; 2] =
+    ["/user/hand/left/input/thumbstick/click", "/user/hand/right/input/thumbstick/click"];
 /// Each controller's motor.
 pub const HAPTIC: [&str; 2] = ["/user/hand/left/output/haptic", "/user/hand/right/output/haptic"];
 
@@ -141,7 +142,8 @@ impl Controllers {
             };
             let dir = w.orientation * Vec3::NEG_Z;
             let stick = self.hands[hand].stick;
-            let scroll = if stick.length() > SCROLL_DEAD { stick * STICK_SCROLL * self.frame_seconds } else { Vec2::ZERO };
+            let scroll =
+                if stick.length() > SCROLL_DEAD { stick * STICK_SCROLL * self.frame_seconds } else { Vec2::ZERO };
             input.pointers.push(Pointer {
                 id: HAND_POINTER[hand],
                 kind: PointerKind::XrAim,
@@ -248,7 +250,13 @@ mod tests {
     fn each_tracked_hand_is_listed_whole_in_world_space() {
         let rig = Rig { origin: Vec3::new(0.0, 0.0, 5.0), yaw: std::f32::consts::FRAC_PI_2 };
         let grip = Pose { position: Vec3::new(0.1, 1.0, -0.2), orientation: glam::Quat::IDENTITY };
-        let right = HandState { grip: Some(grip), squeeze: 0.8, primary: true, stick: Vec2::new(0.0, 1.0), ..Default::default() };
+        let right = HandState {
+            grip: Some(grip),
+            squeeze: 0.8,
+            primary: true,
+            stick: Vec2::new(0.0, 1.0),
+            ..Default::default()
+        };
         let c = Controllers { aim: [None, Some(grip)], hands: [HandState::default(), right], ..Default::default() };
         let i = c.input_with(&rig, [false, false]);
         assert_eq!(i.xr_hands.len(), 1, "an untracked hand isn't listed");
@@ -264,7 +272,12 @@ mod tests {
         let rig = Rig { origin: Vec3::ZERO, yaw: 0.0 };
         let aim = Pose { position: Vec3::new(0.2, 1.2, -0.3), orientation: glam::Quat::IDENTITY };
         let pushed = HandState { stick: Vec2::new(0.0, 1.0), ..Default::default() };
-        let c = Controllers { aim: [None, Some(aim)], hands: [HandState::default(), pushed], frame_seconds: 0.01, ..Default::default() };
+        let c = Controllers {
+            aim: [None, Some(aim)],
+            hands: [HandState::default(), pushed],
+            frame_seconds: 0.01,
+            ..Default::default()
+        };
         assert_eq!(c.input_with(&rig, [false, false]).pointers[0].scroll, [0.0, STICK_SCROLL * 0.01]);
         let drift = HandState { stick: Vec2::new(0.1, 0.0), ..Default::default() };
         let c = Controllers { hands: [HandState::default(), drift], ..c };

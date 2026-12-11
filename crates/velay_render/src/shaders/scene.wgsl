@@ -389,6 +389,39 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
     return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
 }
 
+// The colour a mesh writes. Into the HDR scene image, as shaded; in a direct frame (drawn
+// straight into an sRGB target, `LeanKey::DIRECT`), exposed and tone mapped here as the post
+// pass's composite would have, with no grade or vignette (a direct frame has neither). The
+// target encodes sRGB itself, so this is the linear display value.
+fn finish(c: vec4f) -> vec4f {
+    // <if direct>
+    return vec4f(clamp(tone_neutral(c.rgb * frame.sky_horizon.w), vec3f(0.0), vec3f(1.0)), c.a);
+    // </if direct>
+    // <unless direct>
+    return c;
+    // </unless direct>
+}
+
+// <if direct>
+// Khronos PBR Neutral, as post.wgsl's `neutral`.
+fn tone_neutral(c_in: vec3f) -> vec3f {
+    let start = 0.8 - 0.04;
+    let desat = 0.15;
+    let x = min(c_in.r, min(c_in.g, c_in.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    var c = c_in - offset;
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start) {
+        return c;
+    }
+    let d = 1.0 - start;
+    let new_peak = 1.0 - d * d / (peak + d - start);
+    c *= new_peak / peak;
+    let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
+    return mix(c, vec3f(new_peak), g);
+}
+// </if direct>
+
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4f {
     // This shader is built in several variants (`scene_variant` in renderer.rs): a block between
@@ -480,7 +513,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // </if debug>
     // Unlit (1) and panels (3) show their colour as it is.
     if ((inst.params.y > 0.5 && inst.params.y < 1.5) || inst.params.y > 2.5) {
-        return vec4f(base + emissive, 1.0);
+        return finish(vec4f(base + emissive, 1.0));
     }
     // Painted (Material::painted): the sun lights it in three flat tones, lit, halftone and
     // shade, with crisp edges; its shadow is the shade tone. Light and shade fall as shapes.
@@ -551,7 +584,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         let dist = length(frame.camera_pos.xyz - i.world_pos);
         color = mix(frame.fog_color.rgb, color, exp(-fog * dist));
     }
-    return vec4f(color, 1.0);
+    return finish(vec4f(color, 1.0));
 }
 
 // ----- sky -----
