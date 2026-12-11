@@ -409,6 +409,33 @@ fn world_space_panels_take_aim_rays_and_taps() {
     assert!(layout.get(id(&w, "start")).is_none());
 }
 
+#[test]
+fn an_xr_press_that_rocks_while_the_trigger_is_pulled_still_clicks() {
+    let (mut w, mut s) = new_world();
+    spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 0, 5]}, "Camera": {"fov_y_deg": 50}}));
+    world_panel(&mut w);
+    // From 3 m in front, aimed at the button's middle and turned `deg` about the vertical.
+    let aim = |phase, deg: f32| {
+        let dir = glam::Quat::from_rotation_y(deg.to_radians()) * (glam::Vec3::new(-0.25, 0.0, 0.0) - glam::Vec3::new(0.0, 0.0, 3.0)).normalize();
+        let ray = PointerRay { origin: [0.0, 0.0, 3.0], dir: dir.to_array() };
+        Pointer { id: 11, kind: PointerKind::XrAim, phase, ray: Some(ray), ..Default::default() }
+    };
+    let press = |w: &mut World, s: &mut Schedule, moves: &[f32]| {
+        let mut ev = tick(w, s, vec![aim(PointerPhase::Down, 0.0)], &[]);
+        for &d in moves {
+            ev.extend(tick(w, s, vec![aim(PointerPhase::Held, d)], &[]));
+        }
+        ev.extend(tick(w, s, vec![aim(PointerPhase::Up, *moves.last().unwrap_or(&0.0))], &[]));
+        ev.iter().filter(|e| e.kind == "ui_click").count()
+    };
+    // Within the slop the press stays pinned where it began: 1° is 5 cm here, far past 8 pixels.
+    assert_eq!(press(&mut w, &mut s, &[0.5, 1.0]), 1);
+    // Past it, let go still over the button: a click, as a mouse gives.
+    assert_eq!(press(&mut w, &mut s, &[1.0, 3.0]), 1);
+    // Let go off the button (its right edge is 0.25 m away, about 4.8°): none.
+    assert_eq!(press(&mut w, &mut s, &[3.0, -8.0]), 0);
+}
+
 /// A slider: a press on its track sets the value where it lands, and dragging moves it.
 #[test]
 fn a_slider_follows_the_pointer_along_its_track() {

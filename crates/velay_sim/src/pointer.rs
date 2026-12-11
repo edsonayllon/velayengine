@@ -41,6 +41,10 @@ use velay_ui::{Fonts, Layout};
 
 /// A drag must move this many pixels before it scrolls instead of tapping.
 const DRAG_SLOP: f32 = 8.0;
+/// An XR aim ray's press stays pinned where it began until the ray has turned this far (degrees):
+/// pulling a trigger rocks the controller, and at a metre a pixel slop is a few millimetres. A
+/// controller's tap slop as tuned on a Quest 3.
+pub const XR_PRESS_SLOP_DEG: f32 = 1.5;
 const NAV: [(&str, [f32; 2]); 4] =
     [("ui_up", [0.0, -1.0]), ("ui_down", [0.0, 1.0]), ("ui_left", [-1.0, 0.0]), ("ui_right", [1.0, 0.0])];
 /// How far one `ui_left` or `ui_right` moves a focused slider, as a share of its track.
@@ -101,6 +105,11 @@ struct Press {
     dragged: bool,
     /// The slider this press moves, if it began on one.
     slider: Option<EntityId>,
+    /// An XR aim ray's direction when it pressed; `None` for other pointers. While the ray stays
+    /// within [`XR_PRESS_SLOP_DEG`] of it the press is pinned to where it began.
+    ray: Option<Vec3>,
+    /// The ray has turned past the slop: it moves the press from now on.
+    past_slop: bool,
 }
 
 /// Pointer state carried between ticks, and what each pointer is over this tick. A resource: it
@@ -365,7 +374,22 @@ pub fn ui_pointers(world: &mut World) {
     pointers.sort_by_key(|p| p.id);
     for p in &pointers {
         active.insert(p.id);
-        let (target, space, at) = locate(world, &mut layouts, p, screen);
+        let (mut target, mut space, mut at) = locate(world, &mut layouts, p, screen);
+        // An XR ray within its slop of the press is where it pressed: a flinch can't slide the
+        // press off a small button, and its release clicks what was pressed. Past the slop it
+        // moves for real (a slider, a list's drag-scroll).
+        if matches!(p.phase, PointerPhase::Held | PointerPhase::Up)
+            && let Some(press) = presses.get_mut(&p.id)
+            && let (Some(from), Some(ray)) = (press.ray, p.ray)
+            && !press.past_slop
+        {
+            let dir = Vec3::from(ray.dir).normalize_or_zero();
+            if dir.dot(from).clamp(-1.0, 1.0).acos() <= XR_PRESS_SLOP_DEG.to_radians() {
+                (target, space, at) = (press.target.clone(), press.space, press.start);
+            } else {
+                press.past_slop = true;
+            }
+        }
         let base = |t: &Option<PointerTarget>| {
             let mut v = t.as_ref().map(PointerTarget::json).unwrap_or_else(|| json!({"ui": false}));
             v["pointer"] = json!(p.id);
@@ -402,9 +426,20 @@ pub fn ui_pointers(world: &mut World) {
                 if let Some(s) = slider {
                     slide(world, &layouts[&space], s, at, &mut events);
                 }
+                let ray = p.ray.filter(|_| p.kind == PointerKind::XrAim).map(|r| Vec3::from(r.dir).normalize_or_zero());
                 presses.insert(
                     p.id,
-                    Press { target: target.clone(), space, start: at, last: at, scroll, dragged: false, slider },
+                    Press {
+                        target: target.clone(),
+                        space,
+                        start: at,
+                        last: at,
+                        scroll,
+                        dragged: false,
+                        slider,
+                        ray,
+                        past_slop: false,
+                    },
                 );
             }
             PointerPhase::Held => {
@@ -431,8 +466,10 @@ pub fn ui_pointers(world: &mut World) {
             }
             PointerPhase::Up => {
                 events.push(("pointer_up", target.as_ref().map(PointerTarget::key), base(&target)));
+                // An XR ray that moved past its slop still clicks the button it pressed if it's
+                // let go over it, as a mouse does, unless the press scrolled a list.
                 if let Some(press) = presses.remove(&p.id)
-                    && !press.dragged
+                    && (!press.dragged || press.ray.is_some() && press.scroll.is_none())
                     && let (Some(a), Some(b)) = (&press.target, &target)
                     && a.key() == b.key()
                 {
