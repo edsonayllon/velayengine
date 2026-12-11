@@ -621,7 +621,10 @@ mod tests {
             read("rumble", &json!({"strength": 0.2, "seconds": 0.01, "hand": 1})),
             Some(HostRequest::Rumble { strength: 0.2, seconds: 0.01, hand: Some(1) })
         );
-        assert_eq!(read("rumble", &json!({"hand": 7})), Some(HostRequest::Rumble { strength: 1.0, seconds: 0.1, hand: None }));
+        assert_eq!(
+            read("rumble", &json!({"hand": 7})),
+            Some(HostRequest::Rumble { strength: 1.0, seconds: 0.1, hand: None })
+        );
         assert_eq!(read("quit", &json!({})), Some(HostRequest::Quit));
         assert_eq!(read("fullscreen", &json!({})), None, "a request missing its value asks for nothing");
         assert_eq!(read("ui_click", &json!({"url": "https://example.com"})), None);
@@ -632,7 +635,19 @@ mod tests {
         let json = serde_json::to_value(Input::default()).unwrap();
         assert!(json.get("host").is_none(), "{json}");
         let input: Input = serde_json::from_value(serde_json::json!({"host": {"utc_offset_minutes": -300}})).unwrap();
-        assert_eq!(input.host, HostState { fullscreen: false, utc_offset_minutes: -300, safe_area: [0; 4], frame_ms: 0, frames_late: 0, backgrounded: false, unfocused: false, development: false });
+        assert_eq!(
+            input.host,
+            HostState {
+                fullscreen: false,
+                utc_offset_minutes: -300,
+                safe_area: [0; 4],
+                frame_ms: 0,
+                frames_late: 0,
+                backgrounded: false,
+                unfocused: false,
+                development: false
+            }
+        );
         assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);
     }
 }

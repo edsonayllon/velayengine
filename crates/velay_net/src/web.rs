@@ -53,8 +53,12 @@ impl NetHost for LiveNet {
                 }
                 wasm_bindgen_futures::spawn_local(async move {
                     let reply = match fetch(&method, &url, &headers, body).await {
-                        Ok((status, body)) => NetReply::Http { id, status, body, error: String::new(), saved: String::new() },
-                        Err(error) => NetReply::Http { id, status: 0, body: String::new(), error, saved: String::new() },
+                        Ok((status, body)) => {
+                            NetReply::Http { id, status, body, error: String::new(), saved: String::new() }
+                        }
+                        Err(error) => {
+                            NetReply::Http { id, status: 0, body: String::new(), error, saved: String::new() }
+                        }
                     };
                     inbox.borrow_mut().push(reply);
                 });
@@ -98,8 +102,14 @@ impl NetHost for LiveNet {
 }
 
 /// One `fetch`: the status and the body as text, or why it failed.
-async fn fetch(method: &str, url: &str, headers: &BTreeMap<String, String>, body: String) -> Result<(u16, String), String> {
-    let err = |e: wasm_bindgen::JsValue| format!("{method} {url}: {}", e.as_string().unwrap_or_else(|| format!("{e:?}")));
+async fn fetch(
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: String,
+) -> Result<(u16, String), String> {
+    let err =
+        |e: wasm_bindgen::JsValue| format!("{method} {url}: {}", e.as_string().unwrap_or_else(|| format!("{e:?}")));
     let init = web_sys::RequestInit::new();
     init.set_method(&method.to_ascii_uppercase());
     if !body.is_empty() {

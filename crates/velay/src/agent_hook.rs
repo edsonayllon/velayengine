@@ -64,7 +64,11 @@ pub fn run(arg: Option<&str>) -> Result<()> {
             let text = std::io::read_to_string(std::io::stdin()).unwrap_or_default();
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             // Where the agent is: its working folder, and the file it is about to touch.
-            let places = [&v["cwd"], &v["tool_input"]["file_path"]].iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect();
+            let places = [&v["cwd"], &v["tool_input"]["file_path"]]
+                .iter()
+                .filter_map(|p| p.as_str())
+                .map(PathBuf::from)
+                .collect();
             (v["hook_event_name"].as_str().unwrap_or("").to_string(), doing_for(&v), places)
         }
     };
@@ -126,7 +130,9 @@ pub fn doing_for(event: &Value) -> Option<String> {
 /// work are; the agent reading and searching between them is shown but not spoken, or the
 /// voice would never stop.
 pub fn worth_saying(doing: &str) -> bool {
-    !["Reading ", "Searching ", "Looking something up", "Running a command"].iter().any(|quiet| doing.starts_with(quiet))
+    !["Reading ", "Searching ", "Looking something up", "Running a command"]
+        .iter()
+        .any(|quiet| doing.starts_with(quiet))
 }
 
 /// What an engine tool does, for the person (`world_apply_ops`: "Changing the world").
@@ -183,7 +189,8 @@ fn part_of_game(path: &str) -> String {
 fn live_studios() -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(studios_dir()).into_iter().flatten().flatten() {
-        let rec: Value = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let rec: Value =
+            std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
         let alive = rec["addr"].as_str().filter(|a| std::net::TcpStream::connect(a).is_ok());
         match alive {
             Some(a) => out.push((PathBuf::from(rec["root"].as_str().unwrap_or("")), a.to_string())),
@@ -219,7 +226,9 @@ pub fn install(exe: &Path, project: &Path) -> Result<PathBuf> {
     for event in ["UserPromptSubmit", "PreToolUse", "Stop"] {
         let list = settings["hooks"][event].as_array().cloned().unwrap_or_default();
         let present = list.iter().any(|m| {
-            m["hooks"].as_array().is_some_and(|h| h.iter().any(|x| x["command"].as_str().is_some_and(|c| c.ends_with("agent-hook"))))
+            m["hooks"]
+                .as_array()
+                .is_some_and(|h| h.iter().any(|x| x["command"].as_str().is_some_and(|c| c.ends_with("agent-hook"))))
         });
         if present {
             continue;
@@ -243,7 +252,11 @@ pub fn in_user_settings() -> Option<PathBuf> {
 }
 
 fn shell_quote(s: &str) -> String {
-    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 #[cfg(test)]
@@ -284,13 +297,23 @@ mod tests {
 
     #[test]
     fn a_tool_about_to_run_says_what_part_of_the_game_it_touches() {
-        let pre = |tool: &str, input: Value| json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input});
+        let pre =
+            |tool: &str, input: Value| json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input});
         let doing = |v: Value| doing_for(&v).unwrap();
-        assert_eq!(doing(pre("Edit", json!({"file_path": "/p/game/src/garden.rs"}))), "Changing the game's code: garden");
+        assert_eq!(
+            doing(pre("Edit", json!({"file_path": "/p/game/src/garden.rs"}))),
+            "Changing the game's code: garden"
+        );
         assert_eq!(doing(pre("Edit", json!({"file_path": "/p/game/src/lib.rs"}))), "Changing the game's code");
-        assert_eq!(doing(pre("Write", json!({"file_path": "/p/assets/sfx/chisel_ring.wav"}))), "Changing a sound: chisel ring");
+        assert_eq!(
+            doing(pre("Write", json!({"file_path": "/p/assets/sfx/chisel_ring.wav"}))),
+            "Changing a sound: chisel ring"
+        );
         assert_eq!(doing(pre("Read", json!({"file_path": "/p/world.json"}))), "Reading the world");
-        assert_eq!(doing(pre("Bash", json!({"command": "cargo test", "description": "Run the puzzle solver's tests"}))), "Run the puzzle solver's tests");
+        assert_eq!(
+            doing(pre("Bash", json!({"command": "cargo test", "description": "Run the puzzle solver's tests"}))),
+            "Run the puzzle solver's tests"
+        );
         assert_eq!(doing(pre("mcp__velay__world_apply_ops", json!({}))), "Changing the world");
         assert_eq!(doing(pre("mcp__velay__view_capture", json!({}))), "Looking at the game");
         assert_eq!(doing(pre("mcp__velay__forge_model", json!({}))), "Making a model");

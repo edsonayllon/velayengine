@@ -10,7 +10,8 @@ use velay_core::{Auth, Store, StoreRequest, World};
 /// System: the test sign-in. Every request signs in at once with `{token: "test:<provider>"}`,
 /// so playtests cover signing in without an account.
 pub fn test_auth(world: &mut World) {
-    let auths: Vec<_> = world.view::<Auth>().iter().filter(|(_, a)| a.test && !a.requests.is_empty()).map(|(e, _)| e).collect();
+    let auths: Vec<_> =
+        world.view::<Auth>().iter().filter(|(_, a)| a.test && !a.requests.is_empty()).map(|(e, _)| e).collect();
     for e in auths {
         let Some(mut a) = world.get::<Auth>(e) else { continue };
         let requests = std::mem::take(&mut a.requests);
@@ -67,7 +68,12 @@ pub fn test_store(world: &mut World) {
                         data["transaction"] = json!(transaction);
                         data["receipt"] = json!(receipt);
                         if s.products.iter().any(|p| p.id == id && p.kind == "consumable") {
-                            s.pending.push(velay_core::StorePending { transaction, product: id.clone(), receipt, store: "test".into() });
+                            s.pending.push(velay_core::StorePending {
+                                transaction,
+                                product: id.clone(),
+                                receipt,
+                                store: "test".into(),
+                            });
                         }
                     }
                     events.push(("purchase", data));

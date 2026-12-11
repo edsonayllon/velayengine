@@ -1447,7 +1447,6 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     b.actions
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

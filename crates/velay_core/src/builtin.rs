@@ -289,7 +289,9 @@ impl<'de> Deserialize<'de> for MeshSource {
             return Ok(MeshSource::Asset { asset: asset.into() });
         }
         if v.get("shape").is_some() {
-            return Primitive::deserialize(v).map(MeshSource::Primitive).map_err(|e| D::Error::custom(format!("{e} ({FORMS})")));
+            return Primitive::deserialize(v)
+                .map(MeshSource::Primitive)
+                .map_err(|e| D::Error::custom(format!("{e} ({FORMS})")));
         }
         Err(D::Error::custom(format!("got {v}; {FORMS}")))
     }
@@ -936,7 +938,10 @@ pub struct RayTracing {
 
 impl Default for RayTracing {
     fn default() -> Self {
-        RayTracing { shadows: false, sun_size_deg: 1.0, shadow_rays: 4,
+        RayTracing {
+            shadows: false,
+            sun_size_deg: 1.0,
+            shadow_rays: 4,
             ao: 0.0,
             ao_radius: 1.0,
             ao_rays: 4,
@@ -2349,7 +2354,8 @@ mod tests {
     #[test]
     fn a_particle_emitter_fills_in_what_is_left_out() {
         let p: ParticleEmitter =
-            serde_json::from_value(serde_json::json!({"shape": "ring", "velocity": "radial", "blend": "additive"})).unwrap();
+            serde_json::from_value(serde_json::json!({"shape": "ring", "velocity": "radial", "blend": "additive"}))
+                .unwrap();
         assert_eq!((p.shape, p.velocity, p.blend), (EmitShape::Ring, EmitVelocity::Radial, ParticleBlend::Additive));
         assert_eq!(p.max, ParticleEmitter::default().max);
         assert!(p.visible && p.age == 0.0);

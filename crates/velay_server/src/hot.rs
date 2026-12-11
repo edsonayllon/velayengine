@@ -363,7 +363,8 @@ fn is_nested(libs: &Path) -> bool {
 /// Whether a file name is a library rustc links or loads: an rlib, its metadata, or a
 /// proc-macro's dylib.
 fn is_library(name: &str) -> bool {
-    name.starts_with("lib") && (name.ends_with(".rlib") || name.ends_with(".rmeta") || name.ends_with(std::env::consts::DLL_SUFFIX))
+    name.starts_with("lib")
+        && (name.ends_with(".rlib") || name.ends_with(".rmeta") || name.ends_with(std::env::consts::DLL_SUFFIX))
 }
 
 /// Every library in the engine's build: the files of `deps`, or of each crate's
@@ -477,7 +478,8 @@ fn deps_dir_for(exe: &Path) -> Result<PathBuf> {
     // binary is in its own crate's `out`).
     let has_crates = |build: &Path| {
         let mut crates = std::fs::read_dir(build).into_iter().flatten().flatten();
-        crates.any(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten().any(|h| h.path().join("out").is_dir()))
+        crates
+            .any(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten().any(|h| h.path().join("out").is_dir()))
     };
     let around = dir.ancestors().skip(1).find(|a| is_nested(a)).map(Path::to_path_buf);
     if !deps.is_dir()
@@ -589,7 +591,8 @@ fn rlibs(listed: &Path, deps: &Path) -> std::collections::HashMap<String, Vec<(S
     };
     for file in files {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let Some(krate) = name.strip_prefix("lib").and_then(|n| n.strip_suffix(".rlib")).and_then(|n| n.rsplit_once('-'))
+        let Some(krate) =
+            name.strip_prefix("lib").and_then(|n| n.strip_suffix(".rlib")).and_then(|n| n.rsplit_once('-'))
         else {
             continue;
         };
@@ -1053,14 +1056,16 @@ fn build_one(project_root: &Path, crate_dir: &Path, state: &Mutex<HotState>) -> 
         s.builds
     };
     let exe = running_exe();
-    let reused = |code: HotGame| BuildOutcome::Built { code: GameCode::Hot(code), warnings: Vec::new(), ms: ms(), reused: true };
+    let reused =
+        |code: HotGame| BuildOutcome::Built { code: GameCode::Hot(code), warnings: Vec::new(), ms: ms(), reused: true };
 
     // Kept builds of this code as it stands. One made for this very binary, whose libraries
     // haven't changed since, is loaded with nothing more to look up.
     let flags = flags(&manifest);
     let mut kept = kept_builds(&hot);
     kept.retain(|k| k.record.flags == flags && k.record.sources.iter().all(Source::holds));
-    if let Some(k) = kept.iter_mut().find(|k| k.record.exes.contains(&exe.key) && k.record.libs.iter().all(Lib::holds)) {
+    if let Some(k) = kept.iter_mut().find(|k| k.record.exes.contains(&exe.key) && k.record.libs.iter().all(Lib::holds))
+    {
         match k.load(build) {
             Ok(code) => return Ok(reused(code)),
             Err(e) => log::debug!("hot reload: the kept build in {} can't be loaded ({e:#})", k.dir.display()),
@@ -1265,7 +1270,13 @@ fn build_one(project_root: &Path, crate_dir: &Path, state: &Mutex<HotState>) -> 
                 // compiler. Only the library stays: the rlib and the shim were steps to it.
                 let dep_info = out.join(format!("{}.d", manifest.name));
                 if let Some(sources) = sources(&dep_info, crate_dir, before) {
-                    let record = Record { flags: flags.clone(), libs: linked, sources, exes: vec![exe.key.clone()], dylib: dylib_name };
+                    let record = Record {
+                        flags: flags.clone(),
+                        libs: linked,
+                        sources,
+                        exes: vec![exe.key.clone()],
+                        dylib: dylib_name,
+                    };
                     if let Err(e) = (Kept { dir: out.clone(), record }).save() {
                         log::debug!("hot reload: build {id} isn't kept ({e:#})");
                     }
@@ -1340,7 +1351,10 @@ mod deps_tests {
         let names = |files: &[PathBuf]| -> Vec<String> {
             files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
         };
-        assert_eq!(names(&library_files(&build)), ["libserde-89ef4567.rlib", "libvelay_core-0123abcd.rlib", "libvelay_core-0123abcd.rmeta"]);
+        assert_eq!(
+            names(&library_files(&build)),
+            ["libserde-89ef4567.rlib", "libvelay_core-0123abcd.rlib", "libvelay_core-0123abcd.rmeta"]
+        );
         // One folder of links for rustc to search, and each rlib resolved to its real place.
         let hot = root.join("hot");
         std::fs::create_dir_all(&hot).unwrap();

@@ -6,8 +6,16 @@
 use std::path::Path;
 
 /// Crates compiled into the web player (the native-only ones, like the server, may use std).
-const WEB_PATH: [&str; 8] =
-    ["velay_core", "velay_sim", "velay_ui", "velay_render", "velay_assets", "velay_forge", "velay_std", "velay_export/src/player"];
+const WEB_PATH: [&str; 8] = [
+    "velay_core",
+    "velay_sim",
+    "velay_ui",
+    "velay_render",
+    "velay_assets",
+    "velay_forge",
+    "velay_std",
+    "velay_export/src/player",
+];
 
 fn scan(dir: &Path, found: &mut Vec<String>) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {

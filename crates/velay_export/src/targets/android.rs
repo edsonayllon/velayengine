@@ -564,7 +564,8 @@ mod loader_tests {
 
     fn ctx(sign_in: &[&str]) -> Ctx {
         let dir = std::env::temp_dir().join(format!("velay_android_ctx_{}_{}", std::process::id(), sign_in.len()));
-        let cfg = crate::ExportConfig { sign_in: sign_in.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let cfg =
+            crate::ExportConfig { sign_in: sign_in.iter().map(|s| s.to_string()).collect(), ..Default::default() };
         Ctx {
             project: dir.clone(),
             cfg,
@@ -597,7 +598,9 @@ mod loader_tests {
         }
         assert!(!manifest(&ctx(&[]), false).contains("com.oculus"), "a phone build names nothing of Meta's");
         assert!(quest.contains(r#"com.oculus.vr.focusaware" android:value="true""#));
-        assert!(quest.contains(r#"android:excludeFromRecents="true""#) && quest.contains(r#"android:allowBackup="true""#));
+        assert!(
+            quest.contains(r#"android:excludeFromRecents="true""#) && quest.contains(r#"android:allowBackup="true""#)
+        );
         assert!(quest.contains(r#"android:authorities="org.khronos.openxr.runtime_broker;"#));
         assert!(quest.contains(r#"PASSTHROUGH" android:required="false""#), "optional unless the game says");
         assert!(!quest.contains("BOUNDARYLESS") && !quest.contains("ossplash") && !quest.contains("INTERNET"));

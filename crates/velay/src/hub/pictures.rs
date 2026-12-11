@@ -133,8 +133,10 @@ fn dir() -> PathBuf {
 fn paths(root: &Path, key: u64) -> (String, Picture) {
     let prefix = format!("{:016x}", hash(&[root.as_os_str().as_encoded_bytes()]));
     let d = dir();
-    let pic =
-        Picture { sharp: d.join(format!("{prefix}-{key:016x}.png")), soft: d.join(format!("{prefix}-{key:016x}-soft.png")) };
+    let pic = Picture {
+        sharp: d.join(format!("{prefix}-{key:016x}.png")),
+        soft: d.join(format!("{prefix}-{key:016x}-soft.png")),
+    };
     (prefix, pic)
 }
 
@@ -155,9 +157,7 @@ pub fn make(root: &Path, game: Game, gpu: &mut Option<velay_render::Gpu>) -> Res
         return Ok(pic);
     }
     let img = match src {
-        Source::File(file) => {
-            image::open(&file).with_context(|| format!("reading {}", file.display()))?.into_rgba8()
-        }
+        Source::File(file) => image::open(&file).with_context(|| format!("reading {}", file.display()))?.into_rgba8(),
         Source::Render => match render(root, game, gpu) {
             Ok(img) => img,
             Err(e) => {
@@ -296,7 +296,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         wide.save(root.join(".velay/picture.png")).unwrap();
         let later = SystemTime::now() + std::time::Duration::from_secs(5);
-        std::fs::File::options().write(true).open(root.join(".velay/picture.png")).unwrap().set_modified(later).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(".velay/picture.png"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
         assert_eq!(cached(&root), None, "a changed source isn't served stale");
         let again = make(&root, Game::empty(), &mut None).unwrap();
         assert_ne!(again, pic);

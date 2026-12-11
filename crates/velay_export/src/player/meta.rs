@@ -240,7 +240,11 @@ struct Achievements {
 
 impl Achievements {
     fn add(&mut self, id: &str) {
-        if !id.is_empty() && !self.sent.contains(id) && self.in_flight.as_deref() != Some(id) && !self.queue.iter().any(|q| q == id) {
+        if !id.is_empty()
+            && !self.sent.contains(id)
+            && self.in_flight.as_deref() != Some(id)
+            && !self.queue.iter().any(|q| q == id)
+        {
             self.queue.push(id.to_string());
         }
     }
@@ -504,7 +508,8 @@ impl StoreHost for MetaStore {
         if again {
             self.ask_entitlement();
         }
-        if let (Some(unlock), Some(id)) = (self.api.unlock_achievement, self.achievements.next(now, self.check.settled_entitled()))
+        if let (Some(unlock), Some(id)) =
+            (self.api.unlock_achievement, self.achievements.next(now, self.check.settled_entitled()))
             && let Ok(name) = CString::new(id.as_str())
         {
             // SAFETY: the SDK is initialised; `name` outlives the call.

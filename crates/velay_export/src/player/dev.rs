@@ -109,8 +109,12 @@ impl Dev {
         let now = Instant::now();
         let interval_ms = self.last_frame.map(|t| now.duration_since(t).as_secs_f32() * 1000.0);
         self.last_frame = Some(now);
-        let sample =
-            velay_server::FrameSample { interval_ms, cpu_ms: renderer.stats.cpu_ms, gpu: renderer.take_gpu_times(), pace };
+        let sample = velay_server::FrameSample {
+            interval_ms,
+            cpu_ms: renderer.stats.cpu_ms,
+            gpu: renderer.take_gpu_times(),
+            pace,
+        };
         self.link.record_frame(sample, renderer.gpu_timing());
     }
 

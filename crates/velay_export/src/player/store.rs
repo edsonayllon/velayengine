@@ -123,8 +123,12 @@ impl ChannelHost {
         };
         for item in items {
             if item["type"] == "providers" {
-                self.providers =
-                    item["providers"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+                self.providers = item["providers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.as_str().map(String::from))
+                    .collect();
                 continue;
             }
             if item["type"] == "signed_in" {
@@ -336,7 +340,11 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
             }
         }
         if s.platform != host.platform() {
-            ops.push(Op::Patch { entity: e.into(), component: "Store".into(), value: json!({"platform": host.platform()}) });
+            ops.push(Op::Patch {
+                entity: e.into(),
+                component: "Store".into(),
+                value: json!({"platform": host.platform()}),
+            });
         }
     }
     // Cloud save: remote values in, local changes out.
@@ -430,7 +438,11 @@ mod tests {
                 "meta"
             }
         }
-        let mut host = Meta(vec![StoreResult::Entitlement { entitled: false, limited: false, reason: Some("not_entitled".into()) }]);
+        let mut host = Meta(vec![StoreResult::Entitlement {
+            entitled: false,
+            limited: false,
+            reason: Some("not_entitled".into()),
+        }]);
         let (_, events) = pump(&mut w, &mut host, &mut Services::default());
         assert_eq!(events[0].2["state"], "refused");
         assert_eq!(w.get::<Store>(e).unwrap().platform, "meta");
@@ -442,7 +454,10 @@ mod tests {
         let (mut host, mut st) = (Recorder::default(), Services::default());
         for (result, state) in [
             (StoreResult::Entitlement { entitled: false, limited: true, reason: Some("timeout".into()) }, "limited"),
-            (StoreResult::Entitlement { entitled: false, limited: false, reason: Some("not_entitled".into()) }, "refused"),
+            (
+                StoreResult::Entitlement { entitled: false, limited: false, reason: Some("not_entitled".into()) },
+                "refused",
+            ),
             (StoreResult::Entitlement { entitled: true, limited: false, reason: None }, "entitled"),
         ] {
             host.results.push(result);

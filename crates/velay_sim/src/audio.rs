@@ -4,11 +4,11 @@
 
 use crate::events::Events;
 use crate::util::{sorted, world_pose};
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::FromFileError;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
-#[cfg(not(target_arch = "wasm32"))]
-use kira::sound::FromFileError;
 use kira::track::{SpatialTrackBuilder, SpatialTrackHandle};
 use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Tween};
 use serde::{Deserialize, Serialize};

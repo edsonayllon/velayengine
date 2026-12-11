@@ -180,7 +180,9 @@ pub(crate) fn check(world: &World, x: &Expect) -> (bool, Value, Option<String>) 
             },
             _ => return (false, actual, Some(format!("{} needs numbers", x.op))),
         },
-        other => return (false, actual, Some(format!("unknown op {other:?}; use < <= > >= == != contains exists absent"))),
+        other => {
+            return (false, actual, Some(format!("unknown op {other:?}; use < <= > >= == != contains exists absent")));
+        }
     };
     (pass, actual, None)
 }
@@ -438,8 +440,9 @@ impl Engine {
         let cell = self.session_cell(&session)?;
         // `net`: the server, scripted as data, for a networked game's playtest.
         if let Some(rules) = p.get("net") {
-            let rules: Vec<Value> = serde_json::from_value(rules.clone())
-                .context("net: [{http: \"url part\", status?, body?} | {send: \"text part\", reply: [message]} | {open: true}]")?;
+            let rules: Vec<Value> = serde_json::from_value(rules.clone()).context(
+                "net: [{http: \"url part\", status?, body?} | {send: \"text part\", reply: [message]} | {open: true}]",
+            )?;
             lock(&cell.session).script_net = Some(scripted_server(rules));
         }
         let start_hash = lock(&cell.session).world.hash();
@@ -471,8 +474,7 @@ impl Engine {
                         let mut tick_input = input.clone();
                         tick_input.pointers.push(Pointer::at(1, PointerKind::Touch, phase, pos));
                         s.world.insert_resource(tick_input);
-                        s.advance(1)
-                            .with_context(|| format!("step {i} tap"))?;
+                        s.advance(1).with_context(|| format!("step {i} tap"))?;
                     }
                     events.extend(velay_sim::drain_events(&mut s.world));
                 }
@@ -707,7 +709,6 @@ impl Engine {
     }
 }
 
-
 /// A playtest's scripted server: rules matched in order against what the game sends.
 /// `{http: "part of the url", status?: 200, body?: json or text}` answers HTTP requests;
 /// `{send: "part of the text", reply: [json or text, ...]}` answers socket messages (`$cid` in a
@@ -746,7 +747,10 @@ pub(crate) fn scripted_server(rules: Vec<Value>) -> velay_net::ScriptedNet {
             }
         }
         NetRequest::Send { id, text } => {
-            let cid = serde_json::from_str::<Value>(text).ok().and_then(|v| v["cid"].as_str().map(String::from)).unwrap_or_default();
+            let cid = serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|v| v["cid"].as_str().map(String::from))
+                .unwrap_or_default();
             rules
                 .iter()
                 .filter(|x| x["send"].as_str().is_some_and(|part| text.contains(part)))

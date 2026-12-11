@@ -1528,7 +1528,11 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("velay_xros_check_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("App.swift"), app_swift(Platform::VisionOs, &["apple".into(), "game_center".into()], false, 60)).unwrap();
+        std::fs::write(
+            dir.join("App.swift"),
+            app_swift(Platform::VisionOs, &["apple".into(), "game_center".into()], false, 60),
+        )
+        .unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
         let out = std::process::Command::new("xcrun")
             .args(["--sdk", "xrsimulator", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
@@ -1552,7 +1556,11 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("velay_swift_check_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("App.swift"), app_swift(Platform::Ios, &["apple".into(), "game_center".into()], true, 120)).unwrap();
+        std::fs::write(
+            dir.join("App.swift"),
+            app_swift(Platform::Ios, &["apple".into(), "game_center".into()], true, 120),
+        )
+        .unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
         let out = std::process::Command::new("xcrun")
             .args(["--sdk", "iphonesimulator", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
@@ -1592,7 +1600,11 @@ mod tests {
         assert_eq!(p.matches('{').count(), p.matches('}').count());
         assert!(!p.contains("DEVELOPMENT_TEAM"), "no team, so the project is left for Xcode to sign");
         let team = pbxproj(&Spec { team_id: Some("ABCDE12345"), ..spec.clone() });
-        assert_eq!(team.matches("DEVELOPMENT_TEAM = ABCDE12345;").count(), 2, "both configurations are signed by the team");
+        assert_eq!(
+            team.matches("DEVELOPMENT_TEAM = ABCDE12345;").count(),
+            2,
+            "both configurations are signed by the team"
+        );
         assert_eq!(team.matches('{').count(), team.matches('}').count());
         assert!(p.contains("IPHONEOS_DEPLOYMENT_TARGET = 15.0"));
         assert!(!p.contains("CODE_SIGN_ENTITLEMENTS"), "no sign-in, no entitlements to provision");
@@ -1607,7 +1619,10 @@ mod tests {
         // its versions into Info.plist from its own build settings: building the library or
         // stamping a version in CI changes no file a repository tracks.
         assert!(!p.contains("OTHER_LDFLAGS") && p.contains("baseConfigurationReference"));
-        assert!(info_plist(&spec).contains("$(MARKETING_VERSION)") && info_plist(&spec).contains("$(CURRENT_PROJECT_VERSION)"));
+        assert!(
+            info_plist(&spec).contains("$(MARKETING_VERSION)")
+                && info_plist(&spec).contains("$(CURRENT_PROJECT_VERSION)")
+        );
         assert!(link_xcconfig(&["-framework".into(), "Metal".into()]).contains("libvelay_game.a\" -framework Metal"));
         // A StoreKit file is listed in the project and set on the scheme's Run action.
         let shop = Spec { storekit: Some("Shop.storekit"), ..spec.clone() };
@@ -1617,11 +1632,17 @@ mod tests {
         assert!(p.contains("PrivacyInfo.xcprivacy in Resources") && PRIVACY_MANIFEST.contains("NSPrivacyTracking"));
         assert!(e.contains("com.apple.developer.applesignin") && e.contains("com.apple.developer.game-center"));
         assert!(app_swift(Platform::Ios, &signed.sign_in, true, 60).contains("let velayKeepAwake = true"));
-        assert!(app_swift(Platform::Ios, &signed.sign_in, false, 60).contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#));
+        assert!(
+            app_swift(Platform::Ios, &signed.sign_in, false, 60)
+                .contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#)
+        );
         assert!(info_plist(&spec).contains("UIInterfaceOrientationLandscapeLeft"));
         // More than 60 frames a second is asked for: the key an iPhone needs, and the host's limit.
         let fast = Spec { max_fps: 120, ..spec.clone() };
-        assert!(info_plist(&fast).contains("CADisableMinimumFrameDurationOnPhone") && !info_plist(&spec).contains("CADisableMinimumFrameDuration"));
+        assert!(
+            info_plist(&fast).contains("CADisableMinimumFrameDurationOnPhone")
+                && !info_plist(&spec).contains("CADisableMinimumFrameDuration")
+        );
         assert!(app_swift(Platform::Ios, &[], false, 120).contains("let velayMaxFps = 120"));
         assert!(app_swift(Platform::Ios, &[], false, 60).contains("let velayMaxFps = 60"));
         let scenes = |p: &str| {

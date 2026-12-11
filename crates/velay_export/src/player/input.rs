@@ -286,13 +286,38 @@ pub fn key_name(code: winit::keyboard::KeyCode) -> Option<&'static str> {
         "key_m", "key_n", "key_o", "key_p", "key_q", "key_r", "key_s", "key_t", "key_u", "key_v", "key_w", "key_x",
         "key_y", "key_z",
     ];
-    const DIGITS: [&str; 10] = ["key_0", "key_1", "key_2", "key_3", "key_4", "key_5", "key_6", "key_7", "key_8", "key_9"];
+    const DIGITS: [&str; 10] =
+        ["key_0", "key_1", "key_2", "key_3", "key_4", "key_5", "key_6", "key_7", "key_8", "key_9"];
     let letters = [
-        K::KeyA, K::KeyB, K::KeyC, K::KeyD, K::KeyE, K::KeyF, K::KeyG, K::KeyH, K::KeyI, K::KeyJ, K::KeyK, K::KeyL,
-        K::KeyM, K::KeyN, K::KeyO, K::KeyP, K::KeyQ, K::KeyR, K::KeyS, K::KeyT, K::KeyU, K::KeyV, K::KeyW, K::KeyX,
-        K::KeyY, K::KeyZ,
+        K::KeyA,
+        K::KeyB,
+        K::KeyC,
+        K::KeyD,
+        K::KeyE,
+        K::KeyF,
+        K::KeyG,
+        K::KeyH,
+        K::KeyI,
+        K::KeyJ,
+        K::KeyK,
+        K::KeyL,
+        K::KeyM,
+        K::KeyN,
+        K::KeyO,
+        K::KeyP,
+        K::KeyQ,
+        K::KeyR,
+        K::KeyS,
+        K::KeyT,
+        K::KeyU,
+        K::KeyV,
+        K::KeyW,
+        K::KeyX,
+        K::KeyY,
+        K::KeyZ,
     ];
-    let digits = [K::Digit0, K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
+    let digits =
+        [K::Digit0, K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
     if let Some(i) = letters.iter().position(|k| *k == code) {
         return Some(LETTERS[i]);
     }
@@ -390,7 +415,16 @@ mod tests {
     #[test]
     fn a_trackpad_and_the_hosts_facts_reach_the_tick() {
         let mut s = InputState::new(1000.0, 500.0);
-        s.host = velay_core::HostState { fullscreen: true, utc_offset_minutes: 120, safe_area: [141, 0, 102, 0], frame_ms: 17, frames_late: 0, backgrounded: false, unfocused: false, development: false };
+        s.host = velay_core::HostState {
+            fullscreen: true,
+            utc_offset_minutes: 120,
+            safe_area: [141, 0, 102, 0],
+            frame_ms: 17,
+            frames_late: 0,
+            backgrounded: false,
+            unfocused: false,
+            development: false,
+        };
         s.mouse_moved(10.0, 20.0);
         s.wheel(10.0, 20.0, 0.0, 40.0);
         s.pan(10.0, 20.0, 3.0, -5.0);

@@ -68,8 +68,12 @@ fn a_consumable_waits_with_its_receipt_until_finished() {
     w.insert_resource(Input::default());
     let mut s = velay_sim::schedule();
     let e = w.spawn();
-    w.set_json(e, "Store", json!({"test": true, "products": [{"id": "gems_500", "price": "$4.99", "kind": "consumable"}]}))
-        .unwrap();
+    w.set_json(
+        e,
+        "Store",
+        json!({"test": true, "products": [{"id": "gems_500", "price": "$4.99", "kind": "consumable"}]}),
+    )
+    .unwrap();
     let mut st = w.get::<Store>(e).unwrap();
     st.requests.push(StoreRequest::Purchase("gems_500".into()));
     w.insert(e, st);

@@ -221,7 +221,9 @@ const INSTALL_KEY: &str = "_install_id";
 #[cfg(target_arch = "wasm32")]
 fn new_id() -> String {
     let mut bytes = [0u8; 16];
-    let filled = web_sys::window().and_then(|w| w.crypto().ok()).is_some_and(|c| c.get_random_values_with_u8_array(&mut bytes).is_ok());
+    let filled = web_sys::window()
+        .and_then(|w| w.crypto().ok())
+        .is_some_and(|c| c.get_random_values_with_u8_array(&mut bytes).is_ok());
     if !filled {
         for b in &mut bytes {
             *b = (js_sys::Math::random() * 256.0) as u8;
@@ -364,7 +366,10 @@ mod tests {
 
         let mut w = World::new();
         let e = w.spawn();
-        w.insert(e, LocalSave { files: files.clone(), folder: Some("ignored/without/a/root".into()), ..Default::default() });
+        w.insert(
+            e,
+            LocalSave { files: files.clone(), folder: Some("ignored/without/a/root".into()), ..Default::default() },
+        );
         let mut f = SaveFile::at(Some(dir.join("save.json")));
         f.pump(&mut w);
         let s = w.get::<LocalSave>(e).unwrap();
@@ -384,7 +389,10 @@ mod tests {
         assert_eq!(read("progress.json").as_deref(), Some(r#"{"schema":1,"solved":{"e1":{}}}"#));
         assert_eq!(read("progress.json.bak").as_deref(), Some(progress), "the replaced file is the backup");
         assert!(read("progress.json.tmp").is_none());
-        assert!(read("settings.json").is_none() && read("settings.json.bak").is_none(), "a removed key takes its files");
+        assert!(
+            read("settings.json").is_none() && read("settings.json.bak").is_none(),
+            "a removed key takes its files"
+        );
         let rest: Value = serde_json::from_str(&read("save.json").unwrap()).unwrap();
         assert_eq!(rest["volume"], 0.5);
         assert!(rest.get("progress.json").is_none(), "a file's value isn't also in the save");
@@ -411,11 +419,14 @@ mod tests {
         f.data_root = Some(root.clone());
         let mut w = World::new();
         let e = w.spawn();
-        w.insert(e, LocalSave {
-            files: vec!["progress.json".into()],
-            folder: Some("OtherEngine/app_userdata/A Game".into()),
-            ..Default::default()
-        });
+        w.insert(
+            e,
+            LocalSave {
+                files: vec!["progress.json".into()],
+                folder: Some("OtherEngine/app_userdata/A Game".into()),
+                ..Default::default()
+            },
+        );
         f.pump(&mut w);
         assert_eq!(w.get::<LocalSave>(e).unwrap().values["progress.json"], "old");
         assert_eq!(f.path(), Some(old.join("save.json").as_path()));

@@ -109,7 +109,8 @@ fn http(
     headers: &BTreeMap<String, String>,
     body: String,
 ) -> NetReply {
-    let fail = |id: String, error: String| NetReply::Http { id, status: 0, body: String::new(), error, saved: String::new() };
+    let fail =
+        |id: String, error: String| NetReply::Http { id, status: 0, body: String::new(), error, saved: String::new() };
     let mut req = match ureq::http::Request::builder().method(method.to_ascii_uppercase().as_str()).uri(url).body(body)
     {
         Ok(r) => r,
@@ -283,7 +284,8 @@ fn socket(id: String, url: String, cmds: Receiver<Cmd>, tx: Sender<NetReply>) {
                 }
             }
             Ok(Message::Close(frame)) => {
-                let (code, reason) = frame.map(|f| (u16::from(f.code), f.reason.to_string())).unwrap_or((1005, String::new()));
+                let (code, reason) =
+                    frame.map(|f| (u16::from(f.code), f.reason.to_string())).unwrap_or((1005, String::new()));
                 let _ = tx.send(closed(code, reason));
                 return;
             }

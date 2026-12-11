@@ -40,7 +40,10 @@ fn a_server_older_than_the_engine_refuses_to_build_game_code() {
         assert!(said.contains("libvelay_core-0123456789abcdef.rlib"), "it names what changed: {said}");
     }
     // Nothing was compiled or loaded, and the server carries on with the code it had.
-    let built = std::fs::read_dir(root.join(".velay/hot")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("b_"));
+    let built = std::fs::read_dir(root.join(".velay/hot"))
+        .unwrap()
+        .flatten()
+        .any(|f| f.file_name().to_string_lossy().starts_with("b_"));
     assert!(!built, "refused before compiling");
     assert_eq!(e.game_name(), Game::empty().name);
     assert_eq!(e.call("perf.stats", json!({})).unwrap()["last_code"], json!(null));

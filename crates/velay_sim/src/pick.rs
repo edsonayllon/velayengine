@@ -85,7 +85,8 @@ pub fn camera_ray(world: &World, pos: [f32; 2], screen: [f32; 2]) -> Option<Ray>
     // The lens for this screen (a framed camera's depends on its shape), then the lens shift
     // undone: the ray goes through the point as the unshifted lens saw it.
     let aspect = screen[0].max(1.0) / screen[1].max(1.0);
-    let unshift = |shift: [f32; 2]| [pos[0] - shift[0] * screen[0].max(1.0) * 0.5, pos[1] + shift[1] * screen[1].max(1.0) * 0.5];
+    let unshift =
+        |shift: [f32; 2]| [pos[0] - shift[0] * screen[0].max(1.0) * 0.5, pos[1] + shift[1] * screen[1].max(1.0) * 0.5];
     if cam.ortho_height > 0.0 {
         let (height, shift) = velay_core::ortho_lens(cam.ortho_height, cam.shift, cam.frame, aspect);
         return Some(screen_ray_ortho(pos3, rot, height, unshift(shift), screen));
@@ -123,7 +124,8 @@ pub fn sprite_at(
         normal = -normal;
     }
     let facing = normal.dot(ray.dir);
-    let distance = if facing.abs() > 1e-6 { (at - ray.origin).dot(normal) / facing } else { (at - ray.origin).dot(ray.dir) };
+    let distance =
+        if facing.abs() > 1e-6 { (at - ray.origin).dot(normal) / facing } else { (at - ray.origin).dot(ray.dir) };
     Some(Hit {
         entity: q.entity,
         name: world.name(q.entity).map(str::to_string),

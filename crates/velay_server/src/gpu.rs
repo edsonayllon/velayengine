@@ -147,11 +147,29 @@ impl GpuWorker {
 
     /// Draws `world` from `view` `frames` times back to back, showing `debug`, and returns each
     /// frame's GPU times in `Rendered::gpu` (no images). Blocks until the GPU thread has done it.
-    pub fn bench(&self, world: World, view: View, debug: DebugView, width: u32, height: u32, frames: u32) -> Result<Rendered> {
+    pub fn bench(
+        &self,
+        world: World,
+        view: View,
+        debug: DebugView,
+        width: u32,
+        height: u32,
+        frames: u32,
+    ) -> Result<Rendered> {
         let (reply, rx) = mpsc::channel();
         let views = vec![(view, debug)];
         self.tx
-            .send(Job { world, views, refresh: Vec::new(), scale: 1.0, width, height, inspect: None, bench: frames.max(1), reply })
+            .send(Job {
+                world,
+                views,
+                refresh: Vec::new(),
+                scale: 1.0,
+                width,
+                height,
+                inspect: None,
+                bench: frames.max(1),
+                reply,
+            })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
         rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
     }
@@ -169,7 +187,17 @@ impl GpuWorker {
         let (reply, rx) = mpsc::channel();
         let views = vec![(view, DebugView::Lit)];
         self.tx
-            .send(Job { world, views, refresh: Vec::new(), scale: 1.0, width, height, inspect: Some(solo), bench: 0, reply })
+            .send(Job {
+                world,
+                views,
+                refresh: Vec::new(),
+                scale: 1.0,
+                width,
+                height,
+                inspect: Some(solo),
+                bench: 0,
+                reply,
+            })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
         rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
     }

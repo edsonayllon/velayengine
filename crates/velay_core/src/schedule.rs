@@ -29,7 +29,11 @@ impl Schedule {
     /// Adds a system that runs after all the ordinary ones each tick, however many a game adds
     /// later: for what reacts to the whole tick (sound that answers this tick's events). Among
     /// themselves, these run in the order they were added.
-    pub fn add_last(&mut self, name: impl Into<String>, f: impl FnMut(&mut World) + Send + Sync + 'static) -> &mut Self {
+    pub fn add_last(
+        &mut self,
+        name: impl Into<String>,
+        f: impl FnMut(&mut World) + Send + Sync + 'static,
+    ) -> &mut Self {
         self.last.push(System { name: name.into(), run: Box::new(f) });
         self
     }

@@ -124,8 +124,12 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     let storekit = match &c.storekit {
         Some(rel) => {
             let from = ctx.project.join(rel);
-            let name = from.file_name().and_then(|n| n.to_str()).with_context(|| format!("export.storekit {rel:?} names no file"))?;
-            let bytes = std::fs::read(&from).with_context(|| format!("reading export.storekit ({})", from.display()))?;
+            let name = from
+                .file_name()
+                .and_then(|n| n.to_str())
+                .with_context(|| format!("export.storekit {rel:?} names no file"))?;
+            let bytes =
+                std::fs::read(&from).with_context(|| format!("reading export.storekit ({})", from.display()))?;
             Some((name.to_string(), bytes))
         }
         None => None,
@@ -139,7 +143,10 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     // xcodebuild's own state, which are made again on every machine).
     util::remove(&out.join(PROJECT_DIR))?;
     bundle::stage_project(&ctx.project, &out.join(PROJECT_DIR))?;
-    util::write_if_changed(&out.join("Host/App.swift"), &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev, c.max_fps))?;
+    util::write_if_changed(
+        &out.join("Host/App.swift"),
+        &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev, c.max_fps),
+    )?;
     match xcode::entitlements(&c.sign_in, c.cloud_save) {
         Some(e) => util::write_if_changed(&out.join("Host/App.entitlements"), &e)?,
         None => util::remove(&out.join("Host/App.entitlements"))?,
@@ -168,7 +175,8 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     let signed = !sim && c.team_id.is_some();
     let notes = vec![
         if signed {
-            "Signed for your team: install it with `xcrun devicectl device install app --device <name> <the .app>`.".to_string()
+            "Signed for your team: install it with `xcrun devicectl device install app --device <name> <the .app>`."
+                .to_string()
         } else {
             format!(
                 "Open {} in Xcode, pick your team under Signing & Capabilities, and run on a device (or set export.team_id to sign here).",
@@ -179,10 +187,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     ];
     util::write_if_changed(&out.join("Host/Info.plist"), &xcode::info_plist(&spec))?;
     util::write_if_changed(&proj.join("project.pbxproj"), &xcode::pbxproj(&spec))?;
-    util::write_if_changed(
-        &proj.join(format!("xcshareddata/xcschemes/{product}.xcscheme")),
-        &xcode::scheme(&spec),
-    )?;
+    util::write_if_changed(&proj.join(format!("xcshareddata/xcschemes/{product}.xcscheme")), &xcode::scheme(&spec))?;
     // The project reads its linker flags from here. Until the library is built it holds the
     // flags every build needs, so the project opens and reads cleanly.
     let link = out.join("lib/Link.xcconfig");

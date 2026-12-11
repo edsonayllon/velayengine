@@ -41,13 +41,17 @@ pub mod store;
 mod util;
 
 pub use audio::{AudioEnabled, AudioListener, AudioSource, allow_audio, audio_output, enable_audio_output};
-pub use behaviours::{Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, SpriteAnimation, Timer, Tween, TweenStart, Waypoints};
+pub use behaviours::{
+    Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, SpriteAnimation, Timer, Tween, TweenStart, Waypoints,
+};
 pub use camera::FollowCamera;
 pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};
 pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity};
-pub use pick::{Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray, screen_ray_ortho, sprite_at};
+pub use pick::{
+    Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray, screen_ray_ortho, sprite_at,
+};
 pub use pointer::{FocusRequest, PointerTarget, Pointers, request_focus, ui_layout};
 pub use rapier3d;
 

@@ -485,7 +485,8 @@ impl App {
             Mode::Watch { updates, target, input } => {
                 // The person's input since last frame, to the session being watched.
                 if let Some(client) = input {
-                    let held: Vec<String> = held_input(&self.keys, &self.buttons, &mut self.tapped).held.into_iter().collect();
+                    let held: Vec<String> =
+                        held_input(&self.keys, &self.buttons, &mut self.tapped).held.into_iter().collect();
                     let events = std::mem::take(&mut self.sent.0);
                     if !events.is_empty() || held != self.sent.1 || !self.typed.is_empty() {
                         let screen = self.gfx.as_ref().map(|g| g.size()).unwrap_or((0, 0));
@@ -798,7 +799,8 @@ impl ApplicationHandler for App {
             // (as exported players give them), not the free camera's: a game that right-clicks
             // must not swing the view. Watching without input still orbits with them.
             WindowEvent::MouseInput { state, button, .. }
-                if (matches!(self.mode, Mode::Play { .. }) || self.forwards_input()) && mouse_action(button).is_some() =>
+                if (matches!(self.mode, Mode::Play { .. }) || self.forwards_input())
+                    && mouse_action(button).is_some() =>
             {
                 let name = mouse_action(button).unwrap_or_default();
                 if state == ElementState::Pressed {
@@ -955,7 +957,10 @@ mod tests {
         velay_sim::emit(&mut w, "open_url", None, json!({"url": "https://example.com"}));
         assert_eq!(
             host_requests(&w),
-            [HostRequest::Rumble { strength: 1.0, seconds: 0.5, hand: None }, HostRequest::OpenUrl("https://example.com".into())]
+            [
+                HostRequest::Rumble { strength: 1.0, seconds: 0.5, hand: None },
+                HostRequest::OpenUrl("https://example.com".into())
+            ]
         );
     }
 

@@ -182,7 +182,8 @@ impl Pacer {
             return None;
         }
         // Given up. A try that didn't last waits twice as long for the next.
-        self.wait = if self.retried && self.held < HELD_S { (self.wait * 2.0).min(RETRY_MOST_S) } else { RETRY_FIRST_S };
+        self.wait =
+            if self.retried && self.held < HELD_S { (self.wait * 2.0).min(RETRY_MOST_S) } else { RETRY_FIRST_S };
         self.retry_at = now + self.wait;
         self.falls += 1;
         self.go(BASE_HZ, now, SETTLE_CHANGE_S, false)
@@ -254,7 +255,10 @@ mod tests {
         let (mut p, mut now) = fast();
         let changes = run(&mut p, &mut now, 10.0, FAST, 8);
         assert_eq!(changes.len(), 1, "{changes:?}");
-        assert!(changes[0].1 == 60.0 && changes[0].0 > 3.0 && changes[0].0 < 6.5, "after settling and two bad seconds: {changes:?}");
+        assert!(
+            changes[0].1 == 60.0 && changes[0].0 > 3.0 && changes[0].0 < 6.5,
+            "after settling and two bad seconds: {changes:?}"
+        );
         assert_eq!(p.falls(), 1);
     }
 
@@ -312,7 +316,10 @@ mod tests {
             downs.push(back[0].0);
         }
         let waits: Vec<f64> = ups.iter().zip(&downs).map(|(up, down)| up - down).collect();
-        assert!((waits[0] - 30.0).abs() < 0.1 && (waits[1] - 60.0).abs() < 0.1 && (waits[2] - 120.0).abs() < 0.1, "{waits:?}");
+        assert!(
+            (waits[0] - 30.0).abs() < 0.1 && (waits[1] - 60.0).abs() < 0.1 && (waits[2] - 120.0).abs() < 0.1,
+            "{waits:?}"
+        );
         assert_eq!(p.falls(), 4);
 
         // A try that holds is kept, and after a minute of holding the failures are forgotten.
@@ -351,7 +358,10 @@ mod tests {
             assert!(run(&mut p, &mut now, 10.0, FAST, 0).is_empty());
             down = run(&mut p, &mut now, 10.0, 0.012, 0)[0].0;
         }
-        assert!((waits[0] - 30.0).abs() < 0.1 && (waits[1] - 60.0).abs() < 0.1 && (waits[2] - 120.0).abs() < 0.1, "{waits:?}");
+        assert!(
+            (waits[0] - 30.0).abs() < 0.1 && (waits[1] - 60.0).abs() < 0.1 && (waits[2] - 120.0).abs() < 0.1,
+            "{waits:?}"
+        );
     }
 
     #[test]

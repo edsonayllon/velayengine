@@ -16,20 +16,20 @@
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(target_os = "android")]
-pub mod google;
+pub mod auth;
 #[cfg(feature = "dev")]
 pub mod dev;
 #[cfg(target_vendor = "apple")]
 pub mod embed;
+#[cfg(target_os = "android")]
+pub mod google;
 mod input;
 pub mod look;
-pub mod pace;
 #[cfg(target_vendor = "apple")]
 pub mod metal_eye;
+pub mod pace;
 #[cfg(not(target_os = "visionos"))]
 pub mod shell;
-pub mod auth;
 pub mod store;
 // The Meta Platform SDK: used on Quest; compiled (and its loader tested) on every Unix.
 #[cfg(unix)]

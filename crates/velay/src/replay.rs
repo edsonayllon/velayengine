@@ -283,12 +283,15 @@ mod tests {
         ]}));
         let ins = inputs(&t, 30.0, 60.0, [1280.0, 720.0]).unwrap();
         let p = |i: usize| (ins[i].pointers[0].phase, ins[i].pointers[0].pos[0]);
-        assert_eq!([p(0), p(1), p(2), p(4)], [
-            (PointerPhase::Down, 100.0),
-            (PointerPhase::Held, 100.0),
-            (PointerPhase::Held, 150.0),
-            (PointerPhase::Up, 200.0)
-        ]);
+        assert_eq!(
+            [p(0), p(1), p(2), p(4)],
+            [
+                (PointerPhase::Down, 100.0),
+                (PointerPhase::Held, 100.0),
+                (PointerPhase::Held, 150.0),
+                (PointerPhase::Up, 200.0)
+            ]
+        );
         assert_eq!((ins[6].text.as_str(), ins[8].text.as_str()), ("A", "7"));
         assert!(ins[6].held("key_a") && ins[6].held("key_shift") && !ins[7].held("key_a"));
 
@@ -296,8 +299,13 @@ mod tests {
             let t = trace(serde_json::json!({"duration_frames": 9, "events": [e]}));
             format!("{:#}", inputs(&t, 30.0, 60.0, [1280.0, 720.0]).unwrap_err())
         };
-        assert!(bad(serde_json::json!({"frame": 4, "type": "key_press", "keycode": "F13"})).contains("unknown keycode \"F13\""));
+        assert!(
+            bad(serde_json::json!({"frame": 4, "type": "key_press", "keycode": "F13"}))
+                .contains("unknown keycode \"F13\"")
+        );
         assert!(bad(serde_json::json!({"frame": 4, "type": "key_press"})).contains("frame 4 needs a keycode"));
-        assert!(bad(serde_json::json!({"frame": 4, "type": "swipe"})).contains("unknown event type \"swipe\" on frame 4"));
+        assert!(
+            bad(serde_json::json!({"frame": 4, "type": "swipe"})).contains("unknown event type \"swipe\" on frame 4")
+        );
     }
 }

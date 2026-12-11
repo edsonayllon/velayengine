@@ -163,7 +163,9 @@ mod mac {
             let mut items = Vec::new();
             for &c in file {
                 let (text, key) = match c {
-                    MenuCommand::NewWindow => ("New Window", Some(Accelerator::new(cmd | Modifiers::SHIFT, Code::KeyN))),
+                    MenuCommand::NewWindow => {
+                        ("New Window", Some(Accelerator::new(cmd | Modifiers::SHIFT, Code::KeyN)))
+                    }
                     MenuCommand::NewWorld => ("New World", Some(Accelerator::new(cmd, Code::KeyN))),
                     MenuCommand::AddFolder => ("Import…", Some(Accelerator::new(cmd, Code::KeyO))),
                     MenuCommand::Rename => ("Rename…", None),

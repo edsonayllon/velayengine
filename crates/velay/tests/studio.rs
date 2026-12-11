@@ -523,7 +523,10 @@ fn an_agent_in_the_terminal_shows_in_the_sphere_and_the_view_follows_it() {
     let mut agent = velay_server::Client::for_project(&root, false).unwrap();
     agent.call("sim.reset", json!({"session": "menus"})).unwrap();
     agent
-        .call("world.apply_ops", json!({"session": "menus", "ops": [{"op": "spawn", "name": "menu_marker", "components": {}}]}))
+        .call(
+            "world.apply_ops",
+            json!({"session": "menus", "ops": [{"op": "spawn", "name": "menu_marker", "components": {}}]}),
+        )
         .unwrap();
     s.update();
     assert!(matches!(s.engine.ui_state().sphere, Sphere::Thinking), "the sphere shows the agent at work");
@@ -552,7 +555,9 @@ fn world_with_code(name: &str, source: &str) -> std::path::PathBuf {
     )
     .unwrap();
     std::fs::write(root.join("game/src/lib.rs"), source).unwrap();
-    image::RgbaImage::from_pixel(64, 80, image::Rgba([200, 60, 60, 255])).save(root.join(".velay/picture.png")).unwrap();
+    image::RgbaImage::from_pixel(64, 80, image::Rgba([200, 60, 60, 255]))
+        .save(root.join(".velay/picture.png"))
+        .unwrap();
     root
 }
 
@@ -577,7 +582,11 @@ pub const GAME: Game = Game { name: "dealer", setup: |_| {}, schedule };
 
 /// The picture standing in for the game in a frame, and how solid it is.
 fn cover(world: &velay_core::World) -> Option<f32> {
-    world.view::<velay_core::UiImage>().iter().find(|(_, i)| i.texture.ends_with(".velay/picture.png")).map(|(_, i)| i.opacity)
+    world
+        .view::<velay_core::UiImage>()
+        .iter()
+        .find(|(_, i)| i.texture.ends_with(".velay/picture.png"))
+        .map(|(_, i)| i.opacity)
 }
 
 /// One test builds game code at a time (each is a compiler run, and they time out together).
@@ -601,7 +610,11 @@ fn the_worlds_picture_stands_in_while_its_code_loads() {
     let st = s.overlay_state();
     assert!(st.waiting && matches!(st.sphere, Sphere::Working));
     assert!(matches!(st.note.as_deref(), Some("Loading the game" | "Building the game")), "{:?}", st.note);
-    assert_eq!(std::fs::read(root.join(".velay/picture.png")).unwrap(), picture, "and it isn't redrawn without the code");
+    assert_eq!(
+        std::fs::read(root.join(".velay/picture.png")).unwrap(),
+        picture,
+        "and it isn't redrawn without the code"
+    );
 
     wait(&mut s, 240, "the game's code to load", |s| !s.overlay_state().waiting);
     // The live game, with the picture fading off it, then the game alone.
@@ -658,4 +671,3 @@ fn a_game_whose_code_doesnt_build_keeps_its_picture_and_says_so() {
     s.update();
     assert!(s.frame_world(1280, 720).0.find("dealt").is_some());
 }
-

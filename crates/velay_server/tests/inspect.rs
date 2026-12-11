@@ -127,7 +127,11 @@ fn inspect_reports_sprites() {
     assert_eq!(r["camera"]["ortho_height"], 720.0, "{:#}", r["camera"]);
     let ents = &r["entities"];
     let hero = by_name(ents, "hero");
-    assert_eq!((&hero["state"], &hero["sprite"], &hero["layer"]), (&json!("on_screen"), &json!(true), &json!(5)), "{hero:#}");
+    assert_eq!(
+        (&hero["state"], &hero["sprite"], &hero["layer"]),
+        (&json!("on_screen"), &json!(true), &json!(5)),
+        "{hero:#}"
+    );
     assert_eq!(hero["center_px"], json!([690.0, 360.0]));
     assert_eq!(hero["size_px"], json!([40.0, 60.0]));
     assert!(hero.get("covered_at_center_by").is_none(), "nothing is over the hero: {hero:#}");

@@ -112,7 +112,9 @@ fn http_round_trip_keeps_status_and_body() {
             saved: String::new()
         }
     );
-    assert!(matches!(&inbox[1], NetReply::Http { id, status: 404, body, .. } if id == "b" && body.contains("no such route")));
+    assert!(
+        matches!(&inbox[1], NetReply::Http { id, status: 404, body, .. } if id == "b" && body.contains("no such route"))
+    );
     assert!(w.get::<Net>(e).unwrap().requests.is_empty(), "the host took the requests");
 }
 
@@ -199,7 +201,9 @@ fn websocket_to_nowhere_closes_with_code_zero() {
     let mut host = LiveNet::default();
     queue(&mut w, e, NetRequest::Open { id: "s".into(), url: format!("ws://127.0.0.1:{port}/") });
     pump_until(&mut w, e, &mut host, |i| !i.is_empty());
-    assert!(matches!(&w.get::<Net>(e).unwrap().inbox[0], NetReply::Closed { code: 0, reason, .. } if !reason.is_empty()));
+    assert!(
+        matches!(&w.get::<Net>(e).unwrap().inbox[0], NetReply::Closed { code: 0, reason, .. } if !reason.is_empty())
+    );
 }
 
 #[test]

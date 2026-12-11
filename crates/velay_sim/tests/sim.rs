@@ -616,7 +616,8 @@ fn determinism_200_bodies_and_character() {
 fn particle_emitters_age_with_the_simulation() {
     let run = || {
         let (mut w, mut s) = new_world();
-        let dust = spawn(&mut w, "dust", json!({"Transform": {}, "ParticleEmitter": {"shape": "ring", "velocity": "radial"}}));
+        let dust =
+            spawn(&mut w, "dust", json!({"Transform": {}, "ParticleEmitter": {"shape": "ring", "velocity": "radial"}}));
         let age = |w: &World| w.get::<velay_core::ParticleEmitter>(dust).unwrap().age;
         assert_eq!(age(&w), 0.0);
         for _ in 0..30 {
@@ -653,7 +654,8 @@ fn an_external_velocity_pushes_a_character() {
     let blown = travel([2.0, 0.0, 0.0], 0.0);
     assert!((blown[0] - 2.0).abs() < 0.15 && blown[1].abs() < 0.1, "blown a second at 2 m/s: {blown:?}");
     // Walking is world -Z at 4 m/s; a 3 m/s headwind leaves 1, a tailwind makes 7.
-    let (calm, head, tail) = (travel([0.0; 3], 1.0)[2], travel([0.0, 0.0, 3.0], 1.0)[2], travel([0.0, 0.0, -3.0], 1.0)[2]);
+    let (calm, head, tail) =
+        (travel([0.0; 3], 1.0)[2], travel([0.0, 0.0, 3.0], 1.0)[2], travel([0.0, 0.0, -3.0], 1.0)[2]);
     assert!((calm + 4.0).abs() < 0.3, "{calm}");
     assert!((head + 1.0).abs() < 0.3, "into the wind: {head}");
     assert!((tail + 7.0).abs() < 0.3, "with the wind: {tail}");
@@ -671,7 +673,11 @@ fn a_body_spawned_mid_run_joins_the_simulation() {
         s.run_ticks(&mut w, 30);
         let ball = |w: &mut World, name: &str, x: f32| {
             let mesh = json!({"shape": "sphere", "radius": 0.5});
-            spawn(w, name, json!({"Transform": {"translation": [x, 3, 0]}, "MeshRenderer": {"mesh": mesh}, "RigidBody": {}}))
+            spawn(
+                w,
+                name,
+                json!({"Transform": {"translation": [x, 3, 0]}, "MeshRenderer": {"mesh": mesh}, "RigidBody": {}}),
+            )
         };
         let first = ball(&mut w, "first", 0.0);
         s.run_ticks(&mut w, 5);

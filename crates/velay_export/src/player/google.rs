@@ -103,8 +103,11 @@ impl GoogleAuth {
                 return Err("this build has no Google sign-in (add \"google\" to export.sign_in)".into());
             }
             let (n, sig) = (cs("result"), cs("(ZLjava/lang/String;Ljava/lang/String;)V"));
-            let method =
-                JNINativeMethod { name: n.as_ptr() as *mut _, signature: sig.as_ptr() as *mut _, fnPtr: result as *mut c_void };
+            let method = JNINativeMethod {
+                name: n.as_ptr() as *mut _,
+                signature: sig.as_ptr() as *mut _,
+                fnPtr: result as *mut c_void,
+            };
             if (f.RegisterNatives.unwrap())(env, class, &method, 1) != 0 {
                 (f.ExceptionClear.unwrap())(env);
                 return Err("couldn't register the sign-in callback".into());
@@ -121,7 +124,8 @@ impl GoogleAuth {
         // SAFETY: as in `class`; the static method takes (Activity, String).
         unsafe {
             let f = &**env;
-            let (n, sig) = (CString::new("signIn").unwrap(), CString::new("(Landroid/app/Activity;Ljava/lang/String;)V").unwrap());
+            let (n, sig) =
+                (CString::new("signIn").unwrap(), CString::new("(Landroid/app/Activity;Ljava/lang/String;)V").unwrap());
             let sign_in = (f.GetStaticMethodID.unwrap())(env, class, n.as_ptr(), sig.as_ptr());
             let id = CString::new(self.client_id.as_str()).map_err(|e| e.to_string())?;
             let args = [jvalue { l: self.activity }, jvalue { l: (f.NewStringUTF.unwrap())(env, id.as_ptr()) }];

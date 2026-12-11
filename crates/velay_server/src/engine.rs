@@ -598,7 +598,9 @@ impl Engine {
                 // Catch up at most a quarter second at once, so a stall can't spiral.
                 let ticks = due.saturating_sub(done).min((hz / 4.0) as u64);
                 if ticks > 0 {
-                    if let Err(e) = engine.call("sim.step", json!({"session": session, "ticks": ticks, "__runner": true})) {
+                    if let Err(e) =
+                        engine.call("sim.step", json!({"session": session, "ticks": ticks, "__runner": true}))
+                    {
                         log::warn!("sim.run {session} stopped: {e:#}");
                         break;
                     }
@@ -632,7 +634,8 @@ impl Engine {
     /// Whether an agent is working: it said so (`ui.agent`), or it called through the server
     /// within `within`.
     pub fn agent_active(&self, within: std::time::Duration) -> bool {
-        lock(&self.agent_until).is_some_and(|t| Instant::now() < t) || lock(&self.agent_seen).is_some_and(|t| t.elapsed() <= within)
+        lock(&self.agent_until).is_some_and(|t| Instant::now() < t)
+            || lock(&self.agent_seen).is_some_and(|t| t.elapsed() <= within)
     }
 
     /// `ui.agent {state}`: an agent outside the studio says it's `working` (a turn began, a
@@ -670,8 +673,16 @@ impl Engine {
 
     /// Notes where an agent's call worked, for views that follow the agent.
     fn note_focus(&self, method: &str, p: &Value) {
-        const WORK: [&str; 8] =
-            ["sim.step", "sim.reset", "sim.run", "world.apply_ops", "view.capture", "view.inspect", "view.record", "world.query"];
+        const WORK: [&str; 8] = [
+            "sim.step",
+            "sim.reset",
+            "sim.run",
+            "world.apply_ops",
+            "view.capture",
+            "view.inspect",
+            "view.record",
+            "world.query",
+        ];
         if !WORK.contains(&method) || p.get("__runner").is_some() {
             return;
         }
@@ -713,7 +724,9 @@ impl Engine {
             "sim.input" => self.sim_input(p),
             "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
                 Some(me) => me.sim_run(p),
-                None => bail!("sim.run needs a shared engine (the dev server, the studio); this one runs inside a single call"),
+                None => bail!(
+                    "sim.run needs a shared engine (the dev server, the studio); this one runs inside a single call"
+                ),
             },
             "world.schema" => self.schema(p),
             "world.undo" => self.undo(p),
@@ -1167,8 +1180,18 @@ impl Engine {
         let schedule = code.schedule()?;
         let systems: Vec<String> = schedule.names().into_iter().map(String::from).collect();
         let entities = world.entity_count();
-        let session =
-            Session { world, schedule, source: from.unwrap_or("trunk").to_string(), code, last_step: None, live: None, net: None, save: None, feed: None, script_net: None };
+        let session = Session {
+            world,
+            schedule,
+            source: from.unwrap_or("trunk").to_string(),
+            code,
+            last_step: None,
+            live: None,
+            net: None,
+            save: None,
+            feed: None,
+            script_net: None,
+        };
         wr(&self.sessions)
             .insert(name.clone(), Arc::new(SessionCell { generation: self.next_gen(), session: Mutex::new(session) }));
         self.changes.notify();
@@ -1215,7 +1238,8 @@ impl Engine {
             }
             return Ok(r);
         }
-        let (w, h) = image::image_dimensions(&full).with_context(|| format!("{path} isn't a mesh (.glb/.gltf) or an image I can read"))?;
+        let (w, h) = image::image_dimensions(&full)
+            .with_context(|| format!("{path} isn't a mesh (.glb/.gltf) or an image I can read"))?;
         Ok(json!({"path": path, "kind": "image", "width": w, "height": h}))
     }
 
@@ -1227,7 +1251,11 @@ impl Engine {
     fn sim_input(&self, p: Value) -> Result<Value> {
         let mut name = p.get("session").and_then(Value::as_str).unwrap_or("play").to_string();
         if name == "focus" {
-            name = self.focus().strip_prefix("session:").map(String::from).context("the agent isn't working in a session")?;
+            name = self
+                .focus()
+                .strip_prefix("session:")
+                .map(String::from)
+                .context("the agent isn't working in a session")?;
         }
         let cell = self.session_cell(&name)?;
         let mut s = lock(&cell.session);
@@ -1544,7 +1572,9 @@ impl Engine {
             "occlusion" => velay_render::DebugView::Occlusion,
             "silhouette" => velay_render::DebugView::Silhouette,
             "metallic" => velay_render::DebugView::Metallic,
-            other => bail!("no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette or metallic"),
+            other => {
+                bail!("no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette or metallic")
+            }
         };
         let mut world = self.clone_world(&t)?;
         if p.get("ui").and_then(Value::as_bool) == Some(false) {
@@ -1554,7 +1584,9 @@ impl Engine {
         let r = self.gpu()?.bench(world, view, debug, width, height, frames)?;
         let times: Vec<velay_render::GpuTimes> = r.gpu.into_iter().flatten().collect();
         if times.is_empty() {
-            return Ok(json!({"frames": frames, "gpu_timing": false, "note": "this GPU can't time passes", "stats": serde_json::to_value(r.stats)?}));
+            return Ok(
+                json!({"frames": frames, "gpu_timing": false, "note": "this GPU can't time passes", "stats": serde_json::to_value(r.stats)?}),
+            );
         }
         let steady = &times[times.len() / 5..];
         let spread = |mut v: Vec<f64>| {
@@ -1572,7 +1604,9 @@ impl Engine {
         let stages: Vec<Value> = names
             .iter()
             .map(|name| {
-                let of = |g: &velay_render::GpuTimes| g.stages.iter().filter(|s| s.name == *name).map(|s| s.ms as f64).sum::<f64>();
+                let of = |g: &velay_render::GpuTimes| {
+                    g.stages.iter().filter(|s| s.name == *name).map(|s| s.ms as f64).sum::<f64>()
+                };
                 let mut row = spread(steady.iter().map(of).collect());
                 row["stage"] = json!(name);
                 row

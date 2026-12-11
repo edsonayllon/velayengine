@@ -70,27 +70,27 @@ impl Fonts {
     }
 
     /// Loads a font, set to `axes` (`wght=500,opsz=36`) when it's a variable font. An axis the
-/// font doesn't have is an error naming it.
-fn with_axes(bytes: Vec<u8>, axes: &str) -> Result<FontArc, String> {
-    use ab_glyph::VariableFont;
-    let mut font = ab_glyph::FontVec::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
-    for part in axes.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let (tag, value) = part.split_once('=').ok_or_else(|| format!("axis {part:?} isn't tag=value"))?;
-        let value: f32 = value.trim().parse().map_err(|_| format!("axis {tag} value {value:?} isn't a number"))?;
-        let tag = tag.trim().as_bytes();
-        let Ok(tag) = <[u8; 4]>::try_from(tag) else {
-            return Err(format!("axis tag {:?} isn't four letters", String::from_utf8_lossy(tag)));
-        };
-        if !font.set_variation(&tag, value) {
-            let have: Vec<String> =
-                font.variations().iter().map(|v| String::from_utf8_lossy(&v.tag).into_owned()).collect();
-            return Err(format!("no axis {} (it has {})", String::from_utf8_lossy(&tag), have.join(", ")));
+    /// font doesn't have is an error naming it.
+    fn with_axes(bytes: Vec<u8>, axes: &str) -> Result<FontArc, String> {
+        use ab_glyph::VariableFont;
+        let mut font = ab_glyph::FontVec::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
+        for part in axes.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (tag, value) = part.split_once('=').ok_or_else(|| format!("axis {part:?} isn't tag=value"))?;
+            let value: f32 = value.trim().parse().map_err(|_| format!("axis {tag} value {value:?} isn't a number"))?;
+            let tag = tag.trim().as_bytes();
+            let Ok(tag) = <[u8; 4]>::try_from(tag) else {
+                return Err(format!("axis tag {:?} isn't four letters", String::from_utf8_lossy(tag)));
+            };
+            if !font.set_variation(&tag, value) {
+                let have: Vec<String> =
+                    font.variations().iter().map(|v| String::from_utf8_lossy(&v.tag).into_owned()).collect();
+                return Err(format!("no axis {} (it has {})", String::from_utf8_lossy(&tag), have.join(", ")));
+            }
         }
+        Ok(FontArc::new(font))
     }
-    Ok(FontArc::new(font))
-}
 
-/// The font index for a `UiText.font` name, loading a project font file on first use. A
+    /// The font index for a `UiText.font` name, loading a project font file on first use. A
     /// file that fails to load falls back to `sans` and is reported in [`Fonts::errors`].
     pub fn index(&mut self, name: &str) -> u32 {
         if let Some(i) = builtin_index(name) {
@@ -504,7 +504,11 @@ pub fn sprite_quads(
         out.push(SpriteQuad { entity: e, centre: c.into(), size, angle: rx.y.atan2(rx.x), uv, layer: sp.layer, depth });
     }
     out.sort_by(|a, b| {
-        (a.layer, std::cmp::Reverse(a.depth.to_bits()), a.entity).cmp(&(b.layer, std::cmp::Reverse(b.depth.to_bits()), b.entity))
+        (a.layer, std::cmp::Reverse(a.depth.to_bits()), a.entity).cmp(&(
+            b.layer,
+            std::cmp::Reverse(b.depth.to_bits()),
+            b.entity,
+        ))
     });
     out
 }
@@ -628,7 +632,8 @@ fn layout_tree(
                 kids.entry(p).or_default().push(e);
             }
         }
-        let sizes = Sizes { panels: &panels, images: &images, texts: &texts, blocks: &blocks, img_sizes: &img_sizes, unit };
+        let sizes =
+            Sizes { panels: &panels, images: &images, texts: &texts, blocks: &blocks, img_sizes: &img_sizes, unit };
         let mut seen = rustc_hash::FxHashSet::default();
         for &e in kids.keys() {
             stack_height(e, &sizes, &stacks, &kids, &mut stacked, &mut fitted, &mut seen, 0);
@@ -1102,7 +1107,12 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
                 && o[2] > 1.0
                 && o[3] > 1.0
             {
-                issue("panel_overlap", a.entity, Some(b.entity), format!("{}x{} px of one panel over another", r(o[2]), r(o[3])));
+                issue(
+                    "panel_overlap",
+                    a.entity,
+                    Some(b.entity),
+                    format!("{}x{} px of one panel over another", r(o[2]), r(o[3])),
+                );
             }
         }
     }
@@ -1362,10 +1372,29 @@ mod tests {
         w.insert(page, UiPanel { anchor: UiAnchor::TopLeft, size: [300.0, 600.0], ..Default::default() });
         w.insert(page, velay_core::UiStack { gap: 10.0, fit: false });
         let mut kids = Vec::new();
-        for (i, text) in ["Heading", "A paragraph long enough that it wraps onto several lines in a narrow column.", "Hidden", "After"].iter().enumerate() {
+        for (i, text) in [
+            "Heading",
+            "A paragraph long enough that it wraps onto several lines in a narrow column.",
+            "Hidden",
+            "After",
+        ]
+        .iter()
+        .enumerate()
+        {
             let e = w.spawn();
             w.insert(e, velay_core::Parent { entity: page });
-            w.insert(e, UiText { text: (*text).into(), font_size: 20.0, max_width: 280.0, align: UiAlign::Left, anchor: UiAnchor::TopLeft, visible: i != 2, ..Default::default() });
+            w.insert(
+                e,
+                UiText {
+                    text: (*text).into(),
+                    font_size: 20.0,
+                    max_width: 280.0,
+                    align: UiAlign::Left,
+                    anchor: UiAnchor::TopLeft,
+                    visible: i != 2,
+                    ..Default::default()
+                },
+            );
             kids.push(e);
         }
         let mut fonts = Fonts::new(None);
@@ -1388,16 +1417,37 @@ mod tests {
             w.insert(plate, velay_core::UiStack { gap: 0.0, fit: true });
             let col = w.spawn();
             w.insert(col, velay_core::Parent { entity: plate });
-            w.insert(col, UiPanel { anchor: UiAnchor::TopLeft, offset: [20.0, 20.0], size: [width - 40.0, 0.0], ..Default::default() });
+            w.insert(
+                col,
+                UiPanel {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [20.0, 20.0],
+                    size: [width - 40.0, 0.0],
+                    ..Default::default()
+                },
+            );
             w.insert(col, velay_core::UiStack { gap: 8.0, fit: true });
             for _ in 0..3 {
                 let t = w.spawn();
                 w.insert(t, velay_core::Parent { entity: col });
-                w.insert(t, UiText { text: "Words enough to wrap onto more lines when the column is narrow.".into(), font_size: 18.0, max_width: width - 40.0, align: UiAlign::Left, anchor: UiAnchor::TopLeft, ..Default::default() });
+                w.insert(
+                    t,
+                    UiText {
+                        text: "Words enough to wrap onto more lines when the column is narrow.".into(),
+                        font_size: 18.0,
+                        max_width: width - 40.0,
+                        align: UiAlign::Left,
+                        anchor: UiAnchor::TopLeft,
+                        ..Default::default()
+                    },
+                );
             }
             let button = w.spawn();
             w.insert(button, velay_core::Parent { entity: plate });
-            w.insert(button, UiPanel { anchor: UiAnchor::Top, offset: [0.0, 16.0], size: [100.0, 40.0], ..Default::default() });
+            w.insert(
+                button,
+                UiPanel { anchor: UiAnchor::Top, offset: [0.0, 16.0], size: [100.0, 40.0], ..Default::default() },
+            );
             let mut fonts = Fonts::new(None);
             let l = layout_world(&w, &mut fonts, 1280.0, 720.0, &mut |_| None);
             let (p, c, b) = (l.get(plate).unwrap().rect, l.get(col).unwrap().rect, l.get(button).unwrap().rect);
@@ -1436,7 +1486,8 @@ mod tests {
     #[test]
     fn a_headline_shrinks_to_fit_and_a_sideways_overflow_is_reported() {
         let mut fonts = Fonts::new(None);
-        let t = UiText { text: "GAME OVER".into(), font_size: 80.0, max_width: 200.0, shrink: true, ..Default::default() };
+        let t =
+            UiText { text: "GAME OVER".into(), font_size: 80.0, max_width: 200.0, shrink: true, ..Default::default() };
         let b = text_block(&mut fonts, &t, 1.0);
         assert_eq!(b.lines.len(), 1, "one line");
         assert!(b.size[0] <= 200.5 && b.size[0] > 190.0, "as wide as it may be: {}", b.size[0]);
@@ -1446,11 +1497,22 @@ mod tests {
         w.insert(page, UiScroll::default());
         let wide = w.spawn();
         w.insert(wide, velay_core::Parent { entity: page });
-        w.insert(wide, UiText { text: "A headline far too wide for its page".into(), font_size: 60.0, anchor: UiAnchor::TopLeft, ..Default::default() });
+        w.insert(
+            wide,
+            UiText {
+                text: "A headline far too wide for its page".into(),
+                font_size: 60.0,
+                anchor: UiAnchor::TopLeft,
+                ..Default::default()
+            },
+        );
         let _ = w.set_name(wide, Some("wide".into()));
         let l = layout_world(&w, &mut fonts, 1280.0, 720.0, &mut |_| None);
         let issues = check(&w, &l, &CheckOptions::default());
-        assert!(issues.iter().any(|i| i.kind == "clipped_by_viewport" && i.name.as_deref() == Some("wide")), "{issues:#?}");
+        assert!(
+            issues.iter().any(|i| i.kind == "clipped_by_viewport" && i.name.as_deref() == Some("wide")),
+            "{issues:#?}"
+        );
     }
 
     /// `max_lines` cuts a long text to its lines, the last ending in an ellipsis that fits.
@@ -1472,7 +1534,11 @@ mod tests {
         let f = fonts.get(one.font);
         assert_eq!(one.lines[0].glyphs.last().map(|g| g.0), Some(f.glyph_id('…')));
         // One word too long for the width is cut too.
-        let word = text_block(&mut fonts, &UiText { text: "Supercalifragilisticexpialidocious".into(), max_width: 120.0, max_lines: 1, ..t }, 1.0);
+        let word = text_block(
+            &mut fonts,
+            &UiText { text: "Supercalifragilisticexpialidocious".into(), max_width: 120.0, max_lines: 1, ..t },
+            1.0,
+        );
         assert!(word.size[0] <= 120.5, "fits: {}", word.size[0]);
     }
 
@@ -1480,13 +1546,49 @@ mod tests {
     fn decor_and_overlap_ok_are_exempt_from_the_checks() {
         let mut w = World::new();
         let ghost = w.spawn();
-        w.insert(ghost, UiPanel { anchor: UiAnchor::TopLeft, offset: [-80.0, 10.0], size: [60.0, 60.0], color: [1.0; 4], ..Default::default() });
+        w.insert(
+            ghost,
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [-80.0, 10.0],
+                size: [60.0, 60.0],
+                color: [1.0; 4],
+                ..Default::default()
+            },
+        );
         let stray = w.spawn();
-        w.insert(stray, UiPanel { anchor: UiAnchor::TopLeft, offset: [-80.0, 200.0], size: [60.0, 60.0], color: [1.0; 4], ..Default::default() });
+        w.insert(
+            stray,
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [-80.0, 200.0],
+                size: [60.0, 60.0],
+                color: [1.0; 4],
+                ..Default::default()
+            },
+        );
         let a = w.spawn();
-        w.insert(a, UiText { text: "Poker".into(), anchor: UiAnchor::TopLeft, offset: [100.0, 300.0], font_size: 40.0, ..Default::default() });
+        w.insert(
+            a,
+            UiText {
+                text: "Poker".into(),
+                anchor: UiAnchor::TopLeft,
+                offset: [100.0, 300.0],
+                font_size: 40.0,
+                ..Default::default()
+            },
+        );
         let b = w.spawn();
-        w.insert(b, UiText { text: "Ranked".into(), anchor: UiAnchor::TopLeft, offset: [100.0, 320.0], font_size: 40.0, ..Default::default() });
+        w.insert(
+            b,
+            UiText {
+                text: "Ranked".into(),
+                anchor: UiAnchor::TopLeft,
+                offset: [100.0, 320.0],
+                font_size: 40.0,
+                ..Default::default()
+            },
+        );
         let kinds = |w: &World| {
             let l = layout_world(w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
             check(w, &l, &CheckOptions::default()).into_iter().map(|i| (i.kind, i.entity)).collect::<Vec<_>>()
@@ -1582,7 +1684,15 @@ mod tests {
         w.insert(sheet, UiScroll::default());
         for i in 0..10 {
             let row = w.spawn();
-            w.insert(row, UiText { text: format!("row {i}"), anchor: UiAnchor::TopLeft, offset: [10.0, 10.0 + i as f32 * 40.0], ..Default::default() });
+            w.insert(
+                row,
+                UiText {
+                    text: format!("row {i}"),
+                    anchor: UiAnchor::TopLeft,
+                    offset: [10.0, 10.0 + i as f32 * 40.0],
+                    ..Default::default()
+                },
+            );
             w.insert(row, Parent { entity: sheet });
         }
         let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);

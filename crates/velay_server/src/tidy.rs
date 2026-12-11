@@ -209,7 +209,11 @@ pub fn prune_deps(deps: &Path, keep: usize, protect: &HashSet<PathBuf>, dry: boo
         let Some((name, hash)) = split_hash(&file) else { continue };
         let Ok(meta) = e.path().symlink_metadata() else { continue };
         let t = meta.modified().unwrap_or(now);
-        let slot = libs.entry(name.to_string()).or_default().entry(hash.to_string()).or_insert((SystemTime::UNIX_EPOCH, Vec::new()));
+        let slot = libs
+            .entry(name.to_string())
+            .or_default()
+            .entry(hash.to_string())
+            .or_insert((SystemTime::UNIX_EPOCH, Vec::new()));
         slot.0 = slot.0.max(t);
         // A build's debug symbols can be a folder (`<name>-<hash>.dSYM` on macOS): it counts
         // as everything in it.
@@ -227,7 +231,8 @@ pub fn prune_deps(deps: &Path, keep: usize, protect: &HashSet<PathBuf>, dry: boo
                 continue;
             }
             for (p, size) in files {
-                let gone = dry || if p.is_dir() { std::fs::remove_dir_all(p).is_ok() } else { std::fs::remove_file(p).is_ok() };
+                let gone = dry
+                    || if p.is_dir() { std::fs::remove_dir_all(p).is_ok() } else { std::fs::remove_file(p).is_ok() };
                 if gone {
                     report.files += 1;
                     report.bytes += size;
@@ -369,7 +374,9 @@ mod tests {
             std::fs::write(&lib, vec![0u8; 100]).unwrap();
             std::fs::write(build.join("fingerprint/lib"), vec![0u8; 10]).unwrap();
             let at = old - Duration::from_secs(60 * (7 - i));
-            for p in [lib.as_path(), &build.join("fingerprint/lib"), &build.join("out"), &build.join("fingerprint"), &build] {
+            for p in
+                [lib.as_path(), &build.join("fingerprint/lib"), &build.join("out"), &build.join("fingerprint"), &build]
+            {
                 aged(p, at);
             }
             made.push((build, lib));

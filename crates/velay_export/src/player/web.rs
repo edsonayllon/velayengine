@@ -2,8 +2,8 @@
 //! in the page (a blank canvas helps nobody).
 
 use super::Bundle;
-use velay_render::wgpu;
 use anyhow::{Result, anyhow};
+use velay_render::wgpu;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 

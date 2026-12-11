@@ -163,7 +163,10 @@ impl Args {
 }
 
 fn is_switch(name: &str) -> bool {
-    matches!(name, "in-process" | "help" | "release" | "generate-only" | "lib-only" | "smoke" | "dark" | "hover" | "no-build")
+    matches!(
+        name,
+        "in-process" | "help" | "release" | "generate-only" | "lib-only" | "smoke" | "dark" | "hover" | "no-build"
+    )
 }
 
 /// Runs the Velay command line for `game`. Call this from your game's `main`.
@@ -432,7 +435,8 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             if Project::open(&root)?.game_crate_dir().join("Cargo.toml").exists() {
                 let r = client.call("code.reload", json!({}))?;
                 if r["ok"] != true {
-                    let first = r["errors"][0]["rendered"].as_str().or(r["errors"][0]["message"].as_str()).unwrap_or("");
+                    let first =
+                        r["errors"][0]["rendered"].as_str().or(r["errors"][0]["message"].as_str()).unwrap_or("");
                     bail!("the game's code doesn't build ({} errors)\n{first}", r["error_count"]);
                 }
             }
@@ -538,9 +542,15 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             if args.has("install") {
                 // The hooks belong to a project: in the user's settings they would run in every repository.
                 let path = agent_hook::install(&std::env::current_exe()?, &args.project_root()?)?;
-                println!("Claude Code's hooks in this project now tell open studios when it's working ({})", path.display());
+                println!(
+                    "Claude Code's hooks in this project now tell open studios when it's working ({})",
+                    path.display()
+                );
                 if let Some(user) = agent_hook::in_user_settings() {
-                    println!("{} still runs `velay agent-hook` in every repository: remove those entries.", user.display());
+                    println!(
+                        "{} still runs `velay agent-hook` in every repository: remove those entries.",
+                        user.display()
+                    );
                 }
                 return Ok(());
             }

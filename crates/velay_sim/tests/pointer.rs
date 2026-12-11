@@ -117,7 +117,11 @@ fn an_orthographic_camera_picks_a_unit_per_pixel() {
 #[test]
 fn a_tap_lands_on_the_topmost_sprite() {
     let (mut w, mut s) = new_world();
-    spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 0, 100]}, "Camera": {"ortho_height": 720, "far": 500}}));
+    spawn(
+        &mut w,
+        "camera",
+        json!({"Transform": {"translation": [0, 0, 100]}, "Camera": {"ortho_height": 720, "far": 500}}),
+    );
     let wall = json!({"shape": "cube", "size": [400, 400, 10]});
     spawn(&mut w, "wall", json!({"Transform": {"translation": [0, 0, -50]}, "MeshRenderer": {"mesh": wall}}));
     spawn(&mut w, "card", json!({"Transform": {}, "Sprite": {"size": [100, 60], "layer": 1}}));
@@ -149,7 +153,11 @@ fn a_tap_lands_on_the_topmost_sprite() {
 fn sprite_animations_step_through_their_frames() {
     let (mut w, mut s) = new_world();
     let frames = json!([[0, 0, 16, 16], [16, 0, 16, 16], [32, 0, 16, 16]]);
-    let e = spawn(&mut w, "coin", json!({"Sprite": {"texture": "coin.png"}, "SpriteAnimation": {"frames": frames, "fps": 20}}));
+    let e = spawn(
+        &mut w,
+        "coin",
+        json!({"Sprite": {"texture": "coin.png"}, "SpriteAnimation": {"frames": frames, "fps": 20}}),
+    );
     let x = |w: &World| w.get::<velay_core::Sprite>(e).unwrap().rect[0];
     // 60 ticks a second at 20 frames a second: three ticks a frame.
     let mut seen = Vec::new();
@@ -403,14 +411,21 @@ fn world_space_panels_take_aim_rays_and_taps() {
     let mut ev = tick(&mut w, &mut s, vec![aim(PointerPhase::Down, -0.25)], &[]);
     ev.extend(tick(&mut w, &mut s, vec![aim(PointerPhase::Up, -0.25)], &[]));
     assert_eq!(ev.iter().find(|e| e.kind == "ui_click").map(|e| e.data["action"].clone()), Some(json!("start")));
-    assert!(velay_sim::raycast(&w, velay_sim::Ray::new(glam::Vec3::new(-0.25, 0.0, 3.0), glam::Vec3::NEG_Z), 10.0).is_none());
+    assert!(
+        velay_sim::raycast(&w, velay_sim::Ray::new(glam::Vec3::new(-0.25, 0.0, 3.0), glam::Vec3::NEG_Z), 10.0)
+            .is_none()
+    );
     // A world panel in front, marked `NoPick` (a label by a controller): the press goes through it too.
     let label = spawn(
         &mut w,
         "label",
         json!({"Transform": {"translation": [-0.25, 0, 2]}, "UiWorld": {"size": [0.2, 0.1], "pixels_per_metre": 1000}}),
     );
-    spawn(&mut w, "label_fill", json!({"UiPanel": {"size": [0, 0], "color": [0, 0, 0, 1]}, "Parent": {"entity": label}}));
+    spawn(
+        &mut w,
+        "label_fill",
+        json!({"UiPanel": {"size": [0, 0], "color": [0, 0, 0, 1]}, "Parent": {"entity": label}}),
+    );
     let mut ev = tick(&mut w, &mut s, vec![aim(PointerPhase::Down, -0.25)], &[]);
     ev.extend(tick(&mut w, &mut s, vec![aim(PointerPhase::Up, -0.25)], &[]));
     assert!(!ev.iter().any(|e| e.kind == "ui_click"), "an ordinary panel in front takes the press");
@@ -430,7 +445,8 @@ fn an_xr_press_that_rocks_while_the_trigger_is_pulled_still_clicks() {
     world_panel(&mut w);
     // From 3 m in front, aimed at the button's middle and turned `deg` about the vertical.
     let aim = |phase, deg: f32| {
-        let dir = glam::Quat::from_rotation_y(deg.to_radians()) * (glam::Vec3::new(-0.25, 0.0, 0.0) - glam::Vec3::new(0.0, 0.0, 3.0)).normalize();
+        let dir = glam::Quat::from_rotation_y(deg.to_radians())
+            * (glam::Vec3::new(-0.25, 0.0, 0.0) - glam::Vec3::new(0.0, 0.0, 3.0)).normalize();
         let ray = PointerRay { origin: [0.0, 0.0, 3.0], dir: dir.to_array() };
         Pointer { id: 11, kind: PointerKind::XrAim, phase, ray: Some(ray), ..Default::default() }
     };
@@ -459,7 +475,16 @@ fn a_slider_follows_the_pointer_along_its_track() {
     w.insert_resource(velay_core::Time::default());
     let mut sched = velay_sim::schedule();
     let track = w.spawn();
-    w.insert(track, UiPanel { anchor: UiAnchor::TopLeft, offset: [100.0, 100.0], size: [200.0, 20.0], color: [1.0; 4], ..Default::default() });
+    w.insert(
+        track,
+        UiPanel {
+            anchor: UiAnchor::TopLeft,
+            offset: [100.0, 100.0],
+            size: [200.0, 20.0],
+            color: [1.0; 4],
+            ..Default::default()
+        },
+    );
     w.insert(track, UiSlider { value: 0.0, action: "volume".into() });
     let at = |x: f32, phase| velay_core::Input {
         screen: [1280.0, 720.0],

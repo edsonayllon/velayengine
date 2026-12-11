@@ -198,8 +198,11 @@ impl Flow {
             let mut room = inner - gaps - fixed;
             loop {
                 let total: f32 = open.iter().map(|&i| self.children[i].grow).sum();
-                let over: Vec<usize> =
-                    open.iter().copied().filter(|&i| sizes[i] > room * self.children[i].grow / total.max(1e-6)).collect();
+                let over: Vec<usize> = open
+                    .iter()
+                    .copied()
+                    .filter(|&i| sizes[i] > room * self.children[i].grow / total.max(1e-6))
+                    .collect();
                 if over.is_empty() || over.len() == open.len() {
                     if over.is_empty() {
                         for &i in &open {
@@ -419,7 +422,8 @@ mod tests {
 
     #[test]
     fn justify_centres_a_row_that_has_room() {
-        let row = Flow { justify: Align::Center, ..Flow::row(10.0) }.with(Flow::leaf(20.0, 5.0)).with(Flow::leaf(30.0, 5.0));
+        let row =
+            Flow { justify: Align::Center, ..Flow::row(10.0) }.with(Flow::leaf(20.0, 5.0)).with(Flow::leaf(30.0, 5.0));
         let p = solve(&row, [100.0, 5.0]);
         assert_eq!(p.children[0].rect[0], 20.0);
         assert_eq!(p.children[1].rect[0], 50.0);

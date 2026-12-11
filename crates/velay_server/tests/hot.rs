@@ -220,7 +220,11 @@ fn an_unchanged_game_is_built_once_and_a_changed_one_again() {
     assert_eq!(moved(&again), 10.0);
     let st = again.call("perf.stats", json!({})).unwrap();
     assert_eq!(st["last_code"], "reused");
-    eprintln!("hot reload: kept library loaded in {:.0} ms (build {} ms)", reuse.as_secs_f64() * 1000.0, st["last_build_ms"]);
+    eprintln!(
+        "hot reload: kept library loaded in {:.0} ms (build {} ms)",
+        reuse.as_secs_f64() * 1000.0,
+        st["last_build_ms"]
+    );
     assert!(reuse.as_secs_f64() < 1.0, "loading a kept library took {reuse:?}");
     assert_eq!(kept(&dir), 1);
 
@@ -251,7 +255,10 @@ fn an_unchanged_game_is_built_once_and_a_changed_one_again() {
     std::fs::write(&lib, game_source(6.0, false, "let oops: u32 = \"not a number\";")).unwrap();
     assert_eq!(open().call("code.reload", json!({})).unwrap()["ok"], false);
     assert_eq!(kept(&dir), velay_server::tidy::KEEP_HOT);
-    let folders = std::fs::read_dir(dir.join(".velay/hot")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("b_"));
+    let folders = std::fs::read_dir(dir.join(".velay/hot"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("b_"));
     assert_eq!(folders.count(), velay_server::tidy::KEEP_HOT, "nothing unfinished is left behind");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -80,8 +80,16 @@ fn newest_source(crate_dir: &Path) -> Option<std::time::SystemTime> {
 
 /// The newest change to the game crate's sources, and the names of the source files changed
 /// after `since` (`garden` for `src/garden.rs`), so the studio can say what is being updated.
-fn changed_sources(crate_dir: &Path, since: Option<std::time::SystemTime>) -> (Option<std::time::SystemTime>, Vec<String>) {
-    fn walk(dir: &Path, since: Option<std::time::SystemTime>, newest: &mut Option<std::time::SystemTime>, changed: &mut Vec<String>) {
+fn changed_sources(
+    crate_dir: &Path,
+    since: Option<std::time::SystemTime>,
+) -> (Option<std::time::SystemTime>, Vec<String>) {
+    fn walk(
+        dir: &Path,
+        since: Option<std::time::SystemTime>,
+        newest: &mut Option<std::time::SystemTime>,
+        changed: &mut Vec<String>,
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
             let path = e.path();
@@ -108,15 +116,24 @@ fn changed_sources(crate_dir: &Path, since: Option<std::time::SystemTime>) -> (O
 /// by their file names, so the person watching knows what is being worked on.
 fn updating_note(changed: &[String]) -> String {
     // `lib` and `mod` are a crate's own plumbing, not a part of the game anyone would name.
-    let parts: Vec<&str> = changed.iter().map(String::as_str).filter(|p| !matches!(*p, "lib" | "mod" | "main")).collect();
+    let parts: Vec<&str> =
+        changed.iter().map(String::as_str).filter(|p| !matches!(*p, "lib" | "mod" | "main")).collect();
     match parts.as_slice() {
         [] => "Updating the game".into(),
         [one] => format!("Updating the game: {}", one.replace('_', " ")),
         [first, rest @ ..] if rest.len() <= 2 => {
-            format!("Updating the game: {}", std::iter::once(first).chain(rest).map(|p| p.replace('_', " ")).collect::<Vec<_>>().join(", "))
+            format!(
+                "Updating the game: {}",
+                std::iter::once(first).chain(rest).map(|p| p.replace('_', " ")).collect::<Vec<_>>().join(", ")
+            )
         }
         [first, second, rest @ ..] => {
-            format!("Updating the game: {}, {} and {} more", first.replace('_', " "), second.replace('_', " "), rest.len())
+            format!(
+                "Updating the game: {}, {} and {} more",
+                first.replace('_', " "),
+                second.replace('_', " "),
+                rest.len()
+            )
         }
     }
 }
@@ -160,9 +177,7 @@ impl Trouble {
     fn stops_play(self) -> &'static str {
         match self {
             Trouble::Broken => "its code doesn't build yet. Ask me to fix it.",
-            Trouble::EngineChanged => {
-                "Velay was updated while this window was open. Close it and open the game again."
-            }
+            Trouble::EngineChanged => "Velay was updated while this window was open. Close it and open the game again.",
         }
     }
 }
@@ -1407,7 +1422,8 @@ impl Studio {
             .engine
             .call("sim.reset", json!({"session": PICTURE_SESSION}))
             .and_then(|_| {
-                self.engine.call("sim.step", json!({"session": PICTURE_SESSION, "ticks": 30, "input": {"screen": [w, h]}}))
+                self.engine
+                    .call("sim.step", json!({"session": PICTURE_SESSION, "ticks": 30, "input": {"screen": [w, h]}}))
             })
             .is_ok();
         if laid_out {
@@ -2373,7 +2389,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.frame(),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             // Back to the hub to open another project alongside this one; works while playing too.
-            WindowEvent::KeyboardInput { event, .. } if crate::window::is_hub_shortcut(self.mods, event.physical_key) => {
+            WindowEvent::KeyboardInput { event, .. }
+                if crate::window::is_hub_shortcut(self.mods, event.physical_key) =>
+            {
                 if event.state == ElementState::Pressed && !event.repeat {
                     crate::window::show_hub();
                 }

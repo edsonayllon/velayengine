@@ -29,8 +29,8 @@ pub mod pictures;
 pub use pictures::PICTURE;
 
 use crate::look::{
-    BODY, BUTTON, Button, CAPTION, CONTROL, DISPLAY, LARGE, NAME, R_SHEET, GAP_TILE, GROUND, NIGHT, PAGE, PANEL, PEARL, R_TILE, Rgba, SINK,
-    SMALL, TEXT, Theme, Touch, VOICE, alpha, button, ease_out, hex, mix, rest_shadow, shadow,
+    BODY, BUTTON, Button, CAPTION, CONTROL, DISPLAY, GAP_TILE, GROUND, LARGE, NAME, NIGHT, PAGE, PANEL, PEARL, R_SHEET,
+    R_TILE, Rgba, SINK, SMALL, TEXT, Theme, Touch, VOICE, alpha, button, ease_out, hex, mix, rest_shadow, shadow,
     spawn_ui,
 };
 use crate::window::{FramePacer, Gfx, HUB_FRAME, HUB_READY, HUB_SHOW};
@@ -155,9 +155,11 @@ pub fn move_to_trash(path: &Path) -> Result<()> {
 pub fn rename_world(root: &Path, name: &str) -> Result<()> {
     let path = root.join("velay.json");
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let mut cfg: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
     cfg["name"] = name.into();
-    std::fs::write(&path, serde_json::to_string_pretty(&cfg)? + "\n").with_context(|| format!("writing {}", path.display()))
+    std::fs::write(&path, serde_json::to_string_pretty(&cfg)? + "\n")
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// Whether `root` is under a temporary folder (`/tmp`, `/private/tmp`, or the system's own).
@@ -606,7 +608,11 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
     spawn_ui(
         &mut world,
         None,
-        top_left(PAGE, 26.0 - state.scroll, UiText { font: VOICE.into(), z: 50, ..label("Your worlds", DISPLAY, t.ink) }),
+        top_left(
+            PAGE,
+            26.0 - state.scroll,
+            UiText { font: VOICE.into(), z: 50, ..label("Your worlds", DISPLAY, t.ink) },
+        ),
     );
     if state.can_add_folder {
         // The way in for a world made somewhere else: a project folder, or a folder of them. It
@@ -735,7 +741,8 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
                 spawn_ui(&mut world, None, surface(t.card, 1.0, t.rim, z));
                 let initial: String =
                     entry.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('V').to_uppercase().collect();
-                let letter = UiText { font: VOICE.into(), z: z + 1, ..label(&initial, 56.0, alpha(t.ink, 0.5 * crisp)) };
+                let letter =
+                    UiText { font: VOICE.into(), z: z + 1, ..label(&initial, 56.0, alpha(t.ink, 0.5 * crisp)) };
                 let size = crate::look::measure(&letter);
                 let at = [drawn[0] + (drawn[2] - size[0]) / 2.0, drawn[1] + (drawn[3] - size[1]) / 2.0];
                 spawn_ui(&mut world, None, top_left(at[0], at[1], letter));
@@ -866,7 +873,8 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
                 Some(Status::Failed(msg)) => {
                     // After a failure, what happened, under the name.
                     let name = UiText { z: z + 5, ..label(&one_line(&entry.name, BODY, room), BODY, ink) };
-                    let why = UiText { z: z + 5, ..label(&one_line(msg, CAPTION, room), CAPTION, alpha(PEARL, 0.8 * lit)) };
+                    let why =
+                        UiText { z: z + 5, ..label(&one_line(msg, CAPTION, room), CAPTION, alpha(PEARL, 0.8 * lit)) };
                     let [_, nh] = crate::look::measure(&name);
                     let [_, wh] = crate::look::measure(&why);
                     let top = mid - (nh + 2.0 + wh) / 2.0;
@@ -920,7 +928,11 @@ fn sheet(world: &mut World, hits: &mut Vec<Hit>, state: &HubState, r: &Removed, 
     let room = W - 2.0 * PAD;
     let said = format!("Removed \u{201c}{}\u{201d} from your worlds.", r.name);
     let said = crate::look::fit(&said, VOICE, LARGE, room);
-    spawn_ui(world, None, top_left(rect[0] + PAD, rect[1] + PAD, UiText { font: VOICE.into(), z: 61, ..label(&said, LARGE, t.ink) }));
+    spawn_ui(
+        world,
+        None,
+        top_left(rect[0] + PAD, rect[1] + PAD, UiText { font: VOICE.into(), z: 61, ..label(&said, LARGE, t.ink) }),
+    );
     let where_ = format!("Its files are still in {}.", tilde(&r.root));
     let where_ = one_line(&where_, SMALL, room);
     let y2 = rect[1] + PAD + LARGE * 1.3 + 8.0;
@@ -985,7 +997,8 @@ fn shade() -> Option<PathBuf> {
     let path = velay_platform::velay_home().join("hub/shade-v1.png");
     if !path.is_file() {
         let img = paint_shade(8, 512);
-        let saved = std::fs::create_dir_all(path.parent()?).map_err(anyhow::Error::from).and_then(|_| Ok(img.save(&path)?));
+        let saved =
+            std::fs::create_dir_all(path.parent()?).map_err(anyhow::Error::from).and_then(|_| Ok(img.save(&path)?));
         if let Err(e) = saved {
             log::warn!("could not save the hub's shade: {e:#}");
             return None;
@@ -1172,7 +1185,8 @@ impl HubApp {
     /// keeps the last one (the first world's, to begin with).
     fn choose_ground(&mut self) {
         let chosen = world_of(self.focus).or(self.state.ground.to.is_none().then_some(0));
-        let soft = chosen.and_then(|i| self.state.entries.get(i)).and_then(|e| e.picture.as_ref()).map(|p| p.soft.clone());
+        let soft =
+            chosen.and_then(|i| self.state.entries.get(i)).and_then(|e| e.picture.as_ref()).map(|p| p.soft.clone());
         self.state.ground.choose(soft);
     }
 
@@ -1622,10 +1636,14 @@ impl ApplicationHandler for HubApp {
             // New projects (made while the hub was in the background) show up on return.
             WindowEvent::Focused(true) => self.refresh(),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && self.state.renaming.is_some() => {
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && self.state.renaming.is_some() =>
+            {
                 self.rename_key(&event)
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && self.state.removed.is_some() => {
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && self.state.removed.is_some() =>
+            {
                 // The sheet has the keyboard: Return or Escape keeps the files.
                 if let PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape) = event.physical_key {
                     self.state.press_down(Hot::Sheet(Action::KeepFiles));
@@ -1656,7 +1674,9 @@ impl ApplicationHandler for HubApp {
                 // ⌃-click is a right-click on a Mac.
                 if self.mods.control_key() { self.context_menu() } else { self.click() }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => self.context_menu(),
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.context_menu()
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 48.0,
@@ -1900,7 +1920,8 @@ mod tests {
         std::fs::write(tmp.join("src/main.rs"), "fn main() {}").unwrap();
         std::fs::write(tmp.join("src/lib.rs"), "").unwrap();
         assert_eq!(Entry::read(&world).unwrap().manifest, Some(tmp.join("Cargo.toml")), "not named yet: cargo run");
-        let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(world.join("velay.json")).unwrap()).unwrap();
+        let mut cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(world.join("velay.json")).unwrap()).unwrap();
         cfg["game_crate"] = "..".into();
         std::fs::write(world.join("velay.json"), cfg.to_string()).unwrap();
         let e = Entry::read(&world).unwrap();
@@ -2175,10 +2196,14 @@ mod tests {
         let mut s = state(3);
         s.removed = Some(Removed { name: "Lanterns".into(), root: PathBuf::from("/p/0") });
         let scene = build(&s, 1280, 720);
-        let sheet: Vec<Action> = scene.hits.iter().filter_map(|h| match h.hot {
-            Hot::Sheet(a) => Some(a),
-            _ => None,
-        }).collect();
+        let sheet: Vec<Action> = scene
+            .hits
+            .iter()
+            .filter_map(|h| match h.hot {
+                Hot::Sheet(a) => Some(a),
+                _ => None,
+            })
+            .collect();
         assert_eq!(sheet, [Action::KeepFiles, Action::Trash, Action::UndoRemove]);
         // The sheet sits over the mosaic: what's under a button is the button.
         let keep = scene.hits.iter().find(|h| h.hot == Hot::Sheet(Action::KeepFiles)).unwrap().rect;

@@ -302,7 +302,8 @@ pub fn normalize_gltf(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if let Some(textures) = v.get_mut("textures").and_then(|t| t.as_array_mut()) {
         for t in textures {
             if t.get("source").is_none()
-                && let Some(src) = IMAGE_EXTENSIONS.iter().find_map(|x| t.pointer(&format!("/extensions/{x}/source")).cloned())
+                && let Some(src) =
+                    IMAGE_EXTENSIONS.iter().find_map(|x| t.pointer(&format!("/extensions/{x}/source")).cloned())
             {
                 t["source"] = src;
                 changed = true;
@@ -650,9 +651,16 @@ mod file_tests {
 
     #[test]
     fn a_listing_answers_for_folders_not_on_disk() {
-        set_listing(vec!["assets/zz_listed/a/1.png".into(), "assets/zz_listed/a/2.png".into(), "assets/zz_listed/b.png".into()]);
+        set_listing(vec![
+            "assets/zz_listed/a/1.png".into(),
+            "assets/zz_listed/a/2.png".into(),
+            "assets/zz_listed/b.png".into(),
+        ]);
         assert_eq!(list_dir(None, "assets/zz_listed"), vec![("a".to_string(), true), ("b.png".to_string(), false)]);
-        assert_eq!(list_dir(None, "assets/zz_listed/a/"), vec![("1.png".to_string(), false), ("2.png".to_string(), false)]);
+        assert_eq!(
+            list_dir(None, "assets/zz_listed/a/"),
+            vec![("1.png".to_string(), false), ("2.png".to_string(), false)]
+        );
         assert!(list_dir(None, "assets/zz_nowhere").is_empty());
     }
 
