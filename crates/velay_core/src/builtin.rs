@@ -428,10 +428,12 @@ pub struct MeshRenderer {
 }
 component!(MeshRenderer, "MeshRenderer");
 
-/// The entity's mesh is drawn but never picked: pointers and raycasts (`velay_sim::pick`) pass
-/// through it as if it weren't there (the studio's click-to-select still sees it). For what shows where a pointer goes rather than something to point at: an
-/// XR hand's beam and the cursor ring at its end (without it, the beam blocks its own press on a
-/// world panel), a hover glow, a selection outline.
+/// The entity is drawn but never picked: pointers and raycasts (`velay_sim::pick`) pass through
+/// its mesh, or its world-space panel (`UiWorld`), as if it weren't there (the studio's
+/// click-to-select still sees it). For what shows where a pointer goes, or labels something,
+/// rather than something to point at: an XR hand's beam and the cursor ring at its end (without
+/// it, the beam blocks its own press on a world panel), a label floating by a controller, a hover
+/// glow, a selection outline.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct NoPick {}

@@ -404,6 +404,20 @@ fn world_space_panels_take_aim_rays_and_taps() {
     ev.extend(tick(&mut w, &mut s, vec![aim(PointerPhase::Up, -0.25)], &[]));
     assert_eq!(ev.iter().find(|e| e.kind == "ui_click").map(|e| e.data["action"].clone()), Some(json!("start")));
     assert!(velay_sim::raycast(&w, velay_sim::Ray::new(glam::Vec3::new(-0.25, 0.0, 3.0), glam::Vec3::NEG_Z), 10.0).is_none());
+    // A world panel in front, marked `NoPick` (a label by a controller): the press goes through it too.
+    let label = spawn(
+        &mut w,
+        "label",
+        json!({"Transform": {"translation": [-0.25, 0, 2]}, "UiWorld": {"size": [0.2, 0.1], "pixels_per_metre": 1000}}),
+    );
+    spawn(&mut w, "label_fill", json!({"UiPanel": {"size": [0, 0], "color": [0, 0, 0, 1]}, "Parent": {"entity": label}}));
+    let mut ev = tick(&mut w, &mut s, vec![aim(PointerPhase::Down, -0.25)], &[]);
+    ev.extend(tick(&mut w, &mut s, vec![aim(PointerPhase::Up, -0.25)], &[]));
+    assert!(!ev.iter().any(|e| e.kind == "ui_click"), "an ordinary panel in front takes the press");
+    w.insert(label, velay_core::NoPick {});
+    let mut ev = tick(&mut w, &mut s, vec![aim(PointerPhase::Down, -0.25)], &[]);
+    ev.extend(tick(&mut w, &mut s, vec![aim(PointerPhase::Up, -0.25)], &[]));
+    assert_eq!(ev.iter().find(|e| e.kind == "ui_click").map(|e| e.data["action"].clone()), Some(json!("start")));
     // Screen UI doesn't include the panel's elements.
     let layout = velay_sim::ui_layout(&mut w, SCREEN);
     assert!(layout.get(id(&w, "start")).is_none());
