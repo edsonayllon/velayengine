@@ -33,8 +33,8 @@ pub trait XrApp {
     /// this frame only, so a frame that ran no tick would lose them and one that ran two would
     /// press twice.
     fn update(&mut self, input: Input);
-    /// The display's refresh rate once the session has chosen it (Hz): frames, and so ticks,
-    /// come this often. Does nothing by default.
+    /// The display's refresh rate (Hz), when the session starts and whenever it changes:
+    /// frames, and so ticks, come this often. Does nothing by default.
     fn refresh_rate(&mut self, _hz: f32) {}
     /// What the game asked of its host on the tick `update` just ran (`HostRequest`). The XR
     /// loop answers `rumble` on the controllers (its `hand`, or both). None by default.

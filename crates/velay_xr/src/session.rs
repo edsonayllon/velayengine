@@ -520,6 +520,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     // put down for hand tracking, or picked up).
     let mut bare = [false; 2];
     let mut models = crate::models::Models::new(opts.asset_root.clone());
+    // The rate frames come at, as the app was last told (`XrApp::refresh_rate`).
+    let mut told_hz = 0.0f32;
     let mut models_now = true;
     if available.fb_display_refresh_rate {
         match session.enumerate_display_refresh_rates() {
@@ -529,10 +531,7 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 let best = rates.iter().copied().filter(|r| *r <= want + 0.5).fold(0.0f32, f32::max);
                 if best > 0.0 {
                     match session.request_display_refresh_rate(best) {
-                        Ok(()) => {
-                            log::info!("XR display at {best} Hz (offered {rates:?})");
-                            app.refresh_rate(best);
-                        }
+                        Ok(()) => log::info!("XR display at {best} Hz (offered {rates:?})"),
                         Err(e) => log::warn!("XR refresh rate {best} Hz refused: {e}"),
                     }
                 }
@@ -590,6 +589,16 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         let input_rig = *rig.get_or_insert_with(|| Rig::from_view(&View::for_world(app.world())));
         let mut controllers = actions.read(&session, &tracking, &space, frame.predicted_display_time, bare);
         controllers.frame_seconds = frame.predicted_display_period.as_nanos() as f32 * 1e-9;
+        // Ticks follow frames: tell the app the rate whenever the display's changes (the rate it
+        // asked for, a runtime that drops to 72 Hz under load, or one that offers no choice).
+        if controllers.frame_seconds > 0.0 {
+            let hz = (1.0 / controllers.frame_seconds).round();
+            if (hz - told_hz).abs() >= 1.0 {
+                log::info!("XR: frames come {hz} times a second");
+                app.refresh_rate(hz);
+                told_hz = hz;
+            }
+        }
         models.update(&instance, &session, controllers.frame_seconds, std::mem::take(&mut models_now));
         for (h, loaded) in models.loaded().into_iter().enumerate() {
             controllers.hands[h].model = loaded && !bare[h];
