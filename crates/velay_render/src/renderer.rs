@@ -1404,7 +1404,8 @@ impl Renderer {
                 rows: [m.row(0).to_array(), m.row(1).to_array(), m.row(2).to_array()],
                 base_color: p.tint,
                 emissive_metallic: [0.0; 4],
-                params: [1.0, 1.0, 0.0, 0.5],
+                // 3: a panel, unlit and read with `panel_sample` (scene.wgsl).
+                params: [1.0, 3.0, 0.0, 0.5],
                 figure: [0.0, 0.0, 0.0, ids::entity_bits(e)],
                 veins: [0.0; 4],
                 veins_shape: [0.0; 4],

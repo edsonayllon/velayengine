@@ -366,6 +366,20 @@ fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, oc
     }
 }
 
+/// A panel's picture under this pixel: four taps on a rotated grid over the pixel's footprint,
+/// at the mip level where each tap spans about a texel, so a 1-texel stroke neither shimmers (one
+/// tap skipping texels) nor greys out (a level too far down).
+fn panel_sample(uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(base_tex, 0));
+    let footprint = max(length(dx * size), length(dy * size));
+    // The four taps split the footprint in two each way: each covers half of it.
+    let lod = max(log2(max(footprint, 1e-6)) - 1.0, 0.0);
+    return (textureSampleLevel(base_tex, base_sampler, uv - 0.125 * dx - 0.375 * dy, lod)
+        + textureSampleLevel(base_tex, base_sampler, uv + 0.375 * dx - 0.125 * dy, lod)
+        + textureSampleLevel(base_tex, base_sampler, uv + 0.125 * dx + 0.375 * dy, lod)
+        + textureSampleLevel(base_tex, base_sampler, uv - 0.375 * dx + 0.125 * dy, lod)) * 0.25;
+}
+
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4f {
     // This shader is built in several variants (`scene_variant` in renderer.rs): a block between
@@ -375,7 +389,15 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // the variant that holds only what it uses.
     //
     // Every map is read up front, in uniform control flow (sampling needs screen derivatives).
-    let tex = textureSample(base_tex, base_sampler, i.uv);
+    var tex = textureSample(base_tex, base_sampler, i.uv);
+    // A world-space UI panel (`params.y` 3) is read sharper than a mipmapped surface: text is
+    // shrunk 2 to 4 times on its way to an XR eye, and a trilinear tap there reads a level or two
+    // down, where thin strokes have already been averaged into grey.
+    let uv_dx = dpdx(i.uv);
+    let uv_dy = dpdy(i.uv);
+    if (instances[i.inst].params.y > 2.5) {
+        tex = panel_sample(i.uv, uv_dx, uv_dy);
+    }
     // <if maps>
     let emissive_tex_c = textureSample(emissive_tex, base_sampler, i.uv).rgb;
     // Per pixel: glTF ORM times the material factors.
@@ -447,7 +469,8 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         return debug_channel(debug, base, n, rough, metallic, occlusion, curv);
     }
     // </if debug>
-    if (inst.params.y > 0.5 && inst.params.y < 1.5) {
+    // Unlit (1) and panels (3) show their colour as it is.
+    if ((inst.params.y > 0.5 && inst.params.y < 1.5) || inst.params.y > 2.5) {
         return vec4f(base + emissive, 1.0);
     }
     // Painted (Material::painted): the sun lights it in three flat tones, lit, halftone and
