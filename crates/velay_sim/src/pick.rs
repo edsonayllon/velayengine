@@ -145,7 +145,7 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
     let renderers = world.view::<MeshRenderer>();
     let mut best: Option<(f32, EntityId, u32, Vec3, Vec3, Vec2, bool)> = None;
     for (e, r) in renderers.iter() {
-        if !r.visible || r.material.shadow_catcher > 0.0 {
+        if !r.visible || r.material.shadow_catcher > 0.0 || world.has::<velay_core::NoPick>(e) {
             continue;
         }
         let Some(mesh) = mesh_for(&r.mesh, root.as_deref()) else { continue };

@@ -397,6 +397,13 @@ fn world_space_panels_take_aim_rays_and_taps() {
     let mut ev = tick(&mut w, &mut s, vec![aim(PointerPhase::Down, -0.25)], &[]);
     ev.extend(tick(&mut w, &mut s, vec![aim(PointerPhase::Up, -0.25)], &[]));
     assert_eq!(ev.iter().find(|e| e.kind == "tap").unwrap().name.as_deref(), Some("blocker"));
+    // Marked `NoPick` (a hand's beam, a cursor), it's drawn but the ray passes through it.
+    let blocker = id(&w, "blocker");
+    w.insert(blocker, velay_core::NoPick {});
+    let mut ev = tick(&mut w, &mut s, vec![aim(PointerPhase::Down, -0.25)], &[]);
+    ev.extend(tick(&mut w, &mut s, vec![aim(PointerPhase::Up, -0.25)], &[]));
+    assert_eq!(ev.iter().find(|e| e.kind == "ui_click").map(|e| e.data["action"].clone()), Some(json!("start")));
+    assert!(velay_sim::raycast(&w, velay_sim::Ray::new(glam::Vec3::new(-0.25, 0.0, 3.0), glam::Vec3::NEG_Z), 10.0).is_none());
     // Screen UI doesn't include the panel's elements.
     let layout = velay_sim::ui_layout(&mut w, SCREEN);
     assert!(layout.get(id(&w, "start")).is_none());

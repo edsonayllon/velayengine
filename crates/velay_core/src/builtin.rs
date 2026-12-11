@@ -30,6 +30,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiScroll>();
     w.register::<UiFocusScope>();
     w.register::<UiKeep>();
+    w.register::<NoPick>();
     w.register::<UiWorld>();
     w.register::<UiPin>();
     w.register::<UiTextField>();
@@ -426,6 +427,15 @@ pub struct MeshRenderer {
     pub visible: bool,
 }
 component!(MeshRenderer, "MeshRenderer");
+
+/// The entity's mesh is drawn but never picked: pointers and raycasts (`velay_sim::pick`) pass
+/// through it as if it weren't there (the studio's click-to-select still sees it). For what shows where a pointer goes rather than something to point at: an
+/// XR hand's beam and the cursor ring at its end (without it, the beam blocks its own press on a
+/// world panel), a hover glow, a selection outline.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct NoPick {}
+component!(NoPick, "NoPick");
 
 /// Geometry built by game code, for shapes no primitive or asset file has: a surface grown from
 /// the game's own state (a carved block, a terrain, a ribbon). An entity with this and a
