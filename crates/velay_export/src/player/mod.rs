@@ -632,6 +632,10 @@ pub fn android_main(game: Game, app: AndroidApp) {
             return;
         }
     };
+    // The game's save goes in the app's own files (Android sets neither HOME nor XDG_DATA_HOME).
+    if let Some(files) = app.internal_data_path() {
+        velay_net::set_data_dir(files);
+    }
     // Google sign-in, when the export turned it on (the Java half is in the APK then).
     if let Some(cfg) = std::fs::read_to_string(dir.join("velay.json"))
         .ok()

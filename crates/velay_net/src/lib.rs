@@ -22,7 +22,7 @@ mod live;
 mod save;
 #[cfg(target_arch = "wasm32")]
 mod web;
-pub use save::SaveFile;
+pub use save::{SaveFile, set_data_dir};
 #[cfg(not(target_arch = "wasm32"))]
 pub use live::LiveNet;
 /// On the web, the real network is the browser's `fetch` and `WebSocket`.

@@ -1,5 +1,7 @@
 //! [`LocalSave`] on disk: loaded into the world before the game's first tick, written back
-//! (atomically, through a temporary file) whenever the values change.
+//! (atomically, through a temporary file) whenever the values change. Keys the game names in
+//! [`LocalSave::files`] are files of their own beside the save, in the folder
+//! [`LocalSave::folder`] names: another engine's save files, read and written in place.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -9,6 +11,9 @@ use velay_core::{LocalSave, Op, World};
 /// One world's save file.
 pub struct SaveFile {
     path: Option<PathBuf>,
+    /// The platform's data folder, for a save whose [`LocalSave::folder`] moves it (games opened
+    /// with [`SaveFile::for_game`]).
+    data_root: Option<PathBuf>,
     seen: Option<BTreeMap<String, Value>>,
     /// A fixed install id instead of a random one (playtests: the same script, the same world).
     fixed_id: Option<String>,
@@ -23,24 +28,31 @@ impl SaveFile {
         if let Some(dir) = path.as_deref().and_then(Path::parent) {
             velay_assets::set_user_root(dir.join("user"));
         }
-        SaveFile { path, seen: None, fixed_id: None }
+        SaveFile { path, data_root: None, seen: None, fixed_id: None }
     }
 
     /// A fresh install every time, kept in memory, with this install id: what a deterministic
     /// playtest of a game with a `LocalSave` runs on.
     pub fn ephemeral(install_id: &str) -> SaveFile {
-        SaveFile { path: None, seen: None, fixed_id: Some(install_id.into()) }
+        SaveFile { path: None, data_root: None, seen: None, fixed_id: Some(install_id.into()) }
     }
 
     /// The save for game `name` in the platform's per-user data folder:
     /// `~/Library/Application Support/<name>/save.json` on Apple platforms,
     /// `$XDG_DATA_HOME/<name>` (or `~/.local/share/<name>`) on Linux, `%APPDATA%\\<name>` on
-    /// Windows. In the browser, the page's `localStorage` under `velay.save.<name>`.
+    /// Windows, the app's own files on Android ([`set_data_dir`]). In the browser, the page's
+    /// `localStorage` under `velay.save.<name>`. A [`LocalSave::folder`] puts it in that folder
+    /// of the data folder instead.
     pub fn for_game(name: &str) -> SaveFile {
         #[cfg(target_arch = "wasm32")]
         return SaveFile::at(Some(PathBuf::from(name)));
         #[cfg(not(target_arch = "wasm32"))]
-        SaveFile::at(data_dir().map(|d| d.join(name).join("save.json")))
+        {
+            let root = data_dir();
+            let mut save = SaveFile::at(root.as_ref().map(|d| d.join(name).join("save.json")));
+            save.data_root = root;
+            save
+        }
     }
 
     /// The file it reads and writes.
@@ -55,10 +67,24 @@ impl SaveFile {
             return Vec::new();
         };
         if !save.loaded {
+            self.use_folder(save.folder.as_deref());
             let mut values = save.values.clone();
-            if let Some(disk) = self.path.as_deref().and_then(read) {
+            let disk = self.path.as_deref().and_then(read);
+            let had_id = disk.as_ref().is_some_and(|d| d.contains_key(INSTALL_KEY));
+            if let Some(disk) = disk {
                 // What the game set before the load (defaults) gives way to what was saved.
                 values.extend(disk);
+            }
+            let mut backups = BTreeMap::new();
+            if let Some(dir) = self.dir() {
+                for name in files_of(&save) {
+                    if let Some(text) = read_text(&dir.join(name)) {
+                        values.insert(name.clone(), Value::String(text));
+                    }
+                    if let Some(text) = read_text(&dir.join(format!("{name}.bak"))) {
+                        backups.insert(name.clone(), text);
+                    }
+                }
             }
             let install_id = match (values.get(INSTALL_KEY).and_then(Value::as_str), &self.fixed_id) {
                 (_, Some(fixed)) => fixed.clone(),
@@ -66,11 +92,17 @@ impl SaveFile {
                 _ => new_id(),
             };
             values.insert(INSTALL_KEY.into(), json!(install_id));
+            let loaded = LocalSave { values: values.clone(), loaded: true, install_id, backups, ..save.clone() };
             let ops = vec![Op::Set {
                 entity: e.into(),
                 component: "LocalSave".into(),
-                value: json!({"values": values, "loaded": true, "install_id": install_id}),
+                value: serde_json::to_value(&loaded).expect("a save is JSON"),
             }];
+            // A save kept in files of its own has nothing else to change for a long while: a new
+            // install id goes to the save file on the next write rather than waiting for one.
+            if !had_id && !files_of(&save).is_empty() {
+                values.remove(INSTALL_KEY);
+            }
             self.seen = Some(values);
             return match velay_core::ops::apply_batch(world, &ops) {
                 Ok(_) => ops,
@@ -81,8 +113,27 @@ impl SaveFile {
             };
         }
         if self.seen.as_ref() != Some(&save.values) {
-            if let Some(p) = &self.path
-                && let Err(err) = write(p, &save.values)
+            let seen = self.seen.take().unwrap_or_default();
+            let files = files_of(&save);
+            if let Some(dir) = self.dir() {
+                for name in files {
+                    let result = match save.values.get(name) {
+                        Some(v) if seen.get(name) != Some(v) => write_file(&dir, name, &text_of(v)),
+                        None if seen.contains_key(name) => remove_file(&dir, name),
+                        _ => Ok(()),
+                    };
+                    if let Err(err) = result {
+                        log::warn!("local save couldn't write {name} in {}: {err}", dir.display());
+                    }
+                }
+            }
+            let rest = |m: &BTreeMap<String, Value>| -> BTreeMap<String, Value> {
+                m.iter().filter(|(k, _)| !files.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+            let mine = rest(&save.values);
+            if rest(&seen) != mine
+                && let Some(p) = &self.path
+                && let Err(err) = write(p, &mine)
             {
                 log::warn!("local save couldn't be written to {}: {err}", p.display());
             }
@@ -90,6 +141,77 @@ impl SaveFile {
         }
         Vec::new()
     }
+
+    /// Moves the save into `folder` of the platform's data folder (`for_game` saves only).
+    fn use_folder(&mut self, folder: Option<&str>) {
+        let (Some(folder), Some(root)) = (folder, &self.data_root) else { return };
+        let dir = folder.split('/').filter(|p| !p.is_empty()).fold(root.clone(), |d, part| d.join(part));
+        #[cfg(not(target_arch = "wasm32"))]
+        velay_assets::set_user_root(dir.join("user"));
+        self.path = Some(dir.join("save.json"));
+    }
+
+    /// The folder the save and its files are in, where files of their own are kept (not on the web).
+    fn dir(&self) -> Option<PathBuf> {
+        if cfg!(target_arch = "wasm32") {
+            return None;
+        }
+        self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf)
+    }
+}
+
+/// The keys kept as files of their own (none on the web).
+fn files_of(save: &LocalSave) -> &[String] {
+    if cfg!(target_arch = "wasm32") { &[] } else { &save.files }
+}
+
+/// A value as its file's text: a string as it is, anything else as JSON.
+fn text_of(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Writes `dir/name` as Godot's `file_storage.gd` does: the new text goes to `<name>.tmp`, the
+/// current file becomes `<name>.bak`, then the `.tmp` is renamed into place. A crash at any point
+/// leaves the old file, or no file and the old one as the `.bak`.
+fn write_file(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let target = dir.join(name);
+    let temp = dir.join(format!("{name}.tmp"));
+    let backup = dir.join(format!("{name}.bak"));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&temp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    if target.exists() {
+        if backup.exists() {
+            std::fs::remove_file(&backup)?;
+        }
+        std::fs::rename(&target, &backup)?;
+    }
+    std::fs::rename(temp, target)
+}
+
+/// Removes `dir/name`, its `.bak` and any unfinished `.tmp` (a game's "delete my data").
+fn remove_file(dir: &Path, name: &str) -> std::io::Result<()> {
+    for path in [dir.join(name), dir.join(format!("{name}.bak")), dir.join(format!("{name}.tmp"))] {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Where the install id is kept in the file.
@@ -163,8 +285,20 @@ fn write(path: &Path, values: &BTreeMap<String, Value>) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// The platform's data folder where the environment doesn't name one: an Android app's own files
+/// (`internal_data_path`, which the player sets before the game starts). Set once; later calls
+/// are ignored.
+pub fn set_data_dir(path: PathBuf) {
+    let _ = DATA_DIR.set(path);
+}
+
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 #[cfg(not(target_arch = "wasm32"))]
 fn data_dir() -> Option<PathBuf> {
+    if let Some(dir) = DATA_DIR.get() {
+        return Some(dir.clone());
+    }
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(target_vendor = "apple") {
         env("HOME").map(|h| h.join("Library/Application Support"))
@@ -213,5 +347,84 @@ mod tests {
         SaveFile::at(Some(path.clone())).pump(&mut w2);
         assert_eq!(w2.get::<LocalSave>(e2).unwrap().install_id, id, "the next launch has the same id");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A save kept in another engine's files: they load as they are, writes go through `.tmp` and
+    /// keep a `.bak`, removing a key deletes its files, and the rest stays in `save.json`.
+    #[test]
+    fn keeps_named_keys_as_files_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("velay_save_files_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let progress = r#"{"schema":1,"solved":{}}"#;
+        std::fs::write(dir.join("progress.json"), progress).unwrap();
+        std::fs::write(dir.join("progress.json.bak"), r#"{"schema":1}"#).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let files = vec!["progress.json".to_string(), "settings.json".to_string(), "platform.json".to_string()];
+
+        let mut w = World::new();
+        let e = w.spawn();
+        w.insert(e, LocalSave { files: files.clone(), folder: Some("ignored/without/a/root".into()), ..Default::default() });
+        let mut f = SaveFile::at(Some(dir.join("save.json")));
+        f.pump(&mut w);
+        let s = w.get::<LocalSave>(e).unwrap();
+        assert!(s.loaded);
+        assert_eq!(s.values["progress.json"], progress, "the file's text is the value");
+        assert_eq!(s.backups["progress.json"], r#"{"schema":1}"#, "the backup is there to fall back on");
+        assert!(!s.values.contains_key("platform.json"), "a missing file is a missing value");
+        assert_eq!(s.files, files, "the load keeps the layout");
+
+        let mut s = s;
+        s.values.insert("progress.json".into(), json!(r#"{"schema":1,"solved":{"e1":{}}}"#));
+        s.values.remove("settings.json");
+        s.values.insert("volume".into(), json!(0.5));
+        w.insert(e, s);
+        f.pump(&mut w);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        assert_eq!(read("progress.json").as_deref(), Some(r#"{"schema":1,"solved":{"e1":{}}}"#));
+        assert_eq!(read("progress.json.bak").as_deref(), Some(progress), "the replaced file is the backup");
+        assert!(read("progress.json.tmp").is_none());
+        assert!(read("settings.json").is_none() && read("settings.json.bak").is_none(), "a removed key takes its files");
+        let rest: Value = serde_json::from_str(&read("save.json").unwrap()).unwrap();
+        assert_eq!(rest["volume"], 0.5);
+        assert!(rest.get("progress.json").is_none(), "a file's value isn't also in the save");
+        assert_eq!(rest["_install_id"].as_str().map(str::len), Some(32), "a new install id is written");
+
+        // Unchanged files aren't written again: the backup stays the copy before the last change.
+        let mut s = w.get::<LocalSave>(e).unwrap();
+        s.values.insert("volume".into(), json!(0.75));
+        w.insert(e, s);
+        f.pump(&mut w);
+        assert_eq!(read("progress.json.bak").as_deref(), Some(progress));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// `LocalSave::folder` moves a game's save into that folder of the data folder.
+    #[test]
+    fn a_folder_moves_the_save() {
+        let root = std::env::temp_dir().join(format!("velay_save_root_{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let old = root.join("OtherEngine/app_userdata/A Game");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("progress.json"), "old").unwrap();
+        let mut f = SaveFile::at(Some(root.join("game/save.json")));
+        f.data_root = Some(root.clone());
+        let mut w = World::new();
+        let e = w.spawn();
+        w.insert(e, LocalSave {
+            files: vec!["progress.json".into()],
+            folder: Some("OtherEngine/app_userdata/A Game".into()),
+            ..Default::default()
+        });
+        f.pump(&mut w);
+        assert_eq!(w.get::<LocalSave>(e).unwrap().values["progress.json"], "old");
+        assert_eq!(f.path(), Some(old.join("save.json").as_path()));
+
+        // "" is the data folder itself.
+        let mut f = SaveFile::at(None);
+        f.data_root = Some(root.clone());
+        f.use_folder(Some(""));
+        assert_eq!(f.path(), Some(root.join("save.json").as_path()));
+        std::fs::remove_dir_all(root).ok();
     }
 }

@@ -2120,6 +2120,23 @@ pub struct LocalSave {
     /// A random id the host makes once per install and keeps with the save (a device id for
     /// guest sign-in, a seed). The simulation has no entropy of its own, by design.
     pub install_id: String,
+    /// Keys the host keeps as files of their own, each holding its value as text (a value that
+    /// isn't a string is written as JSON), instead of inside the one save file: the files an
+    /// earlier build of the game wrote, another engine's, read and written in place so either
+    /// build opens the other's save. A write goes through `<name>.tmp` and keeps the file it
+    /// replaces as `<name>.bak`; removing the key deletes all three. Not on the web, where
+    /// every value stays in the one save. Set before the load (in the game's setup).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// The save's folder within the platform's data folder (`/` between parts), when it isn't
+    /// the game's name: where that earlier build kept its files. `""` is the data folder itself
+    /// (an Android app's own files). Set before the load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// For each of `files`, the copy its last write replaced (`<name>.bak`), as the load found
+    /// it: what a game reads when the file itself is missing or broken. The host never writes it.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub backups: std::collections::BTreeMap<String, String>,
 }
 component!(LocalSave, "LocalSave");
 
