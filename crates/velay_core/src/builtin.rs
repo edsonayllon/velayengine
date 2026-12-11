@@ -1350,6 +1350,13 @@ pub struct UiText {
     /// aligned left or right always wraps this way.
     #[serde(skip_serializing_if = "is_false")]
     pub fill_lines: bool,
+    /// Stem darkening, 0..1 (0, the default: the glyphs as the font draws them). Small text
+    /// whose strokes are only a pixel or two wide reads thin, most of all on a panel in a
+    /// headset, where it is also minified; this deepens each glyph's antialiased edge, as
+    /// FreeType's stem darkening does, so the strokes carry more ink without blurring. At 1 a
+    /// half-covered pixel is drawn about 90% covered; the stems' solid cores don't change.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub weight: f32,
 }
 component!(UiText, "UiText");
 
@@ -1377,6 +1384,7 @@ impl Default for UiText {
             visible: true,
             rotation: 0.0,
             fill_lines: false,
+            weight: 0.0,
         }
     }
 }

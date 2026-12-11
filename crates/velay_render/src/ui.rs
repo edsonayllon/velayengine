@@ -133,6 +133,19 @@ struct GlyphKey {
     glyph: u16,
     /// Pixel size in quarter pixels.
     size: u32,
+    /// `UiText::weight` in sixteenths.
+    weight: u8,
+}
+
+/// A glyph pixel's coverage `c` drawn at stem-darkening `weight` (`UiText::weight`, 0..1):
+/// `1 - (1 - c)^(1 + 2.32 weight)`, so 0 changes nothing, empty and full pixels stay so, and at
+/// 1 a half-covered pixel draws 90% covered.
+pub fn darkened(c: f32, weight: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if weight <= 0.0 {
+        return c;
+    }
+    1.0 - (1.0 - c).powf(1.0 + 2.32 * weight.min(1.0))
 }
 
 /// Where a glyph sits in the atlas, padded, and its offset from the pen position.
@@ -543,8 +556,14 @@ impl UiPass {
     }
 
     /// Rasterizes (or finds) a glyph in the atlas. `None` for empty glyphs or a full atlas.
-    fn glyph(&mut self, queue: &wgpu::Queue, font: u32, id: GlyphId, px: f32) -> Option<AtlasGlyph> {
-        let key = GlyphKey { font, glyph: id.0, size: (px * 4.0).round() as u32 };
+    fn glyph(&mut self, queue: &wgpu::Queue, font: u32, id: GlyphId, px: f32, weight: f32) -> Option<AtlasGlyph> {
+        let key = GlyphKey {
+            font,
+            glyph: id.0,
+            size: (px * 4.0).round() as u32,
+            weight: (weight.clamp(0.0, 1.0) * 16.0).round() as u8,
+        };
+        let weight = key.weight as f32 / 16.0;
         if let Some(g) = self.atlas.glyphs.get(&key) {
             return *g;
         }
@@ -563,7 +582,7 @@ impl UiPass {
         outlined.draw(|gx, gy, c| {
             let i = ((gy + PAD) * w + gx + PAD) as usize;
             if i < pixels.len() {
-                pixels[i] = (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixels[i] = (darkened(c, weight) * 255.0 + 0.5) as u8;
             }
         });
         queue.write_texture(
@@ -936,7 +955,7 @@ impl UiPass {
             };
             let baseline = (rect[1] + sf.ascent() + advance * li as f32).round();
             for &(id, x) in &line.glyphs {
-                let Some(g) = self.glyph(&gpu.queue, font, id, px) else {
+                let Some(g) = self.glyph(&gpu.queue, font, id, px, t.weight) else {
                     if self.atlas.full {
                         return false;
                     }
@@ -1429,5 +1448,21 @@ impl UiPass {
             pass.set_bind_group(2, mask, &[]);
             pass.draw(0..4, b.first..b.first + b.count);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::darkened;
+
+    #[test]
+    fn stem_darkening_deepens_only_the_edges() {
+        for c in [0.0, 0.25, 0.5, 1.0] {
+            assert_eq!(darkened(c, 0.0), c, "weight 0 draws the font as it is");
+        }
+        assert_eq!(darkened(0.0, 1.0), 0.0);
+        assert_eq!(darkened(1.0, 1.0), 1.0);
+        assert!((darkened(0.5, 1.0) - 0.9).abs() < 0.01);
+        assert!(darkened(0.5, 0.5) > 0.5 && darkened(0.5, 0.5) < darkened(0.5, 1.0));
     }
 }
