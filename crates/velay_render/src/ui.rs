@@ -751,7 +751,7 @@ impl UiPass {
                         radii: if panel.orb > 0.0 { NO_RADII } else { panel_radii(panel, unit) },
                         extra,
                         paint: if panel.orb > 0.0 { NO_PAINT } else { panel_paint(panel) },
-                        turn: [0.0, 0.0, 0.0, if panel.orb > 0.0 { 0.0 } else { panel.glaze.clamp(0.0, 1.0) }],
+                        turn: [0.0, 0.0, 0.0, if panel.orb > 0.0 { 0.0 } else { panel.crisp.clamp(0.0, 1.0) }],
                     },
                 );
                 self.blend = Blend::Over;
@@ -998,7 +998,7 @@ impl UiPass {
 
     /// Adds a quad to the list with the clip, blend, mask and turn in force.
     fn push(&mut self, texture: Source, mut q: Quad) {
-        // The turn's spare slot is a panel's glaze; the rest is the element's turn.
+        // The turn's spare slot is a panel's crispness (`crisp`); the rest is the element's turn.
         q.turn = [self.turn[0], self.turn[1], self.turn[2], q.turn[3]];
         let n = self.quads.len() as u32;
         let (clip, blend, mask) = (self.clip, self.blend, self.mask);

@@ -109,7 +109,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
         o.radii = vec4f(-1.0);
     }
     if (panel) {
-        // A panel's glaze rides in the turn's spare slot (`turn.w`) and on in `twig0.x`.
+        // A panel's crispness (`crisp`) rides in the turn's spare slot (`turn.w`) and on in `twig0.x`.
         o.twig0 = vec4f(q.turn.w, 0.0, 0.0, 0.0);
     }
     if (panel && q.uv.w < 0.0) {
@@ -297,7 +297,10 @@ fn bled(i: VsOut, amount: f32, s: u32) -> vec3f {
     let r = radius_at(i, i.local, h);
     let c = abs(i.local) - h + r;
     let d0 = length(max(c, vec2f(0.0))) + min(max(c.x, c.y), 0.0) - r;
-    let fray = 0.3 * run;
+    // How crisply it dries (`crisp`, in `twig0.x`): soft paint frays over a wide band; a crisp
+    // watercolor edge frays within a few pixels of one wandering line.
+    let crisp = i.twig0.x;
+    let fray = mix(0.3, 0.12, crisp) * run;
     if (d0 < -run) {
         return vec3f(1.0, 0.0, d0);
     }
@@ -309,7 +312,10 @@ fn bled(i: VsOut, amount: f32, s: u32) -> vec3f {
     // Three octaves of lobes, pushed hard and then eased in under the limit, so the edge wanders
     // widely yet never reaches the panel's own.
     let push = 2.0 * ((snoise(q * 3.0, s) - 0.5) + 0.62 * (facets(q * 6.0, s + 1u) - 0.5) + 0.4 * (facets(q * 12.0, s + 2u) - 0.5));
-    let d = d0 + push / sqrt(1.0 + push * push) * (run - fray - 1.0);
+    // A crisp edge wanders less, and bites in more than it bulges out: a careful hand stops short
+    // of the line it paints up to, so the wash doesn't run under it into the next shape.
+    let lean = push / sqrt(1.0 + push * push);
+    let d = d0 + select(lean, mix(1.0, 0.35, crisp) * lean, lean < 0.0) * mix(1.0, 0.65, crisp) * (run - fray - 1.0);
     if (d > fray + 1.0) {
         return vec3f(0.0, 0.0, d);
     }
@@ -323,33 +329,11 @@ fn bled(i: VsOut, amount: f32, s: u32) -> vec3f {
         last = d + 2.0 * fray * f;
         cover += clamp(0.5 - last, 0.0, 1.0);
     }
-    let tide = clamp(1.0 - abs(last + 0.5) / max(0.004 * short, 0.75), 0.0, 1.0);
+    // A crisp wash's tide line sits just inside where the last layer stopped, where the paint is
+    // still whole: at the very edge the cover has faded, and a line there doesn't show.
+    let w = max(mix(0.004, 0.005, crisp) * short, 0.75);
+    let tide = clamp(1.0 - abs(last + 0.5 + 1.5 * w * crisp) / w, 0.0, 1.0);
     return vec3f(cover / f32(BLEED_LAYERS), tide, d);
-}
-
-// Glazes (`glaze`) inside a bled wash: how much more pigment lies at this pixel, 0 up. Three
-// sheets laid over the body, each a band of slow noise with its own crisp edge where it dried and
-// a thin darker rim along it; where they overlap the pigment deepens in steps, as washes glazed
-// one over another do. Scaled to the panel, so the sheets are broad: they stay on a face seen
-// from across a room, where fine grain would average away.
-fn glazed(i: VsOut, amount: f32, s: u32) -> f32 {
-    let short = 2.0 * min(i.half_size.x, i.half_size.y);
-    let u = i.local / short;
-    var more = 0.0;
-    for (var k = 0u; k < 3u; k++) {
-        let freq = 1.3 + 0.55 * f32(k);
-        let n = sfbm(u * freq + vec2f(3.1, 7.7) * f32(k), s + 61u + k);
-        let at = 0.5 + 0.05 * (f32(k) - 1.0);
-        // Each sheet fades in over a band of the noise, never a hard pixel edge, and its dried
-        // rim is a faint, wide shade: a crisp dark edge reads as a pen line and pulls the eye
-        // off the digits, which must stay the sharpest marks on the face.
-        let px = max(1.5 * freq / short, 1e-4);
-        let soft = max(0.035, 4.0 * px);
-        let sheet = smoothstep(at - soft, at + soft, n);
-        let rim = sheet * (1.0 - smoothstep(0.0, 3.0 * soft, n - at));
-        more += 0.10 * sheet + 0.05 * rim;
-    }
-    return amount * more;
 }
 
 // A stroke (`stroke`): the distance to a line `weight` pixels thick along the panel's longer
@@ -647,12 +631,6 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
                 // Pigment carried to where the water stopped, and a body that breathes a little.
                 let blot = sfbm(i.local / max(i.half_size.x, i.half_size.y) * 1.4, seed + 40u);
                 c = vec4f(c.rgb * (1.0 - amount * (0.3 * b.y + 0.12 * (blot - 0.5))), c.a);
-            }
-            if (i.twig0.x > 0.0) {
-                // More pigment pulls a wash's colour away from white (a multiplied or laid tint
-                // alike), by the glazes' share.
-                let k = glazed(i, i.twig0.x, seed);
-                c = vec4f(1.0 - (1.0 - c.rgb) * (1.0 + k), c.a);
             }
         } else {
             d = shape(i) + sketch_d;
