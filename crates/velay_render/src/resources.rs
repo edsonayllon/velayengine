@@ -138,13 +138,11 @@ pub(crate) struct PanelTarget {
     /// Its slot in the texture list (sampled through every level).
     pub id: u32,
     pub size: (u32, u32),
-    /// Each level alone, to draw into: level 0 takes the UI, the rest are halved from above.
+    /// Each level alone in [`PanelTarget::UI_FORMAT`], to draw into: level 0 takes the UI, the
+    /// rest are halved from above.
     levels: Vec<wgpu::TextureView>,
     /// Level `i` as a source, for drawing level `i + 1`.
     sources: Vec<wgpu::BindGroup>,
-    /// The full-size level as plain RGBA8 ([`PanelTarget::UI_FORMAT`]), which the UI is drawn
-    /// through.
-    ui: wgpu::TextureView,
 }
 
 impl PanelTarget {
@@ -152,12 +150,13 @@ impl PanelTarget {
     /// encodes each colour itself and blending happens on encoded values, as on a 2D canvas in a
     /// browser or Godot. Blended in linear light (an sRGB view) a glyph's antialiased edge comes
     /// out lighter, and dark text on paper reads thin and grey. The scene and the mip levels
-    /// read the same bytes through the sRGB view.
+    /// read it the same way: the mip levels are halved on encoded values and the scene filters
+    /// encoded values, decoding only the result (scene.wgsl `panel_sample`).
     pub const UI_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
     /// The full-size level, which the panel's UI is drawn into, in [`PanelTarget::UI_FORMAT`].
     pub fn top(&self) -> &wgpu::TextureView {
-        &self.ui
+        &self.levels[0]
     }
 }
 
@@ -305,31 +304,32 @@ impl Resources {
             bind_group_layouts: &[Some(&texture_layout)],
             immediate_size: 0,
         });
-        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mip"),
-            layout: Some(&mip_layout),
-            vertex: wgpu::VertexState {
-                module: &mip_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &mip_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        // A panel's levels, each halved from the one above on sRGB-encoded values
+        // (`PanelTarget::UI_FORMAT`), as a 2D canvas shrinks.
+        let mip_pipeline = {
+            let format = PanelTarget::UI_FORMAT;
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mip"),
+                layout: Some(&mip_layout),
+                vertex: wgpu::VertexState {
+                    module: &mip_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &mip_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    compilation_options: Default::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let mip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("mip"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -863,13 +863,9 @@ impl Resources {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[PanelTarget::UI_FORMAT],
         });
-        let view = tex.create_view(&Default::default());
-        let ui = tex.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(PanelTarget::UI_FORMAT),
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            ..Default::default()
-        });
+        // Sampled without sRGB decoding: the panel shader filters encoded values and decodes the
+        // result (scene.wgsl `panel_sample`).
+        let view = tex.create_view(&wgpu::TextureViewDescriptor { format: Some(PanelTarget::UI_FORMAT), ..Default::default() });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui panel"),
             layout: &self.texture_layout,
@@ -881,6 +877,7 @@ impl Resources {
         let level_views: Vec<wgpu::TextureView> = (0..levels)
             .map(|l| {
                 tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(PanelTarget::UI_FORMAT),
                     base_mip_level: l,
                     mip_level_count: Some(1),
                     ..Default::default()
@@ -905,7 +902,7 @@ impl Resources {
         let pixel_bind_group = self.pixel_group(device, &view);
         self.textures.push(Some(GpuTexture { bind_group, pixel_bind_group, view, size: (w, h) }));
         let id = (self.textures.len() - 1) as u32;
-        self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources, ui });
+        self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources });
         id
     }
 

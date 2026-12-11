@@ -368,16 +368,25 @@ fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, oc
 
 /// A panel's picture under this pixel: four taps on a rotated grid over the pixel's footprint,
 /// at the mip level where each tap spans about a texel, so a 1-texel stroke neither shimmers (one
-/// tap skipping texels) nor greys out (a level too far down).
+/// tap skipping texels) nor greys out (a level too far down). A panel's texture is bound without
+/// sRGB decoding: the taps are averaged on encoded values, as a 2D canvas filters, and only the
+/// result is turned to linear light. Averaged in linear light, dark strokes on paper thin out.
 fn panel_sample(uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
     let size = vec2f(textureDimensions(base_tex, 0));
     let footprint = max(length(dx * size), length(dy * size));
-    // The four taps split the footprint in two each way: each covers half of it.
-    let lod = max(log2(max(footprint, 1e-6)) - 2.0, 0.0);
-    return (textureSampleLevel(base_tex, base_sampler, uv - 0.125 * dx - 0.375 * dy, lod)
+    // The four taps split the footprint in two each way, so they read the level where a pixel
+    // spans two texels: full size up to that, and 1-texel stripes seen up to five texels a pixel
+    // come out an even grey (tests/panel_filter.rs).
+    let lod = max(log2(max(footprint, 1e-6)) - 1.0, 0.0);
+    let c = (textureSampleLevel(base_tex, base_sampler, uv - 0.125 * dx - 0.375 * dy, lod)
         + textureSampleLevel(base_tex, base_sampler, uv + 0.375 * dx - 0.125 * dy, lod)
         + textureSampleLevel(base_tex, base_sampler, uv + 0.125 * dx + 0.375 * dy, lod)
         + textureSampleLevel(base_tex, base_sampler, uv - 0.375 * dx + 0.125 * dy, lod)) * 0.25;
+    return vec4f(srgb_to_linear(c.rgb), c.a);
+}
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
 }
 
 @fragment
