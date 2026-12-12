@@ -1,7 +1,7 @@
 //! Simulation benchmarks. Run in release:
 //!
 //! ```sh
-//! cargo run -p velay_sim --release --example bench
+//! cargo run -p velay_sim --release --example sim_bench
 //! ```
 //!
 //! (a) 10k active dynamic bodies at 60 Hz, ms per tick: spheres rolling and colliding, and the

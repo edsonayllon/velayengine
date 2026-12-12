@@ -1,6 +1,6 @@
 //! Renderer scale benchmark: N lit, shadowed cubes rendered offscreen at 1920x1080.
 //!
-//! `cargo run -p velay_render --release --example bench [counts...]`
+//! `cargo run -p velay_render --release --example render_bench [counts...]`
 //!
 //! Every cube is inside the camera's view (worst case for culling). Reported per count:
 //! - `cpu`: time inside `Renderer::render` (gather, cull, upload, encode, submit);

@@ -4,7 +4,7 @@ Each stream records its numbers under its own heading.
 
 ## Simulation
 
-`cargo run -p velay_sim --release --example bench` on an Apple M1 Pro (8 cores), 2026-11-06,
+`cargo run -p velay_sim --release --example sim_bench` on an Apple M1 Pro (8 cores), 2026-11-06,
 rapier3d 0.36 with `enhanced-determinism` (single-threaded, no SIMD). Other builds were running
 on the machine at the same time, so treat the numbers as upper bounds.
 
@@ -52,7 +52,7 @@ Notes:
 
 ## Renderer
 
-`cargo run -p velay_render --release --example bench` — N lit, shadowed cubes (each with its own
+`cargo run -p velay_render --release --example render_bench` — N lit, shadowed cubes (each with its own
 transform and color) on a ground plane, offscreen at 1920x1080, MSAA 4x, sun with 4 shadow
 cascades (2048² each), every cube inside the camera's view. Apple M1 Pro (Metal), 2026-11-06.
 
