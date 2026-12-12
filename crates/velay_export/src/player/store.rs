@@ -40,7 +40,15 @@ pub enum StoreResult {
         store: String,
     },
     /// Everything the player owns (after a restore, at launch, or when a transaction updates).
-    Owned { owned: Vec<String>, restored: bool },
+    /// `cached`: the device's own record, read because the store couldn't be reached (a Quest
+    /// offline). It stands in for the store's list without counting as one (`Store.listed` stays
+    /// as it was), and once the store has listed this run, its list wins.
+    Owned {
+        owned: Vec<String>,
+        restored: bool,
+        #[serde(default)]
+        cached: bool,
+    },
     /// The store's verdict on whether this player may run the app (Quest requires the check).
     /// `limited`: no verdict for now (no answer in time, a network error, an SDK that didn't
     /// start), so the game goes on without the store; a later try may still settle it. Neither
@@ -301,9 +309,13 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                                "receipt": receipt, "store": store}),
                     ));
                 }
-                StoreResult::Owned { owned: o, restored } => {
-                    owned = o;
-                    listed = true;
+                StoreResult::Owned { owned: o, restored, cached } => {
+                    if !cached {
+                        owned = o;
+                        listed = true;
+                    } else if !listed {
+                        owned = o;
+                    }
                     if restored {
                         status = format!("restored {}", owned.len());
                         events.push(("restored".into(), Some(e), json!({"owned": owned})));
@@ -480,6 +492,26 @@ mod tests {
         pump(&mut w, &mut host, &mut st);
         let s = w.get::<Store>(e).unwrap();
         assert!(s.listed && s.owned.is_empty());
+    }
+
+    /// The device's own record (a Quest offline) fills `owned` without listing it, so a game
+    /// keeps what it remembers; once the store itself has listed, a late record from the device
+    /// doesn't overwrite it.
+    #[test]
+    fn the_devices_record_stands_in_until_the_store_lists() {
+        let (mut w, e) = world();
+        let (mut host, mut st) = (ChannelHost::default(), Services::default());
+        host.push_json(r#"{"type":"owned","owned":["unlock"],"restored":false,"cached":true}"#);
+        pump(&mut w, &mut host, &mut st);
+        let s = w.get::<Store>(e).unwrap();
+        assert!(!s.listed && s.owned == ["unlock"]);
+        host.push_json(r#"{"type":"owned","owned":["unlock","skin"],"restored":false}"#);
+        pump(&mut w, &mut host, &mut st);
+        host.push_json(r#"{"type":"owned","owned":[],"restored":true,"cached":true}"#);
+        let (_, events) = pump(&mut w, &mut host, &mut st);
+        let s = w.get::<Store>(e).unwrap();
+        assert!(s.listed && s.owned == ["unlock", "skin"], "{:?}", s.owned);
+        assert_eq!(events[0].0, "restored", "a restore still hears its answer");
     }
 
     /// StoreKit's consumable: the receipt lands in `pending`, `finish` goes back to the host and

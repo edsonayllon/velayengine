@@ -52,6 +52,9 @@ struct Api {
     error_code: Option<unsafe extern "C" fn(Handle) -> c_int>,
     /// Achievements (optional: a loader without them still sells).
     unlock_achievement: Option<unsafe extern "C" fn(*const c_char) -> Request>,
+    /// The device's own record of durable purchases, for when the store can't be reached
+    /// (optional, as above).
+    viewer_purchases_cache: Option<unsafe extern "C" fn() -> Request>,
 }
 
 impl Api {
@@ -101,6 +104,7 @@ impl Api {
             consume: opt!("ovr_IAP_ConsumePurchase"),
             error_code: opt!("ovr_Error_GetCode"),
             unlock_achievement: opt!("ovr_Achievements_Unlock"),
+            viewer_purchases_cache: opt!("ovr_IAP_GetViewerPurchasesDurableCache"),
             init_android: sym!("ovr_PlatformInitializeAndroid"),
             is_viewer_entitled: sym!("ovr_Entitlement_GetIsViewerEntitled"),
             products_by_sku: sym!("ovr_IAP_GetProductsBySKU"),
@@ -131,7 +135,11 @@ impl Api {
 enum Pending {
     Entitlement,
     Products,
-    Purchases { restored: bool },
+    /// `cached`: the device's record, asked because the store's own read failed.
+    Purchases {
+        restored: bool,
+        cached: bool,
+    },
     Checkout(String),
     Achievement(String),
 }
@@ -142,6 +150,7 @@ pub struct MetaStore {
     pending: BTreeMap<Request, Pending>,
     check: EntitlementCheck,
     achievements: Achievements,
+    reads: PurchaseReads,
     started: web_time::Instant,
 }
 
@@ -278,6 +287,41 @@ impl Achievements {
     }
 }
 
+/// Reading what the player owns: the store is asked at launch; when it can't answer (offline),
+/// the device's own record stands in and the store is asked again every [`RETRY_INTERVAL`] until
+/// it answers, so a player who paid keeps what they bought offline and a refund or a purchase made
+/// elsewhere still lands once they're back online.
+#[derive(Debug, Default)]
+struct PurchaseReads {
+    /// The store has answered this run.
+    listed: bool,
+    retry_at: Option<f64>,
+}
+
+impl PurchaseReads {
+    /// The store's own read failed at `now`.
+    fn failed(&mut self, now: f64) {
+        if !self.listed && self.retry_at.is_none() {
+            self.retry_at = Some(now + RETRY_INTERVAL);
+        }
+    }
+
+    /// The store answered.
+    fn listed(&mut self) {
+        self.listed = true;
+        self.retry_at = None;
+    }
+
+    /// Whether to ask the store again now.
+    fn due(&mut self, now: f64) -> bool {
+        let due = self.retry_at.is_some_and(|t| now >= t);
+        if due {
+            self.retry_at = None;
+        }
+        due
+    }
+}
+
 /// A Quest store that couldn't start (no loader, a failed init): it tells the game once that the
 /// entitlement is limited, so the game goes on without the store, and sells nothing.
 #[derive(Default)]
@@ -356,12 +400,53 @@ impl MetaStore {
             pending: BTreeMap::new(),
             check: EntitlementCheck::default(),
             achievements: Achievements::default(),
+            reads: PurchaseReads::default(),
             started: web_time::Instant::now(),
         };
         s.ask_entitlement();
-        let req = unsafe { (s.api.viewer_purchases)() };
-        s.pending.insert(req, Pending::Purchases { restored: false });
+        s.read_purchases(false);
         Ok(s)
+    }
+
+    /// Asks the store what the player owns.
+    fn read_purchases(&mut self, restored: bool) {
+        // SAFETY: the SDK is initialised (MetaStore only exists after init).
+        let req = unsafe { (self.api.viewer_purchases)() };
+        self.pending.insert(req, Pending::Purchases { restored, cached: false });
+    }
+
+    /// The answer to a purchases read: the store's list, or the device's record. When the store
+    /// can't be reached, the device's record is asked for instead (and the store again later).
+    fn purchases(&mut self, msg: Handle, restored: bool, cached: bool) -> Option<StoreResult> {
+        let now = self.now();
+        let api = &self.api;
+        // SAFETY: `msg` is a live message from ovr_PopMessage, freed by the caller afterwards.
+        let error = unsafe { (api.is_error)(msg).then(|| text((api.error_message)((api.get_error)(msg)))) };
+        let source = if cached { "the device's record" } else { "the store" };
+        if let Some(e) = error {
+            log::warn!("Meta purchases from {source}: {e}");
+            if !cached {
+                self.reads.failed(now);
+                if let Some(read) = self.api.viewer_purchases_cache {
+                    // SAFETY: the SDK is initialised.
+                    let req = unsafe { read() };
+                    self.pending.insert(req, Pending::Purchases { restored, cached: true });
+                }
+            }
+            return None;
+        }
+        if !cached {
+            self.reads.listed();
+        }
+        // SAFETY: as above; the array and its elements live as long as the message.
+        let owned: Vec<String> = unsafe {
+            let arr = (api.purchase_array)(msg);
+            (0..(api.purchase_array_size)(arr))
+                .map(|i| text((api.purchase_sku)((api.purchase_array_get)(arr, i))))
+                .collect()
+        };
+        log::info!("Meta purchases from {source}: {} owned", owned.len());
+        Some(StoreResult::Owned { owned, restored, cached })
     }
 
     fn now(&self) -> f64 {
@@ -378,6 +463,9 @@ impl MetaStore {
 
     /// Turns one SDK message into a result, given what its request was for.
     fn translate(&mut self, kind: &Pending, msg: Handle) -> Option<StoreResult> {
+        if let Pending::Purchases { restored, cached } = *kind {
+            return self.purchases(msg, restored, cached);
+        }
         let now = self.now();
         let api = &self.api;
         // SAFETY: `msg` is a live message from ovr_PopMessage, freed by the caller afterwards.
@@ -440,17 +528,7 @@ impl MetaStore {
                         .collect();
                     StoreResult::Products { products }
                 }
-                Pending::Purchases { restored } => {
-                    if let Some(e) = error {
-                        log::warn!("Meta purchases: {e}");
-                        return None;
-                    }
-                    let arr = (api.purchase_array)(msg);
-                    let owned = (0..(api.purchase_array_size)(arr))
-                        .map(|i| text((api.purchase_sku)((api.purchase_array_get)(arr, i))))
-                        .collect();
-                    StoreResult::Owned { owned, restored: *restored }
-                }
+                Pending::Purchases { .. } => unreachable!("read by `purchases` above"),
             })
         }
     }
@@ -474,10 +552,7 @@ impl StoreHost for MetaStore {
                         consume(sku.as_ptr());
                     }
                 }
-                StoreRequest::Restore => {
-                    let r = (self.api.viewer_purchases)();
-                    self.pending.insert(r, Pending::Purchases { restored: true });
-                }
+                StoreRequest::Restore => self.read_purchases(true),
                 StoreRequest::Products => {
                     let skus: Vec<CString> = products.iter().filter_map(|p| CString::new(p.as_str()).ok()).collect();
                     let ptrs: Vec<*const c_char> = skus.iter().map(|s| s.as_ptr()).collect();
@@ -507,6 +582,9 @@ impl StoreHost for MetaStore {
         out.extend(report);
         if again {
             self.ask_entitlement();
+        }
+        if self.reads.due(now) {
+            self.read_purchases(false);
         }
         if let (Some(unlock), Some(id)) =
             (self.api.unlock_achievement, self.achievements.next(now, self.check.settled_entitled()))
@@ -607,6 +685,24 @@ mod tests {
         a.answered(2.0, "RUNG_EASY", Some("busy".into()));
         assert_eq!(a.next(3.0, true), None, "a refused one waits");
         assert_eq!(a.next(32.0, true).as_deref(), Some("RUNG_EASY"));
+    }
+
+    #[test]
+    fn an_unreachable_store_is_asked_again_until_it_answers() {
+        let mut r = PurchaseReads::default();
+        r.failed(1.0);
+        assert!(!r.due(30.0));
+        assert!(r.due(31.0), "asked again after RETRY_INTERVAL");
+        assert!(!r.due(32.0), "once");
+        r.failed(31.5);
+        r.failed(40.0);
+        assert!(!r.due(61.0), "one retry at a time, from the first failure");
+        assert!(r.due(61.5));
+        r.failed(70.0);
+        r.listed();
+        assert!(!r.due(1000.0), "an answer ends the retries");
+        r.failed(1001.0);
+        assert!(!r.due(2000.0), "a later failure after an answer isn't retried");
     }
 
     #[test]
