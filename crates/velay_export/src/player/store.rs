@@ -72,6 +72,11 @@ pub trait StoreHost {
     fn platform(&self) -> &'static str {
         ""
     }
+    /// The player's id in this store, scoped to the app ([`Store::user`]): empty until the
+    /// store has said who is playing, and where it never does.
+    fn user(&self) -> String {
+        String::new()
+    }
     /// The game earned an achievement (its `achievement {id}` event): `id` is its name in the
     /// platform's own list. A host without achievements ignores it; one with them unlocks it,
     /// now or once it can (an unlocked one again is harmless).
@@ -329,18 +334,20 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
             }
         }
         let platform = host.platform();
+        let user = host.user();
         if owned != s.owned
             || products != s.products
             || status != s.status
             || pending != s.pending
             || listed != s.listed
             || platform != s.platform
+            || user != s.user
         {
             ops.push(Op::Patch {
                 entity: e.into(),
                 component: "Store".into(),
                 value: json!({"owned": owned, "products": products, "status": status, "pending": pending, "listed": listed,
-                              "platform": platform}),
+                              "platform": platform, "user": user}),
             });
         }
     } else if let Some((e, s)) = world.view::<Store>().iter().next().map(|(e, s)| (e, s.clone())) {
@@ -351,11 +358,12 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                 events.push(entitlement(e, entitled, limited, reason).1);
             }
         }
-        if s.platform != host.platform() {
+        let user = host.user();
+        if s.platform != host.platform() || s.user != user {
             ops.push(Op::Patch {
                 entity: e.into(),
                 component: "Store".into(),
-                value: json!({"platform": host.platform()}),
+                value: json!({"platform": host.platform(), "user": user}),
             });
         }
     }
@@ -458,6 +466,36 @@ mod tests {
         let (_, events) = pump(&mut w, &mut host, &mut Services::default());
         assert_eq!(events[0].2["state"], "refused");
         assert_eq!(w.get::<Store>(e).unwrap().platform, "meta");
+    }
+
+    #[test]
+    fn the_store_says_who_is_playing_once_it_knows() {
+        struct Meta(String);
+        impl StoreHost for Meta {
+            fn submit(&mut self, _: &StoreRequest, _: &[String]) {}
+            fn poll(&mut self) -> Vec<StoreResult> {
+                Vec::new()
+            }
+            fn platform(&self) -> &'static str {
+                "meta"
+            }
+            fn user(&self) -> String {
+                self.0.clone()
+            }
+        }
+        for test in [false, true] {
+            let (mut w, e) = world();
+            let mut s = w.get::<Store>(e).unwrap();
+            s.test = test;
+            w.insert(e, s);
+            let mut host = Meta(String::new());
+            let mut st = Services::default();
+            pump(&mut w, &mut host, &mut st);
+            assert_eq!(w.get::<Store>(e).unwrap().user, "", "not known yet");
+            host.0 = "7351920468213579".into();
+            pump(&mut w, &mut host, &mut st);
+            assert_eq!(w.get::<Store>(e).unwrap().user, "7351920468213579", "test store: {test}");
+        }
     }
 
     #[test]

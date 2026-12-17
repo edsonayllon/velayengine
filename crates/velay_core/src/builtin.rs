@@ -2137,6 +2137,11 @@ pub struct Store {
     /// Quest, `app_store` on Apple devices; empty where there is none. A game whose products
     /// go by other ids in each store lists the ones this store sells.
     pub platform: String,
+    /// The player's id in the platform's store, as that store scopes it to this app (Meta's
+    /// app-scoped user id on a Quest), once the store has said who is playing (written by the
+    /// store); empty where there is none or it isn't known yet. It is for support and
+    /// data-deletion requests, not a sign-in: a game shows it to a player who asks.
+    pub user: String,
 }
 component!(Store, "Store");
 

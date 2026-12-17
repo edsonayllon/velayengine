@@ -55,6 +55,8 @@ struct Api {
     /// The device's own record of durable purchases, for when the store can't be reached
     /// (optional, as above).
     viewer_purchases_cache: Option<unsafe extern "C" fn() -> Request>,
+    /// The signed-in player's app-scoped id (`ovrID`, 0 while unknown; optional, as above).
+    logged_in_user_id: Option<unsafe extern "C" fn() -> u64>,
 }
 
 impl Api {
@@ -105,6 +107,7 @@ impl Api {
             error_code: opt!("ovr_Error_GetCode"),
             unlock_achievement: opt!("ovr_Achievements_Unlock"),
             viewer_purchases_cache: opt!("ovr_IAP_GetViewerPurchasesDurableCache"),
+            logged_in_user_id: opt!("ovr_GetLoggedInUserID"),
             init_android: sym!("ovr_PlatformInitializeAndroid"),
             is_viewer_entitled: sym!("ovr_Entitlement_GetIsViewerEntitled"),
             products_by_sku: sym!("ovr_IAP_GetProductsBySKU"),
@@ -152,6 +155,8 @@ pub struct MetaStore {
     achievements: Achievements,
     reads: PurchaseReads,
     started: web_time::Instant,
+    /// The player's app-scoped id ([`StoreHost::user`]), read once the entitlement check passes.
+    user: String,
 }
 
 /// The Platform SDK's error code for a network error: it says nothing about the entitlement.
@@ -402,6 +407,7 @@ impl MetaStore {
             achievements: Achievements::default(),
             reads: PurchaseReads::default(),
             started: web_time::Instant::now(),
+            user: String::new(),
         };
         s.ask_entitlement();
         s.read_purchases(false);
@@ -567,6 +573,10 @@ impl StoreHost for MetaStore {
         "meta"
     }
 
+    fn user(&self) -> String {
+        self.user.clone()
+    }
+
     fn achievement(&mut self, id: &str) {
         if self.api.unlock_achievement.is_none() {
             log::warn!("Meta achievement {id}: this Platform SDK loader has no ovr_Achievements_Unlock");
@@ -585,6 +595,19 @@ impl StoreHost for MetaStore {
         }
         if self.reads.due(now) {
             self.read_purchases(false);
+        }
+        // Who is playing, once the store has let them in: the id Meta scopes to this app, which a
+        // player quotes in a data-deletion request (and support needs for a refund).
+        if self.user.is_empty()
+            && self.check.settled_entitled()
+            && let Some(read) = self.api.logged_in_user_id
+        {
+            // SAFETY: the SDK is initialised; the call only reads the signed-in user.
+            let id = unsafe { read() };
+            if id != 0 {
+                self.user = id.to_string();
+                log::info!("Meta: the player's app-scoped user id is {}", self.user);
+            }
         }
         if let (Some(unlock), Some(id)) =
             (self.api.unlock_achievement, self.achievements.next(now, self.check.settled_entitled()))
