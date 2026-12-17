@@ -424,6 +424,9 @@ pub struct Renderer {
     direct: bool,
     /// CPU time the last frame's world-space panels took (`FrameStats::panel_ms`).
     panel_ms: f32,
+    /// How long a frame may spend drawing world-space panels again (ms of CPU), the rest waiting
+    /// for the next frame; `None` draws every changed panel at once ([`Renderer::set_panel_budget`]).
+    panel_budget_ms: Option<f32>,
     kit: PipelineKit,
     /// Samples a pixel the scene is drawn with now: 1, 2 or 4.
     samples: u32,
@@ -891,6 +894,7 @@ impl Renderer {
             direct_msaa: None,
             direct: false,
             panel_ms: 0.0,
+            panel_budget_ms: None,
             kit,
             samples: DEFAULT_SAMPLES,
             two_samples,
@@ -1030,6 +1034,16 @@ impl Renderer {
     /// game turns it off.
     pub fn set_watch_files(&mut self, on: bool) {
         self.ui.watch_files = on;
+    }
+
+    /// Spreads world-space panels drawn again over frames: once a frame has spent `ms` of CPU on
+    /// them (after its first), the rest keep their old pictures until the next frame. The ones
+    /// facing the eye go first, the nearest first. A headset frame is 8 to 11 ms: one change
+    /// that touches many panels (a cube's six faces, a tap's highlight across them) drew them
+    /// all in one frame, 40 ms on a Quest 3, and the headset showed the old frame five times
+    /// over. Off by default, so a capture shows every panel as the world has it.
+    pub fn set_panel_budget(&mut self, ms: Option<f32>) {
+        self.panel_budget_ms = ms;
     }
 
     /// Whether the last frame was drawn straight into its target, tone mapped as it was shaded,
@@ -1669,7 +1683,7 @@ impl Renderer {
         if !second_eye {
             self.timer.begin_frame();
             let panels_started = web_time::Instant::now();
-            self.draw_panels(gpu, world);
+            self.draw_panels(gpu, world, view.eye);
             self.panel_ms = panels_started.elapsed().as_secs_f32() * 1000.0;
         }
         // Traced light, where the world asks for it and the device can (channel views show the
@@ -2626,14 +2640,30 @@ impl Renderer {
 
     /// Draws every visible world-space UI panel's UI into its texture (before the frame that
     /// shows them).
-    fn draw_panels(&mut self, gpu: &Gpu, world: &World) {
-        let panels: Vec<(EntityId, (u32, u32))> = world
+    fn draw_panels(&mut self, gpu: &Gpu, world: &World, eye: Vec3) {
+        let mut panels: Vec<(EntityId, (u32, u32))> = world
             .view::<velay_core::UiWorld>()
             .iter()
             .filter(|(_, p)| p.visible)
             .map(|(e, p)| (e, p.pixels()))
             .collect();
+        if self.panel_budget_ms.is_some() {
+            // Those facing the eye first, the nearest first: what's seen is never what waits.
+            let order = |e: EntityId| {
+                let m = panel_matrix(world, e);
+                let at = m.w_axis.truncate();
+                let facing = m.z_axis.truncate().dot(eye - at) > 0.0;
+                (!facing, at.distance_squared(eye).to_bits())
+            };
+            panels.sort_by_cached_key(|(e, _)| order(*e));
+        }
+        let started = web_time::Instant::now();
+        let mut drew = false;
         for (e, (w, h)) in panels {
+            if drew && self.panel_budget_ms.is_some_and(|ms| started.elapsed().as_secs_f32() * 1000.0 >= ms) {
+                // The rest are drawn next frame (their pictures are still the last ones).
+                break;
+            }
             let before = self.res.panel_target(e.0).map(|t| t.id);
             let id = self.res.render_target(&gpu.device, e.0, w, h);
             if before != Some(id) {
@@ -2655,6 +2685,7 @@ impl Renderer {
             if !drawn {
                 continue;
             }
+            drew = true;
             // Smaller levels, so the panel is clean when it's small on screen or seen edge on.
             let mut enc =
                 gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel mips") });
@@ -2662,7 +2693,22 @@ impl Renderer {
             gpu.queue.submit([enc.finish()]);
         }
     }
+}
 
+/// A world-space panel's transform in the world: its own, under its parents'.
+fn panel_matrix(world: &World, e: EntityId) -> Mat4 {
+    let parents = world.view::<velay_core::Parent>();
+    let mut m = world.get::<Transform>(e).unwrap_or_default().matrix();
+    let mut cur = e;
+    for _ in 0..64 {
+        let Some(p) = parents.get(cur).map(|p| p.entity) else { break };
+        m = world.get::<Transform>(p).unwrap_or_default().matrix() * m;
+        cur = p;
+    }
+    m
+}
+
+impl Renderer {
     /// Creates (or resizes) the mirrored view's targets.
     fn ensure_mirror_targets(&mut self, device: &wgpu::Device, w: u32, h: u32, samples: u32) {
         if self.mirror_targets.as_ref().is_some_and(|t| t.size == (w, h) && t.samples == samples) {

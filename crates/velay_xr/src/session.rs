@@ -515,6 +515,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     log::info!("XR on {}", xg.gpu.adapter_name());
     let mut renderer = Renderer::new(&xg.gpu);
     renderer.set_watch_files(opts.watch_files);
+    // A frame spends at most about a quarter of a 120 Hz frame drawing panels again.
+    renderer.set_panel_budget(Some(2.0));
     if let Some(root) = opts.asset_root.clone() {
         renderer.set_asset_root(root);
     }

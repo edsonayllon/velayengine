@@ -1087,6 +1087,61 @@ fn a_change_in_one_panel_leaves_the_others_laid_out() {
     assert_eq!(r.stats.panels_redrawn, 1, "the right panel, with its new element");
 }
 
+/// With a budget, a change across many panels is drawn over a few frames, the ones facing the
+/// eye first: the first frame already shows what can be seen as it now is, and a panel turned
+/// away catches up after. A tap's highlight across a cube's six faces drew them all in one 40 ms
+/// frame on a Quest 3.
+#[test]
+fn a_panel_budget_draws_what_faces_the_eye_first_and_the_rest_after() {
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 3.0), glam::Vec3::ZERO, 45.0);
+    // One panel facing the eye, one beside it turned away, one further back facing it.
+    let turned = glam::Quat::from_rotation_y(std::f32::consts::PI).to_array();
+    let mut w = world(json!([
+        {"op": "spawn", "name": "away", "components": {"Transform": {"translation": [-0.6, 0, 0.5], "rotation": turned}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 128}}},
+        {"op": "spawn", "name": "a", "components": {"Parent": {"entity": "away"}, "UiText": {"text": "1", "font_size": 120, "color": [0, 0, 0, 1]}}},
+        {"op": "spawn", "name": "far", "components": {"Transform": {"translation": [-0.6, 0, -1]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 128}}},
+        {"op": "spawn", "name": "b", "components": {"Parent": {"entity": "far"}, "UiText": {"text": "2", "font_size": 120, "color": [0, 0, 0, 1]}}},
+        {"op": "spawn", "name": "near", "components": {"Transform": {"translation": [0.6, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 128}}},
+        {"op": "spawn", "name": "c", "components": {"Parent": {"entity": "near"}, "UiText": {"text": "3", "font_size": 120, "color": [0, 0, 0, 1]}}},
+    ]));
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!(r.stats.panels_redrawn, 3, "with no budget every panel is drawn at once");
+    // A budget of nothing: after the first panel, every other waits for a frame of its own.
+    r.set_panel_budget(Some(0.0));
+    for name in ["a", "b", "c"] {
+        let e = w.resolve(&velay_core::EntityRef::Name(name.into())).unwrap();
+        let t = w.get::<velay_core::UiText>(e).unwrap();
+        w.insert(e, velay_core::UiText { text: "7".into(), ..t });
+    }
+    let first = r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!(r.stats.panels_redrawn, 1, "one panel this frame");
+    // The panel drawn was the nearest facing the eye: the picture is the one a renderer with
+    // every panel up to date shows, but for the far panel (the one turned away can't be seen).
+    let mut fresh = Renderer::new(&gpu);
+    fresh.set_watch_files(false);
+    let all = fresh.capture(&gpu, &w, &view, 200, 120).unwrap();
+    let right_half_diff = |a: &image::RgbaImage, b: &image::RgbaImage| {
+        let mut d = 0u64;
+        for y in 0..120 {
+            for x in 100..200 {
+                let (p, q) = (a.get_pixel(x, y), b.get_pixel(x, y));
+                d += (0..3).map(|i| (p[i] as i64 - q[i] as i64).unsigned_abs()).sum::<u64>();
+            }
+        }
+        d
+    };
+    assert_eq!(right_half_diff(&first, &all), 0, "the near panel, facing the eye, is drawn first");
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!(r.stats.panels_redrawn, 1, "then the far one facing the eye");
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!(r.stats.panels_redrawn, 1, "then the one turned away");
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!(r.stats.panels_redrawn, 0, "and every panel is up to date");
+}
+
 /// A change to part of a world-space panel (a row's hover fill in a settings sheet) draws only
 /// that part again, and the panel comes out exactly as drawing all of it again would: the
 /// painted fills read their noise at panel pixels, so the redrawn part meets the rest without a
