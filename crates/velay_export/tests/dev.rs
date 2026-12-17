@@ -36,15 +36,26 @@ fn an_agent_reads_and_tunes_the_running_game() {
     for _ in 0..30 {
         game.step(Input::default());
     }
+    let mut agent = Client::connect(&addr).unwrap();
+    // With nobody reading, the game doesn't copy its world, however long it runs: watching
+    // (engine.status) doesn't count as reading.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    game.step(Input::default());
+    let st = agent.call("engine.status", json!({})).unwrap();
+    assert_eq!(st["sessions"][0]["tick"], 1, "no copy for nobody: {st:#}");
+    // The game copies its world for readers only while one has asked lately: nobody had, so
+    // the session still holds the world it attached with. A read asks (it waits a moment for a
+    // fresh copy, which this test's game, stepped by hand, doesn't make) and the next tick
+    // publishes.
+    agent.call("world.query", json!({"session": "device", "entities": ["beam"]})).unwrap();
     // Snapshots go out at most every 100 ms; wait one interval so the next tick publishes.
     std::thread::sleep(std::time::Duration::from_millis(120));
     game.step(Input::default());
 
-    let mut agent = Client::connect(&addr).unwrap();
     // Reads see the running game (its clock has advanced; the cube has turned).
     let st = agent.call("engine.status", json!({})).unwrap();
     assert_eq!(st["sessions"][0]["name"], "device", "{st:#}");
-    assert_eq!(st["sessions"][0]["tick"], 31);
+    assert_eq!(st["sessions"][0]["tick"], 32);
     let q = agent.call("world.query", json!({"session": "device", "entities": ["beam"]})).unwrap();
     assert_eq!(q["entities"][0]["components"]["Beam"]["gain"], 1.0);
 
@@ -117,7 +128,7 @@ fn an_agent_reads_and_tunes_the_running_game() {
     std::thread::sleep(std::time::Duration::from_millis(120));
     game.step(Input::default());
     let rec = agent.call("device.recording", json!({})).unwrap();
-    assert_eq!(rec["end"]["tick"], 59, "{rec:#}");
+    assert_eq!(rec["end"]["tick"], 60, "{rec:#}");
     assert_eq!(rec["end"]["hash"], game.world.hash(), "the mark is the game's state at its last publish");
 
     // The Mac: a fresh engine with the same project world replays it to the same hash.
@@ -125,7 +136,7 @@ fn an_agent_reads_and_tunes_the_running_game() {
     mac.call("world.apply_ops", json!({"ops": start_ops})).unwrap();
     let replay = mac.call("playtest.run", rec["replay"]["params"].clone()).unwrap();
     assert_eq!(replay["start_hash"], rec["start"]["hash"], "same starting world");
-    assert_eq!(replay["final"]["tick"], 59);
+    assert_eq!(replay["final"]["tick"], 60);
     assert_eq!(replay["final"]["hash"], rec["end"]["hash"], "the replay reaches the device's exact state: {replay:#}");
     assert_eq!(replay["events"]["tap"], 1, "the recorded tap replays: {:#}", replay["events"]);
 

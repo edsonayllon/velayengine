@@ -88,11 +88,13 @@ impl Dev {
         self.link.record_tick(input);
     }
 
-    /// Publishes the world when it's due (every 100 ms, or at once after live ops).
+    /// Publishes the world when it's due (every 100 ms while a reader asked lately, or at once
+    /// after live ops).
     pub fn publish(&mut self, world: &World) {
-        // While its frames are being measured the game publishes only what live ops changed:
-        // the copy costs a frame its time, more so the bigger the world.
-        if self.link.measuring() && !self.dirty {
+        // While its frames are being measured, or nobody has asked for it in a while, the game
+        // publishes only what live ops changed: the copy and its hash cost a frame its time,
+        // more so the bigger the world (25 to 40 ms on a Quest 3, ten times a second).
+        if !self.dirty && (self.link.measuring() || !self.link.wanted()) {
             return;
         }
         let due = self.last_publish.is_none_or(|t| t.elapsed().as_secs_f32() >= 0.1);

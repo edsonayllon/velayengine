@@ -110,7 +110,21 @@ pub(crate) struct Live {
     /// publishing its world meanwhile, so the copy it takes ten times a second isn't in the
     /// frames being measured.
     pub measuring: std::sync::atomic::AtomicBool,
+    /// When a call last read or changed this session (anything but watching): the game copies
+    /// its world for readers only while one asked lately ([`LiveLink::wanted`]). A copy (and the
+    /// world hash that marks it) took a Quest 3 25 to 40 ms, ten times a second.
+    pub wanted_at: Mutex<Option<Instant>>,
+    /// Copies published so far, so a call can wait for a fresh one.
+    pub publishes: std::sync::atomic::AtomicU64,
+    pub published_at: Mutex<Option<Instant>>,
 }
+
+/// How long after a reader's last call the game keeps copying its world for readers.
+const WANTED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+/// A call waits at most this long for a fresh copy when the last one is older than
+/// [`FRESH_ENOUGH`] (the game copies at most ten times a second, and only while wanted).
+const FRESH_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+const FRESH_ENOUGH: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Every tick the running game took since it attached: the input, and the live ops applied
 /// just before it. Replayed as a playtest on another machine, it reaches the same world hash.
@@ -171,7 +185,15 @@ impl LiveLink {
             }
             s.world = copy;
         }
+        *lock(&self.live.published_at) = Some(Instant::now());
+        self.live.publishes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.engine.changes.notify();
+    }
+
+    /// Whether a call read or changed this session lately: the game copies its world for
+    /// readers only then, so a game nobody is querying runs as it would without the engine.
+    pub fn wanted(&self) -> bool {
+        lock(&self.live.wanted_at).is_some_and(|t| t.elapsed() < WANTED_FOR)
     }
 
     /// Records one frame the game drew, after presenting it. `gpu_timing` says whether its GPU
@@ -703,6 +725,9 @@ impl Engine {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let p = if params.is_null() { json!({}) } else { params };
+        if !PASSIVE.contains(&method) {
+            self.want_live(&p);
+        }
         let t0 = Instant::now();
         let focus_params = p.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(method, p)))
@@ -714,6 +739,25 @@ impl Engine {
             self.note_focus(method, &focus_params);
         }
         r
+    }
+
+    /// A call about to read or change a live session marks it wanted, and waits (briefly) for a
+    /// fresh copy of the game's world when the last one is stale: the game copies only while
+    /// wanted, so after a quiet spell the session holds an old one.
+    fn want_live(&self, p: &Value) {
+        let Some(name) = p.get("session").and_then(Value::as_str) else { return };
+        let Ok(cell) = self.session_cell(name) else { return };
+        let Some(live) = lock(&cell.session).live.clone() else { return };
+        *lock(&live.wanted_at) = Some(Instant::now());
+        let fresh = lock(&live.published_at).is_some_and(|t| t.elapsed() < FRESH_ENOUGH);
+        if fresh {
+            return;
+        }
+        let before = live.publishes.load(std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        while live.publishes.load(std::sync::atomic::Ordering::Relaxed) == before && started.elapsed() < FRESH_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     fn dispatch(&self, method: &str, p: Value) -> Result<Value> {
