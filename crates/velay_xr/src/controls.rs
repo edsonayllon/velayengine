@@ -210,10 +210,12 @@ const GRAB_FIST: f32 = 0.6;
 
 /// How closed a bare hand is, 0 (open) to 1 (a fist), from its joints (OpenXR's order): a grab
 /// or a fist curls the middle, ring and little fingers, which a pinch (the thumb and index) leaves
-/// out, so it can serve as the hand's grip.
+/// out, so it can serve as the hand's grip. The index must curl too: a hand pointing (the index
+/// out, the others curled, as for poking a panel or Meta's keyboard) isn't gripping.
 pub fn grab_strength(joints: &[(Pose, f32); 26]) -> f32 {
     const PALM: usize = 0;
     const WRIST: usize = 1;
+    const INDEX_TIP: usize = 10;
     const MIDDLE_PROXIMAL: usize = 12;
     const TIPS: [usize; 3] = [15, 20, 25];
     let at = |j: usize| joints[j].0.position;
@@ -221,8 +223,10 @@ pub fn grab_strength(joints: &[(Pose, f32); 26]) -> f32 {
     if size < 0.01 {
         return 0.0;
     }
-    let ratio = TIPS.iter().map(|&t| at(t).distance(at(PALM))).sum::<f32>() / TIPS.len() as f32 / size;
-    ((ratio - GRAB_OPEN) / (GRAB_FIST - GRAB_OPEN)).clamp(0.0, 1.0)
+    let strength = |ratio: f32| ((ratio - GRAB_OPEN) / (GRAB_FIST - GRAB_OPEN)).clamp(0.0, 1.0);
+    let others = TIPS.iter().map(|&t| at(t).distance(at(PALM))).sum::<f32>() / TIPS.len() as f32 / size;
+    let index = at(INDEX_TIP).distance(at(PALM)) / size;
+    strength(others).min(strength(index))
 }
 
 /// Takes the hands, pointers and buttons out of `input` while the session has no input focus
@@ -371,6 +375,10 @@ mod tests {
         for t in [15, 20, 25] {
             hand[t] = p(0.0, -0.03, -0.04);
         }
+        hand[10] = p(0.0, -0.03, -0.04);
         assert_eq!(grab_strength(&hand), 1.0);
+        // Pointing: the same curled fingers with the index out is no grip.
+        hand[10] = p(0.0, 0.0, -0.16);
+        assert_eq!(grab_strength(&hand), 0.0);
     }
 }
