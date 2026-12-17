@@ -125,6 +125,26 @@ pub struct Pointers {
     /// What focus being inside the topmost `UiFocusScope` was last checked against (see
     /// [`scope_key`]): until it moves, the answer stands and a tick with no input lays nothing out.
     scope_checked: Option<[u64; 6]>,
+    /// Each world-space panel's layout for hit testing, with the [`panel_key`] it was made
+    /// under. A hand or beam rests on a panel tick after tick: laying a full one out (a face of
+    /// 81 cells) every tick took a headset several milliseconds of each 8.3 ms frame.
+    panel_layouts: BTreeMap<EntityId, ([u64; 8], Layout)>,
+}
+
+/// Everything a world-space panel's layout is made from: the stamps of the UI components it
+/// reads (any change to any of them, anywhere, lays it out again) and the panel's pixel size.
+fn panel_key(world: &World, panel: EntityId) -> [u64; 8] {
+    let pixels = world.get::<velay_core::UiWorld>(panel).map_or((0, 0), |p| p.pixels());
+    [
+        world.view::<UiText>().stamp(),
+        world.view::<UiPanel>().stamp(),
+        world.view::<UiImage>().stamp(),
+        world.view::<UiScroll>().stamp(),
+        world.view::<velay_core::UiStack>().stamp(),
+        world.view::<velay_core::Parent>().stamp(),
+        world.view::<velay_core::UiSettings>().stamp() ^ (world.view::<velay_core::UiWorld>().stamp() << 32),
+        ((pixels.0 as u64) << 32) | pixels.1 as u64,
+    ]
 }
 
 /// Everything that decides whether focus sits inside the topmost focus scope: the scopes, what
@@ -181,15 +201,38 @@ pub fn ui_layout(world: &mut World, screen: [f32; 2]) -> Layout {
     layout
 }
 
-/// Lays out one world-space panel's UI for hit testing.
+/// Lays out one world-space panel's UI for hit testing: the layout from an earlier tick when
+/// nothing it is made from has changed since (see [`panel_key`]).
 fn panel_layout(world: &mut World, panel: EntityId) -> Layout {
+    let key = panel_key(world, panel);
+    if let Some((k, layout)) = world.resource_or_default::<Pointers>().panel_layouts.get(&panel)
+        && *k == key
+    {
+        return layout.clone();
+    }
     let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());
     let st = world.resource_or_default::<Pointers>();
     let mut fonts = st.fonts.take().unwrap_or_else(|| Fonts::new(root.clone()));
+    let mut sizes = std::mem::take(&mut st.image_sizes);
     let layout = velay_ui::layout_panel(world, panel, &mut fonts, &mut |path| {
-        velay_assets::image_size(&velay_assets::resolve(root.as_deref(), path))
+        if let Some(s) = sizes.get(path) {
+            return *s;
+        }
+        let p = velay_assets::resolve(root.as_deref(), path);
+        let size = velay_assets::image_size(&p);
+        // Only a known size is kept: on the web a file still on its way is asked again.
+        if size.is_some() || velay_assets::file_stamp(&p).is_some() {
+            sizes.insert(path.to_string(), size);
+        }
+        size
     });
-    world.resource_or_default::<Pointers>().fonts = Some(fonts);
+    let panels = world.view::<velay_core::UiWorld>().entities().to_vec();
+    let st = world.resource_or_default::<Pointers>();
+    st.fonts = Some(fonts);
+    st.image_sizes = sizes;
+    // Panels that are gone leave their layouts behind; don't keep them.
+    st.panel_layouts.retain(|e, _| panels.contains(e));
+    st.panel_layouts.insert(panel, (key, layout.clone()));
     layout
 }
 

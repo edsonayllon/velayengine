@@ -481,6 +481,34 @@ fn world_space_panels_take_aim_rays_and_taps() {
 }
 
 #[test]
+fn a_world_panel_laid_out_again_is_hit_where_it_now_is() {
+    let (mut w, mut s) = new_world();
+    world_panel(&mut w);
+    let ray = |x: f32| PointerRay { origin: [x, 0.0, 3.0], dir: [0.0, 0.0, -1.0] };
+    let hover = |x| Pointer {
+        id: 11,
+        kind: PointerKind::XrAim,
+        phase: PointerPhase::Hover,
+        ray: Some(ray(x)),
+        ..Default::default()
+    };
+    let over_start = |w: &mut World, s: &mut Schedule, x| {
+        tick(w, s, vec![hover(x)], &[]);
+        w.get::<UiButton>(id(w, "start")).unwrap().hovered
+    };
+    // A ray resting on the button, tick after tick: the panel's layout is kept between them.
+    for _ in 0..3 {
+        assert!(over_start(&mut w, &mut s, -0.25));
+    }
+    assert!(!over_start(&mut w, &mut s, 0.25));
+    // The button moves to the right half: the next tick finds it there, not where it was.
+    let start = id(&w, "start");
+    w.set_json(start, "UiPanel", json!({"anchor": "right", "size": [640, 720], "color": [0.2, 0.4, 0.8, 1]})).unwrap();
+    assert!(!over_start(&mut w, &mut s, -0.25), "the left half is empty now");
+    assert!(over_start(&mut w, &mut s, 0.25), "the button is on the right");
+}
+
+#[test]
 fn an_xr_press_that_rocks_while_the_trigger_is_pulled_still_clicks() {
     let (mut w, mut s) = new_world();
     spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 0, 5]}, "Camera": {"fov_y_deg": 50}}));
