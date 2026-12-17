@@ -107,9 +107,10 @@ pub struct Controllers {
 
 /// Small stick drift below this is ignored.
 pub const DEADZONE: f32 = 0.15;
-/// A thumbstick scrolls what its beam is on at this many pixels a second at full tilt (a wheel
-/// notch is 40), past [`SCROLL_DEAD`].
-pub const STICK_SCROLL: f32 = 600.0;
+/// A thumbstick scrolls what its beam is on at this many UI units a second at full tilt, whatever
+/// the panel's pixels a unit (a wheel notch is 40 pixels), past [`SCROLL_DEAD`]. 600 (Godot's) was slow
+/// on a headset: a long settings list took several seconds.
+pub const STICK_SCROLL: f32 = 1500.0;
 pub const SCROLL_DEAD: f32 = 0.12;
 
 impl Controllers {

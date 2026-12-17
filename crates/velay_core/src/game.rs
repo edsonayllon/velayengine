@@ -341,7 +341,7 @@ pub struct Pointer {
     pub ray: Option<PointerRay>,
     /// A mouse wheel's scroll this tick, in pixels (+y scrolls content up; one notch is 40).
     /// Where the platform can't tell a trackpad from a wheel, a trackpad's scroll arrives here
-    /// too.
+    /// too. An XR aim ray's (its thumbstick's) is in UI units instead, whatever the panel's pixels.
     pub scroll: [f32; 2],
     /// Two fingers sliding on a trackpad (or any surface that scrolls by the pixel) this tick,
     /// in pixels, with `scroll`'s sign: +y scrolls content up, which is the fingers moving up.

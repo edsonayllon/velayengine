@@ -403,7 +403,9 @@ pub fn ui_pointers(world: &mut World) {
             && let Some(PointerTarget::Ui { entity, .. }) = &target
             && let Some(s) = scroll_of(world, &layouts[&space], *entity)
         {
-            let unit = layouts[&space].unit;
+            // A wheel's pixels are the screen's; an aim ray's stick scrolls in UI units, so a list
+            // moves as fast on a panel drawn at 2 pixels a unit as on one drawn at 1.
+            let unit = if p.kind == PointerKind::XrAim { 1.0 } else { layouts[&space].unit };
             scrolls.push((space, s, [scrolled[0] / unit, scrolled[1] / unit]));
         }
         match p.phase {

@@ -368,6 +368,48 @@ fn world_panel(w: &mut World) -> EntityId {
     panel
 }
 
+/// A thumbstick scrolls a world panel's list by UI units, so a panel drawn at more pixels a unit
+/// doesn't scroll slower.
+#[test]
+fn an_aim_rays_scroll_moves_a_world_panels_list_by_ui_units() {
+    for pixels_per_metre in [1000.0, 3000.0] {
+        let (mut w, mut s) = new_world();
+        spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 0, 5]}, "Camera": {"fov_y_deg": 50}}));
+        let panel = spawn(
+            &mut w,
+            "menu",
+            json!({"Transform": {"translation": [0, 0, 0]},
+                   "UiWorld": {"size": [1.0, 0.5], "pixels_per_metre": pixels_per_metre}}),
+        );
+        let list = spawn(
+            &mut w,
+            "list",
+            json!({"UiPanel": {"anchor": "center", "size": [4000, 4000], "color": [0, 0, 0, 0.5]}, "UiScroll": {},
+                   "Parent": {"entity": panel}}),
+        );
+        for i in 0..100 {
+            spawn(
+                &mut w,
+                &format!("row{i}"),
+                json!({"UiPanel": {"anchor": "top_left", "offset": [0, i * 100], "size": [400, 90], "color": [1, 1, 1, 1]},
+                       "Parent": {"entity": list}}),
+            );
+        }
+        let ray = PointerRay { origin: [0.0, 0.0, 3.0], dir: [0.0, 0.0, -1.0] };
+        let aim = Pointer {
+            id: 11,
+            kind: PointerKind::XrAim,
+            phase: PointerPhase::Hover,
+            ray: Some(ray),
+            scroll: [0.0, 30.0],
+            ..Default::default()
+        };
+        tick(&mut w, &mut s, vec![aim], &[]);
+        let moved = w.get::<UiScroll>(id(&w, "list")).unwrap().offset[1];
+        assert!((moved - 30.0).abs() < 1e-3, "{pixels_per_metre} px/m: scrolled {moved}, not 30 units");
+    }
+}
+
 #[test]
 fn world_space_panels_take_aim_rays_and_taps() {
     let (mut w, mut s) = new_world();
