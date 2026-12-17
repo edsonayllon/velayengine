@@ -161,6 +161,11 @@ pub struct FrameStats {
     /// CPU time spent laying out and drawing world-space panels this frame, in milliseconds
     /// (part of `cpu_ms`).
     pub panel_ms: f32,
+    /// Of `panel_ms`: laying panels out (all looked at, drawn or not), painting the ones that
+    /// changed, and making their smaller levels.
+    pub panel_layout_ms: f32,
+    pub panel_paint_ms: f32,
+    pub panel_mips_ms: f32,
     /// UI layouts built this frame (world-space panels and the screen's layers); the rest were
     /// kept from earlier frames.
     pub ui_layouts: u32,
@@ -427,6 +432,11 @@ pub struct Renderer {
     /// How long a frame may spend drawing world-space panels again (ms of CPU), the rest waiting
     /// for the next frame; `None` draws every changed panel at once ([`Renderer::set_panel_budget`]).
     panel_budget_ms: Option<f32>,
+    /// The panels a frame's budget left for later: the next frame looks at them first, so one
+    /// redrawn every frame (a digit written stroke by stroke) can't keep the others waiting.
+    panels_waiting: Vec<EntityId>,
+    /// CPU time this frame's panels took making their smaller levels (`FrameStats::panel_mips_ms`).
+    panel_mips_ms: f32,
     kit: PipelineKit,
     /// Samples a pixel the scene is drawn with now: 1, 2 or 4.
     samples: u32,
@@ -895,6 +905,8 @@ impl Renderer {
             direct: false,
             panel_ms: 0.0,
             panel_budget_ms: None,
+            panels_waiting: Vec::new(),
+            panel_mips_ms: 0.0,
             kit,
             samples: DEFAULT_SAMPLES,
             two_samples,
@@ -2615,6 +2627,8 @@ impl Renderer {
         (stats.ui_quads, stats.ui_draw_calls) = (ui_counts.0 + front.0, ui_counts.1 + front.1);
         (stats.panels_redrawn, stats.panels_kept, stats.panels_partial) = self.ui.take_panel_counts();
         stats.panel_ms = self.panel_ms;
+        (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
+        stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
@@ -2648,20 +2662,23 @@ impl Renderer {
             .map(|(e, p)| (e, p.pixels()))
             .collect();
         if self.panel_budget_ms.is_some() {
-            // Those facing the eye first, the nearest first: what's seen is never what waits.
+            // Those left waiting last frame first, then those facing the eye, the nearest first:
+            // what's seen is never what waits, and nothing waits twice.
+            let waiting = std::mem::take(&mut self.panels_waiting);
             let order = |e: EntityId| {
                 let m = panel_matrix(world, e);
                 let at = m.w_axis.truncate();
                 let facing = m.z_axis.truncate().dot(eye - at) > 0.0;
-                (!facing, at.distance_squared(eye).to_bits())
+                (!waiting.contains(&e), !facing, at.distance_squared(eye).to_bits())
             };
             panels.sort_by_cached_key(|(e, _)| order(*e));
         }
         let started = web_time::Instant::now();
         let mut drew = false;
-        for (e, (w, h)) in panels {
+        for (i, &(e, (w, h))) in panels.iter().enumerate() {
             if drew && self.panel_budget_ms.is_some_and(|ms| started.elapsed().as_secs_f32() * 1000.0 >= ms) {
-                // The rest are drawn next frame (their pictures are still the last ones).
+                // The rest are drawn next frame (their pictures are still the last ones), first.
+                self.panels_waiting = panels[i..].iter().map(|(e, _)| *e).collect();
                 break;
             }
             let before = self.res.panel_target(e.0).map(|t| t.id);
@@ -2671,7 +2688,7 @@ impl Renderer {
                 self.ui.forget_panel(e);
             }
             let Some(view) = self.res.panel_target(e.0).map(|t| t.top().clone()) else { continue };
-            let drawn = self.ui.draw_panel(
+            let Some(dirty) = self.ui.draw_panel(
                 gpu,
                 &mut self.res,
                 world,
@@ -2681,16 +2698,19 @@ impl Renderer {
                 w,
                 h,
                 &self.timer,
-            );
-            if !drawn {
+            ) else {
                 continue;
-            }
+            };
             drew = true;
-            // Smaller levels, so the panel is clean when it's small on screen or seen edge on.
+            // Smaller levels, so the panel is clean when it's small on screen or seen edge on:
+            // only under the part drawn again (a digit written on, stroke by stroke, redraws one
+            // cell a frame, and halving the whole texture each time cost more than the cell).
+            let mipping = web_time::Instant::now();
             let mut enc =
                 gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel mips") });
-            self.res.build_mips(&mut enc, e.0);
+            self.res.build_mips(&mut enc, e.0, dirty);
             gpu.queue.submit([enc.finish()]);
+            self.panel_mips_ms += mipping.elapsed().as_secs_f32() * 1000.0;
         }
     }
 }
@@ -2924,6 +2944,9 @@ impl Renderer {
         s.panels_redrawn += first.panels_redrawn;
         s.panels_kept += first.panels_kept;
         s.panels_partial += first.panels_partial;
+        s.panel_layout_ms += first.panel_layout_ms;
+        s.panel_paint_ms += first.panel_paint_ms;
+        s.panel_mips_ms += first.panel_mips_ms;
         s.ui_layouts += first.ui_layouts;
         s.cpu_ms += first.cpu_ms;
     }

@@ -1142,6 +1142,47 @@ fn a_panel_budget_draws_what_faces_the_eye_first_and_the_rest_after() {
     assert_eq!(r.stats.panels_redrawn, 0, "and every panel is up to date");
 }
 
+/// A panel drawn again every frame (a digit written stroke by stroke on the nearest face) takes
+/// a frame's budget each time; another panel that changed still gets its turn the next frame,
+/// not when the first one stops.
+#[test]
+fn a_panel_redrawn_every_frame_leaves_the_others_a_turn() {
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 3.0), glam::Vec3::ZERO, 45.0);
+    let scene = |near: &str, far: &str| {
+        world(json!([
+            {"op": "spawn", "name": "far", "components": {"Transform": {"translation": [-0.6, 0, -1]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 128}}},
+            {"op": "spawn", "name": "b", "components": {"Parent": {"entity": "far"}, "UiText": {"text": far, "font_size": 120, "color": [0, 0, 0, 1]}}},
+            {"op": "spawn", "name": "near", "components": {"Transform": {"translation": [0.6, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 128}}},
+            {"op": "spawn", "name": "c", "components": {"Parent": {"entity": "near"}, "UiText": {"text": near, "font_size": 120, "color": [0, 0, 0, 1]}}},
+        ]))
+    };
+    let mut w = scene("1", "2");
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    r.set_panel_budget(Some(0.0));
+    let set = |w: &mut World, name: &str, text: &str| {
+        let e = w.resolve(&velay_core::EntityRef::Name(name.into())).unwrap();
+        let t = w.get::<velay_core::UiText>(e).unwrap();
+        w.insert(e, velay_core::UiText { text: text.into(), ..t });
+    };
+    // The far panel changes once; the near one changes every frame from then on.
+    set(&mut w, "b", "7");
+    let mut shown = None;
+    for (frame, digit) in ["3", "4", "5"].iter().enumerate() {
+        set(&mut w, "c", digit);
+        shown = Some((frame, r.capture(&gpu, &w, &view, 200, 120).unwrap()));
+        assert_eq!(r.stats.panels_redrawn, 1, "one panel a frame");
+    }
+    // By the last frame the far panel shows its change, as a renderer with no budget draws it.
+    let (_, last) = shown.unwrap();
+    let mut fresh = Renderer::new(&gpu);
+    fresh.set_watch_files(false);
+    let all = fresh.capture(&gpu, &scene("5", "7"), &view, 200, 120).unwrap();
+    assert!(worst(&last, &all, [0, 0, 100, 120]) <= 1, "the far panel got its turn");
+}
+
 /// A change to part of a world-space panel (a row's hover fill in a settings sheet) draws only
 /// that part again, and the panel comes out exactly as drawing all of it again would: the
 /// painted fills read their noise at panel pixels, so the redrawn part meets the rest without a
@@ -1188,6 +1229,55 @@ fn a_change_to_part_of_a_panel_draws_only_that_part_and_matches_a_whole_redraw()
         "the part drawn again differs from a whole redraw by {} levels",
         worst(&partial, &full, whole_frame)
     );
+}
+
+/// A panel seen small reads its smaller levels; a part drawn again makes them again under that
+/// part alone, and they come out as making them whole would. A digit written stroke by stroke
+/// redraws one cell a frame, and halving the whole face's texture each time cost more than the
+/// cell did.
+#[test]
+fn a_part_drawn_again_remakes_the_smaller_levels_under_it_as_a_whole_redraw_would() {
+    let Some(gpu) = gpu() else { return };
+    let sheet = |row_color: [f32; 4]| {
+        world(json!([
+            {"op": "spawn", "name": "sheet", "components": {"Transform": {"translation": [0, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 512}}},
+            {"op": "spawn", "name": "paper", "components": {"Parent": {"entity": "sheet"},
+                "UiPanel": {"size": [0, 0], "color": [0.93, 0.89, 0.8, 1.0], "cloud": 1.0, "seed": 9}}},
+            {"op": "spawn", "name": "row", "components": {"Parent": {"entity": "paper"},
+                "UiPanel": {"anchor": "top_right", "size": [260, 200], "color": row_color, "seed": 4}}},
+        ]))
+    };
+    let (rest, hover) = ([0.95, 0.75, 0.6, 1.0], [0.2, 0.3, 0.9, 1.0]);
+    let mut w = sheet(rest);
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    // Up close, then far off: the far views read levels a few halvings down.
+    let near = View::look_at(glam::Vec3::new(0.0, 0.0, 1.2), glam::Vec3::ZERO, 50.0);
+    let views = [
+        View::look_at(glam::Vec3::new(0.0, 0.0, 4.0), glam::Vec3::ZERO, 50.0),
+        View::look_at(glam::Vec3::new(0.0, 0.0, 9.0), glam::Vec3::ZERO, 50.0),
+    ];
+    r.capture(&gpu, &w, &near, 200, 200).unwrap();
+    let before: Vec<_> = views.iter().map(|v| r.capture(&gpu, &w, v, 200, 200).unwrap()).collect();
+    let row = w.resolve(&velay_core::EntityRef::Name("row".into())).unwrap();
+    let p = w.get::<velay_core::UiPanel>(row).unwrap();
+    w.insert(row, velay_core::UiPanel { color: hover, ..p });
+    r.capture(&gpu, &w, &near, 200, 200).unwrap();
+    assert_eq!((r.stats.panels_redrawn, r.stats.panels_partial), (1, 1), "the row's part alone");
+    let mut whole = Renderer::new(&gpu);
+    whole.set_watch_files(false);
+    let hovered = sheet(hover);
+    for (i, v) in views.iter().enumerate() {
+        let partial = r.capture(&gpu, &w, v, 200, 200).unwrap();
+        let full = whole.capture(&gpu, &hovered, v, 200, 200).unwrap();
+        assert!(worst(&before[i], &partial, [0, 0, 200, 200]) > 30, "the change shows from {:?}", v.eye);
+        assert!(
+            worst(&partial, &full, [0, 0, 200, 200]) <= 1,
+            "seen from {:?}, the smaller levels differ from a whole redraw's by {}",
+            v.eye,
+            worst(&partial, &full, [0, 0, 200, 200])
+        );
+    }
 }
 
 #[test]

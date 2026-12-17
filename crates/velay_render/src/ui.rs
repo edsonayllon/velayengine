@@ -252,6 +252,10 @@ pub(crate) struct UiPass {
     /// How many panels were drawn and how many were left as they were, since the last
     /// [`UiPass::take_panel_counts`].
     panels_redrawn: u32,
+    /// CPU time world-space panels drawn again took since the counts were last taken, in ms:
+    /// laying them out (and finding nothing changed), and painting what changed.
+    panel_layout_ms: f32,
+    panel_paint_ms: f32,
     /// Of those, the ones drawn again only in the part that changed.
     panels_partial: u32,
     panels_kept: u32,
@@ -529,6 +533,8 @@ impl UiPass {
             atlas_epoch: 0,
             members: None,
             panels_redrawn: 0,
+            panel_layout_ms: 0.0,
+            panel_paint_ms: 0.0,
             panels_partial: 0,
             panels_kept: 0,
             layouts: 0,
@@ -1152,6 +1158,11 @@ impl UiPass {
     }
 
     /// World-space panels drawn and left alone since the last call (for frame statistics).
+    /// The CPU milliseconds world-space panels took laying out and painting since the last call.
+    pub fn take_panel_times(&mut self) -> (f32, f32) {
+        (std::mem::take(&mut self.panel_layout_ms), std::mem::take(&mut self.panel_paint_ms))
+    }
+
     pub fn take_panel_counts(&mut self) -> (u32, u32, u32) {
         let out = (self.panels_redrawn, self.panels_kept, self.panels_partial);
         self.panels_redrawn = 0;
@@ -1264,8 +1275,9 @@ impl UiPass {
 
     /// Draws a world-space panel's UI into its own texture, cleared to transparent first, and
     /// submits at once (the quad and uniform buffers are shared with the screen UI, so each
-    /// panel goes to the GPU before the next one rewrites them). Returns false, having drawn
-    /// nothing, when the panel would come out exactly as its texture already is.
+    /// panel goes to the GPU before the next one rewrites them). Returns the part drawn again
+    /// (texture pixels: x, y, width, height), or `None`, having drawn nothing, when the panel
+    /// would come out exactly as its texture already is.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_panel(
         &mut self,
@@ -1278,7 +1290,7 @@ impl UiPass {
         w: u32,
         h: u32,
         timer: &GpuTimer,
-    ) -> bool {
+    ) -> Option<[u32; 4]> {
         // Nothing the panel is laid out from has changed since its texture was drawn: leave it,
         // without laying it out to find that out.
         let key = self.ui_key(world, Some(panel), Layer::All, w as f32, h as f32);
@@ -1286,16 +1298,38 @@ impl UiPass {
             && self.laid.get(&(Some(panel), Layer::All)).is_some_and(|l| l.key == key && self.fresh(l.built))
         {
             self.panels_kept += 1;
-            return false;
+            return None;
         }
+        let laying = web_time::Instant::now();
         self.prepare(gpu, res, world, Some(panel), Layer::All, w as f32, h as f32);
         let signature = Self::signature_of(res, w, h, &self.quads, &self.batches, &self.kept);
+        self.panel_layout_ms += laying.elapsed().as_secs_f32() * 1000.0;
         if self.panel_drawn.get(&panel.0) == Some(&signature) {
             self.panels_kept += 1;
-            return false;
+            return None;
         }
+        let painting = web_time::Instant::now();
         self.panel_drawn.insert(panel.0, signature);
         self.panels_redrawn += 1;
+        let drawn = self.paint_panel(gpu, res, panel, target, format, w, h, timer);
+        self.panel_paint_ms += painting.elapsed().as_secs_f32() * 1000.0;
+        drawn
+    }
+
+    /// Paints a panel laid out in `self.quads` into its texture (see [`UiPass::draw_panel`]).
+    /// Returns the part painted, as `draw_panel` does.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_panel(
+        &mut self,
+        gpu: &Gpu,
+        res: &mut Resources,
+        panel: EntityId,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        timer: &GpuTimer,
+    ) -> Option<[u32; 4]> {
         // Only the kept parts that changed are painted again; the rest are laid down as they are.
         let repainted = self.draw_kept(gpu, res, format, timer, "panels");
         // Only the part of the panel that changed is drawn again, when it is a small part: a
@@ -1315,7 +1349,7 @@ impl UiPass {
             let (quads, batches) = (std::mem::take(&mut self.quads), std::mem::take(&mut self.batches));
             self.draw_strips(gpu, res, &texture, format, rect, &quads, &batches, [0.0, 0.0], timer, "panels");
             (self.quads, self.batches) = (quads, batches);
-            return true;
+            return Some(rect);
         }
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel") });
         // An empty pass clears the texture even when the panel has no UI yet.
@@ -1337,7 +1371,7 @@ impl UiPass {
         }));
         self.flush(gpu, res, &mut enc, target, format, w, h, timer, "panels");
         gpu.queue.submit([enc.finish()]);
-        true
+        Some([0, 0, w, h])
     }
 
     /// The quads for a layout: kept from last time when nothing it depends on has changed.

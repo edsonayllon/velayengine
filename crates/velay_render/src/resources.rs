@@ -937,9 +937,23 @@ impl Resources {
     }
 
     /// Fills a render target's smaller mip levels from the full-size one just drawn.
-    pub fn build_mips(&self, enc: &mut wgpu::CommandEncoder, key: u64) {
+    /// Halves a panel's texture into its smaller levels, each from the one above, under
+    /// `dirty` alone (level 0 pixels: x, y, width, height); the rest of each level is kept. A
+    /// level's texel averages the 2x2 above it, so the part to make again is the dirty part
+    /// halved and rounded out, level after level.
+    pub fn build_mips(&self, enc: &mut wgpu::CommandEncoder, key: u64, dirty: [u32; 4]) {
         let Some(t) = self.targets.get(&key) else { return };
+        let whole = dirty[0] == 0 && dirty[1] == 0 && dirty[2] >= t.size.0 && dirty[3] >= t.size.1;
+        let (mut x0, mut y0) = (dirty[0], dirty[1]);
+        let (mut x1, mut y1) = (dirty[0] + dirty[2], dirty[1] + dirty[3]);
         for (i, source) in t.sources.iter().enumerate() {
+            let level = i as u32 + 1;
+            let (lw, lh) = ((t.size.0 >> level).max(1), (t.size.1 >> level).max(1));
+            (x0, y0) = (x0 / 2, y0 / 2);
+            (x1, y1) = (x1.div_ceil(2).min(lw), y1.div_ceil(2).min(lh));
+            if x0 >= x1 || y0 >= y1 {
+                break;
+            }
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ui panel mip"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -947,7 +961,7 @@ impl Resources {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: if whole { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -958,6 +972,9 @@ impl Resources {
             });
             pass.set_pipeline(&self.mip_pipeline);
             pass.set_bind_group(0, source, &[]);
+            if !whole {
+                pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            }
             pass.draw(0..3, 0..1);
         }
     }
