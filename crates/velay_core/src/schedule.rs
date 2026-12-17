@@ -13,11 +13,14 @@ pub struct Schedule {
     systems: Vec<System>,
     /// Systems that run after every other, whenever they were added ([`Schedule::add_last`]).
     last: Vec<System>,
+    /// How long each system took on the last tick, in milliseconds, in the order they ran
+    /// ([`Schedule::last_times`]).
+    times: Vec<f32>,
 }
 
 impl Schedule {
     pub const fn new() -> Self {
-        Schedule { systems: Vec::new(), last: Vec::new() }
+        Schedule { systems: Vec::new(), last: Vec::new(), times: Vec::new() }
     }
 
     /// Adds a system to the end of the schedule. Systems run in the order they were added.
@@ -80,10 +83,23 @@ impl Schedule {
         let t = world.resource_or_default::<Time>();
         t.tick += 1;
         t.elapsed += t.dt as f64;
+        self.times.clear();
         for s in self.systems.iter_mut().chain(&mut self.last) {
+            let started = web_time::Instant::now();
             (s.run)(world);
+            self.times.push(started.elapsed().as_secs_f32() * 1000.0);
         }
         world.bump_version();
+    }
+
+    /// The last tick's slowest systems, slowest first: name and milliseconds. For a host's
+    /// slow-frame log, so a tick that runs long says which system took the time.
+    pub fn slowest(&self, n: usize) -> Vec<(&str, f32)> {
+        let mut all: Vec<(&str, f32)> =
+            self.systems.iter().chain(&self.last).map(|s| s.name.as_str()).zip(self.times.iter().copied()).collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all.truncate(n);
+        all
     }
 
     pub fn run_ticks(&mut self, world: &mut World, ticks: u64) {

@@ -15,3 +15,5 @@ glam.workspace = true
 blake3.workspace = true
 rustc-hash.workspace = true
 atomic_refcell.workspace = true
+# A clock that works in a browser too (std's Instant panics on wasm): each system's time.
+web-time = "1"

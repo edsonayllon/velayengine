@@ -556,6 +556,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
     let mut told_hz = 0.0f32;
     // The CPU's share of each frame, for the slow-frame log (`SlowFrames`).
     let mut slow = SlowFrames::default();
+    // The last heavy GPU frame logged, so each is told once.
+    let mut heavy_gpu: Option<velay_render::GpuTimes> = None;
     let mut models_now = true;
     if available.fb_display_refresh_rate {
         match session.enumerate_display_refresh_rates() {
@@ -689,6 +691,7 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
         }
         was_selected = controllers.select;
         if !frame.should_render {
+            log::info!("XR: the runtime asked for no frame (should_render false): an empty one goes");
             stream.end(frame.predicted_display_time, blend, &[]).map_err(xr_err("end frame"))?;
             continue;
         }
@@ -740,6 +743,16 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                 let back = glam::Quat::from_rotation_y(-rig.yaw);
                 (back * (glam::Vec3::from(b.focus) - rig.origin), b.radius)
             });
+        // A frame whose GPU work runs long leaves the compositor too little of the refresh: it
+        // misses, the display tears, and the whole view flickers. Each is told with its stages.
+        if let Some(g) = renderer.gpu_times().filter(|g| g.frame_ms > GPU_HEAVY_MS)
+            && heavy_gpu.as_ref() != Some(g)
+        {
+            let stages: Vec<String> =
+                g.stages.iter().map(|s| format!("{} {:.1} ms ({} passes)", s.name, s.ms, s.passes)).collect();
+            log::info!("XR heavy GPU frame: {:.1} ms: {}", g.frame_ms, stages.join(", "));
+            heavy_gpu = Some(g.clone());
+        }
         if drawn {
             app.rendered(&mut renderer);
         }
@@ -841,8 +854,13 @@ enum Stage {
     Render,
 }
 
+/// A frame's GPU work past this (milliseconds) is logged: at 120 Hz the game and the compositor
+/// share 8.3 ms a refresh.
+const GPU_HEAVY_MS: f32 = 6.0;
+
 /// Logs a frame whose CPU work (from the runtime letting it start to the next wait) took
-/// longer than the display allows, split by [`Stage`], at most once a second: a game that
+/// longer than the display allows, split by [`Stage`]: at most once a second, but every one
+/// that runs several refreshes long. A game that
 /// drops frames on a headset says where on the CPU the time went, in any build.
 #[derive(Default)]
 struct SlowFrames {
@@ -880,7 +898,10 @@ impl SlowFrames {
         }
         let total = start.elapsed().as_secs_f32() * 1000.0;
         let budget = 1000.0 / hz;
-        if total <= budget || self.logged.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+        // A frame several refreshes late is always told (the headset shows a stale one for each
+        // refresh it misses); a merely slow one at most once a second.
+        let long = total > budget * 3.0;
+        if total <= budget || (!long && self.logged.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0)) {
             return;
         }
         self.logged = Some(std::time::Instant::now());
