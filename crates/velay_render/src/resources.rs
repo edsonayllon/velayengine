@@ -143,6 +143,8 @@ pub(crate) struct PanelTarget {
     levels: Vec<wgpu::TextureView>,
     /// Level `i` as a source, for drawing level `i + 1`.
     sources: Vec<wgpu::BindGroup>,
+    /// The texture itself, for laying a redrawn part of the UI into level 0.
+    texture: wgpu::Texture,
 }
 
 impl PanelTarget {
@@ -157,6 +159,11 @@ impl PanelTarget {
     /// The full-size level, which the panel's UI is drawn into, in [`PanelTarget::UI_FORMAT`].
     pub fn top(&self) -> &wgpu::TextureView {
         &self.levels[0]
+    }
+
+    /// The texture, whose level 0 a part of the UI drawn again is copied into.
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
     }
 }
 
@@ -871,7 +878,10 @@ impl Resources {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // COPY_DST: a change to part of the UI is drawn on its own and copied in.
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[PanelTarget::UI_FORMAT],
         });
         // Sampled without sRGB decoding: the panel shader filters encoded values and decodes the
@@ -917,7 +927,7 @@ impl Resources {
         let pixel_bind_group = self.pixel_group(device, &view);
         self.textures.push(Some(GpuTexture { bind_group, pixel_bind_group, view, size: (w, h) }));
         let id = (self.textures.len() - 1) as u32;
-        self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources });
+        self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources, texture: tex });
         id
     }
 

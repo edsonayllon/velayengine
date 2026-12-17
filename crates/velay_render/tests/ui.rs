@@ -1086,3 +1086,91 @@ fn a_change_in_one_panel_leaves_the_others_laid_out() {
     r.capture(&gpu, &w, &view, 200, 120).unwrap();
     assert_eq!(r.stats.panels_redrawn, 1, "the right panel, with its new element");
 }
+
+/// A change to part of a world-space panel (a row's hover fill in a settings sheet) draws only
+/// that part again, and the panel comes out exactly as drawing all of it again would: the
+/// painted fills read their noise at panel pixels, so the redrawn part meets the rest without a
+/// seam. Drawing a whole painted sheet again took longer than a frame on a Quest 3's GPU, and the
+/// compositor's misses flickered the whole view.
+#[test]
+fn a_change_to_part_of_a_panel_draws_only_that_part_and_matches_a_whole_redraw() {
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 1.2), glam::Vec3::ZERO, 50.0);
+    let sheet = |row_color: [f32; 4]| {
+        world(json!([
+            {"op": "spawn", "name": "sheet", "components": {"Transform": {"translation": [0, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 512}}},
+            {"op": "spawn", "name": "paper", "components": {"Parent": {"entity": "sheet"},
+                "UiPanel": {"size": [0, 0], "color": [0.93, 0.89, 0.8, 1.0], "cloud": 1.0, "bleed": 0.6, "seed": 9}}},
+            {"op": "spawn", "name": "row", "components": {"Parent": {"entity": "paper"},
+                "UiPanel": {"anchor": "center", "size": [420, 110], "color": row_color, "bleed": 0.5, "seed": 4}}},
+            {"op": "spawn", "name": "label", "components": {"Parent": {"entity": "row"},
+                "UiText": {"text": "Sound", "font_size": 60, "color": [0.1, 0.1, 0.15, 1]}}},
+            {"op": "spawn", "name": "other", "components": {"Parent": {"entity": "paper"},
+                "UiPanel": {"anchor": "top_left", "size": [300, 160], "color": [0.6, 0.75, 0.9, 1.0], "cloud": 0.6, "seed": 2}}},
+        ]))
+    };
+    let (rest, hover) = ([0.95, 0.75, 0.6, 1.0], [0.5, 0.7, 0.95, 1.0]);
+    // Drawn whole with the row resting, then the row's hover: only the row's part again.
+    let mut w = sheet(rest);
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    let resting = r.capture(&gpu, &w, &view, 200, 200).unwrap();
+    let row = w.resolve(&velay_core::EntityRef::Name("row".into())).unwrap();
+    let p = w.get::<velay_core::UiPanel>(row).unwrap();
+    w.insert(row, velay_core::UiPanel { color: hover, ..p });
+    let partial = r.capture(&gpu, &w, &view, 200, 200).unwrap();
+    assert_eq!((r.stats.panels_redrawn, r.stats.panels_partial), (1, 1), "the row's part alone");
+    let whole_frame = [0, 0, 200, 200];
+    assert!(worst(&resting, &partial, whole_frame) > 30, "the hover shows");
+    // The same panel drawn whole from the start, with the row hovered.
+    let mut whole = Renderer::new(&gpu);
+    whole.set_watch_files(false);
+    let full = whole.capture(&gpu, &sheet(hover), &view, 200, 200).unwrap();
+    assert_eq!(whole.stats.panels_partial, 0);
+    partial.save(out_dir().join("ui_partial_redraw.png")).unwrap();
+    assert!(
+        worst(&partial, &full, whole_frame) <= 1,
+        "the part drawn again differs from a whole redraw by {} levels",
+        worst(&partial, &full, whole_frame)
+    );
+}
+
+#[test]
+fn a_change_inside_a_kept_picture_draws_only_that_part_of_it_and_of_the_panel() {
+    // A board face keeps its ground and washes as one picture; a box's wash spreading changed
+    // all of it every frame, and the whole face was drawn again, past a headset's frame.
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 1.2), glam::Vec3::ZERO, 50.0);
+    let sheet = |wash: [f32; 2]| {
+        world(json!([
+            {"op": "spawn", "name": "sheet", "components": {"Transform": {"translation": [0, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 512}}},
+            {"op": "spawn", "name": "paper", "components": {"Parent": {"entity": "sheet"}, "UiKeep": {},
+                "UiPanel": {"size": [0, 0], "color": [0.93, 0.89, 0.8, 1.0], "cloud": 1.0, "bleed": 0.6, "seed": 9}}},
+            {"op": "spawn", "name": "wash", "components": {"Parent": {"entity": "paper"},
+                "UiPanel": {"anchor": "top_left", "offset": [40, 40], "size": wash, "color": [0.5, 0.7, 0.95, 0.6], "cloud": 0.8, "bleed": 0.5, "seed": 4}}},
+            {"op": "spawn", "name": "digit", "components": {"Parent": {"entity": "sheet"},
+                "UiText": {"text": "7", "font_size": 90, "color": [0.1, 0.1, 0.15, 1]}}},
+        ]))
+    };
+    let (small, grown) = ([60.0, 60.0], [150.0, 150.0]);
+    let mut w = sheet(small);
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    let before = r.capture(&gpu, &w, &view, 200, 200).unwrap();
+    let wash = w.resolve(&velay_core::EntityRef::Name("wash".into())).unwrap();
+    let p = w.get::<velay_core::UiPanel>(wash).unwrap();
+    w.insert(wash, velay_core::UiPanel { size: grown, ..p });
+    let partial = r.capture(&gpu, &w, &view, 200, 200).unwrap();
+    assert_eq!((r.stats.panels_redrawn, r.stats.panels_partial), (1, 1), "the wash's part alone");
+    let whole_frame = [0, 0, 200, 200];
+    assert!(worst(&before, &partial, whole_frame) > 30, "the wash grows");
+    let mut whole = Renderer::new(&gpu);
+    whole.set_watch_files(false);
+    let full = whole.capture(&gpu, &sheet(grown), &view, 200, 200).unwrap();
+    partial.save(out_dir().join("ui_partial_kept.png")).unwrap();
+    assert!(
+        worst(&partial, &full, whole_frame) <= 1,
+        "the part drawn again differs from a whole redraw by {} levels",
+        worst(&partial, &full, whole_frame)
+    );
+}

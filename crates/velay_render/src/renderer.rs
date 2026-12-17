@@ -155,6 +155,9 @@ pub struct FrameStats {
     /// were because nothing in them changed.
     pub panels_redrawn: u32,
     pub panels_kept: u32,
+    /// Of `panels_redrawn`, those drawn again only in the part that changed (a hovered row),
+    /// not whole.
+    pub panels_partial: u32,
     /// CPU time spent laying out and drawing world-space panels this frame, in milliseconds
     /// (part of `cpu_ms`).
     pub panel_ms: f32,
@@ -2596,7 +2599,7 @@ impl Renderer {
         self.belt.recall();
         let front = self.ui.screen_counts();
         (stats.ui_quads, stats.ui_draw_calls) = (ui_counts.0 + front.0, ui_counts.1 + front.1);
-        (stats.panels_redrawn, stats.panels_kept) = self.ui.take_panel_counts();
+        (stats.panels_redrawn, stats.panels_kept, stats.panels_partial) = self.ui.take_panel_counts();
         stats.panel_ms = self.panel_ms;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
@@ -2874,6 +2877,7 @@ impl Renderer {
         // The panels are drawn with the first eye.
         s.panels_redrawn += first.panels_redrawn;
         s.panels_kept += first.panels_kept;
+        s.panels_partial += first.panels_partial;
         s.ui_layouts += first.ui_layouts;
         s.cpu_ms += first.cpu_ms;
     }

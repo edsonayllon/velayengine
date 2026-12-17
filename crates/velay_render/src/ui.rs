@@ -233,6 +233,14 @@ pub(crate) struct UiPass {
     /// What each world-space panel's texture was last drawn from (a hash of its quads), so a
     /// panel that hasn't changed isn't drawn again.
     panel_drawn: FxHashMap<u64, u64>,
+    /// Each panel's quads as last drawn (a hash of each, with the pixels it may touch), so a
+    /// change to part of a panel draws that part again, not all of it.
+    panel_quads: FxHashMap<u64, Vec<(u64, [f32; 4])>>,
+    /// The same for each kept picture: a change inside one (a box's wash spreading on a board
+    /// face) draws that part of the picture again, and that part of the panel.
+    kept_quads: FxHashMap<EntityId, Vec<(u64, [f32; 4])>>,
+    /// Where a part of a panel is drawn before it is copied in, kept and reused while it fits.
+    scratch: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
     /// The quads last built for the screen's layers and for each panel, with what they were
     /// built from, so an unchanged UI is not laid out again.
     laid: FxHashMap<(Option<EntityId>, Layer), Laid>,
@@ -244,6 +252,8 @@ pub(crate) struct UiPass {
     /// How many panels were drawn and how many were left as they were, since the last
     /// [`UiPass::take_panel_counts`].
     panels_redrawn: u32,
+    /// Of those, the ones drawn again only in the part that changed.
+    panels_partial: u32,
     panels_kept: u32,
     /// Layouts built since the counts were last taken (`FrameStats::ui_layouts`).
     layouts: u32,
@@ -329,7 +339,7 @@ struct KeptDraw {
 
 /// A kept element's picture on the GPU.
 struct KeptPicture {
-    view: wgpu::TextureView,
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
     format: wgpu::TextureFormat,
@@ -512,10 +522,14 @@ impl UiPass {
             kept_sampler: device
                 .create_sampler(&wgpu::SamplerDescriptor { label: Some("kept ui"), ..Default::default() }),
             panel_drawn: FxHashMap::default(),
+            panel_quads: FxHashMap::default(),
+            kept_quads: FxHashMap::default(),
+            scratch: None,
             laid: FxHashMap::default(),
             atlas_epoch: 0,
             members: None,
             panels_redrawn: 0,
+            panels_partial: 0,
             panels_kept: 0,
             layouts: 0,
             buffer: Self::make_buffer(device, capacity),
@@ -1138,10 +1152,11 @@ impl UiPass {
     }
 
     /// World-space panels drawn and left alone since the last call (for frame statistics).
-    pub fn take_panel_counts(&mut self) -> (u32, u32) {
-        let out = (self.panels_redrawn, self.panels_kept);
+    pub fn take_panel_counts(&mut self) -> (u32, u32, u32) {
+        let out = (self.panels_redrawn, self.panels_kept, self.panels_partial);
         self.panels_redrawn = 0;
         self.panels_kept = 0;
+        self.panels_partial = 0;
         out
     }
 
@@ -1153,6 +1168,7 @@ impl UiPass {
     /// Forgets what a panel's texture holds (it was recreated), so the next draw fills it.
     pub fn forget_panel(&mut self, panel: EntityId) {
         self.panel_drawn.remove(&panel.0);
+        self.panel_quads.remove(&panel.0);
     }
 
     /// What quads would draw: their bytes, their batches' textures and clips, the kept pictures
@@ -1181,7 +1197,8 @@ impl UiPass {
 
     /// Draws the kept pictures of the layout just prepared that have changed since they were
     /// last drawn (or never were), each into its own texture in the target's `format`, and
-    /// submits each at once (they share the quad and uniform buffers with what follows).
+    /// submits as it goes (they share the quad and uniform buffers with what follows). Returns
+    /// the pictures drawn again, each with the part of it that was (`None`: all of it).
     fn draw_kept(
         &mut self,
         gpu: &Gpu,
@@ -1189,13 +1206,23 @@ impl UiPass {
         format: wgpu::TextureFormat,
         timer: &GpuTimer,
         stage: &'static str,
-    ) {
+    ) -> FxHashMap<EntityId, Option<[u32; 4]>> {
+        let mut drawn = FxHashMap::default();
         let kept = self.kept.clone();
         for k in kept.iter() {
             let fits = self.pictures.get(&k.entity).is_some_and(|p| p.size == k.size && p.format == format);
             if fits && self.pictures[&k.entity].signature == k.signature {
                 continue;
             }
+            let (w, h) = k.size;
+            let (keys, changed) = quad_keys(&k.quads, &k.batches, w, h, &drawn);
+            let part = if fits {
+                self.kept_quads.get(&k.entity).and_then(|old| dirty_rect(old, &keys, &changed, w, h))
+            } else {
+                None
+            };
+            self.kept_quads.insert(k.entity, keys);
+            drawn.insert(k.entity, part);
             if !fits {
                 // One level: the picture is only ever laid down texel for pixel.
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1205,7 +1232,9 @@ impl UiPass {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
                 let view = texture.create_view(&Default::default());
@@ -1220,19 +1249,17 @@ impl UiPass {
                         },
                     ],
                 });
-                self.pictures.insert(k.entity, KeptPicture { view, bind_group, size: k.size, format, signature: 0 });
+                self.pictures.insert(k.entity, KeptPicture { texture, bind_group, size: k.size, format, signature: 0 });
             }
-            let view = self.pictures[&k.entity].view.clone();
-            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kept ui") });
-            self.paint(
-                gpu, res, &mut enc, &view, format, k.size.0, k.size.1, timer, stage, &k.quads, &k.batches, k.origin,
-                true,
-            );
-            gpu.queue.submit([enc.finish()]);
+            // Only the part that changed, in strips, as a panel is (`draw_panel`).
+            let texture = self.pictures[&k.entity].texture.clone();
+            let rect = part.unwrap_or([0, 0, w, h]);
+            self.draw_strips(gpu, res, &texture, format, rect, &k.quads, &k.batches, k.origin, timer, stage);
             if let Some(p) = self.pictures.get_mut(&k.entity) {
                 p.signature = k.signature;
             }
         }
+        drawn
     }
 
     /// Draws a world-space panel's UI into its own texture, cleared to transparent first, and
@@ -1270,7 +1297,26 @@ impl UiPass {
         self.panel_drawn.insert(panel.0, signature);
         self.panels_redrawn += 1;
         // Only the kept parts that changed are painted again; the rest are laid down as they are.
-        self.draw_kept(gpu, res, format, timer, "panels");
+        let repainted = self.draw_kept(gpu, res, format, timer, "panels");
+        // Only the part of the panel that changed is drawn again, when it is a small part: a
+        // whole panel's painted UI can take longer on a headset's GPU than a frame, the
+        // compositor misses, and the whole view flickers (a row's hover in a settings sheet did).
+        let (keys, changed) = quad_keys(&self.quads, &self.batches, w, h, &repainted);
+        let dirty = self.panel_quads.get(&panel.0).and_then(|old| dirty_rect(old, &keys, &changed, w, h));
+        self.panel_quads.insert(panel.0, keys);
+        // The part drawn again (or all of it) goes to the GPU in strips, each its own short
+        // submission: one long one can hold the GPU past the compositor's turn, and the headset
+        // shows a torn frame across the whole view. Between strips the compositor gets in.
+        if let Some(texture) = res.panel_target(panel.0).map(|t| t.texture().clone()) {
+            if dirty.is_some() {
+                self.panels_partial += 1;
+            }
+            let rect = dirty.unwrap_or([0, 0, w, h]);
+            let (quads, batches) = (std::mem::take(&mut self.quads), std::mem::take(&mut self.batches));
+            self.draw_strips(gpu, res, &texture, format, rect, &quads, &batches, [0.0, 0.0], timer, "panels");
+            (self.quads, self.batches) = (quads, batches);
+            return true;
+        }
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel") });
         // An empty pass clears the texture even when the panel has no UI yet.
         drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1311,6 +1357,7 @@ impl UiPass {
         if keeps.stamp() != self.keep_stamp {
             self.keep_stamp = keeps.stamp();
             self.pictures.retain(|e, _| keeps.contains(*e));
+            self.kept_quads.retain(|e, _| keeps.contains(*e));
         }
         let key = self.ui_key(world, panel, layer, fw, fh);
         if let Some(kept) = self.laid.get(&(panel, layer))
@@ -1452,6 +1499,109 @@ impl UiPass {
         }
     }
 
+    /// Draws `rect` (pixels) of a target in strips, each its own short submission: one long one
+    /// can hold the GPU past the compositor's turn, and the headset shows a torn frame across
+    /// the whole view. Between strips the compositor gets in.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_strips(
+        &mut self,
+        gpu: &Gpu,
+        res: &Resources,
+        texture: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        rect: [u32; 4],
+        quads: &[Quad],
+        batches: &[Batch],
+        origin: [f32; 2],
+        timer: &GpuTimer,
+        stage: &'static str,
+    ) {
+        let [x, y, pw, ph] = rect;
+        let rows = (STRIP_PIXELS / pw.max(1)).clamp(16, ph.max(16));
+        let mut top = y;
+        while top < y + ph {
+            let tall = rows.min(y + ph - top);
+            self.draw_part(gpu, res, texture, format, [x, top, pw, tall], quads, batches, origin, timer, stage);
+            top += tall;
+        }
+    }
+
+    /// Draws `rect` (pixels) of a target on its own, from nothing, then copies it into the
+    /// target texture's level 0: every quad over it is drawn there again in order, so it comes
+    /// out exactly as the whole target drawn again would (the painted fills read their noise at
+    /// the panel's pixels, through `origin`, the target's corner on the panel).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_part(
+        &mut self,
+        gpu: &Gpu,
+        res: &Resources,
+        texture: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        rect: [u32; 4],
+        quads: &[Quad],
+        batches: &[Batch],
+        origin: [f32; 2],
+        timer: &GpuTimer,
+        stage: &'static str,
+    ) {
+        let [x, y, pw, ph] = rect;
+        // Exactly the part's size (to the next 16 pixels): a panel-wide ground behind the part is
+        // painted over the whole scratch, so a larger one would cost what the part saves.
+        let (sw, sh) = (pw.div_ceil(16) * 16, ph.div_ceil(16) * 16);
+        let fits = self.scratch.as_ref().is_some_and(|(t, _, size)| *size == (sw, sh) && t.format() == format);
+        if !fits {
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ui part"),
+                size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            self.scratch = Some((tex, view, (sw, sh)));
+        }
+        let (scratch, view, (sw, sh)) = self.scratch.clone().expect("made above");
+        let (ox, oy) = (x as f32, y as f32);
+        let mut quads = quads.to_vec();
+        for q in &mut quads {
+            q.rect[0] -= ox;
+            q.rect[1] -= oy;
+            if q.turn[2] != 0.0 {
+                q.turn[0] -= ox;
+                q.turn[1] -= oy;
+            }
+        }
+        let mut batches = batches.to_vec();
+        for b in &mut batches {
+            if let Some(c) = &mut b.clip {
+                c[0] -= ox;
+                c[1] -= oy;
+            }
+        }
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui part") });
+        let origin = [origin[0] + ox, origin[1] + oy];
+        self.paint(gpu, res, &mut enc, &view, format, sw, sh, timer, stage, &quads, &batches, origin, true);
+        enc.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &scratch,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+        );
+        gpu.queue.submit([enc.finish()]);
+    }
+
     /// Draws the quads [`UiPass::prepare`] built.
     #[allow(clippy::too_many_arguments)]
     fn flush(
@@ -1569,6 +1719,144 @@ impl UiPass {
             pass.draw(0..4, b.first..b.first + b.count);
         }
     }
+}
+
+/// Pixels added round each quad's reach when finding what a change touches: filtering and a
+/// glyph's antialiased edge reach a little past its box.
+const PART_MARGIN: f32 = 4.0;
+/// A change touching more than this share of a panel draws the whole panel again.
+const PART_MOST: f32 = 0.6;
+/// About how many pixels one strip of a panel draws in one submission: a quarter of a
+/// megapixel of painted UI is about a millisecond on a Quest 3's GPU.
+const STRIP_PIXELS: u32 = 250_000;
+
+/// The overlap of two `[x, y, w, h]` rectangles (zero-sized when they don't meet).
+fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (x0, y0) = (a[0].max(b[0]), a[1].max(b[1]));
+    let (x1, y1) = ((a[0] + a[2]).min(b[0] + b[2]), (a[1] + a[3]).min(b[1] + b[3]));
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
+/// A quad's hash of what decides its pixels, with the pixels it may touch ([`quad_keys`]).
+type QuadKey = (u64, [f32; 4]);
+
+/// Each quad about to be drawn: a hash of everything that decides its pixels (its bytes, its
+/// batch's texture, mask, blend and clip), with the pixels it may touch. A quad that can't be
+/// bounded simply (a turned one) touches the whole target. A quad laying down a kept picture
+/// drawn again this frame (`drawn`) keeps its key, and where the picture changed (all of it,
+/// or the part drawn again) comes back on its own, to draw again this time only.
+fn quad_keys(
+    quads: &[Quad],
+    batches: &[Batch],
+    w: u32,
+    h: u32,
+    drawn: &FxHashMap<EntityId, Option<[u32; 4]>>,
+) -> (Vec<QuadKey>, Vec<[f32; 4]>) {
+    use std::hash::{Hash, Hasher};
+    let mut keys = Vec::with_capacity(quads.len());
+    let mut changed = Vec::new();
+    let whole = [0.0, 0.0, w as f32, h as f32];
+    let clipped = |r: [f32; 4], clip: Option<[f32; 4]>| match clip {
+        Some(c) => intersect(r, c),
+        None => r,
+    };
+    for b in batches {
+        for q in &quads[b.first as usize..(b.first + b.count) as usize] {
+            let mut hasher = rustc_hash::FxHasher::default();
+            bytemuck::bytes_of(q).hash(&mut hasher);
+            (b.blend, b.texture, b.mask, b.clip.map(|c| c.map(f32::to_bits))).hash(&mut hasher);
+            // The quad's own key stays as it was, so laying the picture down again never redraws
+            // the whole target; only what changed in it is drawn again (`changed`).
+            if let Source::Kept(e) = b.texture
+                && let Some(part) = drawn.get(&e)
+            {
+                let r = match part {
+                    // Laid down texel for pixel: the part lands at the quad's corner plus its own.
+                    Some([px, py, pw, ph]) if q.turn[2] == 0.0 => {
+                        let m = PART_MARGIN;
+                        let r = [
+                            q.rect[0] + *px as f32 - m,
+                            q.rect[1] + *py as f32 - m,
+                            *pw as f32 + 2.0 * m,
+                            *ph as f32 + 2.0 * m,
+                        ];
+                        clipped(r, b.clip)
+                    }
+                    _ if q.turn[2] != 0.0 => whole,
+                    _ => {
+                        let m = PART_MARGIN;
+                        clipped([q.rect[0] - m, q.rect[1] - m, q.rect[2] + 2.0 * m, q.rect[3] + 2.0 * m], b.clip)
+                    }
+                };
+                changed.push(r);
+            }
+            let reach = if q.turn[2] != 0.0 {
+                whole
+            } else {
+                // A wavering edge, a soft shadow's blur, and a little more for filtering.
+                let m = q.extra[0].abs() + q.params[3].abs() * 2.0 + PART_MARGIN;
+                clipped([q.rect[0] - m, q.rect[1] - m, q.rect[2] + 2.0 * m, q.rect[3] + 2.0 * m], b.clip)
+            };
+            keys.push((hasher.finish(), reach));
+        }
+    }
+    (keys, changed)
+}
+
+/// The part of a `w` x `h` panel to draw again, whole pixels `[x, y, w, h]`, from the quads it
+/// was last drawn from (`old`) and the ones it is drawn from now: round every quad that is new
+/// or gone, and every part of a picture in it drawn again (`changed`). `None` draws the whole panel: nothing to compare, nothing changed that a part
+/// covers, or most of it changed.
+fn dirty_rect(
+    old: &[(u64, [f32; 4])],
+    new: &[(u64, [f32; 4])],
+    changed: &[[f32; 4]],
+    w: u32,
+    h: u32,
+) -> Option<[u32; 4]> {
+    let mut left: FxHashMap<u64, u32> = FxHashMap::default();
+    for (k, _) in old {
+        *left.entry(*k).or_default() += 1;
+    }
+    let mut bounds: Option<[f32; 4]> = None;
+    let mut grow = |r: [f32; 4]| {
+        if r[2] <= 0.0 || r[3] <= 0.0 {
+            return;
+        }
+        bounds = Some(match bounds {
+            None => [r[0], r[1], r[0] + r[2], r[1] + r[3]],
+            Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[0] + r[2]), b[3].max(r[1] + r[3])],
+        });
+    };
+    let mut matched: FxHashMap<u64, u32> = FxHashMap::default();
+    for (k, r) in new {
+        match left.get_mut(k) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                *matched.entry(*k).or_default() += 1;
+            }
+            _ => grow(*r),
+        }
+    }
+    for (k, r) in old {
+        let m = matched.entry(*k).or_default();
+        if *m > 0 {
+            *m -= 1;
+        } else {
+            grow(*r);
+        }
+    }
+    for r in changed {
+        grow(*r);
+    }
+    let [x0, y0, x1, y1] = bounds?;
+    let (x0, y0) = (x0.floor().max(0.0) as u32, y0.floor().max(0.0) as u32);
+    let (x1, y1) = ((x1.ceil().max(0.0) as u32).min(w), (y1.ceil().max(0.0) as u32).min(h));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (pw, ph) = (x1 - x0, y1 - y0);
+    ((pw as f32 * ph as f32) <= PART_MOST * w as f32 * h as f32).then_some([x0, y0, pw, ph])
 }
 
 #[cfg(test)]
