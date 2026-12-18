@@ -24,7 +24,7 @@ fn stripes(gpu: &Gpu, distance: f32, fov: f32) -> (f32, f32) {
         panel,
         Transform { translation: Vec3::new(0.0, 0.0, -distance), rotation: Quat::IDENTITY, ..Default::default() },
     );
-    w.insert(panel, UiWorld { size: [0.4, 0.4], pixels_per_metre: TEXELS / 0.4, visible: true, tint: [1.0; 4] });
+    w.insert(panel, UiWorld { size: [0.4, 0.4], pixels_per_metre: TEXELS / 0.4, ..Default::default() });
     // An exact picture of the stripes (a UI rectangle 1 unit tall is antialiased to half grey).
     let dir = std::env::temp_dir().join(format!("velay_panel_filter_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

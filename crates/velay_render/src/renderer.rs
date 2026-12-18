@@ -1501,12 +1501,33 @@ impl Renderer {
             .filter(|(_, p)| p.visible)
             .map(|(e, p)| (e, p.clone()))
             .collect();
+        // Layers (`UiWorld::blend`) aren't drawn themselves: each goes into its parent's picture.
+        let mut layers: FxHashMap<EntityId, (EntityId, (u32, u32), f32)> = FxHashMap::default();
+        for (e, p) in &panel_list {
+            let mode = match p.blend.as_str() {
+                "" => continue,
+                "add" => 2.0,
+                _ => 1.0,
+            };
+            if let Some(parent) = parents.get(*e).map(|p| p.entity) {
+                layers.insert(parent, (*e, p.pixels(), mode));
+            }
+        }
         for (e, p) in panel_list {
+            if !p.blend.is_empty() {
+                continue;
+            }
             let (pw, ph) = p.pixels();
             let tex = res.render_target(&gpu.device, e.0, pw, ph);
             let quad = MeshSource::Primitive(velay_core::Primitive::Plane { size: [1.0, 1.0] });
             let Some(model_id) = res.model_for(&gpu.device, &gpu.queue, &quad) else { continue };
-            let set = res.material_set(&gpu.device, [tex, FLAT_NORMAL, WHITE, WHITE]);
+            // The layer's picture rides in the emissive slot, which a panel doesn't read: white
+            // (nothing to multiply) where there's none.
+            let (layer, layer_mode) = match layers.get(&e) {
+                Some(&(l, (lw, lh), mode)) => (res.render_target(&gpu.device, l.0, lw, lh), mode),
+                None => (WHITE, 0.0),
+            };
+            let set = res.material_set(&gpu.device, [tex, FLAT_NORMAL, WHITE, layer]);
             let m = global_matrix(e, &transforms, &parents, &mut s.parent_cache)
                 * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
                 * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -1539,8 +1560,9 @@ impl Renderer {
                 rows: [m.row(0).to_array(), m.row(1).to_array(), m.row(2).to_array()],
                 base_color: p.tint,
                 emissive_metallic: [0.0; 4],
-                // 3: a panel, unlit and read with `panel_sample` (scene.wgsl).
-                params: [1.0, 3.0, 0.0, 0.5],
+                // 3: a panel, unlit and read with `panel_sample` (scene.wgsl); z, its layer's
+                // blend (0 none, 1 multiply, 2 add).
+                params: [1.0, 3.0, layer_mode, 0.5],
                 figure: [0.0, 0.0, 0.0, ids::entity_bits(e)],
                 veins: [0.0; 4],
                 veins_shape: [0.0; 4],
@@ -2655,12 +2677,16 @@ impl Renderer {
     /// Draws every visible world-space UI panel's UI into its texture (before the frame that
     /// shows them).
     fn draw_panels(&mut self, gpu: &Gpu, world: &World, eye: Vec3) {
-        let mut panels: Vec<(EntityId, (u32, u32))> = world
-            .view::<velay_core::UiWorld>()
-            .iter()
-            .filter(|(_, p)| p.visible)
-            .map(|(e, p)| (e, p.pixels()))
-            .collect();
+        let all = world.view::<velay_core::UiWorld>();
+        let parents = world.view::<velay_core::Parent>();
+        // A layer (`UiWorld::blend`) is drawn while its panel shows.
+        let shown = |e: EntityId, p: &velay_core::UiWorld| {
+            p.visible
+                && (p.blend.is_empty()
+                    || parents.get(e).and_then(|q| all.get(q.entity)).is_some_and(|parent| parent.visible))
+        };
+        let mut panels: Vec<(EntityId, (u32, u32))> =
+            all.iter().filter(|(e, p)| shown(*e, p)).map(|(e, p)| (e, p.pixels())).collect();
         if self.panel_budget_ms.is_some() {
             // Those left waiting last frame first, then those facing the eye, the nearest first:
             // what's seen is never what waits, and nothing waits twice.

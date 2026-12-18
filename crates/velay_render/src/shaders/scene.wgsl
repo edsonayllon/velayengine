@@ -371,7 +371,7 @@ fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, oc
 /// tap skipping texels) nor greys out (a level too far down). A panel's texture is bound without
 /// sRGB decoding: the taps are averaged on encoded values, as a 2D canvas filters, and only the
 /// result is turned to linear light. Averaged in linear light, dark strokes on paper thin out.
-fn panel_sample(uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+fn panel_sample(uv: vec2f, dx: vec2f, dy: vec2f, layer: f32) -> vec4f {
     let size = vec2f(textureDimensions(base_tex, 0));
     let footprint = max(length(dx * size), length(dy * size));
     // The four taps split the footprint in two each way, so they read the level where a pixel
@@ -382,7 +382,21 @@ fn panel_sample(uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
         + textureSampleLevel(base_tex, base_sampler, uv + 0.375 * dx - 0.125 * dy, lod)
         + textureSampleLevel(base_tex, base_sampler, uv + 0.125 * dx + 0.375 * dy, lod)
         + textureSampleLevel(base_tex, base_sampler, uv - 0.375 * dx + 0.125 * dy, lod)) * 0.25;
-    return vec4f(srgb_to_linear(c.rgb), c.a);
+    // A layer (`UiWorld::blend`), in the emissive slot: multiplied in or added on as the UI pass
+    // blends, on the encoded values, so it comes out as if drawn on the panel itself.
+    var rgb = c.rgb;
+    if (layer > 0.5) {
+        let lsize = vec2f(textureDimensions(emissive_tex, 0));
+        let lfoot = max(length(dx * lsize), length(dy * lsize));
+        let llod = max(log2(max(lfoot, 1e-6)) - 1.0, 0.0);
+        // The panel's own four taps, so the layer's edges soften as the picture's do.
+        let l = (textureSampleLevel(emissive_tex, base_sampler, uv - 0.125 * dx - 0.375 * dy, llod)
+            + textureSampleLevel(emissive_tex, base_sampler, uv + 0.375 * dx - 0.125 * dy, llod)
+            + textureSampleLevel(emissive_tex, base_sampler, uv + 0.125 * dx + 0.375 * dy, llod)
+            + textureSampleLevel(emissive_tex, base_sampler, uv - 0.375 * dx + 0.125 * dy, llod)).rgb * 0.25;
+        rgb = select(min(rgb + l, vec3f(1.0)), rgb * l, layer < 1.5);
+    }
+    return vec4f(srgb_to_linear(rgb), c.a);
 }
 
 fn srgb_to_linear(c: vec3f) -> vec3f {
@@ -438,7 +452,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     let uv_dx = dpdx(i.uv);
     let uv_dy = dpdy(i.uv);
     if (instances[i.inst].params.y > 2.5) {
-        tex = panel_sample(i.uv, uv_dx, uv_dy);
+        tex = panel_sample(i.uv, uv_dx, uv_dy, instances[i.inst].params.z);
     }
     // <if maps>
     let emissive_tex_c = textureSample(emissive_tex, base_sampler, i.uv).rgb;

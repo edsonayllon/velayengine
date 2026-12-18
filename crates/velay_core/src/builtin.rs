@@ -2044,12 +2044,20 @@ pub struct UiWorld {
     /// again.
     #[serde(skip_serializing_if = "is_white")]
     pub tint: [f32; 4],
+    /// `""`: a panel of its own. `"multiply"` or `"add"`: a layer of its parent panel (whose
+    /// `UiWorld` it hangs under, at the same size): not drawn in the world nor pressed by
+    /// pointers, its picture is multiplied into, or added onto, the parent's as the parent is
+    /// drawn. Give it a backing that changes nothing (white to multiply, black to add) and put
+    /// on it what changes often over a picture that doesn't: a highlight over a painted board
+    /// is drawn again alone, at its own size, and the board stays as it was.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub blend: String,
 }
 component!(UiWorld, "UiWorld");
 
 impl Default for UiWorld {
     fn default() -> Self {
-        UiWorld { size: [1.0, 0.5625], pixels_per_metre: 1024.0, visible: true, tint: [1.0; 4] }
+        UiWorld { size: [1.0, 0.5625], pixels_per_metre: 1024.0, visible: true, tint: [1.0; 4], blend: String::new() }
     }
 }
 

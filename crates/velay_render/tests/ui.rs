@@ -1142,6 +1142,82 @@ fn a_panel_budget_draws_what_faces_the_eye_first_and_the_rest_after() {
     assert_eq!(r.stats.panels_redrawn, 0, "and every panel is up to date");
 }
 
+/// A layer of a panel (`UiWorld::blend`) is drawn into the panel's picture as its elements would
+/// be drawn on the panel itself, multiplied or added; and when only the layer changes (a
+/// highlight moving over a painted board), the layer alone is drawn again.
+#[test]
+fn a_panel_layer_blends_in_as_if_drawn_on_the_panel_and_changes_alone() {
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 1.2), glam::Vec3::ZERO, 50.0);
+    let tint = |blend: &str, color: [f32; 4]| json!({"anchor": "center", "size": [300, 300], "corner_radius": 40, "color": color, "blend": blend, "z": 5});
+    // Paper and a word on a sheet, then the tint: on the sheet itself, or on a layer of it over
+    // a backing that changes nothing (white to multiply, black to add). Light is added on dark
+    // ground (a glowing skin), where nothing it adds runs past white.
+    let sheet = |blend: &str, color: [f32; 4], layer: bool| {
+        let (ground, ink) = if blend == "add" {
+            ([0.08, 0.09, 0.14, 1.0], [0.8, 0.85, 0.95, 1.0])
+        } else {
+            ([0.93, 0.89, 0.8, 1.0], [0.1, 0.1, 0.2, 1.0])
+        };
+        let mut ops = vec![
+            json!({"op": "spawn", "name": "sheet", "components": {"Transform": {"translation": [0, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 512}}}),
+            json!({"op": "spawn", "name": "paper", "components": {"Parent": {"entity": "sheet"},
+                "UiPanel": {"size": [0, 0], "color": ground, "cloud": 1.0, "seed": 9}}}),
+            json!({"op": "spawn", "name": "word", "components": {"Parent": {"entity": "sheet"},
+                "UiText": {"text": "48", "font_size": 300, "color": ink}}}),
+        ];
+        let on = if layer {
+            let backing = if blend == "add" { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] };
+            ops.push(
+                json!({"op": "spawn", "name": "layer", "components": {"Parent": {"entity": "sheet"}, "Transform": {},
+                "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 512, "blend": blend}}}),
+            );
+            ops.push(json!({"op": "spawn", "name": "backing", "components": {"Parent": {"entity": "layer"},
+                "UiPanel": {"size": [0, 0], "color": backing}}}));
+            "layer"
+        } else {
+            "sheet"
+        };
+        ops.push(json!({"op": "spawn", "name": "tint", "components": {"Parent": {"entity": on}, "UiPanel": tint(blend, color)}}));
+        world(serde_json::Value::Array(ops))
+    };
+    let inline = |blend: &str, color: [f32; 4]| sheet(blend, color, false);
+    let layered = |blend: &str, color: [f32; 4]| sheet(blend, color, true);
+    let shoot = |w: &World| {
+        let mut r = Renderer::new(&gpu);
+        r.set_watch_files(false);
+        r.capture(&gpu, w, &view, 200, 200).unwrap()
+    };
+    let frame = [0, 0, 200, 200];
+    for (blend, color) in [("multiply", [0.55, 0.7, 0.95, 1.0]), ("add", [0.15, 0.1, 0.02, 1.0])] {
+        let (a, b) = (shoot(&inline(blend, color)), shoot(&layered(blend, color)));
+        let plain = shoot(&inline(blend, if blend == "add" { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] }));
+        assert!(worst(&plain, &b, frame) > 20, "the {blend} layer shows");
+        // The same, but where the tint's edge crosses the word's: filtered apart and multiplied,
+        // two edges in one pixel come out a little apart from filtering their product.
+        let (mut off, mut most) = (0, 0);
+        for (p, q) in a.pixels().zip(b.pixels()) {
+            let d = (0..3).map(|i| (p[i] as i32 - q[i] as i32).abs()).max().unwrap();
+            off += (d > 2) as u32;
+            most = most.max(d);
+        }
+        assert!(
+            off < 40 && most <= 16,
+            "a {blend} layer differs from the tint drawn in place: {off} pixels, by up to {most}"
+        );
+    }
+    // The layer changes alone: it is drawn again, the panel under it isn't.
+    let mut w = layered("multiply", [0.55, 0.7, 0.95, 1.0]);
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    r.capture(&gpu, &w, &view, 200, 200).unwrap();
+    let e = w.resolve(&velay_core::EntityRef::Name("tint".into())).unwrap();
+    let p = w.get::<velay_core::UiPanel>(e).unwrap();
+    w.insert(e, velay_core::UiPanel { color: [0.95, 0.7, 0.6, 1.0], ..p });
+    r.capture(&gpu, &w, &view, 200, 200).unwrap();
+    assert_eq!((r.stats.panels_redrawn, r.stats.ui_layouts), (1, 1), "the layer alone");
+}
+
 /// A panel drawn again every frame (a digit written stroke by stroke on the nearest face) takes
 /// a frame's budget each time; another panel that changed still gets its turn the next frame,
 /// not when the first one stops.

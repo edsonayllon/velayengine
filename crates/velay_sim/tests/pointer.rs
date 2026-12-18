@@ -509,6 +509,30 @@ fn a_world_panel_laid_out_again_is_hit_where_it_now_is() {
 }
 
 #[test]
+fn a_panel_layer_lets_the_press_through_to_its_panel() {
+    let (mut w, mut s) = new_world();
+    let panel = world_panel(&mut w);
+    // A highlight layer over the whole menu, as a game puts one over a board (a millimetre in
+    // front, so it would be what a ray meets first if it took rays).
+    let layer = spawn(
+        &mut w,
+        "highlight",
+        json!({"Transform": {"translation": [0, 0, 0.001]}, "UiWorld": {"size": [1.0, 0.5], "pixels_per_metre": 500, "blend": "multiply"},
+               "Parent": {"entity": panel}}),
+    );
+    spawn(
+        &mut w,
+        "wash",
+        json!({"UiPanel": {"size": [0, 0], "color": [0.8, 0.9, 1.0, 1]}, "Parent": {"entity": layer}}),
+    );
+    let ray = PointerRay { origin: [-0.25, 0.0, 3.0], dir: [0.0, 0.0, -1.0] };
+    let aim = |phase| Pointer { id: 11, kind: PointerKind::XrAim, phase, ray: Some(ray), ..Default::default() };
+    tick(&mut w, &mut s, vec![aim(PointerPhase::Down)], &[]);
+    let ev = tick(&mut w, &mut s, vec![aim(PointerPhase::Up)], &[]);
+    assert_eq!(ev.iter().find(|e| e.kind == "ui_click").map(|e| e.data["action"].clone()), Some(json!("start")));
+}
+
+#[test]
 fn an_xr_press_that_rocks_while_the_trigger_is_pulled_still_clicks() {
     let (mut w, mut s) = new_world();
     spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 0, 5]}, "Camera": {"fov_y_deg": 50}}));

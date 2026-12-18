@@ -283,7 +283,8 @@ pub fn raycast_panels(world: &World, ray: Ray, max_distance: f32) -> Option<Pane
     let globals = global_transforms(world);
     let mut best: Option<PanelHit> = None;
     for (e, p) in panels.iter() {
-        if !p.visible || world.has::<velay_core::NoPick>(e) {
+        // A layer of another panel (`UiWorld::blend`) is part of that panel's picture.
+        if !p.visible || !p.blend.is_empty() || world.has::<velay_core::NoPick>(e) {
             continue;
         }
         let m = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
