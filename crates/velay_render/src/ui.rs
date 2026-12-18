@@ -1275,9 +1275,9 @@ impl UiPass {
 
     /// Draws a world-space panel's UI into its own texture, cleared to transparent first, and
     /// submits at once (the quad and uniform buffers are shared with the screen UI, so each
-    /// panel goes to the GPU before the next one rewrites them). Returns the part drawn again
-    /// (texture pixels: x, y, width, height), or `None`, having drawn nothing, when the panel
-    /// would come out exactly as its texture already is.
+    /// panel goes to the GPU before the next one rewrites them). Returns the parts drawn again
+    /// (texture pixels: x, y, width, height; the whole panel is one part), or `None`, having
+    /// drawn nothing, when the panel would come out exactly as its texture already is.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_panel(
         &mut self,
@@ -1290,7 +1290,7 @@ impl UiPass {
         w: u32,
         h: u32,
         timer: &GpuTimer,
-    ) -> Option<[u32; 4]> {
+    ) -> Option<Vec<[u32; 4]>> {
         // Nothing the panel is laid out from has changed since its texture was drawn: leave it,
         // without laying it out to find that out.
         let key = self.ui_key(world, Some(panel), Layer::All, w as f32, h as f32);
@@ -1317,7 +1317,7 @@ impl UiPass {
     }
 
     /// Paints a panel laid out in `self.quads` into its texture (see [`UiPass::draw_panel`]).
-    /// Returns the part painted, as `draw_panel` does.
+    /// Returns the parts painted, as `draw_panel` does.
     #[allow(clippy::too_many_arguments)]
     fn paint_panel(
         &mut self,
@@ -1329,14 +1329,14 @@ impl UiPass {
         w: u32,
         h: u32,
         timer: &GpuTimer,
-    ) -> Option<[u32; 4]> {
+    ) -> Option<Vec<[u32; 4]>> {
         // Only the kept parts that changed are painted again; the rest are laid down as they are.
         let repainted = self.draw_kept(gpu, res, format, timer, "panels");
         // Only the part of the panel that changed is drawn again, when it is a small part: a
         // whole panel's painted UI can take longer on a headset's GPU than a frame, the
         // compositor misses, and the whole view flickers (a row's hover in a settings sheet did).
         let (keys, changed) = quad_keys(&self.quads, &self.batches, w, h, &repainted);
-        let dirty = self.panel_quads.get(&panel.0).and_then(|old| dirty_rect(old, &keys, &changed, w, h));
+        let dirty = self.panel_quads.get(&panel.0).and_then(|old| dirty_rects(old, &keys, &changed, w, h));
         self.panel_quads.insert(panel.0, keys);
         // The part drawn again (or all of it) goes to the GPU in strips, each its own short
         // submission: one long one can hold the GPU past the compositor's turn, and the headset
@@ -1345,11 +1345,13 @@ impl UiPass {
             if dirty.is_some() {
                 self.panels_partial += 1;
             }
-            let rect = dirty.unwrap_or([0, 0, w, h]);
+            let parts = dirty.unwrap_or_else(|| vec![[0, 0, w, h]]);
             let (quads, batches) = (std::mem::take(&mut self.quads), std::mem::take(&mut self.batches));
-            self.draw_strips(gpu, res, &texture, format, rect, &quads, &batches, [0.0, 0.0], timer, "panels");
+            for &rect in &parts {
+                self.draw_strips(gpu, res, &texture, format, rect, &quads, &batches, [0.0, 0.0], timer, "panels");
+            }
             (self.quads, self.batches) = (quads, batches);
-            return Some(rect);
+            return Some(parts);
         }
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel") });
         // An empty pass clears the texture even when the panel has no UI yet.
@@ -1371,7 +1373,7 @@ impl UiPass {
         }));
         self.flush(gpu, res, &mut enc, target, format, w, h, timer, "panels");
         gpu.queue.submit([enc.finish()]);
-        Some([0, 0, w, h])
+        Some(vec![[0, 0, w, h]])
     }
 
     /// The quads for a layout: kept from last time when nothing it depends on has changed.
@@ -1848,19 +1850,83 @@ fn dirty_rect(
     w: u32,
     h: u32,
 ) -> Option<[u32; 4]> {
+    let mut bounds: Option<[f32; 4]> = None;
+    for r in changed_rects(old, new, changed) {
+        bounds = Some(match bounds {
+            None => r,
+            Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
+        });
+    }
+    let [x0, y0, x1, y1] = bounds?;
+    let [x0, y0, pw, ph] = to_pixels([x0, y0, x1, y1], w, h)?;
+    ((pw as f32 * ph as f32) <= PART_MOST * w as f32 * h as f32).then_some([x0, y0, pw, ph])
+}
+
+/// Most separate parts a panel is drawn again in; past it they're drawn as one.
+const PARTS_MOST: usize = 8;
+
+/// The parts of a panel to draw again (pixels: x, y, width, height): the changed quads' boxes,
+/// those that touch or nearly touch merged, so two small changes far apart (a tool's state at the
+/// top of a column, a key's count at its foot) are two small parts, not the box round both,
+/// which was most of the panel and drew it all again. `None` when they cover more than
+/// [`PART_MOST`] of it: then the whole panel is drawn.
+fn dirty_rects(
+    old: &[(u64, [f32; 4])],
+    new: &[(u64, [f32; 4])],
+    changed: &[[f32; 4]],
+    w: u32,
+    h: u32,
+) -> Option<Vec<[u32; 4]>> {
+    // Corners (x0, y0, x1, y1), each grown by a gap so near neighbours merge.
+    const GAP: f32 = 16.0;
+    let mut parts: Vec<[f32; 4]> = Vec::new();
+    for r in changed_rects(old, new, changed) {
+        let mut r = r;
+        // Merge until nothing it overlaps is left (a merge can reach another part).
+        loop {
+            let Some(i) = parts
+                .iter()
+                .position(|p| p[0] - GAP < r[2] && r[0] - GAP < p[2] && p[1] - GAP < r[3] && r[1] - GAP < p[3])
+            else {
+                break;
+            };
+            let p = parts.swap_remove(i);
+            r = [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[2]), r[3].max(p[3])];
+        }
+        parts.push(r);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() > PARTS_MOST {
+        let b = parts.iter().fold(parts[0], |b, r| [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])]);
+        parts = vec![b];
+    }
+    let pixels: Vec<[u32; 4]> = parts.into_iter().filter_map(|p| to_pixels(p, w, h)).collect();
+    let area: f32 = pixels.iter().map(|p| p[2] as f32 * p[3] as f32).sum();
+    (!pixels.is_empty() && area <= PART_MOST * w as f32 * h as f32).then_some(pixels)
+}
+
+/// Corners (x0, y0, x1, y1) as whole pixels inside a `w` x `h` texture: x, y, width, height.
+fn to_pixels([x0, y0, x1, y1]: [f32; 4], w: u32, h: u32) -> Option<[u32; 4]> {
+    let (x0, y0) = (x0.floor().max(0.0) as u32, y0.floor().max(0.0) as u32);
+    let (x1, y1) = ((x1.ceil().max(0.0) as u32).min(w), (y1.ceil().max(0.0) as u32).min(h));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// The boxes (corners: x0, y0, x1, y1) of the quads that differ between `old` and `new`, and of
+/// the `changed` ones (kept pictures painted again).
+fn changed_rects(old: &[(u64, [f32; 4])], new: &[(u64, [f32; 4])], changed: &[[f32; 4]]) -> Vec<[f32; 4]> {
     let mut left: FxHashMap<u64, u32> = FxHashMap::default();
     for (k, _) in old {
         *left.entry(*k).or_default() += 1;
     }
-    let mut bounds: Option<[f32; 4]> = None;
+    let mut out: Vec<[f32; 4]> = Vec::new();
     let mut grow = |r: [f32; 4]| {
         if r[2] <= 0.0 || r[3] <= 0.0 {
             return;
         }
-        bounds = Some(match bounds {
-            None => [r[0], r[1], r[0] + r[2], r[1] + r[3]],
-            Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[0] + r[2]), b[3].max(r[1] + r[3])],
-        });
+        out.push([r[0], r[1], r[0] + r[2], r[1] + r[3]]);
     };
     let mut matched: FxHashMap<u64, u32> = FxHashMap::default();
     for (k, r) in new {
@@ -1883,14 +1949,7 @@ fn dirty_rect(
     for r in changed {
         grow(*r);
     }
-    let [x0, y0, x1, y1] = bounds?;
-    let (x0, y0) = (x0.floor().max(0.0) as u32, y0.floor().max(0.0) as u32);
-    let (x1, y1) = ((x1.ceil().max(0.0) as u32).min(w), (y1.ceil().max(0.0) as u32).min(h));
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    let (pw, ph) = (x1 - x0, y1 - y0);
-    ((pw as f32 * ph as f32) <= PART_MOST * w as f32 * h as f32).then_some([x0, y0, pw, ph])
+    out
 }
 
 #[cfg(test)]

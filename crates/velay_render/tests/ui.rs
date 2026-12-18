@@ -1307,6 +1307,51 @@ fn a_change_to_part_of_a_panel_draws_only_that_part_and_matches_a_whole_redraw()
     );
 }
 
+/// Two small changes far apart (a tool lighting up at the top of a column, a key's count at its
+/// foot) draw two small parts again, not the box round both: that box was most of the panel,
+/// and the whole pad column was drawn again, 5 to 7 ms on a Quest 3. Up close and seen small,
+/// the panel comes out as drawing it whole would.
+#[test]
+fn changes_at_both_ends_of_a_panel_draw_two_small_parts() {
+    let Some(gpu) = gpu() else { return };
+    let sheet = |a: [f32; 4], b: [f32; 4]| {
+        world(json!([
+            {"op": "spawn", "name": "sheet", "components": {"Transform": {"translation": [0, 0, 0]}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 512}}},
+            {"op": "spawn", "name": "paper", "components": {"Parent": {"entity": "sheet"},
+                "UiPanel": {"size": [0, 0], "color": [0.93, 0.89, 0.8, 1.0], "cloud": 1.0, "seed": 9}}},
+            {"op": "spawn", "name": "top", "components": {"Parent": {"entity": "paper"},
+                "UiPanel": {"anchor": "top_left", "size": [120, 80], "color": a, "seed": 4}}},
+            {"op": "spawn", "name": "foot", "components": {"Parent": {"entity": "paper"},
+                "UiPanel": {"anchor": "bottom_right", "size": [120, 80], "color": b, "seed": 5}}},
+        ]))
+    };
+    let (rest, lit) = ([0.95, 0.75, 0.6, 1.0], [0.2, 0.3, 0.9, 1.0]);
+    let near = View::look_at(glam::Vec3::new(0.0, 0.0, 1.2), glam::Vec3::ZERO, 50.0);
+    let far = View::look_at(glam::Vec3::new(0.0, 0.0, 6.0), glam::Vec3::ZERO, 50.0);
+    let mut w = sheet(rest, rest);
+    let mut r = Renderer::new(&gpu);
+    r.set_watch_files(false);
+    r.capture(&gpu, &w, &near, 200, 200).unwrap();
+    for name in ["top", "foot"] {
+        let e = w.resolve(&velay_core::EntityRef::Name(name.into())).unwrap();
+        let p = w.get::<velay_core::UiPanel>(e).unwrap();
+        w.insert(e, velay_core::UiPanel { color: lit, ..p });
+    }
+    let partial = r.capture(&gpu, &w, &near, 200, 200).unwrap();
+    assert_eq!((r.stats.panels_redrawn, r.stats.panels_partial), (1, 1), "drawn in parts, not whole");
+    let (_, _, [_, _, bw, bh]) = r.stats.slowest_panel.expect("the panel drawn");
+    assert!(bw > 400 && bh > 400, "the parts are at both ends: {bw}x{bh}");
+    let far_partial = r.capture(&gpu, &w, &far, 200, 200).unwrap();
+    let mut whole = Renderer::new(&gpu);
+    whole.set_watch_files(false);
+    let both = sheet(lit, lit);
+    let full = whole.capture(&gpu, &both, &near, 200, 200).unwrap();
+    let far_full = whole.capture(&gpu, &both, &far, 200, 200).unwrap();
+    let frame = [0, 0, 200, 200];
+    assert!(worst(&partial, &full, frame) <= 1, "up close, off by {}", worst(&partial, &full, frame));
+    assert!(worst(&far_partial, &far_full, frame) <= 1, "seen small, off by {}", worst(&far_partial, &far_full, frame));
+}
+
 /// A panel seen small reads its smaller levels; a part drawn again makes them again under that
 /// part alone, and they come out as making them whole would. A digit written stroke by stroke
 /// redraws one cell a frame, and halving the whole face's texture each time cost more than the

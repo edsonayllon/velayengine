@@ -2744,12 +2744,16 @@ impl Renderer {
             let mipping = web_time::Instant::now();
             let mut enc =
                 gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui panel mips") });
-            self.res.build_mips(&mut enc, e.0, dirty);
+            self.res.build_mips(&mut enc, e.0, &dirty);
             gpu.queue.submit([enc.finish()]);
             self.panel_mips_ms += mipping.elapsed().as_secs_f32() * 1000.0;
             let ms = this.elapsed().as_secs_f32() * 1000.0;
             if self.slowest_panel.is_none_or(|(_, most, _)| ms > most) {
-                self.slowest_panel = Some((e, ms, dirty));
+                // The box round the parts drawn.
+                let b = dirty.iter().fold([u32::MAX, u32::MAX, 0, 0], |b, d| {
+                    [b[0].min(d[0]), b[1].min(d[1]), b[2].max(d[0] + d[2]), b[3].max(d[1] + d[3])]
+                });
+                self.slowest_panel = Some((e, ms, [b[0], b[1], b[2] - b[0], b[3] - b[1]]));
             }
         }
     }
