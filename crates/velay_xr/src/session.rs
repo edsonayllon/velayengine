@@ -731,6 +731,9 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
             let st = &renderer.stats;
             slow.panels = (st.panel_ms, st.panels_redrawn, st.ui_layouts);
             slow.panel_split = [st.panel_layout_ms, st.panel_paint_ms, st.panel_mips_ms];
+            slow.slowest_panel = st
+                .slowest_panel
+                .map(|(e, ms, part)| (world.name(e).map_or_else(|| format!("#{}", e.0), str::to_string), ms, part));
             true
         } else {
             false
@@ -878,6 +881,8 @@ struct SlowFrames {
     panels: (f32, u32, u32),
     /// Of the panels' time: laying out, painting, and making the smaller levels.
     panel_split: [f32; 3],
+    /// The panel drawn again that took longest: its name, milliseconds and the part drawn.
+    slowest_panel: Option<(String, f32, [u32; 4])>,
 }
 
 impl SlowFrames {
@@ -888,6 +893,7 @@ impl SlowFrames {
         self.ms = [0.0; 3];
         self.panels = (0.0, 0, 0);
         self.panel_split = [0.0; 3];
+        self.slowest_panel = None;
     }
 
     fn mark(&mut self, stage: Stage) {
@@ -916,10 +922,13 @@ impl SlowFrames {
         let rest = total - update - acquire - render;
         let (panel_ms, redrawn, layouts) = self.panels;
         let [laying, painting, mipping] = self.panel_split;
+        let slowest = self.slowest_panel.as_ref().map_or_else(String::new, |(name, ms, [x, y, w, h])| {
+            format!(", slowest {name} {ms:.1} ms over {w}x{h} at {x},{y}")
+        });
         log::info!(
             "XR slow frame: {total:.1} ms of {budget:.1} (update {update:.1}, acquire {acquire:.1}, render {render:.1} \
              of which panels {panel_ms:.1} with {redrawn} redrawn and {layouts} laid out: layout {laying:.1}, paint \
-             {painting:.1}, mips {mipping:.1}; rest {rest:.1})"
+             {painting:.1}, mips {mipping:.1}{slowest}; rest {rest:.1})"
         );
     }
 }

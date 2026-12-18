@@ -166,6 +166,10 @@ pub struct FrameStats {
     pub panel_layout_ms: f32,
     pub panel_paint_ms: f32,
     pub panel_mips_ms: f32,
+    /// The panel drawn again that took longest this frame: which, its CPU milliseconds, and the
+    /// part of it drawn (texture pixels: x, y, width, height).
+    #[serde(skip)]
+    pub slowest_panel: Option<(EntityId, f32, [u32; 4])>,
     /// UI layouts built this frame (world-space panels and the screen's layers); the rest were
     /// kept from earlier frames.
     pub ui_layouts: u32,
@@ -437,6 +441,8 @@ pub struct Renderer {
     panels_waiting: Vec<EntityId>,
     /// CPU time this frame's panels took making their smaller levels (`FrameStats::panel_mips_ms`).
     panel_mips_ms: f32,
+    /// This frame's slowest panel drawn again (`FrameStats::slowest_panel`).
+    slowest_panel: Option<(EntityId, f32, [u32; 4])>,
     kit: PipelineKit,
     /// Samples a pixel the scene is drawn with now: 1, 2 or 4.
     samples: u32,
@@ -907,6 +913,7 @@ impl Renderer {
             panel_budget_ms: None,
             panels_waiting: Vec::new(),
             panel_mips_ms: 0.0,
+            slowest_panel: None,
             kit,
             samples: DEFAULT_SAMPLES,
             two_samples,
@@ -2651,6 +2658,7 @@ impl Renderer {
         stats.panel_ms = self.panel_ms;
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
+        stats.slowest_panel = self.slowest_panel.take();
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
@@ -2701,7 +2709,9 @@ impl Renderer {
         }
         let started = web_time::Instant::now();
         let mut drew = false;
+        self.slowest_panel = None;
         for (i, &(e, (w, h))) in panels.iter().enumerate() {
+            let this = web_time::Instant::now();
             if drew && self.panel_budget_ms.is_some_and(|ms| started.elapsed().as_secs_f32() * 1000.0 >= ms) {
                 // The rest are drawn next frame (their pictures are still the last ones), first.
                 self.panels_waiting = panels[i..].iter().map(|(e, _)| *e).collect();
@@ -2737,6 +2747,10 @@ impl Renderer {
             self.res.build_mips(&mut enc, e.0, dirty);
             gpu.queue.submit([enc.finish()]);
             self.panel_mips_ms += mipping.elapsed().as_secs_f32() * 1000.0;
+            let ms = this.elapsed().as_secs_f32() * 1000.0;
+            if self.slowest_panel.is_none_or(|(_, most, _)| ms > most) {
+                self.slowest_panel = Some((e, ms, dirty));
+            }
         }
     }
 }
@@ -2973,6 +2987,7 @@ impl Renderer {
         s.panel_layout_ms += first.panel_layout_ms;
         s.panel_paint_ms += first.panel_paint_ms;
         s.panel_mips_ms += first.panel_mips_ms;
+        s.slowest_panel = s.slowest_panel.or(first.slowest_panel);
         s.ui_layouts += first.ui_layouts;
         s.cpu_ms += first.cpu_ms;
     }
