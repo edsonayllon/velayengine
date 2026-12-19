@@ -16,12 +16,18 @@
 //! thought about, a menu), shows the same picture frame after frame; drawing it 60 times a second
 //! is what warms a phone on a desk. So while the player says the game is at rest
 //! ([`Pacer::set_rest`]) the rate is lower, and a touch brings the full rate straight back:
-//! [`Rest::Moving`] while only slow things move (water, drifting particles), [`Rest::Still`]
-//! while the picture doesn't change at all.
+//! [`Rest::Untouched`] while the picture moves by itself (a view turning, an animation playing
+//! out), [`Rest::Moving`] while only slow things move (water, drifting particles), [`Rest::Still`]
+//! while the picture doesn't change at all. A fast rate is for what moves under the player's
+//! hand: untouched, a turning view at 60 is as smooth to the eye, keeps the device cooler, and
+//! is never a try at 120 that fails in front of the player.
 
 /// How the game is resting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rest {
+    /// Untouched, and the scene moving: [`BASE_HZ`] (or less, where the device can show no
+    /// more).
+    Untouched,
     /// Untouched, the scene settled, but water or particles still move: film's 24 a second
     /// where the screen's rate is a multiple of it (120 Hz), else 30 (a 60 Hz screen would
     /// show 24 unevenly).
@@ -33,7 +39,8 @@ pub enum Rest {
 /// The rate while nothing on screen changes: the frames only keep the game ticking and ready.
 pub const STILL_HZ: f32 = 10.0;
 
-/// Untouched this long, with the scene settled as long, the game rests.
+/// Untouched this long the game rests: at [`BASE_HZ`], and lower once the scene has been settled
+/// as long.
 pub const REST_AFTER_S: f64 = 2.0;
 
 /// Decides when a game is at rest, for any host: from when the player last did something and
@@ -71,7 +78,7 @@ impl RestWatch {
         } else if long(self.settled_since) {
             Some(Rest::Moving)
         } else {
-            None
+            Some(Rest::Untouched)
         }
     }
 }
@@ -80,6 +87,7 @@ impl Rest {
     /// Frames a second while resting so, on a device that can show `cap`.
     pub fn hz(self, cap: f32) -> f32 {
         match self {
+            Rest::Untouched => BASE_HZ.min(cap),
             Rest::Still => STILL_HZ,
             Rest::Moving if (cap.round() as u32).is_multiple_of(24) => 24.0,
             Rest::Moving => 30.0,
@@ -346,18 +354,38 @@ mod tests {
         w.input(0.0);
         // Settled, but touched too recently.
         assert_eq!(w.frame(true, false, 1.0), None);
-        assert_eq!(w.frame(true, false, 2.5), None, "settled since 1.0: not yet two seconds");
+        assert_eq!(w.frame(true, false, 2.5), Some(Rest::Untouched), "settled since 1.0: not yet two seconds");
         assert_eq!(w.frame(true, false, 3.1), Some(Rest::Moving));
         assert_eq!(w.frame(true, true, 3.2), Some(Rest::Moving), "unchanged only since 3.2");
         assert_eq!(w.frame(true, true, 5.3), Some(Rest::Still));
-        // Something moves: awake on that frame.
-        assert_eq!(w.frame(false, false, 5.4), None);
-        assert_eq!(w.frame(true, true, 6.0), None);
+        // Something moves: back up to 60 on that frame, not to the fast rate, since nobody is
+        // touching it.
+        assert_eq!(w.frame(false, false, 5.4), Some(Rest::Untouched));
+        assert_eq!(w.frame(true, true, 6.0), Some(Rest::Untouched));
         // A touch, with everything still.
         assert_eq!(w.frame(true, true, 8.1), Some(Rest::Still));
         w.input(8.2);
         assert_eq!(w.frame(true, true, 8.3), None);
         assert_eq!(w.frame(true, true, 10.3), Some(Rest::Still));
+        // A view that turns by itself, untouched: never settled, held at 60.
+        w.input(20.0);
+        assert_eq!(w.frame(false, false, 21.0), None);
+        assert_eq!(w.frame(false, false, 22.1), Some(Rest::Untouched));
+        assert_eq!(w.frame(false, false, 60.0), Some(Rest::Untouched));
+    }
+
+    #[test]
+    fn untouched_a_fast_rate_shows_sixty_and_never_tries_again() {
+        let (mut p, mut now) = fast();
+        assert!(run(&mut p, &mut now, 5.0, FAST, 0).is_empty());
+        assert_eq!(p.set_rest(Some(Rest::Untouched), now), Some(60.0));
+        // A minute of a view turning by itself: no try at 120, nothing given up.
+        assert!(run(&mut p, &mut now, 60.0, 1.0 / 60.0, 0).is_empty());
+        assert_eq!(p.falls(), 0);
+        // A touch: the fast rate at once.
+        assert_eq!(p.set_rest(None, now), Some(120.0));
+        // A device that can show only 30 rests no higher than that.
+        assert_eq!(Rest::Untouched.hz(30.0), 30.0);
     }
 
     #[test]
