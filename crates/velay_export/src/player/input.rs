@@ -126,6 +126,15 @@ impl InputState {
         }
     }
 
+    /// A frame was drawn at rest (the host showing fewer frames on purpose, see
+    /// [`super::pace::Pacer::set_rest`]): it says nothing about whether the device keeps up, so it
+    /// isn't counted, and `host.frame_ms` keeps the figure from before (a game would otherwise read
+    /// 33 ms as a slow device and lower its detail while the player looks).
+    pub fn frame_drawn_at_rest(&mut self) {
+        self.drawn = None;
+        self.paces.clear();
+    }
+
     /// A key went down (`true`) or up.
     pub fn key(&mut self, key: Key, down: bool) {
         if down {

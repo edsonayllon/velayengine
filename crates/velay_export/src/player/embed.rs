@@ -28,7 +28,7 @@
 //! ```
 
 use super::input::{InputState, TouchPhase};
-use super::pace::Pacer;
+use super::pace::{Pacer, Rest};
 use super::{Bundle, Screen, Session};
 use anyhow::{Context, Result};
 use std::ffi::{CStr, c_char, c_void};
@@ -55,7 +55,15 @@ pub struct Embedded {
     pacer: Pacer,
     clock: web_time::Instant,
     last_frame: Option<f64>,
+    /// When the player last touched the screen (or a pointer moved), and since when the frames
+    /// have been settled ([`velay_render::FrameStats::settled`]): together they decide rest.
+    last_input: f64,
+    settled_since: Option<f64>,
+    unchanged_since: Option<f64>,
 }
+
+/// Untouched this long, with the scene settled as long, the game rests ([`Pacer::set_rest`]).
+const REST_AFTER_S: f64 = 2.0;
 
 impl Embedded {
     /// Starts `game` from the project in `bundle_dir`, drawing into the `CAMetalLayer` at `layer`.
@@ -101,6 +109,9 @@ impl Embedded {
             },
             clock: web_time::Instant::now(),
             last_frame: None,
+            last_input: 0.0,
+            settled_since: None,
+            unchanged_since: None,
         })
     }
 
@@ -117,9 +128,35 @@ impl Embedded {
             let changed = self.pacer.frame((now - last) as f32, now);
             self.apply_rate(changed);
         }
+        // At rest when nothing has been touched and nothing in the scene has moved for a while;
+        // anything that moves wakes it on the frame it moves (a touch wakes it at once).
+        let stats = &self.screen.renderer.stats;
+        for (on, since) in [(stats.settled, &mut self.settled_since), (stats.unchanged, &mut self.unchanged_since)] {
+            if on {
+                since.get_or_insert(now);
+            } else {
+                *since = None;
+            }
+        }
+        let long = |since: Option<f64>| since.is_some_and(|t| now - t >= REST_AFTER_S);
+        let rest = if now - self.last_input < REST_AFTER_S {
+            None
+        } else if long(self.unchanged_since) {
+            Some(Rest::Still)
+        } else if long(self.settled_since) {
+            Some(Rest::Moving)
+        } else {
+            None
+        };
+        let changed = self.pacer.set_rest(rest, now);
+        self.apply_rate(changed);
         self.session.set_pace(self.pacer.rate(), self.pacer.cap(), self.pacer.falls());
         self.session.rendered(&mut self.screen.renderer);
-        self.input.frame_drawn();
+        if self.pacer.resting() {
+            self.input.frame_drawn_at_rest();
+        } else {
+            self.input.frame_drawn();
+        }
     }
 
     /// Button presses (and the game's own `haptic` events) since the last frame, as haptic
@@ -143,6 +180,7 @@ impl Embedded {
         let k = if kind == 2 { velay_core::PointerKind::Pen } else { velay_core::PointerKind::Mouse };
         // Hover pointers use ids above touches' range.
         let id = 1_000_000 + kind;
+        self.woken();
         if phase < 0 {
             self.input.pointers.cancel(id);
         } else {
@@ -161,6 +199,7 @@ impl Embedded {
         self.input.host.backgrounded = !active;
         if active {
             self.session.reset_clock();
+            self.woken();
             let now = self.clock.elapsed().as_secs_f64();
             self.last_frame = None;
             let changed = self.pacer.resumed(now);
@@ -205,7 +244,8 @@ impl Embedded {
         let Some(rate) = changed else { return };
         self.session.set_tick_hz(rate);
         log::info!(
-            "frame rate: {rate} a second (the device can show {}; given up {} times)",
+            "frame rate: {rate} a second{} (the device can show {}; given up {} times)",
+            if self.pacer.resting() { " at rest" } else { "" },
             self.pacer.cap(),
             self.pacer.falls()
         );
@@ -261,7 +301,17 @@ impl Embedded {
 
     /// A touch in pixels.
     pub fn touch(&mut self, phase: TouchPhase, id: u64, x: f32, y: f32) {
+        self.woken();
         self.input.touch(phase, id, x, y);
+    }
+
+    /// The player did something: the full rate comes back now, before the frame that answers
+    /// it, and rest waits its time again.
+    fn woken(&mut self) {
+        let now = self.clock.elapsed().as_secs_f64();
+        self.last_input = now;
+        let changed = self.pacer.set_rest(None, now);
+        self.apply_rate(changed);
     }
 
     /// Advances the game by wall-clock time without drawing the window (the immersive space

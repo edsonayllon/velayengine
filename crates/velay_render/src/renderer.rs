@@ -145,6 +145,15 @@ pub struct FrameStats {
     /// The scene was the one kept from the frames before (see [`Renderer::set_still_frames`]):
     /// nothing up to the lens was drawn, only what lies over it.
     pub still: bool,
+    /// Nothing the scene is drawn from changed since the last frame except the clock that
+    /// ripples water: the camera, the meshes, lights and environment are as they were. A host
+    /// can show such a frame less often without anything looking slower (see the player's
+    /// resting rate); a still frame is always settled.
+    pub settled: bool,
+    /// The whole picture is the last frame's: the scene was still, no particles were drawn, no
+    /// sprites, and the screen UI was the same to the quad. A host can show such a frame very
+    /// rarely (the player's still rate).
+    pub unchanged: bool,
     /// Meshes in the ray-traced scene this frame (0 when nothing is traced: the world doesn't
     /// ask for it, or the device has no ray queries).
     pub traced_instances: u32,
@@ -303,6 +312,9 @@ struct Still {
     next: Vec<u8>,
     env: Option<Environment>,
     view: Option<View>,
+    /// The water's clock for the last frame, kept out of `key` so a frame whose only change is
+    /// rippling water can be told apart (it is settled, not still).
+    clock: f32,
     /// `image` holds the frame drawn from `key`.
     kept: bool,
     image: Option<(wgpu::Texture, (u32, u32))>,
@@ -327,21 +339,25 @@ impl Still {
         self.kept = false;
     }
 
-    /// Compares this frame's inputs (`next`, `env`, `view`) with the last frame's, and makes
-    /// them the last frame's.
-    fn step(&mut self, env: &Environment, view: &View) -> StillStep {
-        let same = !self.key.is_empty()
+    /// Compares this frame's inputs (`next`, `env`, `view`, the water's `clock`) with the last
+    /// frame's, and makes them the last frame's. Also says whether everything but the clock was
+    /// the same (settled).
+    fn step(&mut self, env: &Environment, view: &View, clock: f32) -> (StillStep, bool) {
+        let settled = !self.key.is_empty()
             && self.key == self.next
             && self.env.as_ref() == Some(env)
             && self.view.as_ref() == Some(view);
-        if same {
-            return if self.kept { StillStep::Reuse } else { StillStep::Keep };
+        if settled && clock.to_bits() == self.clock.to_bits() {
+            return (if self.kept { StillStep::Reuse } else { StillStep::Keep }, true);
         }
-        std::mem::swap(&mut self.key, &mut self.next);
-        self.env = Some(env.clone());
-        self.view = Some(view.clone());
+        if !settled {
+            std::mem::swap(&mut self.key, &mut self.next);
+            self.env = Some(env.clone());
+            self.view = Some(*view);
+        }
+        self.clock = clock;
         self.kept = false;
-        StillStep::Draw
+        (StillStep::Draw, settled)
     }
 }
 
@@ -2303,10 +2319,15 @@ impl Renderer {
                 put(k, &v);
             }
             // The frame's uniform holds the camera, the sun and its cascades, the lamps, the sky
-            // and the water's clock (so rippling water is never still).
-            put(k, &frame);
+            // and the water's clock. The clock is compared on its own (`Still::step`), so
+            // rippling water is never still but can be settled.
+            let mut f = frame;
+            f.water[2] = 0.0;
+            put(k, &f);
             if let Some((mf, size)) = &mirror_frame {
-                put(k, mf);
+                let mut mf = *mf;
+                mf.water[2] = 0.0;
+                put(k, &mf);
                 put(k, &size.0);
                 put(k, &size.1);
             }
@@ -2335,15 +2356,17 @@ impl Renderer {
                     }
                 }
             }
-            self.still.step(&env, view)
+            self.still.step(&env, view, frame.water[2])
         } else {
             self.still.forget();
-            StillStep::Draw
+            (StillStep::Draw, false)
         };
+        let (still, settled) = still;
         let reuse = still == StillStep::Reuse;
 
         let mut stats = FrameStats {
             still: reuse,
+            settled,
             missing_meshes: missing,
             splats: splat_count,
             particles: particle_count,
@@ -2810,7 +2833,7 @@ impl Renderer {
             self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
         }
         // ----- sprites over the finished image, in exact colours, under the screen UI -----
-        if self.ui.draw_sprites(
+        let sprites = self.ui.draw_sprites(
             gpu,
             &mut self.res,
             world,
@@ -2821,8 +2844,8 @@ impl Renderer {
             out_width,
             out_height,
             &self.timer,
-        ) > 0
-        {
+        );
+        if sprites > 0 {
             // Their quads go to the GPU before the UI rewrites the buffer they share.
             gpu.queue.submit([std::mem::replace(
                 &mut enc,
@@ -2848,6 +2871,7 @@ impl Renderer {
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.slowest_panel = self.slowest_panel.take();
+        stats.unchanged = reuse && particle_count == 0 && sprites == 0 && self.ui.screen_unchanged();
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);

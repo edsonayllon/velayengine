@@ -201,6 +201,9 @@ impl Atlas {
 }
 
 pub(crate) struct UiPass {
+    /// The screen UI's signature last frame, and whether this frame's was the same.
+    screen_signature: u64,
+    screen_same: bool,
     /// Whether files a layout reads can change while the game runs (see [`LAID_FRESH`]).
     pub watch_files: bool,
     pipeline_layout: wgpu::PipelineLayout,
@@ -513,6 +516,8 @@ impl UiPass {
             },
             fonts: Fonts::default(),
             watch_files: true,
+            screen_signature: 0,
+            screen_same: false,
             quads: Vec::new(),
             batches: Vec::new(),
             clip: None,
@@ -1092,8 +1097,16 @@ impl UiPass {
         timer: &GpuTimer,
     ) {
         self.prepare(gpu, res, world, None, layer, w as f32, h as f32);
+        let signature = Self::signature_of(res, w, h, &self.quads, &self.batches, &self.kept);
+        self.screen_same = signature == self.screen_signature;
+        self.screen_signature = signature;
         self.draw_kept(gpu, res, format, timer, "ui");
         self.flush(gpu, res, enc, target, format, w, h, timer, "ui");
+    }
+
+    /// Whether the screen UI drawn this frame was the same as the last frame's, to the quad.
+    pub fn screen_unchanged(&self) -> bool {
+        self.screen_same
     }
 
     /// Draws the world's `Sprite`s over `target` as `view_proj` sees them, in their draw order

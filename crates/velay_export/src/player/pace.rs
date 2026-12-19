@@ -11,6 +11,38 @@
 //! [`Pacer`] is that decision and nothing else: it is given each frame's interval and the time,
 //! and says when the rate changes. The host says the most the device can show now
 //! ([`Pacer::set_cap`]: the screen's rate, less in Low Power Mode or when the device is hot).
+//!
+//! It also rests. A game left open and untouched, whose scene isn't moving (a puzzle being
+//! thought about, a menu), shows the same picture frame after frame; drawing it 60 times a second
+//! is what warms a phone on a desk. So while the player says the game is at rest
+//! ([`Pacer::set_rest`]) the rate is lower, and a touch brings the full rate straight back:
+//! [`Rest::Moving`] while only slow things move (water, drifting particles), [`Rest::Still`]
+//! while the picture doesn't change at all.
+
+/// How the game is resting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    /// Untouched, the scene settled, but water or particles still move: film's 24 a second
+    /// where the screen's rate is a multiple of it (120 Hz), else 30 (a 60 Hz screen would
+    /// show 24 unevenly).
+    Moving,
+    /// Untouched and the picture the same frame after frame: [`STILL_HZ`].
+    Still,
+}
+
+/// The rate while nothing on screen changes: the frames only keep the game ticking and ready.
+pub const STILL_HZ: f32 = 10.0;
+
+impl Rest {
+    /// Frames a second while resting so, on a device that can show `cap`.
+    pub fn hz(self, cap: f32) -> f32 {
+        match self {
+            Rest::Still => STILL_HZ,
+            Rest::Moving if (cap.round() as u32).is_multiple_of(24) => 24.0,
+            Rest::Moving => 30.0,
+        }
+    }
+}
 
 /// The rate fallen back to, and the rate of a host that never asked for more.
 pub const BASE_HZ: f32 = 60.0;
@@ -68,6 +100,8 @@ pub struct Pacer {
     wait: f64,
     /// Times the rate has been given up.
     falls: u32,
+    /// At rest: the rate is the rest's, and frames aren't judged.
+    rest: Option<Rest>,
 }
 
 impl Default for Pacer {
@@ -85,6 +119,7 @@ impl Default for Pacer {
             retry_at: 0.0,
             wait: RETRY_FIRST_S,
             falls: 0,
+            rest: None,
         }
     }
 }
@@ -92,7 +127,33 @@ impl Default for Pacer {
 impl Pacer {
     /// The rate to tick the game and show frames at now.
     pub fn rate(&self) -> f32 {
-        self.rate
+        match self.rest {
+            Some(r) => r.hz(self.cap).min(self.rate),
+            None => self.rate,
+        }
+    }
+
+    /// Whether the game is at rest ([`Pacer::set_rest`]).
+    pub fn resting(&self) -> bool {
+        self.rest.is_some()
+    }
+
+    /// The game is at rest (nothing touched, and the scene settled or the whole picture the
+    /// same) or no longer is (`None`). Returns the new rate if that changes it. Coming out of
+    /// rest, the first second isn't judged, as after any change of rate.
+    pub fn set_rest(&mut self, rest: Option<Rest>, now: f64) -> Option<f32> {
+        if rest == self.rest {
+            return None;
+        }
+        let before = self.rate();
+        self.rest = rest;
+        if rest.is_none() {
+            self.window = (0.0, 0, 0);
+            self.bad = 0;
+            self.settle_until = self.settle_until.max(now + SETTLE_CHANGE_S);
+        }
+        let after = self.rate();
+        (after != before).then_some(after)
     }
 
     /// The most the host said the device can show.
@@ -122,11 +183,14 @@ impl Pacer {
             return None;
         }
         let rose = cap > self.cap;
+        // Compared with the rate before the cap moved: a rest's rate follows the cap too.
+        let before = self.rate();
         self.cap = cap;
         if cap <= BASE_HZ || rose || self.rate > cap || self.pinned {
-            return self.go(cap, now, SETTLE_START_S, false);
+            self.go(cap, now, SETTLE_START_S, false);
         }
-        None
+        let after = self.rate();
+        (after != before).then_some(after)
     }
 
     /// The app came back from the background: the fast rate is given a fresh try (time away is
@@ -143,7 +207,7 @@ impl Pacer {
     /// A frame was shown `interval` seconds after the one before. Returns the new rate when
     /// this frame changes it.
     pub fn frame(&mut self, interval: f32, now: f64) -> Option<f32> {
-        if self.cap <= BASE_HZ || self.pinned {
+        if self.cap <= BASE_HZ || self.pinned || self.rest.is_some() {
             return None;
         }
         if self.rate <= BASE_HZ {
@@ -199,8 +263,10 @@ impl Pacer {
         if rate == self.rate {
             return None;
         }
+        let before = self.rate();
         self.rate = rate;
-        Some(rate)
+        // At rest the rate shown stays the rest's: the new one is taken up on waking.
+        (self.rate() != before).then_some(self.rate())
     }
 }
 
@@ -229,6 +295,38 @@ mod tests {
         let mut p = Pacer::default();
         assert_eq!(p.set_cap(120.0, 0.0), Some(120.0));
         (p, 0.0)
+    }
+
+    #[test]
+    fn rest_lowers_the_rate_and_a_touch_brings_it_back() {
+        let (mut p, mut now) = (Pacer::default(), 0.0);
+        // A 60 Hz screen rests at 30, not an uneven 24.
+        assert_eq!(p.set_rest(Some(Rest::Moving), now), Some(30.0));
+        assert_eq!(p.set_rest(Some(Rest::Moving), now), None);
+        // Frames at the resting rate are not judged as late ones.
+        assert!(run(&mut p, &mut now, 10.0, 1.0 / 30.0, 0).is_empty());
+        assert_eq!(p.set_rest(Some(Rest::Still), now), Some(STILL_HZ));
+        assert!(run(&mut p, &mut now, 10.0, 1.0 / STILL_HZ, 0).is_empty());
+        assert_eq!(p.set_rest(None, now), Some(60.0));
+        assert_eq!((p.rate(), p.falls()), (60.0, 0));
+    }
+
+    #[test]
+    fn a_fast_rate_rests_and_wakes_to_where_it_was() {
+        let (mut p, mut now) = fast();
+        assert!(run(&mut p, &mut now, 5.0, FAST, 0).is_empty());
+        // A 120 Hz screen shows 24 evenly.
+        assert_eq!(p.set_rest(Some(Rest::Moving), now), Some(24.0));
+        // Long at rest: neither given up nor tried again.
+        assert!(run(&mut p, &mut now, 120.0, 1.0 / 24.0, 0).is_empty());
+        // The cap falling while at rest is kept for waking (and the rest's rate follows it).
+        assert_eq!(p.set_cap(60.0, now), Some(30.0));
+        assert_eq!(p.rate(), 30.0);
+        assert_eq!(p.set_rest(None, now), Some(60.0));
+        assert_eq!(p.set_cap(120.0, now), Some(120.0));
+        // Waking isn't judged on its first second, a slow one doesn't count.
+        assert!(run(&mut p, &mut now, 0.5, 1.0 / 30.0, 0).is_empty());
+        assert_eq!((p.rate(), p.falls()), (120.0, 0));
     }
 
     #[test]

@@ -283,6 +283,9 @@ final class GameView: UIView {
             let id = UInt64(UInt(bitPattern: ObjectIdentifier(t).hashValue))
             velay_embed_touch(game, phase, id, Float(p.x * scale), Float(p.y * scale))
         }
+        // A touch wakes a game at rest: the link goes back to the full rate now, not on its
+        // next slow frame.
+        applyFrameRate()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, 0) }

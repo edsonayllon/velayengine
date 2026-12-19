@@ -120,7 +120,7 @@ fn a_still_view_is_kept_and_is_the_same_to_the_pixel() {
     screen.frame(&mut r, &gpu, &w, &view);
     assert!(!r.stats.still, "{:?}", r.stats);
     screen.frame(&mut r, &gpu, &w, &view);
-    assert!(r.stats.still, "the third still frame reuses the scene: {:?}", r.stats);
+    assert!(r.stats.still && r.stats.settled, "the third still frame reuses the scene: {:?}", r.stats);
     assert_eq!((r.stats.draw_calls, r.stats.shadow_passes), (0, 0), "{:?}", r.stats);
     assert!(r.stats.particles > 0, "particles are drawn over it every frame: {:?}", r.stats);
     let kept = screen.read(&gpu);
@@ -140,7 +140,7 @@ fn a_still_view_is_kept_and_is_the_same_to_the_pixel() {
     assert!(r.stats.still);
     patch(&mut w, json!({"op": "patch", "entity": "ball", "component": "Transform", "value": {"translation": [0.3, 1, 0]}}));
     screen.frame(&mut r, &gpu, &w, &view);
-    assert!(!r.stats.still && r.stats.draw_calls > 0, "a moved mesh: {:?}", r.stats);
+    assert!(!r.stats.still && !r.stats.settled && r.stats.draw_calls > 0, "a moved mesh: {:?}", r.stats);
     let moved = screen.read(&gpu);
     assert_ne!(moved, kept, "the moved ball shows");
     // ...the camera turning...
@@ -148,10 +148,10 @@ fn a_still_view_is_kept_and_is_the_same_to_the_pixel() {
         screen.frame(&mut r, &gpu, &w, &view);
     }
     assert!(r.stats.still);
-    let mut turned = view.clone();
+    let mut turned = view;
     turned.eye.x += 0.2;
     screen.frame(&mut r, &gpu, &w, &turned);
-    assert!(!r.stats.still, "a turned camera: {:?}", r.stats);
+    assert!(!r.stats.still && !r.stats.settled, "a turned camera: {:?}", r.stats);
     // ...a light changing...
     for _ in 0..3 {
         screen.frame(&mut r, &gpu, &w, &turned);
