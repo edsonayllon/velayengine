@@ -2295,16 +2295,18 @@ impl Renderer {
         // Kept only for a lit, flat frame that draws through the HDR image, with every mesh
         // loaded, no splats (sorted per frame) and no world-space panel drawn again this frame.
         let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
-        let keepable = self.still_on
+        // Compared (to say whether the frame is settled) whenever the inputs say everything; the
+        // scene kept and reused only where it can be copied back (not drawn straight to the
+        // target, nor over a backdrop).
+        let comparable = self.still_on
             && env.still_frames
             && self.stereo.is_none()
             && self.debug == DebugView::Lit
-            && !direct
-            && !backdrop
             && missing == 0
             && self.splats.is_empty()
             && self.ui.panels_redrawn() == 0;
-        let still = if keepable {
+        let keepable = comparable && !direct && !backdrop;
+        let still = if comparable {
             let k = &mut self.still.next;
             k.clear();
             for v in [width, height, self.samples, mirror_samples, features as u32, particle_count.min(1)] {
@@ -2362,6 +2364,14 @@ impl Renderer {
             (StillStep::Draw, false)
         };
         let (still, settled) = still;
+        // Every input the same, the clock too: the picture up to the lens is the last one's.
+        let same_scene = still != StillStep::Draw;
+        let still = if keepable {
+            still
+        } else {
+            self.still.kept = false;
+            StillStep::Draw
+        };
         let reuse = still == StillStep::Reuse;
 
         let mut stats = FrameStats {
@@ -2790,6 +2800,7 @@ impl Renderer {
             over: backdrop,
         };
         let mut ui_counts = (0, 0);
+        let mut ui_same = true;
         if backdrop {
             // ----- the UI behind the world: cleared, then drawn, then the world laid over it -----
             drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2822,6 +2833,7 @@ impl Renderer {
                 &self.timer,
             );
             ui_counts = self.ui.screen_counts();
+            ui_same &= self.ui.screen_unchanged();
             // The quads go to the GPU before the next layer rewrites the buffer they share.
             gpu.queue.submit([std::mem::replace(
                 &mut enc,
@@ -2856,6 +2868,7 @@ impl Renderer {
         // ----- screen-space UI over the finished image -----
         let layer = if backdrop { crate::ui::Layer::Front } else { crate::ui::Layer::All };
         self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, out_width, out_height, &self.timer);
+        ui_same &= self.ui.screen_unchanged();
         if ends_frame {
             self.timer.resolve(&mut enc);
         }
@@ -2871,7 +2884,7 @@ impl Renderer {
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.slowest_panel = self.slowest_panel.take();
-        stats.unchanged = reuse && particle_count == 0 && sprites == 0 && self.ui.screen_unchanged();
+        stats.unchanged = same_scene && particle_count == 0 && sprites == 0 && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);

@@ -7,6 +7,7 @@
 
 use super::input::{InputState, TouchPhase, key_from_winit, key_name};
 use super::look::{Fingers, Look};
+use super::pace::RestWatch;
 use super::{Bundle, Screen, Session};
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
@@ -18,7 +19,7 @@ use velay_render::wgpu;
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -60,6 +61,13 @@ struct App {
     fingers: Fingers,
     /// Whether the left mouse button is held while looking around, and where it last was.
     look_drag: Option<(f32, f32)>,
+    /// Whether the game is at rest (nothing pressed or moved, nothing on screen moving), the
+    /// frames a second it is shown at while it is, and when the last frame was drawn: at rest
+    /// the loop waits between frames instead of drawing at the screen's rate.
+    rest: RestWatch,
+    rest_hz: Option<f32>,
+    clock: Instant,
+    last_drawn: Option<Instant>,
 }
 
 impl App {
@@ -78,6 +86,10 @@ impl App {
             look: None,
             fingers: Fingers::default(),
             look_drag: None,
+            rest: RestWatch::default(),
+            rest_hz: None,
+            clock: Instant::now(),
+            last_drawn: None,
         }
     }
 
@@ -181,7 +193,18 @@ impl App {
         let view = self.look.as_ref().map_or_else(|| r.session.view(), Look::view);
         r.screen.render(&r.session.world, &view);
         r.session.rendered(&mut r.screen.renderer);
-        self.input.frame_drawn();
+        let stats = &r.screen.renderer.stats;
+        let rest = self.rest.frame(stats.settled, stats.unchanged, self.clock.elapsed().as_secs_f64());
+        self.rest_hz = rest.map(|rest| {
+            let screen = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+            rest.hz(screen.map_or(60.0, |mhz| mhz as f32 / 1000.0))
+        });
+        if rest.is_some() {
+            self.input.frame_drawn_at_rest();
+        } else {
+            self.input.frame_drawn();
+        }
+        self.last_drawn = Some(Instant::now());
     }
 }
 
@@ -274,6 +297,21 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Anything the player does wakes a game at rest before it is handled.
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::PinchGesture { .. }
+                | WindowEvent::Resized(_)
+                | WindowEvent::Focused(_)
+        ) {
+            self.rest.input(self.clock.elapsed().as_secs_f64());
+            self.rest_hz = None;
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.frame(),
@@ -391,10 +429,19 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(w) = &self.window else { return };
+        // At rest the next frame waits its turn (anything the player does brings it sooner);
+        // otherwise each frame is drawn as the screen takes it.
+        if let (Some(hz), Some(last)) = (self.rest_hz, self.last_drawn) {
+            let next = last + std::time::Duration::from_secs_f32(1.0 / hz);
+            if Instant::now() < next {
+                el.set_control_flow(ControlFlow::WaitUntil(next));
+                return;
+            }
         }
+        el.set_control_flow(ControlFlow::Wait);
+        w.request_redraw();
     }
 }
 

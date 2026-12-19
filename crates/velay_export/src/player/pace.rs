@@ -33,6 +33,49 @@ pub enum Rest {
 /// The rate while nothing on screen changes: the frames only keep the game ticking and ready.
 pub const STILL_HZ: f32 = 10.0;
 
+/// Untouched this long, with the scene settled as long, the game rests.
+pub const REST_AFTER_S: f64 = 2.0;
+
+/// Decides when a game is at rest, for any host: from when the player last did something and
+/// what the renderer said of each frame (`FrameStats::settled`, `unchanged`). Times are seconds
+/// on any steady clock.
+#[derive(Clone, Debug, Default)]
+pub struct RestWatch {
+    last_input: f64,
+    settled_since: Option<f64>,
+    unchanged_since: Option<f64>,
+}
+
+impl RestWatch {
+    /// The player did something (a touch, a key, the pointer moved): not at rest until
+    /// [`REST_AFTER_S`] have passed.
+    pub fn input(&mut self, now: f64) {
+        self.last_input = now;
+    }
+
+    /// A frame was drawn: whether its scene was settled and its whole picture unchanged.
+    /// Returns how the game rests now (`None`: at its full rate).
+    pub fn frame(&mut self, settled: bool, unchanged: bool, now: f64) -> Option<Rest> {
+        for (on, since) in [(settled, &mut self.settled_since), (unchanged, &mut self.unchanged_since)] {
+            if on {
+                since.get_or_insert(now);
+            } else {
+                *since = None;
+            }
+        }
+        let long = |since: Option<f64>| since.is_some_and(|t| now - t >= REST_AFTER_S);
+        if now - self.last_input < REST_AFTER_S {
+            None
+        } else if long(self.unchanged_since) {
+            Some(Rest::Still)
+        } else if long(self.settled_since) {
+            Some(Rest::Moving)
+        } else {
+            None
+        }
+    }
+}
+
 impl Rest {
     /// Frames a second while resting so, on a device that can show `cap`.
     pub fn hz(self, cap: f32) -> f32 {
@@ -295,6 +338,26 @@ mod tests {
         let mut p = Pacer::default();
         assert_eq!(p.set_cap(120.0, 0.0), Some(120.0));
         (p, 0.0)
+    }
+
+    #[test]
+    fn rest_comes_after_two_quiet_seconds_and_goes_at_once() {
+        let mut w = RestWatch::default();
+        w.input(0.0);
+        // Settled, but touched too recently.
+        assert_eq!(w.frame(true, false, 1.0), None);
+        assert_eq!(w.frame(true, false, 2.5), None, "settled since 1.0: not yet two seconds");
+        assert_eq!(w.frame(true, false, 3.1), Some(Rest::Moving));
+        assert_eq!(w.frame(true, true, 3.2), Some(Rest::Moving), "unchanged only since 3.2");
+        assert_eq!(w.frame(true, true, 5.3), Some(Rest::Still));
+        // Something moves: awake on that frame.
+        assert_eq!(w.frame(false, false, 5.4), None);
+        assert_eq!(w.frame(true, true, 6.0), None);
+        // A touch, with everything still.
+        assert_eq!(w.frame(true, true, 8.1), Some(Rest::Still));
+        w.input(8.2);
+        assert_eq!(w.frame(true, true, 8.3), None);
+        assert_eq!(w.frame(true, true, 10.3), Some(Rest::Still));
     }
 
     #[test]

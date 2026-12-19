@@ -28,7 +28,7 @@
 //! ```
 
 use super::input::{InputState, TouchPhase};
-use super::pace::{Pacer, Rest};
+use super::pace::{Pacer, RestWatch};
 use super::{Bundle, Screen, Session};
 use anyhow::{Context, Result};
 use std::ffi::{CStr, c_char, c_void};
@@ -57,13 +57,8 @@ pub struct Embedded {
     last_frame: Option<f64>,
     /// When the player last touched the screen (or a pointer moved), and since when the frames
     /// have been settled ([`velay_render::FrameStats::settled`]): together they decide rest.
-    last_input: f64,
-    settled_since: Option<f64>,
-    unchanged_since: Option<f64>,
+    rest: RestWatch,
 }
-
-/// Untouched this long, with the scene settled as long, the game rests ([`Pacer::set_rest`]).
-const REST_AFTER_S: f64 = 2.0;
 
 impl Embedded {
     /// Starts `game` from the project in `bundle_dir`, drawing into the `CAMetalLayer` at `layer`.
@@ -109,9 +104,7 @@ impl Embedded {
             },
             clock: web_time::Instant::now(),
             last_frame: None,
-            last_input: 0.0,
-            settled_since: None,
-            unchanged_since: None,
+            rest: RestWatch::default(),
         })
     }
 
@@ -131,23 +124,7 @@ impl Embedded {
         // At rest when nothing has been touched and nothing in the scene has moved for a while;
         // anything that moves wakes it on the frame it moves (a touch wakes it at once).
         let stats = &self.screen.renderer.stats;
-        for (on, since) in [(stats.settled, &mut self.settled_since), (stats.unchanged, &mut self.unchanged_since)] {
-            if on {
-                since.get_or_insert(now);
-            } else {
-                *since = None;
-            }
-        }
-        let long = |since: Option<f64>| since.is_some_and(|t| now - t >= REST_AFTER_S);
-        let rest = if now - self.last_input < REST_AFTER_S {
-            None
-        } else if long(self.unchanged_since) {
-            Some(Rest::Still)
-        } else if long(self.settled_since) {
-            Some(Rest::Moving)
-        } else {
-            None
-        };
+        let rest = self.rest.frame(stats.settled, stats.unchanged, now);
         let changed = self.pacer.set_rest(rest, now);
         self.apply_rate(changed);
         self.session.set_pace(self.pacer.rate(), self.pacer.cap(), self.pacer.falls());
@@ -309,7 +286,7 @@ impl Embedded {
     /// it, and rest waits its time again.
     fn woken(&mut self) {
         let now = self.clock.elapsed().as_secs_f64();
-        self.last_input = now;
+        self.rest.input(now);
         let changed = self.pacer.set_rest(None, now);
         self.apply_rate(changed);
     }

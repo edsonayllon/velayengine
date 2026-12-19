@@ -227,7 +227,8 @@ impl Session {
         if !hz.is_finite() {
             return;
         }
-        self.tick_hz = hz.clamp(30.0, 240.0);
+        // Down to 24, a resting rate on a 120 Hz screen, so each frame there shows one tick.
+        self.tick_hz = hz.clamp(24.0, 240.0);
         self.apply_tick_hz();
     }
 

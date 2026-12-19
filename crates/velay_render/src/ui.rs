@@ -201,8 +201,9 @@ impl Atlas {
 }
 
 pub(crate) struct UiPass {
-    /// The screen UI's signature last frame, and whether this frame's was the same.
-    screen_signature: u64,
+    /// The screen UI's signature last frame, a layer each (a frame with a backdrop draws two),
+    /// and whether the layer just drawn was the same.
+    screen_signature: [u64; 3],
     screen_same: bool,
     /// Whether files a layout reads can change while the game runs (see [`LAID_FRESH`]).
     pub watch_files: bool,
@@ -516,7 +517,7 @@ impl UiPass {
             },
             fonts: Fonts::default(),
             watch_files: true,
-            screen_signature: 0,
+            screen_signature: [0; 3],
             screen_same: false,
             quads: Vec::new(),
             batches: Vec::new(),
@@ -1098,13 +1099,14 @@ impl UiPass {
     ) {
         self.prepare(gpu, res, world, None, layer, w as f32, h as f32);
         let signature = Self::signature_of(res, w, h, &self.quads, &self.batches, &self.kept);
-        self.screen_same = signature == self.screen_signature;
-        self.screen_signature = signature;
+        let last = &mut self.screen_signature[layer as usize];
+        self.screen_same = signature == *last;
+        *last = signature;
         self.draw_kept(gpu, res, format, timer, "ui");
         self.flush(gpu, res, enc, target, format, w, h, timer, "ui");
     }
 
-    /// Whether the screen UI drawn this frame was the same as the last frame's, to the quad.
+    /// Whether the layer of screen UI just drawn was the same as the last frame's, to the quad.
     pub fn screen_unchanged(&self) -> bool {
         self.screen_same
     }
