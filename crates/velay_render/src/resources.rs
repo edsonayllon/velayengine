@@ -200,6 +200,9 @@ pub(crate) struct Resources {
     /// Goes up whenever a model id comes to mean other geometry (a model added, replaced or
     /// dropped), for whoever keeps something drawn from models between frames.
     pub model_epoch: u64,
+    /// Goes up whenever a texture, a material's set of maps or the morph targets change, for
+    /// whoever keeps a frame drawn from them (`Renderer`'s still frame).
+    pub content_epoch: u64,
     textures: Vec<Option<GpuTexture>>,
     free_textures: Vec<u32>,
     /// Render-target textures by key (world-space UI panels, keyed by entity).
@@ -351,6 +354,7 @@ impl Resources {
             models: Vec::new(),
             free_models: Vec::new(),
             model_epoch: 0,
+            content_epoch: 0,
             textures: Vec::new(),
             free_textures: Vec::new(),
             targets: FxHashMap::default(),
@@ -423,6 +427,7 @@ impl Resources {
             }
         };
         self.set_of.insert(maps, id);
+        self.content_epoch += 1;
         id
     }
 
@@ -696,6 +701,7 @@ impl Resources {
         }
         self.morph_buf = morph_buffer(device, &packed);
         self.morph_generation += 1;
+        self.content_epoch += 1;
     }
 
     fn replace_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u32, data: &ModelData) {
@@ -847,6 +853,7 @@ impl Resources {
             && (id as usize) < self.textures.len()
             && self.textures[id as usize].take().is_some()
         {
+            self.content_epoch += 1;
             self.free_textures.push(id);
             // Sets that bind it go too; their ids are reused by whatever set comes next.
             for (sid, slot) in self.sets.iter_mut().enumerate() {
@@ -992,6 +999,7 @@ impl Resources {
         img: &image::RgbaImage,
         linear: bool,
     ) -> u32 {
+        self.content_epoch += 1;
         let (w, h) = img.dimensions();
         let levels = 32 - w.max(h).max(1).leading_zeros();
         let tex = device.create_texture(&wgpu::TextureDescriptor {

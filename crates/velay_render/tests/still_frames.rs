@@ -1,0 +1,192 @@
+//! A still view's scene is kept and copied back (`Environment::still_frames`): the frames that
+//! reuse it are the same to the pixel as frames drawn whole, and anything that changes what the
+//! scene passes read (a mesh moving, the camera turning, the environment) draws it again.
+
+mod common;
+
+use common::*;
+use glam::Vec3;
+use image::RgbaImage;
+use serde_json::json;
+use velay_core::{DepthOfField, Op, World, ops::apply_batch};
+use velay_render::{Gpu, Renderer, View, wgpu};
+
+const W: u32 = 480;
+const H: u32 = 300;
+
+/// A sunlit floor with a ball on it, a stone wall far behind it, and particles drifting
+/// between them: shadow maps, the lens and particles over the kept scene, as a garden has.
+fn garden() -> World {
+    let ops: Vec<Op> = serde_json::from_value(json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": {
+            "sky_zenith": [0.2, 0.3, 0.5], "sky_horizon": [0.5, 0.5, 0.5], "ground": [0.1, 0.1, 0.1],
+            "ambient_intensity": 0.6, "edge_samples": 2}}},
+        {"op": "spawn", "name": "sun", "components": {"Light": {"intensity": 3.0}, "Transform": {"rotation": [-40, 30, 0]}}},
+        {"op": "spawn", "name": "floor", "components": {"MeshRenderer": {"mesh": {"shape": "plane", "size": [60, 60]}, "material": {"base_color": [0.5, 0.45, 0.4, 1]}}}},
+        {"op": "spawn", "name": "ball", "components": {"Transform": {"translation": [0, 1, 0]},
+            "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 1.0}, "material": {"base_color": [0.9, 0.9, 0.9, 1]}}}},
+        {"op": "spawn", "name": "wall", "components": {"Transform": {"translation": [0, 3, -20]},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [40, 6, 0.5]}, "material": {"base_color": [0.3, 0.3, 0.32, 1]}}}},
+        {"op": "spawn", "name": "motes", "components": {"Transform": {"translation": [0, 2, -8]}, "ParticleEmitter": {
+            "max": 40, "lifetime": 6.0, "shape": "disc", "radius": 4.0, "speed": [0.1, 0.2],
+            "size": [0.3, 0.6], "color": [1.0, 0.9, 0.6, 0.8], "color_end": [1.0, 0.9, 0.6, 0.0], "age": 3.0}}},
+    ]))
+    .unwrap();
+    let mut w = World::new();
+    apply_batch(&mut w, &ops).unwrap();
+    w
+}
+
+/// Five metres from the ball, focused on it: the wall behind goes soft.
+fn camera() -> View {
+    let mut v = View::look_at(Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, 1.0, 0.0), 50.0);
+    v.depth_of_field = DepthOfField { blur: 0.02, distance: 5.0, depth: 1.0, samples: 0 };
+    v
+}
+
+fn patch(w: &mut World, op: serde_json::Value) {
+    let ops: Vec<Op> = serde_json::from_value(json!([op])).unwrap();
+    apply_batch(w, &ops).unwrap();
+}
+
+/// A frame drawn as a window draws it (`render`), read back.
+struct Screen {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl Screen {
+    fn new(gpu: &Gpu) -> Screen {
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        Screen { tex, view }
+    }
+
+    fn frame(&self, r: &mut Renderer, gpu: &Gpu, w: &World, v: &View) {
+        r.render(gpu, w, v, &self.view, wgpu::TextureFormat::Rgba8UnormSrgb, W, H);
+    }
+
+    fn read(&self, gpu: &Gpu) -> RgbaImage {
+        let row = W * 4;
+        let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (padded * H) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            self.tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(H) },
+            },
+            wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        );
+        gpu.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        let data = buf.slice(..).get_mapped_range().unwrap();
+        let mut img = RgbaImage::new(W, H);
+        for y in 0..H {
+            let src = &data[(y * padded) as usize..(y * padded + row) as usize];
+            img.as_mut()[(y * row) as usize..((y + 1) * row) as usize].copy_from_slice(src);
+        }
+        img
+    }
+}
+
+#[test]
+fn a_still_view_is_kept_and_is_the_same_to_the_pixel() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = garden();
+    let view = camera();
+    let screen = Screen::new(&gpu);
+
+    // The first frame draws the scene, the second draws it and keeps it, the third copies it.
+    screen.frame(&mut r, &gpu, &w, &view);
+    assert!(!r.stats.still && r.stats.draw_calls > 0, "{:?}", r.stats);
+    screen.frame(&mut r, &gpu, &w, &view);
+    assert!(!r.stats.still, "{:?}", r.stats);
+    screen.frame(&mut r, &gpu, &w, &view);
+    assert!(r.stats.still, "the third still frame reuses the scene: {:?}", r.stats);
+    assert_eq!((r.stats.draw_calls, r.stats.shadow_passes), (0, 0), "{:?}", r.stats);
+    assert!(r.stats.particles > 0, "particles are drawn over it every frame: {:?}", r.stats);
+    let kept = screen.read(&gpu);
+
+    // The same frame drawn whole (a capture never reuses one).
+    let whole = r.capture(&gpu, &w, &view, W, H).unwrap();
+    assert!(!r.stats.still, "{:?}", r.stats);
+    kept.save(out_dir().join("still_kept.png")).unwrap();
+    whole.save(out_dir().join("still_whole.png")).unwrap();
+    let differ = kept.pixels().zip(whole.pixels()).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "a kept frame must match a whole one to the pixel ({differ} pixels differ)");
+
+    // Anything the scene is drawn from that changes draws it again: a mesh moving...
+    for _ in 0..3 {
+        screen.frame(&mut r, &gpu, &w, &view);
+    }
+    assert!(r.stats.still);
+    patch(&mut w, json!({"op": "patch", "entity": "ball", "component": "Transform", "value": {"translation": [0.3, 1, 0]}}));
+    screen.frame(&mut r, &gpu, &w, &view);
+    assert!(!r.stats.still && r.stats.draw_calls > 0, "a moved mesh: {:?}", r.stats);
+    let moved = screen.read(&gpu);
+    assert_ne!(moved, kept, "the moved ball shows");
+    // ...the camera turning...
+    for _ in 0..3 {
+        screen.frame(&mut r, &gpu, &w, &view);
+    }
+    assert!(r.stats.still);
+    let mut turned = view.clone();
+    turned.eye.x += 0.2;
+    screen.frame(&mut r, &gpu, &w, &turned);
+    assert!(!r.stats.still, "a turned camera: {:?}", r.stats);
+    // ...a light changing...
+    for _ in 0..3 {
+        screen.frame(&mut r, &gpu, &w, &turned);
+    }
+    assert!(r.stats.still);
+    patch(&mut w, json!({"op": "patch", "entity": "sun", "component": "Light", "value": {"intensity": 2.0}}));
+    screen.frame(&mut r, &gpu, &w, &turned);
+    assert!(!r.stats.still, "a changed light: {:?}", r.stats);
+    // ...or the environment.
+    for _ in 0..3 {
+        screen.frame(&mut r, &gpu, &w, &turned);
+    }
+    assert!(r.stats.still);
+    patch(&mut w, json!({"op": "patch", "entity": "env", "component": "Environment", "value": {"ambient_intensity": 0.5}}));
+    screen.frame(&mut r, &gpu, &w, &turned);
+    assert!(!r.stats.still, "a changed environment: {:?}", r.stats);
+}
+
+#[test]
+fn still_frames_off_draws_every_frame_whole() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = garden();
+    patch(&mut w, json!({"op": "patch", "entity": "env", "component": "Environment", "value": {"still_frames": false}}));
+    let view = camera();
+    let screen = Screen::new(&gpu);
+    for _ in 0..5 {
+        screen.frame(&mut r, &gpu, &w, &view);
+        assert!(!r.stats.still && r.stats.draw_calls > 0, "{:?}", r.stats);
+    }
+    // And the renderer's own switch, for a host that measures.
+    let w = garden();
+    r.set_still_frames(false);
+    for _ in 0..5 {
+        screen.frame(&mut r, &gpu, &w, &view);
+        assert!(!r.stats.still, "{:?}", r.stats);
+    }
+}

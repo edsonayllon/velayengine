@@ -141,6 +141,9 @@ pub struct FrameStats {
     pub shadow_passes: u32,
     /// Draw calls in the mirrored (planar reflection) view.
     pub mirror_draw_calls: u32,
+    /// The scene was the one kept from the frames before (see [`Renderer::set_still_frames`]):
+    /// nothing up to the lens was drawn, only what lies over it.
+    pub still: bool,
     /// Meshes in the ray-traced scene this frame (0 when nothing is traced: the world doesn't
     /// ask for it, or the device has no ray queries).
     pub traced_instances: u32,
@@ -281,7 +284,69 @@ struct Targets {
     /// As [`MirrorTargets::hdr_msaa`].
     hdr_msaa: Option<wgpu::TextureView>,
     hdr_resolve: wgpu::TextureView,
+    /// The texture behind `hdr_resolve`, which a still frame is copied out of and back into.
+    hdr_texture: wgpu::Texture,
     depth: wgpu::TextureView,
+}
+
+/// The lit scene of a still view: the frame up to and including the lens, before particles,
+/// sprites and the UI are drawn over it. Most frames of a puzzle, a board or a menu over a scene
+/// show the same world from the same place, and redrawing it each time is most of what such a
+/// game costs a phone in heat. A frame whose every input to those passes is the same, to the
+/// byte, as the last one's copies the kept image back instead.
+#[derive(Default)]
+struct Still {
+    /// Every byte the passes up to the lens read, for the last frame drawn.
+    key: Vec<u8>,
+    /// This frame's, built and compared before anything is drawn.
+    next: Vec<u8>,
+    env: Option<Environment>,
+    view: Option<View>,
+    /// `image` holds the frame drawn from `key`.
+    kept: bool,
+    image: Option<(wgpu::Texture, (u32, u32))>,
+}
+
+/// What a frame does with the still scene.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StillStep {
+    /// Draw it: something changed since the last frame (or keeping is off).
+    Draw,
+    /// Draw it and keep it: the second frame in a row from the same inputs.
+    Keep,
+    /// Copy the kept image back: nothing it was drawn from has changed.
+    Reuse,
+}
+
+impl Still {
+    fn forget(&mut self) {
+        self.key.clear();
+        self.env = None;
+        self.view = None;
+        self.kept = false;
+    }
+
+    /// Compares this frame's inputs (`next`, `env`, `view`) with the last frame's, and makes
+    /// them the last frame's.
+    fn step(&mut self, env: &Environment, view: &View) -> StillStep {
+        let same = !self.key.is_empty()
+            && self.key == self.next
+            && self.env.as_ref() == Some(env)
+            && self.view.as_ref() == Some(view);
+        if same {
+            return if self.kept { StillStep::Reuse } else { StillStep::Keep };
+        }
+        std::mem::swap(&mut self.key, &mut self.next);
+        self.env = Some(env.clone());
+        self.view = Some(view.clone());
+        self.kept = false;
+        StillStep::Draw
+    }
+}
+
+/// Appends a value's bytes to a still frame's key.
+fn put<T: bytemuck::NoUninit>(key: &mut Vec<u8>, v: &T) {
+    key.extend_from_slice(bytemuck::bytes_of(v));
 }
 
 /// A growable GPU storage buffer; bind groups that use it are rebuilt when it grows.
@@ -468,6 +533,10 @@ pub struct Renderer {
     /// What each shadow map layer was last drawn from ([`shadow_print`]): a layer whose casters
     /// and fit are the same this frame is kept as it is, not drawn again.
     shadow_drawn: [Option<u64>; CASCADES],
+    /// The lit scene of a still view, kept for the frames that would draw it again.
+    still: Still,
+    /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
+    still_on: bool,
     shadow_array: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     targets: Option<Targets>,
@@ -934,6 +1003,8 @@ impl Renderer {
             shadow_bg: None,
             shadow_layers,
             shadow_drawn: [None; CASCADES],
+            still: Still::default(),
+            still_on: true,
             shadow_array,
             shadow_sampler,
             targets: None,
@@ -1110,7 +1181,21 @@ impl Renderer {
                 .create_view(&Default::default())
         };
         let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let hdr_resolve = tex("hdr", HDR_FORMAT, 1, ra | wgpu::TextureUsages::TEXTURE_BINDING);
+        // Copied out of and back into for a still frame (`Still`).
+        let hdr_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: ra
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let hdr_resolve = hdr_texture.create_view(&Default::default());
         self.post.resize(device, &hdr_resolve, w, h);
         // Sampleable for SSAO; it is only stored when SSAO is on.
         let depth = tex("depth", DEPTH_FORMAT, samples, ra | wgpu::TextureUsages::TEXTURE_BINDING);
@@ -1118,7 +1203,9 @@ impl Renderer {
         self.particles.resize(device, &depth);
         self.dof.resize(device, &hdr_resolve, &depth, w, h);
         let hdr_msaa = (samples > 1).then(|| tex("hdr msaa", HDR_FORMAT, samples, ra));
-        self.targets = Some(Targets { size: (w, h), samples, hdr_msaa, hdr_resolve, depth });
+        self.targets = Some(Targets { size: (w, h), samples, hdr_msaa, hdr_resolve, hdr_texture, depth });
+        // New targets hold nothing: the depth a kept frame's particles read is gone with them.
+        self.still.forget();
     }
 
     /// Gathers every visible `MeshRenderer` into instances grouped by (model, part, texture).
@@ -2187,7 +2274,75 @@ impl Renderer {
             );
         }
 
+        // ----- the still scene: is this frame's the one kept? -----
+        // Kept only for a lit, flat frame that draws through the HDR image, with every mesh
+        // loaded, no splats (sorted per frame) and no world-space panel drawn again this frame.
+        let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
+        let keepable = self.still_on
+            && env.still_frames
+            && self.stereo.is_none()
+            && self.debug == DebugView::Lit
+            && !direct
+            && !backdrop
+            && missing == 0
+            && self.splats.is_empty()
+            && self.ui.panels_redrawn() == 0;
+        let still = if keepable {
+            let k = &mut self.still.next;
+            k.clear();
+            for v in [width, height, self.samples, mirror_samples, features as u32, particle_count.min(1)] {
+                put(k, &v);
+            }
+            for v in [dof_on, ssao_on, tracing] {
+                put(k, &(v as u8));
+            }
+            put(k, &trace_size.unwrap_or((0, 0)).0);
+            put(k, &trace_size.unwrap_or((0, 0)).1);
+            for v in [self.res.model_epoch, self.res.content_epoch, self.res.morph_generation] {
+                put(k, &v);
+            }
+            // The frame's uniform holds the camera, the sun and its cascades, the lamps, the sky
+            // and the water's clock (so rippling water is never still).
+            put(k, &frame);
+            if let Some((mf, size)) = &mirror_frame {
+                put(k, mf);
+                put(k, &size.0);
+                put(k, &size.1);
+            }
+            k.extend_from_slice(bytemuck::cast_slice(&s.instances));
+            k.extend_from_slice(bytemuck::cast_slice(&s.joints));
+            for p in 0..PASSES {
+                put(k, &(s.pass_indices[p].len() as u32));
+                k.extend_from_slice(bytemuck::cast_slice(&s.pass_indices[p]));
+                put(k, &(s.pass_draws[p].len() as u32));
+                for d in &s.pass_draws[p] {
+                    for v in [d.bucket, d.first, d.count, d.clipped as u32] {
+                        put(k, &v);
+                    }
+                }
+            }
+            for b in &s.buckets {
+                for v in [b.model, b.part as u32, b.set, b.skinned as u32, b.cut as u32, b.maps as u32, b.panel as u32] {
+                    put(k, &v);
+                }
+            }
+            for list in [&s.mirror_parts, &s.catcher_parts, &s.silhouette_parts] {
+                put(k, &(list.len() as u32));
+                for &(model, part, inst) in list.iter() {
+                    for v in [model, part as u32, inst] {
+                        put(k, &v);
+                    }
+                }
+            }
+            self.still.step(&env, view)
+        } else {
+            self.still.forget();
+            StillStep::Draw
+        };
+        let reuse = still == StillStep::Reuse;
+
         let mut stats = FrameStats {
+            still: reuse,
             missing_meshes: missing,
             splats: splat_count,
             particles: particle_count,
@@ -2199,7 +2354,7 @@ impl Renderer {
         let shadow_bg = self.shadow_bg.as_ref().unwrap();
 
         // ----- shadow cascades -----
-        for c in 0..if second_eye { 0 } else { CASCADES } {
+        for c in 0..if second_eye || reuse { 0 } else { CASCADES } {
             // A layer that would be drawn from just what it already holds is left alone: with
             // the camera and the world still, that is every layer, every frame.
             let print = shadow_print(s, res, cascades.as_ref(), c);
@@ -2239,6 +2394,7 @@ impl Renderer {
         // ----- traced light -----
         // The camera's view in depth only at the trace's size, then the trace reads it.
         if trace_size.is_some()
+            && !reuse
             && let (Some(trace), Some(scene)) = (&self.trace, &self.rt)
         {
             {
@@ -2316,6 +2472,7 @@ impl Renderer {
 
         // ----- mirrored view -----
         if mirror_frame.is_some()
+            && !reuse
             && let Some(mt) = &self.mirror_targets
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2378,9 +2535,15 @@ impl Renderer {
         // ----- main pass -----
         // Contact shadows rebuild positions from a perspective depth: left out of an
         // orthographic view.
-        let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
         let targets = self.targets.as_ref().unwrap();
-        {
+        if reuse && let Some((image, size)) = &self.still.image {
+            enc.copy_texture_to_texture(
+                image.as_image_copy(),
+                targets.hdr_texture.as_image_copy(),
+                wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            );
+        }
+        if !reuse {
             // A direct frame draws into the target (through its own multisampled image).
             let direct_msaa = self.direct_msaa.as_ref().filter(|_| direct && self.samples > 1).map(|d| &d.3);
             let (color, resolve) = if !direct {
@@ -2534,7 +2697,7 @@ impl Renderer {
         }
 
         // ----- contact shadows between assets -----
-        if ssao_on {
+        if ssao_on && !reuse {
             let proj = view.proj_matrix(aspect);
             self.ssao.run(
                 &gpu.queue,
@@ -2553,9 +2716,34 @@ impl Renderer {
         }
 
         // ----- the background out of focus, before the particles (each spread by its own blur) -----
-        if dof_on {
+        if dof_on && !reuse {
             let lens = crate::dof::DofParams { near: view.near, far: view.far, lens: view.depth_of_field };
             self.dof.run(&gpu.queue, &mut enc, &targets.hdr_resolve, &lens, &self.timer);
+        }
+
+        // ----- the second frame in a row from the same inputs: keep the scene -----
+        if still == StillStep::Keep {
+            let size = targets.size;
+            if self.still.image.as_ref().is_none_or(|(_, s)| *s != size) {
+                let image = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("still scene"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.still.image = Some((image, size));
+            }
+            let (image, _) = self.still.image.as_ref().unwrap();
+            enc.copy_texture_to_texture(
+                targets.hdr_texture.as_image_copy(),
+                image.as_image_copy(),
+                wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            );
+            self.still.kept = true;
         }
 
         // ----- particles over the lit frame, before it is exposed and bloomed -----
@@ -2876,6 +3064,18 @@ impl Renderer {
     }
 
     /// Renders offscreen and reads the pixels back: how agents see the world.
+    /// Whether a still view's scene is kept and copied back, not drawn again (on by default).
+    /// A frame whose every input up to the lens is the same as the last frame's (the camera, the
+    /// world's meshes, lights, environment and resources) draws only what lies over it:
+    /// particles, the tone mapping, sprites and the UI. The picture is the same to the pixel.
+    /// Off, every frame draws the whole scene (for measuring what that costs).
+    pub fn set_still_frames(&mut self, on: bool) {
+        self.still_on = on;
+        if !on {
+            self.still.forget();
+        }
+    }
+
     pub fn capture(
         &mut self,
         gpu: &Gpu,
@@ -2897,8 +3097,10 @@ impl Renderer {
             view_formats: &[],
         });
         let view_tex = tex.create_view(&Default::default());
-        // A capture is one picture, and reports what its whole frame costs: shadow maps included.
+        // A capture is one picture, and reports what its whole frame costs: shadow maps and
+        // the scene included, never a still frame kept from before.
         self.shadow_drawn = [None; CASCADES];
+        self.still.forget();
         self.render(gpu, world, view, &view_tex, format, width, height);
         let image = readback(gpu, &tex, width, height);
         self.finish_timing(device);
@@ -2936,6 +3138,7 @@ impl Renderer {
             // Each frame draws its shadow maps, as a frame does while anything moves: a run of
             // one still frame would otherwise be timed without them.
             self.shadow_drawn = [None; CASCADES];
+            self.still.forget();
             self.render(gpu, world, view, &view_tex, format, width, height);
             self.timer.wait(device);
             times.extend(self.timer.take());

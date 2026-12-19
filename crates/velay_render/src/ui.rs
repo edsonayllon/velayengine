@@ -1163,6 +1163,12 @@ impl UiPass {
         (std::mem::take(&mut self.panel_layout_ms), std::mem::take(&mut self.panel_paint_ms))
     }
 
+    /// World-space panels drawn again since the counts were last taken (this frame's, while it
+    /// is drawn).
+    pub fn panels_redrawn(&self) -> u32 {
+        self.panels_redrawn
+    }
+
     pub fn take_panel_counts(&mut self) -> (u32, u32, u32) {
         let out = (self.panels_redrawn, self.panels_kept, self.panels_partial);
         self.panels_redrawn = 0;

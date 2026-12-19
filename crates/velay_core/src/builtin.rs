@@ -882,6 +882,13 @@ pub struct Environment {
     /// values count as 4, and 2 falls back to 4 on a device that can't do it.
     #[serde(skip_serializing_if = "is_four")]
     pub edge_samples: u32,
+    /// A frame that would draw the same scene from the same place as the frame before copies the
+    /// one it drew instead, and draws only what lies over it: particles, sprites and the UI.
+    /// The picture is the same to the pixel, and a still view costs the GPU a fraction (on a
+    /// phone, most of a puzzle's frames, and most of its heat). Off, every frame draws the whole
+    /// scene: for tools that measure what a frame costs while the view moves.
+    #[serde(skip_serializing_if = "is_true")]
+    pub still_frames: bool,
     /// Passthrough only, on a headset whose cameras the game may read: the real room blurred
     /// away from a point of focus, as a camera's shallow depth of field does (see [`RoomBlur`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1044,6 +1051,7 @@ impl Default for Environment {
             render_scale: 1.0,
             soft_shadows: true,
             edge_samples: 4,
+            still_frames: true,
             room_blur: None,
         }
     }
