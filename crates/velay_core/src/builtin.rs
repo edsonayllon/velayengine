@@ -396,11 +396,17 @@ pub struct Veins {
     pub amount: f32,
     /// The spacing of the main veins, in metres.
     pub scale: f32,
+    /// Drawn as broad, soft-edged patches instead of lines: drifts of colour across a surface,
+    /// such as the dry, yellower grass and the deeper green that mottle a hillside. `color` then
+    /// multiplies the surface where the patches lie (above 1 lightens it), and `scale` is about
+    /// the breadth of one patch, in metres. The pattern is solid and laid out in world space, as
+    /// the veins are.
+    pub patches: bool,
 }
 
 impl Default for Veins {
     fn default() -> Self {
-        Veins { color: [0.32, 0.35, 0.38], amount: 0.6, scale: 1.0 }
+        Veins { color: [0.32, 0.35, 0.38], amount: 0.6, scale: 1.0, patches: false }
     }
 }
 

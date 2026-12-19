@@ -115,7 +115,8 @@ struct InstanceData {
     /// `Material::veins`: rgb colour, a strength (0 = none)
     veins: [f32; 4],
     /// x the veins' spacing in metres, y how much of the surface is left out (1 - opacity), z the
-    /// point and spot lights that reach this instance, one bit a light (a whole number)
+    /// point and spot lights that reach this instance, one bit a light (a whole number), w 1
+    /// when the veins are drawn as patches (`Veins::patches`)
     veins_shape: [f32; 4],
 }
 
@@ -1445,12 +1446,12 @@ impl Renderer {
             let tint = r.material.tint;
             let (veins, veins_shape) = match &r.material.veins {
                 Some(v) if v.amount > 0.0 => {
-                    ([v.color[0], v.color[1], v.color[2], v.amount.min(1.0)], [v.scale.max(1e-3), 0.0, 0.0, 0.0])
+                    ([v.color[0], v.color[1], v.color[2], v.amount.min(1.0)], [v.scale.max(1e-3), 0.0, 0.0, if v.patches { 1.0 } else { 0.0 }])
                 }
                 _ => ([0.0; 4], [0.0; 4]),
             };
             let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
-            let veins_shape = [veins_shape[0], left_out, 0.0, 0.0];
+            let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
             // Rays hit this entity's static parts as they stand: not a morphed shape, and not
             // the holes of a cut-out.
             let in_rays = traced.is_some()

@@ -344,6 +344,16 @@ fn veined(base: vec3f, p: vec3f, veins: vec4f) -> vec3f {
     return mix(stone, veins.rgb, clamp((line + stain) * veins.a, 0.0, 1.0));
 }
 
+// `base` mottled with broad, soft-edged patches at `p` (in patch breadths), as dry and lush grass
+// drift across a hillside (Material::veins with `patches`): the main veins' wander and the fine
+// ones', both noise over several octaves, so the patches are irregular and ragged at the edge,
+// and `veins.rgb` multiplying the surface where they lie.
+fn patched(base: vec3f, p: vec3f, veins: vec4f) -> vec3f {
+    let field = textureSampleLevel(vein_noise, vein_sampler, p * 0.25, 0.0);
+    let t = smoothstep(0.42, 0.58, field.r * 0.65 + field.g * 0.35);
+    return base * mix(vec3f(1.0), veins.rgb, t * veins.a);
+}
+
 // A surface channel for lookdev sheets (`Renderer::debug`), written as display values that the
 // post pass passes through untouched. `curv` is the screen-space change of the normal per metre.
 fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, occlusion: f32, curv: f32) -> vec4f {
@@ -514,7 +524,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // </if cut>
     var base = albedo.rgb;
     if (inst.veins.a > 0.0) {
-        base = veined(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
+        if (inst.veins_shape.w > 0.5) {
+            base = patched(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
+        } else {
+            base = veined(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
+        }
     }
     let emissive = inst.emissive_metallic.rgb * emissive_tex_c;
     let occlusion = orm.r;
