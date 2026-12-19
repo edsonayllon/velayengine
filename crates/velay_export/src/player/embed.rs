@@ -18,6 +18,7 @@
 //! void  velay_embed_hover(void *h, uint32_t kind, int32_t phase, float x, float y); // Pencil/trackpad
 //! void  velay_embed_set_text_scale(void *h, float scale);  // Dynamic Type
 //! void  velay_embed_set_max_fps(void *h, float hz);  // the most the device can show now
+//! void  velay_embed_set_thermal(void *h, uint32_t state);  // 0 nominal .. 3 critical
 //! float velay_embed_frame_rate(void *h);             // what to set the display link to
 //! void  velay_embed_set_safe_area(void *h, float top, float right, float bottom, float left);  // pixels
 //! void  velay_embed_set_active(void *h, uint32_t active);  // 0 leaving the foreground, 1 back
@@ -185,6 +186,13 @@ impl Embedded {
         let now = self.clock.elapsed().as_secs_f64();
         let changed = self.pacer.set_cap(hz, now);
         self.apply_rate(changed);
+    }
+
+    /// How hot the device says it is (iOS's `ProcessInfo.ThermalState`: 0 nominal, 1 fair,
+    /// 2 serious, 3 critical), for a dev build's frame log, where a long run shows the heat
+    /// building alongside the frame times.
+    pub fn set_thermal(&mut self, state: u32) {
+        self.session.set_thermal(state.min(3) as u8);
     }
 
     /// The frames a second to show now: the host sets its display link to this.
@@ -442,6 +450,15 @@ pub unsafe fn set_safe_area_raw(h: *mut c_void, top: f32, right: f32, bottom: f3
 pub unsafe fn set_max_fps_raw(h: *mut c_void, hz: f32) {
     // SAFETY: caller guarantee; null is ignored.
     unsafe { with(h, |e| e.set_max_fps(hz)) }
+}
+
+/// C entry: [`Embedded::set_thermal`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn set_thermal_raw(h: *mut c_void, state: u32) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.set_thermal(state)) }
 }
 
 /// C entry: [`Embedded::frame_rate`]; 60 for a null handle.

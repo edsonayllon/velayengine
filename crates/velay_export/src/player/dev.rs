@@ -106,16 +106,26 @@ impl Dev {
     }
 
     /// Records a frame the game just drew, for `perf.stats`: the time since the last one, the
-    /// renderer's CPU time, and GPU times by stage when a timed frame has come back.
-    pub fn frame(&mut self, renderer: &mut velay_render::Renderer, pace: Option<velay_server::FramePace>) {
+    /// renderer's CPU time and the game's ticks', GPU times by stage when a timed frame has come
+    /// back, and how hot the device says it is.
+    pub fn frame(
+        &mut self,
+        renderer: &mut velay_render::Renderer,
+        pace: Option<velay_server::FramePace>,
+        tick_ms: f32,
+        thermal: Option<u8>,
+    ) {
         let now = Instant::now();
         let interval_ms = self.last_frame.map(|t| now.duration_since(t).as_secs_f32() * 1000.0);
         self.last_frame = Some(now);
         let sample = velay_server::FrameSample {
             interval_ms,
             cpu_ms: renderer.stats.cpu_ms,
+            tick_ms,
+            still: renderer.stats.still,
             gpu: renderer.take_gpu_times(),
             pace,
+            thermal,
         };
         self.link.record_frame(sample, renderer.gpu_timing());
     }

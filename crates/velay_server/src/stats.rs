@@ -115,6 +115,15 @@ pub struct FrameSample {
     pub interval_ms: Option<f32>,
     /// CPU time the renderer took to encode the frame.
     pub cpu_ms: f32,
+    /// CPU time the game's own ticks took for this frame (all of them, when it ran more than
+    /// one): the simulation, as `cpu_ms` is the drawing.
+    pub tick_ms: f32,
+    /// How hot the device says it is, where the host can tell: 0 nominal, 1 fair, 2 serious,
+    /// 3 critical (iOS's `ProcessInfo.ThermalState`). A device slows itself from serious on.
+    /// The scene was the one kept from the frame before (`FrameStats::still`): only what lies
+    /// over it was drawn.
+    pub still: bool,
+    pub thermal: Option<u8>,
     /// A timed frame's GPU time, when one came back since the last sample (they arrive a frame
     /// or two late, so this isn't always this frame's).
     pub gpu: Option<velay_render::GpuTimes>,
@@ -161,7 +170,8 @@ impl FrameLog {
         self.ring.len()
     }
 
-    /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, gpu_ms, gpu_stages, gpu_timing, pace}`
+    /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, tick_ms, gpu_ms, gpu_stages, gpu_timing,
+    /// thermal, pace}`
     /// over the frames kept; each `*_ms` is `{p50, p95, max}`, and `late` counts the frames that
     /// took over half as long again as the usual one.
     pub fn summary(&self) -> Value {
@@ -211,9 +221,19 @@ impl FrameLog {
             "interval_ms": pct(intervals),
             "late": late,
             "cpu_ms": pct(self.ring.iter().map(|f| f.cpu_ms).collect()),
+            "tick_ms": pct(self.ring.iter().map(|f| f.tick_ms).collect()),
             "gpu_ms": pct(timed.iter().map(|g| g.frame_ms).collect()),
             "gpu_stages": stages,
             "gpu_timing": self.gpu_timing,
+            // The device's own word on its heat at the last frame, and the most it said over the
+            // frames kept; null where the host doesn't say.
+            "thermal": self.ring.back().and_then(|f| f.thermal),
+            "thermal_max": self.ring.iter().filter_map(|f| f.thermal).max(),
+            // The share of the frames kept whose scene was kept from the frame before (a still
+            // view), 0 to 1.
+            "still": if self.ring.is_empty() { 0.0 } else {
+                round3(self.ring.iter().filter(|f| f.still).count() as f64 / self.ring.len() as f64)
+            },
             // What the player asks for now (the last frame's): `hz` under `cap` means it gave
             // the fast rate up, `falls` times since it started.
             "pace": self.ring.back().and_then(|f| f.pace).map(|p| json!({"hz": p.hz, "cap": p.cap, "falls": p.falls})),
@@ -233,24 +253,30 @@ mod tests {
     #[test]
     fn a_frame_log_reports_rate_and_percentiles_over_its_window() {
         let mut log = FrameLog::default();
-        log.push(FrameSample { interval_ms: None, cpu_ms: 1.0, gpu: None, pace: None }, true);
+        log.push(FrameSample { interval_ms: None, cpu_ms: 1.0, ..Default::default() }, true);
         for i in 0..99 {
             let gpu = if i % 2 == 0 { timed(10.0 + i as f32 * 0.01, 6.0) } else { None };
-            log.push(FrameSample { interval_ms: Some(1000.0 / 72.0), cpu_ms: 2.0, gpu, pace: None }, true);
+            log.push(
+                FrameSample { interval_ms: Some(1000.0 / 72.0), cpu_ms: 2.0, tick_ms: 0.5, gpu, thermal: Some(i % 3), ..Default::default() },
+                true,
+            );
         }
         let s = log.summary();
         assert_eq!(s["frames"], 100);
         assert!((s["fps"].as_f64().unwrap() - 72.0).abs() < 0.01, "{s}");
         assert_eq!(s["cpu_ms"]["p50"], 2.0);
+        assert_eq!(s["tick_ms"]["p95"], 0.5);
+        assert_eq!((s["thermal"].as_u64(), s["thermal_max"].as_u64()), (Some(98 % 3), Some(2)));
         assert!(s["gpu_ms"]["p50"].as_f64().unwrap() > 10.0, "{s}");
         assert_eq!(s["gpu_stages"][0]["stage"], "main");
         assert_eq!(s["gpu_stages"][0]["p95"], 6.0);
         for _ in 0..FRAMES {
-            log.push(FrameSample { interval_ms: Some(16.0), cpu_ms: 1.0, gpu: None, pace: None }, false);
+            log.push(FrameSample { interval_ms: Some(16.0), cpu_ms: 1.0, ..Default::default() }, false);
         }
         let s = log.summary();
         assert_eq!((s["frames"].as_u64(), s["total"].as_u64()), (Some(FRAMES as u64), Some(100 + FRAMES as u64)));
         assert_eq!(s["gpu_ms"], Value::Null);
         assert_eq!(s["gpu_timing"], false);
+        assert_eq!(s["thermal"], Value::Null, "a host that doesn't say: {s}");
     }
 }

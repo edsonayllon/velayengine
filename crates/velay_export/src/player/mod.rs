@@ -117,6 +117,10 @@ pub struct Session {
     /// What a host that chooses its frame rate is asking for (`pace::Pacer`): the rate, the
     /// most allowed, and the times the fast rate was given up. For a dev build's frame log.
     pace: Option<(f32, f32, u32)>,
+    /// CPU time the last frame's ticks took, in milliseconds, and how hot the host says the
+    /// device is (0 nominal to 3 critical). For a dev build's frame log.
+    tick_ms: f32,
+    thermal: Option<u8>,
     /// Dev builds (`velay export --dev`): the embedded engine server's link to this game.
     #[cfg(feature = "dev")]
     dev: Option<dev::Dev>,
@@ -162,6 +166,8 @@ impl Session {
             accum: 0.0,
             tick_hz: 60.0,
             pace: None,
+            tick_ms: 0.0,
+            thermal: None,
             #[cfg(feature = "dev")]
             dev,
             store: None,
@@ -178,12 +184,14 @@ impl Session {
         let dt = self.dt();
         let now = self.t0.elapsed().as_secs_f64();
         let mut steps = 0;
+        let ticking = Instant::now();
         while self.accum + dt <= now && steps < 8 {
             self.dev_record();
             self.schedule.step(&mut self.world);
             self.accum += dt;
             steps += 1;
         }
+        self.tick_ms = ticking.elapsed().as_secs_f32() * 1000.0;
         if steps == 8 {
             self.accum = now;
         }
@@ -197,6 +205,7 @@ impl Session {
         let dt = self.dt();
         let now = self.t0.elapsed().as_secs_f64();
         let mut steps = 0;
+        let ticking = Instant::now();
         while self.accum + dt <= now && steps < 8 {
             self.world.insert_resource(stamped(next()));
             self.dev_record();
@@ -204,6 +213,7 @@ impl Session {
             self.accum += dt;
             steps += 1;
         }
+        self.tick_ms = ticking.elapsed().as_secs_f32() * 1000.0;
         if steps == 8 {
             self.accum = now;
         }
@@ -352,8 +362,14 @@ impl Session {
         #[cfg(feature = "dev")]
         if let Some(d) = &mut self.dev {
             let pace = self.pace.map(|(hz, cap, falls)| velay_server::FramePace { hz, cap, falls });
-            d.frame(_renderer, pace);
+            d.frame(_renderer, pace, self.tick_ms, self.thermal);
         }
+    }
+
+    /// How hot the host says the device is: 0 nominal, 1 fair, 2 serious, 3 critical. For a
+    /// dev build's frame log (`perf.stats`).
+    pub fn set_thermal(&mut self, state: u8) {
+        self.thermal = Some(state.min(3));
     }
 
     /// Notes what the host's frame-rate choice stands at, for a dev build's frame log.
@@ -877,6 +893,17 @@ macro_rules! entry_points {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn velay_embed_set_active(handle: *mut ::std::ffi::c_void, active: u32) {
             unsafe { $crate::player::embed::set_active_raw(handle, active != 0) }
+        }
+
+        /// How hot the device says it is: 0 nominal, 1 fair, 2 serious, 3 critical. A dev
+        /// build logs it with each frame (`perf.stats`).
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_thermal(handle: *mut ::std::ffi::c_void, state: u32) {
+            unsafe { $crate::player::embed::set_thermal_raw(handle, state) }
         }
 
         /// The most frames a second the device can show now: the screen's rate (no more than

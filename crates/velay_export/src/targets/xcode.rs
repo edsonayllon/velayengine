@@ -194,6 +194,8 @@ final class GameView: UIView {
             fps = 60
         }
         velay_embed_set_max_fps(game, Float(max(fps, 60)))
+        // 0 nominal, 1 fair, 2 serious, 3 critical: a dev build logs it with its frames.
+        velay_embed_set_thermal(game, UInt32(device.thermalState.rawValue))
     }
 
     /// Sets the display link to the rate the game wants now: the most the device can show, or
@@ -951,6 +953,7 @@ void velay_embed_tick(void *game);
 void velay_embed_hover(void *game, uint32_t kind, int32_t phase, float x, float y);
 void velay_embed_set_text_scale(void *game, float scale);
 void velay_embed_set_max_fps(void *game, float hz);
+void velay_embed_set_thermal(void *game, uint32_t state);
 float velay_embed_frame_rate(void *game);
 void velay_embed_set_safe_area(void *game, float top, float right, float bottom, float left);
 void velay_embed_set_active(void *game, uint32_t active);
