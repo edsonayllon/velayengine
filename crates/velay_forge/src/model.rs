@@ -1,6 +1,6 @@
 //! `forge.model`: parts (SDF trees or explicit generators) → one multi-material `.glb`.
 
-use crate::generators::{Extrude, Lathe, Loft, Sweep};
+use crate::generators::{Cards, Extrude, Lathe, Loft, Sweep};
 use crate::glb::{Asset, Part, PbrMaterial};
 use crate::mesher::{box_uvs, compact, decimate, mesh_sdf};
 use crate::sdf::{Compiled, MaterialSpec, Node};
@@ -78,6 +78,9 @@ pub struct PartSpec {
     pub sweep: Option<Sweep>,
     #[serde(default)]
     pub extrude: Option<Extrude>,
+    /// Flat cut-out cards (see [`Cards`]): never decimated, never baked.
+    #[serde(default)]
+    pub cards: Option<Cards>,
     #[serde(default)]
     pub material: Option<MaterialSpec>,
     #[serde(default)]
@@ -153,6 +156,8 @@ impl<'a> AssetBuilder<'a> {
             roughness: m.roughness.clamp(0.04, 1.0),
             texture,
             subsurface: m.subsurface.clamp(0.0, 1.0),
+            emissive: m.emissive.map(|c| c.max(0.0)),
+            alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
             ..Default::default()
         });
         self.mat_keys.insert(key, i);
@@ -198,6 +203,8 @@ impl<'a> AssetBuilder<'a> {
             roughness: m.roughness.clamp(0.04, 1.0),
             texture: Some(t),
             subsurface: m.subsurface.clamp(0.0, 1.0),
+            emissive: m.emissive.map(|c| c.max(0.0)),
+            alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
             ..Default::default()
         });
         Ok(i)
@@ -234,6 +241,8 @@ impl<'a> AssetBuilder<'a> {
             normal_texture,
             orm_texture,
             subsurface: m.subsurface.clamp(0.0, 1.0),
+            emissive: m.emissive.map(|c| c.max(0.0)),
+            alpha_cutoff: m.alpha_cutoff.clamp(0.0, 1.0),
             ..Default::default()
         });
         Ok(i)
@@ -272,6 +281,8 @@ struct Raw {
     sdf: bool,
     /// SDF parts: the field, its part transform and the voxel size, for the bake.
     field: Option<(Compiled, Option<PartTransform>, f32)>,
+    /// A card part: its quads are kept whole (decimation would tear them apart).
+    cards: bool,
 }
 
 /// An SDF part's full field in model space (its part transform undone), and how far the fine
@@ -349,9 +360,10 @@ pub fn build(p: &ModelParams, project_root: Option<&Path>) -> Result<Asset> {
             part.loft.is_some(),
             part.sweep.is_some(),
             part.extrude.is_some(),
+            part.cards.is_some(),
         ];
         if given.iter().filter(|&&g| g).count() != 1 {
-            bail!("part {i} must have exactly one of sdf, lathe, loft, sweep, extrude");
+            bail!("part {i} must have exactly one of sdf, lathe, loft, sweep, extrude, cards");
         }
         let ctx = |e: anyhow::Error| e.context(format!("part {i}"));
         let mut raw = if let Some(node) = &part.sdf {
@@ -374,6 +386,7 @@ pub fn build(p: &ModelParams, project_root: Option<&Path>) -> Result<Asset> {
                 mats: c.materials.clone(),
                 sdf: true,
                 field: Some((c, part.transform.clone(), voxel)),
+                cards: false,
             }
         } else {
             // UVs stay metric after the part transform scales the mesh.
@@ -384,11 +397,13 @@ pub fn build(p: &ModelParams, project_root: Option<&Path>) -> Result<Asset> {
                 g.build_uv(uv)
             } else if let Some(g) = &part.sweep {
                 g.build_uv(uv)
+            } else if let Some(g) = &part.cards {
+                g.build()
             } else {
                 part.extrude.as_ref().unwrap().build_uv(uv)
             }
             .map_err(ctx)?;
-            Raw { mesh, ids: vec![], mats: vec![mat], sdf: false, field: None }
+            Raw { mesh, ids: vec![], mats: vec![mat], sdf: false, field: None, cards: part.cards.is_some() }
         };
         if let Some(t) = &part.transform {
             transform_mesh(&mut raw.mesh, t);
@@ -397,11 +412,12 @@ pub fn build(p: &ModelParams, project_root: Option<&Path>) -> Result<Asset> {
     }
 
     // Fit the triangle budget proportionally.
-    let total: usize = raws.iter().map(|r| r.mesh.triangle_count()).sum();
+    // Cards are never decimated and don't count against the budget.
+    let total: usize = raws.iter().filter(|r| !r.cards).map(|r| r.mesh.triangle_count()).sum();
     if let Some(budget) = p.triangle_budget
         && total > budget as usize
     {
-        for r in &mut raws {
+        for r in raws.iter_mut().filter(|r| !r.cards) {
             let target = (r.mesh.triangle_count() as f64 * budget as f64 / total as f64) as usize;
             let (m, kept) = decimate(&r.mesh, target.max(8));
             if !r.ids.is_empty() {

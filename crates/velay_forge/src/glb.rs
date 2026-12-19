@@ -31,6 +31,8 @@ pub struct PbrMaterial {
     /// Emissive map, multiplied by `emissive`.
     pub emissive_texture: Option<usize>,
     pub double_sided: bool,
+    /// Above 0: texels whose alpha is below it are cut out (`alphaMode: MASK`).
+    pub alpha_cutoff: f32,
     /// Light scattered under the surface, 0..1 (skin). Written as `extras.subsurface`; the
     /// renderer softens and warms the terminator by it.
     pub subsurface: f32,
@@ -49,6 +51,7 @@ impl Default for PbrMaterial {
             orm_texture: None,
             emissive_texture: None,
             double_sided: false,
+            alpha_cutoff: 0.0,
             subsurface: 0.0,
         }
     }
@@ -296,6 +299,10 @@ pub fn write_glb(asset: &Asset) -> Result<Vec<u8>> {
                 pbr["metallicRoughnessTexture"] = json!({"index": t});
             }
             let mut v = json!({"name": m.name, "pbrMetallicRoughness": pbr, "doubleSided": m.double_sided});
+            if m.alpha_cutoff > 0.0 {
+                v["alphaMode"] = json!("MASK");
+                v["alphaCutoff"] = json!(m.alpha_cutoff);
+            }
             if let Some(t) = tex(m.normal_texture) {
                 v["normalTexture"] = json!({"index": t});
             }

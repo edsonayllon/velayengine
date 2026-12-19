@@ -37,6 +37,8 @@ fn material_schema() -> Value {
             "metallic": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
             "name": {"type": "string", "description": "Material name in the file; same name = same material."},
             "texture": {"description": "Painterly texture that supplies the color: forge.texture params like {\"preset\":\"wool\",\"size\":256} or a project PNG path.", "type": ["object", "string"]},
+            "emissive": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Light the surface gives out itself (linear RGB): a lamp's glass, a glowing sphere."},
+            "alpha_cutoff": {"type": "number", "minimum": 0, "maximum": 1, "description": "Cut out texels whose alpha is below this (cards of leaves, flowers): give the texture an alpha channel."},
             "preset": {"type": "string", "enum": ["stone", "earth", "bark", "grass", "skin", "linen"],
                 "description": "A finished starting look: base colour, roughness and layers (umber grime in cavities, lighter wear on edges, a mottle). \
     Fields you set win; your own layers go on top. Presets and layers are baked, so use them on sdf parts."},
@@ -148,6 +150,10 @@ Example: {\"name\":\"urn\",\"resolution\":96,\"triangle_budget\":8000,\"parts\":
                                 "polygon": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[x,z],...] floor outline"},
                                 "height": {"type": "number", "default": 1}
                             }, "required": ["polygon"]},
+                            "cards": {"type": "object", "description": "Flat cut-out cards (leaves, flowers): each quad shows its material's whole picture once, two-sided; never decimated. Give the material an alpha_cutoff.", "properties": {
+                                "quads": {"type": "array", "items": {"type": "object", "properties": {"at": vec3(), "size": {"type": "array", "items": {"type": "number"}, "description": "[width, height] m"}, "rotate": {"type": "array", "items": {"type": "number"}, "description": "Euler degrees [pitch,yaw,roll]"}}, "required": ["at", "size"]}},
+                                "two_sided": {"type": "boolean", "default": true}
+                            }, "required": ["quads"]},
                             "material": material_schema(),
                             "transform": {"type": "object", "properties": {"translate": vec3(), "rotate": {"type": "array", "items": {"type": "number"}, "description": "Euler degrees [pitch,yaw,roll]"}, "scale": {"type": "number"}}}
                         }

@@ -28,6 +28,14 @@ pub struct MaterialSpec {
     /// glTF material as `extras.subsurface`, which the renderer reads.
     #[serde(skip_serializing_if = "is_zero")]
     pub subsurface: f32,
+    /// Light the surface gives out of its own (linear RGB, may exceed 1 for a glow the bloom
+    /// spreads): a lamp's glass, a glowing sphere. Written as the glTF `emissiveFactor`.
+    #[serde(skip_serializing_if = "is_dark")]
+    pub emissive: [f32; 3],
+    /// Texels whose alpha is below this are cut out (glTF `alphaMode: MASK`): cards of leaves
+    /// and flowers. 0 (the default) is opaque.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub alpha_cutoff: f32,
     /// Coats over the base, bottom to top, each where its mask says (cavities, edges, tops,
     /// noise). Baked into the part's maps, so they need an `sdf` part.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -42,6 +50,10 @@ fn is_zero(x: &f32) -> bool {
     *x == 0.0
 }
 
+fn is_dark(c: &[f32; 3]) -> bool {
+    *c == [0.0; 3]
+}
+
 impl Default for MaterialSpec {
     fn default() -> Self {
         MaterialSpec {
@@ -51,6 +63,8 @@ impl Default for MaterialSpec {
             name: None,
             texture: None,
             subsurface: 0.0,
+            emissive: [0.0; 3],
+            alpha_cutoff: 0.0,
             layers: Vec::new(),
             preset: None,
         }

@@ -643,3 +643,94 @@ mod tests {
         assert_eq!(triangulate(&poly).len(), 3);
     }
 }
+
+
+/// Flat cards, each a quad showing its whole picture once (UVs 0..1, the picture's top row at
+/// the card's top): leaf clusters, flowers, anything drawn with a cut-out texture
+/// (`MaterialSpec::alpha_cutoff`). A modern tree's crown is mostly these. Each card faces +Z
+/// before its `rotate`, and is two-sided unless `two_sided` is false (each side its own quad,
+/// since surfaces are drawn from the front only).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cards {
+    pub quads: Vec<Quad>,
+    #[serde(default = "d_true")]
+    pub two_sided: bool,
+    /// Light every card as part of one rounded mass about this point (a tree crown's middle):
+    /// normals point out from it instead of along each card, which is what keeps a crown of
+    /// flat cards from shading in patches.
+    #[serde(default)]
+    pub round_about: Option<[f32; 3]>,
+}
+
+/// One card: its middle `at`, `size` (width, height) in metres, turned by `rotate` (Euler
+/// degrees, `[pitch, yaw, roll]`, as a part's transform).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Quad {
+    pub at: [f32; 3],
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub rotate: [f32; 3],
+}
+
+impl Cards {
+    pub fn build(&self) -> Result<MeshData> {
+        if self.quads.is_empty() {
+            bail!("cards needs at least one quad");
+        }
+        let mut m = MeshData::default();
+        for q in &self.quads {
+            let rot = Quat::from_euler(
+                glam::EulerRot::YXZ,
+                q.rotate[1].to_radians(),
+                q.rotate[0].to_radians(),
+                q.rotate[2].to_radians(),
+            );
+            let at = Vec3::from_array(q.at);
+            let (hw, hh) = (q.size[0] * 0.5, q.size[1] * 0.5);
+            let corners = [(-hw, hh, 0.0, 0.0), (hw, hh, 1.0, 0.0), (hw, -hh, 1.0, 1.0), (-hw, -hh, 0.0, 1.0)];
+            let sides: &[f32] = if self.two_sided { &[1.0, -1.0] } else { &[1.0] };
+            for &side in sides {
+                let flat = rot * Vec3::new(0.0, 0.0, side);
+                let base = m.positions.len() as u32;
+                for (x, y, u, v) in corners {
+                    let p = at + rot * Vec3::new(x, y, 0.0);
+                    let n = match self.round_about {
+                        Some(c) => (p - Vec3::from_array(c)).normalize_or(flat),
+                        None => flat,
+                    };
+                    m.positions.push(p.to_array());
+                    m.normals.push(n.to_array());
+                    m.uvs.push([u, v]);
+                }
+                if side > 0.0 {
+                    m.indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+                } else {
+                    m.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                }
+            }
+        }
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn a_two_sided_card_is_two_quads_facing_apart_with_the_whole_picture() {
+        let c = Cards { quads: vec![Quad { at: [0.0, 1.0, 0.0], size: [2.0, 1.0], rotate: [0.0, 90.0, 0.0] }], two_sided: true, round_about: None };
+        let m = c.build().unwrap();
+        assert_eq!((m.positions.len(), m.indices.len()), (8, 12));
+        // Turned to face +X, then its back to -X.
+        assert!((m.normals[0][0] - 1.0).abs() < 1e-5 && (m.normals[4][0] + 1.0).abs() < 1e-5);
+        // The picture's top row at the card's top.
+        assert_eq!(m.uvs[0], [0.0, 0.0]);
+        assert!(m.positions[0][1] > m.positions[3][1]);
+        let one = Cards { two_sided: false, ..c.clone() };
+        assert_eq!(one.build().unwrap().indices.len(), 6);
+        // Lit as one mass: a corner's normal points away from the crown's middle.
+        let round = Cards { round_about: Some([0.0, 1.0, -5.0]), ..c.clone() }.build().unwrap();
+        assert!(round.normals[0][2] > 0.9);
+    }
+}
