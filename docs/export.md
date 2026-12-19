@@ -64,6 +64,7 @@ renders N frames offscreen and exits 0 (no window).
 | `version`, `build` | `0.1.0`, `1` | marketing version, build number / versionCode |
 | `icon` | generated | square PNG, 1024² recommended; opaque |
 | `orientation` | `landscape` | `landscape`, `portrait`, `any` (iOS, Android) |
+| `tablet_orientation` | `orientation` | iPad: the same choices, where a tablet allows more than a phone (an upright game with a wide layout for a tablet on its side) |
 | `team_id` | none | Apple developer Team ID: signs `ios` and `visionos` device builds |
 | `cloud_save` | `false` | Apple: the iCloud key-value entitlement, so `CloudSave` syncs between the player's devices |
 | `storekit` | none | Apple: a `.storekit` file in the project, set on the Xcode scheme so purchases can be tried without App Store Connect |

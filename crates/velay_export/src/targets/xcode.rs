@@ -38,6 +38,8 @@ pub struct Spec<'a> {
     pub build: u32,
     pub min_os: &'a str,
     pub orientation: Orientation,
+    /// The orientations an iPad allows (`ExportConfig::tablet_orientation`, else `orientation`).
+    pub tablet_orientation: Orientation,
     /// The developer team that signs device builds (`DEVELOPMENT_TEAM`); none leaves the
     /// project unsigned, to have its team picked in Xcode.
     pub team_id: Option<&'a str>,
@@ -974,17 +976,22 @@ fn multiple_scenes(platform: Platform) -> &'static str {
 /// `Host/Info.plist`.
 pub fn info_plist(s: &Spec) -> String {
     let multiple_scenes = multiple_scenes(s.platform);
-    let orient = match s.orientation {
-        Orientation::Landscape => vec!["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
-        Orientation::Portrait => vec!["UIInterfaceOrientationPortrait"],
-        Orientation::Any => vec![
-            "UIInterfaceOrientationPortrait",
-            "UIInterfaceOrientationLandscapeLeft",
-            "UIInterfaceOrientationLandscapeRight",
-            "UIInterfaceOrientationPortraitUpsideDown",
-        ],
+    let orientations = |o: Orientation| -> String {
+        let names = match o {
+            Orientation::Landscape => {
+                vec!["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]
+            }
+            Orientation::Portrait => vec!["UIInterfaceOrientationPortrait"],
+            Orientation::Any => vec![
+                "UIInterfaceOrientationPortrait",
+                "UIInterfaceOrientationLandscapeLeft",
+                "UIInterfaceOrientationLandscapeRight",
+                "UIInterfaceOrientationPortraitUpsideDown",
+            ],
+        };
+        names.iter().map(|o| format!("\t\t<string>{o}</string>\n")).collect()
     };
-    let orient: String = orient.iter().map(|o| format!("\t\t<string>{o}</string>\n")).collect();
+    let (orient, orient_tablet) = (orientations(s.orientation), orientations(s.tablet_orientation));
     // Without this key an iPhone holds every display link to 60 frames a second.
     let fast = if s.max_fps > 60 { "\t<key>CADisableMinimumFrameDurationOnPhone</key>\n\t<true/>\n" } else { "" };
     let platform_keys = match s.platform {
@@ -992,7 +999,7 @@ pub fn info_plist(s: &Spec) -> String {
             "{fast}\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>UIRequiresFullScreen</key>\n\t<true/>\n\
              \t<key>UIStatusBarHidden</key>\n\t<true/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
              \t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n{orient}\t</array>\n\
-             \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient}\t</array>\n"
+             \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient_tablet}\t</array>\n"
         ),
         Platform::VisionOs => "\t<key>UIApplicationPreferredDefaultSceneSessionRole</key>\n\t<string>UIWindowSceneSessionRoleApplication</string>\n".to_string(),
     };
@@ -1596,6 +1603,7 @@ mod tests {
             build: 1,
             min_os: "15.0",
             orientation: Orientation::Landscape,
+            tablet_orientation: Orientation::Landscape,
             team_id: None,
             sign_in: Vec::new(),
             cloud_save: false,
@@ -1643,6 +1651,16 @@ mod tests {
                 .contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#)
         );
         assert!(info_plist(&spec).contains("UIInterfaceOrientationLandscapeLeft"));
+        // Upright on a phone, any way round on an iPad.
+        let tall = info_plist(&Spec {
+            orientation: Orientation::Portrait,
+            tablet_orientation: Orientation::Any,
+            ..spec.clone()
+        });
+        let (phone, tablet) = tall.split_once("UISupportedInterfaceOrientations~ipad").unwrap();
+        let phone = phone.rsplit_once("UISupportedInterfaceOrientations").unwrap().1;
+        assert!(phone.contains("UIInterfaceOrientationPortrait") && !phone.contains("Landscape"));
+        assert!(tablet.contains("UIInterfaceOrientationLandscapeLeft") && tablet.contains("PortraitUpsideDown"));
         // More than 60 frames a second is asked for: the key an iPhone needs, and the host's limit.
         let fast = Spec { max_fps: 120, ..spec.clone() };
         assert!(

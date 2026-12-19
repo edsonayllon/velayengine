@@ -88,6 +88,10 @@ pub struct ExportConfig {
     pub icon: Option<String>,
     /// Allowed orientation on phones and tablets.
     pub orientation: Orientation,
+    /// Allowed orientation on iPad, where it differs from `orientation`: a game that stands
+    /// upright on a phone may have room for a wide layout on a tablet turned on its side. None
+    /// is `orientation`. Android takes `orientation` on every device.
+    pub tablet_orientation: Option<Orientation>,
     /// The Apple developer team that signs builds for devices (its ten-character Team ID, from
     /// the developer account's Membership page). With it, `ios` and `visionos` builds are
     /// signed automatically and install on a device; without it they are built unsigned and
@@ -201,6 +205,7 @@ impl Default for ExportConfig {
             build: 1,
             icon: None,
             orientation: Orientation::default(),
+            tablet_orientation: None,
             team_id: None,
             cloud_save: false,
             storekit: None,
@@ -318,6 +323,12 @@ mod tests {
         .unwrap();
         assert_eq!((c.app_id.as_str(), c.display_name.as_str(), c.build), ("com.a.b", "B", 4));
         assert_eq!(c.orientation, Orientation::Portrait);
+        assert_eq!(c.tablet_orientation, None);
         assert_eq!(c.short_id(), "b");
+        let c = ExportConfig::from_project_json(
+            r#"{"name":"x","export":{"orientation":"portrait","tablet_orientation":"any"}}"#,
+        )
+        .unwrap();
+        assert_eq!((c.orientation, c.tablet_orientation), (Orientation::Portrait, Some(Orientation::Any)));
     }
 }

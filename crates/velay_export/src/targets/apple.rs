@@ -114,6 +114,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         build: c.build,
         min_os,
         orientation: c.orientation,
+        tablet_orientation: c.tablet_orientation.unwrap_or(c.orientation),
         team_id: c.team_id.as_deref(),
         sign_in: c.sign_in.clone(),
         cloud_save: c.cloud_save,
