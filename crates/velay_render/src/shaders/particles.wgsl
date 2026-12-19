@@ -12,7 +12,7 @@ struct Emitter {
     proj: vec4f,       // near, far, soft distance, intensity
     shape: vec4f,      // kind (0 point, 1 disc, 2 ring), inner radius, radius, burst
     velocity: vec4f,   // kind (0 cone, 1 radial), speed min, speed max, cone half angle (radians)
-    direction: vec4f,  // cone axis xyz (emitter space); radial: lift min, lift max
+    direction: vec4f,  // cone axis xyz (emitter space); radial: lift min, lift max; w stretch (s)
     gravity: vec4f,    // xyz, w drag
     wind: vec4f,       // xyz, w seed
     size: vec4f,       // start, end, slot count, lit
@@ -22,6 +22,147 @@ struct Emitter {
     sun_color: vec4f,  // rgb * intensity; w: how far in front of the camera a lens's blur begins (m)
     ambient: vec4f,    // rgb sky light; w: the width of a point's blur for each metre beyond that (m)
     fog: vec4f,        // rgb, w density
+    extra: vec4f,      // jets, fade in, fade out (shares of life), -
+    water: vec4f,      // nozzle bore (world units; 0: not water), surface height (world), splash share, world units per metre
+    water2: vec4f,     // laminar (1) or turbulent (0), has a surface (1), -, -
+}
+
+// ----- water (`ParticleEmitter::water`) -----
+// One drop's whole life in closed form, from its slot and its age, like everything else here.
+//  1. It leaves the nozzle with the jet: no drag, no wind, every drop of a nozzle on one path.
+//  2. The jet stays one glassy column for its breakup length, then breaks into drops. For a
+//     turbulent jet (a fountain's) L/D = 8.51 We^0.32 (Grant & Middleman); for a laminar one,
+//     the Rayleigh regime, L/D = 13 sqrt(We). We = rho v^2 D / sigma.
+//  3. Each drop is its own size (about the bore, some much smaller) and the air slows it to its
+//     own falling speed (Atlas: vt = 9.65 - 10.3 exp(-0.6 D[mm]) m/s), toward the wind: small
+//     drops hang and drift as mist, big ones fall through. At the breakup each gets a little
+//     sideways speed, the jet's turbulence, so the column opens into a spray.
+//  4. Where it reaches the pool's surface it is gone, or (a share of them) throws up a splash
+//     droplet, a fraction of its speed, that falls back in.
+struct Flight {
+    p: vec3f,
+    v: vec3f,
+    size: f32,   // drawn width, a share of the emitter's
+    trail: f32,  // seconds of motion its streak covers
+    alive: f32,
+}
+
+// Falling speed through still air of a drop `mm` across, in metres a second.
+fn terminal_speed(mm: f32) -> f32 {
+    return max(9.65 - 10.3 * exp(-0.6 * mm), 0.2);
+}
+
+// Where a body thrown from `p` at `v` is after `t`, with gravity `g`, drag `k` toward `wind`.
+fn drift(p: vec3f, v: vec3f, g: vec3f, k: f32, wind: vec3f, t: f32) -> array<vec3f, 2> {
+    if (k < 1e-4) {
+        return array<vec3f, 2>(p + v * t + 0.5 * g * t * t, v + g * t);
+    }
+    let vt = wind + g / k;
+    let ek = exp(-k * t);
+    return array<vec3f, 2>(p + (v - vt) * (1.0 - ek) / k + vt * t, (v - vt) * ek + vt);
+}
+
+fn water_flight(slot: u32, life_no: u32, age: f32, w0: vec3f, wv: vec3f) -> Flight {
+    var f: Flight;
+    f.alive = 1.0;
+    let scale = max(e.water.w, 1e-4);           // world units per metre
+    let bore = e.water.x / scale;               // metres
+    let g = e.gravity.xyz;
+    let s0 = max(length(wv), 1e-4);
+    let s0_m = s0 / scale;
+    let we = 1000.0 * s0_m * s0_m * bore / 0.072;
+    var breakup = 8.51 * bore * pow(we, 0.32);
+    if (e.water2.x > 0.5) {
+        breakup = 13.0 * bore * sqrt(we);
+    }
+    // Drops along a jet are at most a few per breakup length apart; it breaks where it breaks,
+    // a little sooner or later for each drop.
+    let tb = breakup * scale / s0 * (0.75 + 0.5 * rnd(slot, life_no, 14u));
+    let r = rnd(slot, life_no, 13u);
+    let mm = bore * 1000.0 * (0.25 + 1.5 * r * r);
+    let gl = max(length(g), 1e-4);
+    let kd = gl / (terminal_speed(mm) * scale);
+    // The jet's own emission spacing: a column drawn over a little more than it is continuous.
+    let per_nozzle = max(e.size.z / max(e.extra.x, 1.0), 1.0);
+    let spacing = max(e.cam_up.w, 1e-3) / per_nozzle;
+
+    // At the breakup: where, how fast, and the sideways kick.
+    let at_b = drift(w0, wv, g, 0.0, vec3f(0.0), tb);
+    let th = rnd(slot, life_no, 15u) * 6.2831853;
+    let ph = acos(rnd(slot, life_no, 16u) * 2.0 - 1.0);
+    let kick = vec3f(sin(ph) * cos(th), cos(ph), sin(ph) * sin(th)) * s0 * (0.008 + 0.03 * rnd(slot, life_no, 17u));
+    let vb = at_b[1] + kick;
+    let wind = e.wind.xyz;
+
+    var now: array<vec3f, 2>;
+    var phase = 0;
+    if (age < tb) {
+        now = drift(w0, wv, g, 0.0, vec3f(0.0), age);
+    } else {
+        now = drift(at_b[0], vb, g, kd, wind, age - tb);
+        phase = 1;
+    }
+
+    // Into the pool: find when it met the surface (it left from above it), by halving.
+    let surface = e.water.y;
+    if (e.water2.y > 0.5 && now[0].y < surface) {
+        var lo = 0.0;
+        var hi = age;
+        for (var i = 0; i < 12; i++) {
+            let mid = 0.5 * (lo + hi);
+            var y: f32;
+            if (mid < tb) {
+                y = drift(w0, wv, g, 0.0, vec3f(0.0), mid)[0].y;
+            } else {
+                y = drift(at_b[0], vb, g, kd, wind, mid - tb)[0].y;
+            }
+            if (y < surface) { hi = mid; } else { lo = mid; }
+        }
+        let t_hit = hi;
+        var hit: array<vec3f, 2>;
+        if (t_hit < tb) {
+            hit = drift(w0, wv, g, 0.0, vec3f(0.0), t_hit);
+        } else {
+            hit = drift(at_b[0], vb, g, kd, wind, t_hit - tb);
+        }
+        // Most drops are simply gone into the water; a share throw up a splash droplet.
+        if (rnd(slot, life_no, 18u) > e.water.z) {
+            f.alive = 0.0;
+            return f;
+        }
+        let si = length(hit[1]);
+        let ts = rnd(slot, life_no, 19u) * 6.2831853;
+        let up = si * (0.12 + 0.22 * rnd(slot, life_no, 20u));
+        let out = si * 0.12 * rnd(slot, life_no, 21u);
+        let vs = vec3f(cos(ts) * out + hit[1].x * 0.2, up, sin(ts) * out + hit[1].z * 0.2);
+        let ks = gl / (terminal_speed(mm * 0.35) * scale);
+        let sp = drift(vec3f(hit[0].x, surface, hit[0].z), vs, g, ks, wind, age - t_hit);
+        if (sp[0].y < surface - 0.001) {
+            f.alive = 0.0;
+            return f;
+        }
+        f.p = sp[0];
+        f.v = sp[1];
+        f.size = 0.4;
+        f.trail = max(e.direction.w, 0.0);
+        return f;
+    }
+    f.p = now[0];
+    f.v = now[1];
+    if (phase == 0) {
+        // The column: each drop drawn back over the gap to the one behind it, and a little
+        // more, so the jet reads as one unbroken rope of water.
+        f.size = 1.0;
+        f.trail = max(spacing * 1.7, e.direction.w);
+    } else {
+        // Broken into drops a few centimetres apart: at a distance still a thread, though a
+        // beaded one, fraying as they spread. Each is drawn back over most of the gap, less as
+        // it goes, so the thread comes apart gradually rather than all at once.
+        let since = clamp((age - tb) / max(spacing * 12.0, 1e-3), 0.0, 1.0);
+        f.size = clamp(sqrt(mm / max(bore * 1000.0, 1e-3)), 0.45, 1.3) * (0.85 - 0.25 * since);
+        f.trail = max(spacing * mix(1.3, 0.5, since), e.direction.w);
+    }
+    return f;
 }
 
 @group(0) @binding(0) var<uniform> e: Emitter;
@@ -37,6 +178,8 @@ struct Out {
     // x: how much of the card's width is a lens's blur, 0 (in focus) towards 1. y: how much of
     // a blurred particle shows past the blurred things in front of it, 0..1.
     @location(4) blur: vec2f,
+    // 1 for a streak (drawn along its motion), 0 for a round card.
+    @location(5) streak: f32,
 }
 
 // How far in front of the camera the scene is at a pixel.
@@ -92,20 +235,37 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     let u = clamp(age / life_len, 0.0, 1.0);
 
     // ----- where it was born, and which way it set off (emitter space) -----
-    let a = rnd(slot, life_no, 1u) * 6.2831853;
+    // With `jets`, particles leave from that many nozzles evenly spaced round the ring or
+    // along the line, each slot always from the same one, so each nozzle's drops follow one
+    // another along one path: a jet. Without, anywhere on the shape.
+    let jets = e.extra.x;
+    var nozzle = rnd(slot, life_no, 1u);
+    if (jets >= 1.0) {
+        nozzle = (f32(slot % u32(jets)) + 0.5) / jets;
+    }
+    let a = nozzle * 6.2831853;
     var p0 = vec3f(0.0);
-    if (e.shape.x > 0.5) {
+    if (e.shape.x > 2.5) {
+        // A line along x, `radius` either side of the middle.
+        p0 = vec3f(mix(-e.shape.z, e.shape.z, nozzle), 0.0, 0.0);
+    } else if (e.shape.x > 0.5) {
         let inner = select(0.0, e.shape.y, e.shape.x > 1.5);
-        let r = sqrt(mix(inner * inner, e.shape.z * e.shape.z, rnd(slot, life_no, 2u)));
+        var r = sqrt(mix(inner * inner, e.shape.z * e.shape.z, rnd(slot, life_no, 2u)));
+        if (jets >= 1.0) {
+            r = e.shape.z;
+        }
         p0 = vec3f(cos(a) * r, 0.0, sin(a) * r);
     }
     let speed = mix(e.velocity.y, e.velocity.z, rnd(slot, life_no, 3u));
     var v0: vec3f;
     if (e.velocity.x > 0.5) {
         // Outward from the axis: from where it stands on a disc or ring, or any way from a point.
-        var out_dir = vec3f(cos(a), 0.0, sin(a));
-        let jitter = (rnd(slot, life_no, 4u) - 0.5) * 0.6;
-        out_dir = vec3f(cos(a + jitter), 0.0, sin(a + jitter));
+        // From nozzles, straight out, give or take `spread`.
+        var jitter = (rnd(slot, life_no, 4u) - 0.5) * 0.6;
+        if (jets >= 1.0) {
+            jitter = (rnd(slot, life_no, 4u) * 2.0 - 1.0) * e.velocity.w;
+        }
+        let out_dir = vec3f(cos(a + jitter), 0.0, sin(a + jitter));
         v0 = out_dir * speed + vec3f(0.0, mix(e.direction.x, e.direction.y, rnd(slot, life_no, 5u)), 0.0);
     } else {
         let axis = normalize(e.direction.xyz + vec3f(0.0, 1e-6, 0.0));
@@ -119,35 +279,68 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     let w0 = (e.model * vec4f(p0, 1.0)).xyz;
     let wv = (e.model * vec4f(v0, 0.0)).xyz;
 
-    // ----- where it is now: drag slows it toward the wind, gravity pulls throughout -----
+    // ----- where it is now, and how it is moving -----
     let k = e.gravity.w;
     var pos: vec3f;
-    if (k > 1e-3) {
+    var vel: vec3f;
+    var own = mix(e.size.x, e.size.y, u) * (0.7 + 0.6 * rnd(slot, life_no, 6u));
+    var trail_s = e.direction.w;
+    if (e.water.x > 0.0) {
+        // Water from a nozzle (see `water_flight`): a glassy column, then drops, then a splash.
+        let f = water_flight(slot, life_no, age, w0, wv);
+        if (f.alive < 0.5) {
+            return o;
+        }
+        pos = f.p;
+        vel = f.v;
+        own = e.size.x * f.size;
+        trail_s = f.trail;
+    } else if (k > 1e-3) {
+        // Drag slows it toward the wind, gravity pulls throughout.
         let vt = e.wind.xyz + e.gravity.xyz / k;
         pos = w0 + (wv - vt) * (1.0 - exp(-k * age)) / k + vt * age;
+        vel = (wv - vt) * exp(-k * age) + vt;
     } else {
         pos = w0 + (wv + e.wind.xyz) * age + 0.5 * e.gravity.xyz * age * age;
+        vel = wv + e.wind.xyz + e.gravity.xyz * age;
     }
 
-    let own = mix(e.size.x, e.size.y, u) * (0.7 + 0.6 * rnd(slot, life_no, 6u));
     // Behind a lens's subject, the particle is spread over a disc as wide as the blur there.
     let centre = e.view_proj * vec4f(pos, 1.0);
     let disc = e.ambient.w * max(centre.w - e.sun_color.w, 0.0);
     let size = own + disc;
     let corner = vec2f(f32(vi & 1u), f32((vi >> 1u) & 1u)) * 2.0 - 1.0;
-    // Each card is turned its own way and keeps turning slowly, so the cloud never shows a grid.
-    let turn = rnd(slot, life_no, 7u) * 6.2831853 + (rnd(slot, 0u, 10u) - 0.5) * age * 0.8;
-    let rc = vec2f(corner.x * cos(turn) - corner.y * sin(turn), corner.x * sin(turn) + corner.y * cos(turn));
-    let world = pos + (e.cam_right.xyz * rc.x + e.cam_up.xyz * rc.y) * size * 0.5;
-
+    var world: vec3f;
+    if (trail_s > 0.0) {
+        // A streak: the card runs back along the way the particle is going, over `trail_s`
+        // seconds of its motion, as wide as the particle, its round end at the particle.
+        let trail = vel * trail_s;
+        let to_eye = normalize(e.cam_pos.xyz - pos);
+        var side = cross(trail, to_eye);
+        side = select(e.cam_right.xyz, normalize(side), length(side) > 1e-6) * size * 0.5;
+        world = pos - trail * (0.5 - 0.5 * corner.y) + side * corner.x;
+    } else {
+        // Each card is turned its own way and keeps turning slowly, so the cloud never shows a grid.
+        let turn = rnd(slot, life_no, 7u) * 6.2831853 + (rnd(slot, 0u, 10u) - 0.5) * age * 0.8;
+        let rc = vec2f(corner.x * cos(turn) - corner.y * sin(turn), corner.x * sin(turn) + corner.y * cos(turn));
+        world = pos + (e.cam_right.xyz * rc.x + e.cam_up.xyz * rc.y) * size * 0.5;
+    }
     var col = mix(e.color, e.color_end, u);
-    // In over the first tenth of its life and out over the last third, whatever the colours say.
-    col.a *= smoothstep(0.0, 0.1, u) * (1.0 - smoothstep(0.66, 1.0, u));
+    // In over the first part of its life and out over the last (`fade`), whatever the colours say.
+    let fade_in = select(1.0, smoothstep(0.0, e.extra.y, u), e.extra.y > 0.0);
+    let fade_out = select(1.0, 1.0 - smoothstep(1.0 - e.extra.z, 1.0, u), e.extra.z > 0.0);
+    col.a *= fade_in * fade_out;
+    if (e.water.x > 0.0) {
+        // Water catches the light unevenly, drop by drop: the glints run along a jet with it.
+        let glint = rnd(slot, life_no, 12u);
+        col = vec4f(col.rgb * (0.55 + 0.9 * glint * glint), col.a * (0.6 + 0.4 * glint));
+    }
     // Spread wider, it is as much fainter: the same light over the larger card.
     col.a *= (own * own) / max(size * size, 1e-8);
     o.clip = e.view_proj * vec4f(world, 1.0);
     o.uv = corner;
     o.color = col;
+    o.streak = select(0.0, 1.0, trail_s > 0.0);
     // Something out of focus in front of a blurred particle doesn't cut its disc along an edge
     // (the edge isn't sharp either): it dims the whole disc, by how much of it is covered. Five
     // points across the disc say how much. What is in focus still cuts it cleanly, in `fs_main`.
@@ -185,19 +378,29 @@ fn noise(p: vec2f) -> f32 {
 
 @fragment
 fn fs_main(i: Out) -> @location(0) vec4f {
-    let r2 = dot(i.uv, i.uv);
-    if (r2 >= 1.0) {
-        discard;
+    var r2 = dot(i.uv, i.uv);
+    var alpha: f32;
+    if (i.streak > 0.5) {
+        // A streak of water: round across, its head full and its tail running out, smooth (no
+        // puff's broken edge), so streaks laid end to end make one clean line.
+        let across = 1.0 - i.uv.x * i.uv.x;
+        let along = smoothstep(-1.0, -0.2, i.uv.y) * (1.0 - smoothstep(0.8, 1.0, i.uv.y));
+        alpha = i.color.a * across * along;
+        r2 = i.uv.x * i.uv.x;
+    } else {
+        if (r2 >= 1.0) {
+            discard;
+        }
+        // A soft puff with a broken edge, different for every particle.
+        let n = noise(i.uv * 2.3 + i.info.y * 37.0) * 0.6 + noise(i.uv * 5.1 - i.info.y * 91.0) * 0.4;
+        let fall = 1.0 - sqrt(r2);
+        // Out of focus it is the lens's own shape: an even disc with a clean rim. A puff's mean
+        // opacity over its card is a little under half an even disc's, so the disc is laid on that
+        // much fainter and the particle gives the same light at any blur.
+        let puff = smoothstep(0.0, 0.75, fall * (0.55 + 0.9 * n));
+        let even = smoothstep(0.0, 0.08, fall) * PUFF_FILL;
+        alpha = i.color.a * mix(puff, even, i.blur.x);
     }
-    // A soft puff with a broken edge, different for every particle.
-    let n = noise(i.uv * 2.3 + i.info.y * 37.0) * 0.6 + noise(i.uv * 5.1 - i.info.y * 91.0) * 0.4;
-    let fall = 1.0 - sqrt(r2);
-    // Out of focus it is the lens's own shape: an even disc with a clean rim. A puff's mean
-    // opacity over its card is a little under half an even disc's, so the disc is laid on that
-    // much fainter and the particle gives the same light at any blur.
-    let puff = smoothstep(0.0, 0.75, fall * (0.55 + 0.9 * n));
-    let even = smoothstep(0.0, 0.08, fall) * PUFF_FILL;
-    var alpha = i.color.a * mix(puff, even, i.blur.x);
 
     // Hidden behind nearer surfaces, and fading where the card meets one.
     let near = abs(e.proj.x);

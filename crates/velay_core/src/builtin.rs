@@ -1140,6 +1140,9 @@ pub enum EmitShape {
     Disc,
     /// On the XZ plane between `inner_radius` and `radius`.
     Ring,
+    /// Along the emitter's X axis, `radius` either side of its origin: a row of jets along a
+    /// pool's side, a line of rain.
+    Line,
 }
 
 /// How an emitter's particles set off ([`ParticleEmitter::velocity`]).
@@ -1240,6 +1243,53 @@ pub struct ParticleEmitter {
     /// tick; set it to 0 to play a `burst` again. A world that isn't running shows the cloud as
     /// it is at this age (0 = nothing in the air yet), so set a few seconds to look at one.
     pub age: f32,
+    /// Seconds of its own motion each particle is drawn stretched over, trailing behind it
+    /// along the way it is going: a streak, as water in a jet or rain reads, rather than a dot.
+    /// 0 (the default) draws round cards.
+    pub stretch: f32,
+    /// Nozzles: particles leave from this many points evenly spaced round a ring's outer edge
+    /// (or a disc's), or along a line, each slot always from the same one, so a nozzle's
+    /// particles follow one another along one path. A radial emitter's `spread_deg` is then how
+    /// far each may stray from straight out. 0 (the default): from anywhere on the shape.
+    pub jets: u32,
+    /// The share of its life over which a particle fades in, and the share over which it fades
+    /// out. Default `[0.1, 0.34]`; water lands whole: `[0, 0.03]`.
+    pub fade: [f32; 2],
+    /// Water thrown from nozzles, moving as water does ([`Water`]): a glassy column that breaks
+    /// into drops, drag on each drop by its size, and splashes where they fall into a pool.
+    /// `drag` and `size[1]` are then not used; give `stretch` as the camera's shutter (about
+    /// 1/60 s) for the drops' streaks.
+    pub water: Option<Water>,
+}
+
+/// How a [`ParticleEmitter`]'s water moves: real water's numbers, in metres and seconds.
+///
+/// Each jet stays one unbroken column for its breakup length, which grows with its speed and
+/// bore (turbulent, a fountain's: L/D = 8.51 We^0.32; laminar: 13 sqrt We), then breaks into
+/// drops about the bore across, some much smaller. Air slows each drop toward its own falling
+/// speed (a 2 mm drop 6.5 m/s, a 0.3 mm one 1.2 m/s) and the wind: big drops fall through,
+/// small ones hang as mist and drift. A drop that reaches `surface` is gone into it, or (a
+/// `splash` share) throws up a splash droplet that falls back in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Water {
+    /// The nozzle's bore, metres.
+    pub nozzle: f32,
+    /// A smooth laminar jet (a glass rod of water that holds far longer) rather than a
+    /// fountain's ordinary turbulent one.
+    pub laminar: bool,
+    /// World height of the pool the drops fall into. None: they fall until their life ends.
+    pub surface: Option<f32>,
+    /// The share of drops landing in the pool that throw up a splash droplet.
+    pub splash: f32,
+    /// World units per metre, when the world isn't built in metres.
+    pub scale: f32,
+}
+
+impl Default for Water {
+    fn default() -> Self {
+        Water { nozzle: 0.01, laminar: false, surface: None, splash: 0.4, scale: 1.0 }
+    }
 }
 component!(ParticleEmitter, "ParticleEmitter");
 
@@ -1276,6 +1326,10 @@ impl Default for ParticleEmitter {
             seed: 1,
             visible: true,
             age: 0.0,
+            stretch: 0.0,
+            jets: 0,
+            fade: [0.1, 0.34],
+            water: None,
         }
     }
 }

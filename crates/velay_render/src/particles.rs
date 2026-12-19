@@ -40,6 +40,9 @@ struct EmitterUniform {
     sun_color: [f32; 4],
     ambient: [f32; 4],
     fog: [f32; 4],
+    extra: [f32; 4],
+    water: [f32; 4],
+    water2: [f32; 4],
 }
 
 /// The uniform's size rounded up to the alignment dynamic offsets need.
@@ -209,6 +212,7 @@ impl Particles {
                         EmitShape::Point => 0.0,
                         EmitShape::Disc => 1.0,
                         EmitShape::Ring => 2.0,
+                        EmitShape::Line => 3.0,
                     },
                     p.inner_radius.max(0.0),
                     p.radius.max(0.0),
@@ -220,10 +224,11 @@ impl Particles {
                     p.speed[1],
                     p.spread_deg.clamp(0.0, 180.0).to_radians(),
                 ],
+                // w: how many seconds of its motion each particle is stretched over (0: round).
                 direction: if radial {
-                    [p.lift[0], p.lift[1], 0.0, 0.0]
+                    [p.lift[0], p.lift[1], 0.0, p.stretch.max(0.0)]
                 } else {
-                    [p.direction[0], p.direction[1], p.direction[2], 0.0]
+                    [p.direction[0], p.direction[1], p.direction[2], p.stretch.max(0.0)]
                 },
                 gravity: [p.gravity[0], p.gravity[1], p.gravity[2], p.drag.max(0.0)],
                 wind: [p.wind[0], p.wind[1], p.wind[2], (p.seed % 65_536) as f32],
@@ -234,6 +239,15 @@ impl Particles {
                 sun_color: f.sun_color.extend(f.lens[0]).into(),
                 ambient: f.ambient.extend(f.lens[1]).into(),
                 fog: f.fog_color.extend(f.fog_density.max(0.0)).into(),
+                extra: [p.jets.min(count) as f32, p.fade[0].clamp(0.0, 1.0), p.fade[1].clamp(0.0, 1.0), 0.0],
+                water: match &p.water {
+                    Some(w) => [w.nozzle.max(1e-4) * w.scale.max(1e-4), w.surface.unwrap_or(0.0), w.splash.clamp(0.0, 1.0), w.scale.max(1e-4)],
+                    None => [0.0; 4],
+                },
+                water2: match &p.water {
+                    Some(w) => [if w.laminar { 1.0 } else { 0.0 }, if w.surface.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
+                    None => [0.0; 4],
+                },
             };
             self.staging.extend_from_slice(bytemuck::bytes_of(&u));
             self.staging.resize((slot as u64 + 1) as usize * STRIDE as usize, 0);

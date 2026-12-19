@@ -115,3 +115,48 @@ fn particles_hide_behind_meshes_and_additive_ones_brighten() {
         "additive particles darkened a pixel"
     );
 }
+
+/// How much `a` differs from `b` in rows `rows` only.
+fn diff_rows(a: &RgbaImage, b: &RgbaImage, rows: std::ops::Range<u32>) -> f64 {
+    let mut sum = 0.0;
+    for y in rows.clone() {
+        for x in 0..a.width() {
+            let (p, q) = (a.get_pixel(x, y).0, b.get_pixel(x, y).0);
+            sum += (0..3).map(|k| (p[k] as f64 - q[k] as f64).abs()).sum::<f64>();
+        }
+    }
+    sum / (a.width() * rows.len() as u32) as f64
+}
+
+#[test]
+fn water_falls_into_its_pool_and_no_further() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    // Jets from eight nozzles 1 m up, thrown up and out to fall a metre or two away.
+    let jet = |water: Value| {
+        json!({"max": 800, "jets": 8, "lifetime": 2.0, "lifetime_jitter": 0.0, "fade": [0.0, 0.03],
+               "shape": "ring", "inner_radius": 0.3, "radius": 0.3, "velocity": "radial", "spread_deg": 0.5,
+               "speed": [1.5, 1.5], "lift": [3.0, 3.0], "drag": 0.0, "gravity": [0, -9.8, 0],
+               "size": [0.05, 0.05], "stretch": 0.016, "color": [0.9, 0.95, 1.0, 0.9], "color_end": [0.9, 0.95, 1.0, 0.9],
+               "water": water})
+    };
+    let at = |w: Value| {
+        let mut world = scene(jet(w), 6.0, false);
+        let id = world.find("dust").unwrap();
+        world.set_json(id, "Transform", json!({"translation": [0, 1.0, 0]})).unwrap();
+        world
+    };
+    let empty = shot(&mut r, &gpu, &scene(json!({"intensity": 0.0}), 6.0, false), "water_empty");
+    let free = shot(&mut r, &gpu, &at(json!({"nozzle": 0.01})), "water_free");
+    let pool = shot(&mut r, &gpu, &at(json!({"nozzle": 0.01, "surface": 0.95, "splash": 0.0})), "water_pool");
+    // Above the surface both throw the same jets.
+    let above = 60..170;
+    assert!(diff_rows(&free, &empty, above.clone()) > 0.5, "the jets should show: {}", diff_rows(&free, &empty, above));
+    // Below it, the free water falls on to the floor; the pool's is gone into the pool.
+    let below = 195..260;
+    let (f, p) = (diff_rows(&free, &empty, below.clone()), diff_rows(&pool, &empty, below));
+    assert!(f > 0.3 && p < f * 0.15, "below the surface: free {f}, into the pool {p}");
+    // And the same tick draws the same water.
+    let again = shot(&mut r, &gpu, &at(json!({"nozzle": 0.01, "surface": 0.95, "splash": 0.0})), "water_pool_again");
+    assert_eq!(diff(&pool, &again), 0.0);
+}
