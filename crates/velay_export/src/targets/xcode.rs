@@ -188,11 +188,14 @@ final class GameView: UIView {
 
     /// Tells the game the most frames a second this device can show now: what the game asks for
     /// (`export.max_fps`) up to the screen's own rate, and no more than 60 in Low Power Mode
-    /// (the screen is held to 60 then) or once the device is hot enough to be slowed down.
+    /// (the screen is held to 60 then) or once the device says it is warming (fair, serious or
+    /// critical). Measured on an iPhone 17 Pro turning a 3D garden: 4.6 W at 120 a second, 3.2
+    /// at 60. Waiting for serious meant waiting until the phone was hot in the hand and iOS was
+    /// already slowing it; from fair, the phone cools back to nominal and the fast rate returns.
     private func sendMaxFps() {
         var fps = min(velayMaxFps, window?.screen.maximumFramesPerSecond ?? 60)
         let device = ProcessInfo.processInfo
-        if device.isLowPowerModeEnabled || device.thermalState == .serious || device.thermalState == .critical {
+        if device.isLowPowerModeEnabled || device.thermalState != .nominal {
             fps = 60
         }
         velay_embed_set_max_fps(game, Float(max(fps, 60)))
