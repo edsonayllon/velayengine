@@ -179,8 +179,10 @@ impl Pacer {
     /// The rate to tick the game and show frames at now.
     pub fn rate(&self) -> f32 {
         match self.rest {
-            Some(r) => r.hz(self.cap).min(self.rate),
-            None => self.rate,
+            // Pinned for measuring, rest doesn't lower it either: an untouched device can be
+            // soaked at its fast rate.
+            Some(r) if !self.pinned => r.hz(self.cap).min(self.rate),
+            _ => self.rate,
         }
     }
 
@@ -612,5 +614,10 @@ mod tests {
         p.pin(true);
         assert!(run(&mut p, &mut now, 30.0, 0.012, 0).is_empty());
         assert_eq!((p.rate(), p.falls()), (120.0, 0));
+        // Nor does rest lower it: a pinned device is soaked at the cap untouched.
+        p.set_rest(Some(Rest::Untouched), now);
+        assert_eq!(p.rate(), 120.0);
+        p.set_rest(Some(Rest::Still), now);
+        assert_eq!(p.rate(), 120.0);
     }
 }

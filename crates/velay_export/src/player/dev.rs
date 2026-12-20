@@ -123,6 +123,7 @@ impl Dev {
             cpu_ms: renderer.stats.cpu_ms,
             tick_ms,
             still: renderer.stats.still,
+            calm: renderer.stats.calm,
             gpu: renderer.take_gpu_times(),
             pace,
             thermal,

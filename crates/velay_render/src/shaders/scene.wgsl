@@ -48,6 +48,8 @@ struct Frame {
     rt: vec4f,             // traced light: x 1 if the sun's shadow is traced, y tangent of the
                            // sun's angular radius, z occlusion strength (0 = off), w its reach
     counts: vec4u,         // x light count, y shadow map size, z shadow rays, w occlusion rays
+    lens: vec4f,           // x view depth past which the lens blurs a point wide enough that it
+                           // is shaded the cheap way (`soft_far`); 0 = shade everything fully
     lights: array<Light, MAX_LIGHTS>,
     figures: array<Figure, MAX_FIGURES>,
 }
@@ -284,7 +286,40 @@ fn sample_cascade(c: u32, world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
 // 1 where the frame doesn't trace). When shadows are traced the maps hold only what rays can't
 // hit: skinned, morphing and cut-out casters.
 fn sun_shadow(world_pos: vec3f, n: vec3f, nl: f32, traced: f32) -> f32 {
+    if (soft_far(world_pos)) {
+        return far_shadow(world_pos, n, nl) * traced;
+    }
     return map_shadow(world_pos, n, nl) * traced;
+}
+
+// Whether the lens will blur this point into a disc several pixels wide (`Frame::lens`): its
+// shading is then spread over that disc, so detail finer than the disc can be left out. A
+// filtered shadow edge, the blend between two cascades and the sky's reflection are all finer.
+fn soft_far(world_pos: vec3f) -> bool {
+    return frame.lens.x > 0.0 && dot(world_pos - frame.camera_pos.xyz, frame.camera_fwd.xyz) > frame.lens.x;
+}
+
+// The sun's shadow from one comparison tap (a 2x2 filter in hardware) of the cascade the point
+// falls in, with no blend into the next: for points the lens blurs (`soft_far`).
+fn far_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
+    if (frame.sun_color.w < 0.5) {
+        return 1.0;
+    }
+    let count = u32(frame.camera_fwd.w);
+    let depth = dot(world_pos - frame.camera_pos.xyz, frame.camera_fwd.xyz);
+    if (depth > frame.cascade_splits[count - 1u]) {
+        return 1.0;
+    }
+    let past = vec3u(vec3f(depth) > frame.cascade_splits.xyz);
+    let c = min(past.x + past.y + past.z, count - 1u);
+    let texel = frame.cascade_texel[c];
+    let p = frame.cascade_vp[c] * vec4f(world_pos + n * texel * (1.5 + 2.0 * (1.0 - nl)), 1.0);
+    let ndc = p.xyz / p.w;
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, c, ndc.z);
 }
 
 fn map_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
@@ -600,8 +635,16 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     let r = reflect(-v, n);
     // Specular light: the sky blurred to this roughness. With an `ambient_color`, rough surfaces
     // lean to that ambient as their diffuse does, so a turquoise sky doesn't tint them.
-    let spec_sky = textureSampleLevel(env_cube, env_sampler, r, rough * (ENV_LEVELS - 1.0)).rgb;
-    let spec_env = mix(spec_sky, hemi, rough * rough * (1.0 - frame.ambient.w));
+    // Past where the lens blurs (`soft_far`), a surface rough enough that its reflection is at
+    // least nine tenths the sky's diffuse light takes that light alone: the reflection's read
+    // is left out where it would change the colour by less than a tenth, under the blur. A
+    // smooth or metal surface still reads it.
+    let to_hemi = rough * rough * (1.0 - frame.ambient.w);
+    var spec_sky = hemi;
+    if (to_hemi < 0.9 || !soft_far(i.world_pos)) {
+        spec_sky = textureSampleLevel(env_cube, env_sampler, r, rough * (ENV_LEVELS - 1.0)).rgb;
+    }
+    let spec_env = mix(spec_sky, hemi, to_hemi);
     // Baked occlusion darkens only the ambient: direct light has its own shadows.
     // Traced occlusion does the same for what stands near the surface.
     color += (base * (1.0 - metallic) * hemi * (1.0 - fr) + spec_env * fr) * amb * occlusion * traced.y;

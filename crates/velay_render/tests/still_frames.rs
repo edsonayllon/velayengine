@@ -138,7 +138,10 @@ fn a_still_view_is_kept_and_is_the_same_to_the_pixel() {
         screen.frame(&mut r, &gpu, &w, &view);
     }
     assert!(r.stats.still);
-    patch(&mut w, json!({"op": "patch", "entity": "ball", "component": "Transform", "value": {"translation": [0.3, 1, 0]}}));
+    patch(
+        &mut w,
+        json!({"op": "patch", "entity": "ball", "component": "Transform", "value": {"translation": [0.3, 1, 0]}}),
+    );
     screen.frame(&mut r, &gpu, &w, &view);
     assert!(!r.stats.still && !r.stats.settled && r.stats.draw_calls > 0, "a moved mesh: {:?}", r.stats);
     let moved = screen.read(&gpu);
@@ -165,7 +168,10 @@ fn a_still_view_is_kept_and_is_the_same_to_the_pixel() {
         screen.frame(&mut r, &gpu, &w, &turned);
     }
     assert!(r.stats.still);
-    patch(&mut w, json!({"op": "patch", "entity": "env", "component": "Environment", "value": {"ambient_intensity": 0.5}}));
+    patch(
+        &mut w,
+        json!({"op": "patch", "entity": "env", "component": "Environment", "value": {"ambient_intensity": 0.5}}),
+    );
     screen.frame(&mut r, &gpu, &w, &turned);
     assert!(!r.stats.still, "a changed environment: {:?}", r.stats);
 }
@@ -175,7 +181,10 @@ fn still_frames_off_draws_every_frame_whole() {
     let Some(gpu) = gpu() else { return };
     let mut r = Renderer::new(&gpu);
     let mut w = garden();
-    patch(&mut w, json!({"op": "patch", "entity": "env", "component": "Environment", "value": {"still_frames": false}}));
+    patch(
+        &mut w,
+        json!({"op": "patch", "entity": "env", "component": "Environment", "value": {"still_frames": false}}),
+    );
     let view = camera();
     let screen = Screen::new(&gpu);
     for _ in 0..5 {
@@ -189,4 +198,84 @@ fn still_frames_off_draws_every_frame_whole() {
         screen.frame(&mut r, &gpu, &w, &view);
         assert!(!r.stats.still, "{:?}", r.stats);
     }
+}
+
+/// A still view over rippling water: the garden of `garden()` with a pool before the ball, one
+/// sample a pixel, so only the water's clock moves from frame to frame.
+fn pond() -> World {
+    let mut w = garden();
+    patch(&mut w, json!({"op": "patch", "entity": "env", "component": "Environment", "value": {"edge_samples": 1}}));
+    let ops: Vec<Op> = serde_json::from_value(json!([
+        {"op": "spawn", "name": "pool", "components": {"Transform": {"translation": [0, 0.02, 2.0]},
+            "MeshRenderer": {"mesh": {"shape": "plane", "size": [4, 3]}, "material": {"base_color": [0.03, 0.04, 0.05, 1], "roughness": 0.2}},
+            "Reflection": {"strength": 0.8, "ripple": 1.0, "resolution": 0.5}}},
+    ]))
+    .unwrap();
+    apply_batch(&mut w, &ops).unwrap();
+    w
+}
+
+fn at_time(w: &mut World, t: f64) {
+    w.insert_resource(velay_core::Time { tick: (t * 60.0) as u64, dt: 1.0 / 60.0, elapsed: t });
+}
+
+#[test]
+fn rippling_water_alone_redraws_only_the_water_and_is_the_same_to_the_pixel() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = pond();
+    let view = camera();
+    let screen = Screen::new(&gpu);
+
+    // The first frame draws it all, the second (only the clock moved) keeps the scene under the
+    // water, and from the third on only the water is drawn.
+    for (i, t) in [1.0, 1.1, 1.2, 1.3].into_iter().enumerate() {
+        at_time(&mut w, t);
+        screen.frame(&mut r, &gpu, &w, &view);
+        assert!(!r.stats.still, "the clock moves every frame: {:?}", r.stats);
+        assert_eq!(r.stats.calm, i >= 2, "frame {i}: {:?}", r.stats);
+    }
+    assert!(r.stats.settled);
+    assert_eq!((r.stats.mirror_draw_calls, r.stats.shadow_passes), (0, 0), "{:?}", r.stats);
+    assert!(r.stats.draw_calls >= 1 && r.stats.draw_calls <= 2, "the water alone: {:?}", r.stats);
+    let calm = screen.read(&gpu);
+
+    // The same frame drawn whole.
+    let whole = r.capture(&gpu, &w, &view, W, H).unwrap();
+    calm.save(out_dir().join("calm_water.png")).unwrap();
+    whole.save(out_dir().join("calm_whole.png")).unwrap();
+    let differ = calm.pixels().zip(whole.pixels()).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "a calm frame must match a whole one to the pixel ({differ} pixels differ)");
+    // The water did move between the frames: the clock reaches the picture. (A capture forgets
+    // what was kept, so two frames go by before the next calm one.)
+    for t in [2.5, 2.6, 2.7] {
+        at_time(&mut w, t);
+        screen.frame(&mut r, &gpu, &w, &view);
+    }
+    assert!(r.stats.calm, "{:?}", r.stats);
+    assert_ne!(screen.read(&gpu), calm, "the ripples move");
+
+    // A mesh moving draws it all again, and the frame after keeps the new scene.
+    patch(
+        &mut w,
+        json!({"op": "patch", "entity": "ball", "component": "Transform", "value": {"translation": [0.3, 1, 0]}}),
+    );
+    at_time(&mut w, 2.8);
+    screen.frame(&mut r, &gpu, &w, &view);
+    assert!(!r.stats.calm && !r.stats.settled && r.stats.mirror_draw_calls > 0, "a moved mesh: {:?}", r.stats);
+    for t in [2.9, 3.0] {
+        at_time(&mut w, t);
+        screen.frame(&mut r, &gpu, &w, &view);
+    }
+    assert!(r.stats.calm, "{:?}", r.stats);
+    let moved = screen.read(&gpu);
+    let whole = r.capture(&gpu, &w, &view, W, H).unwrap();
+    let differ = moved.pixels().zip(whole.pixels()).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "after a change, the calm frames show the new scene ({differ} pixels differ)");
+
+    // With the clock still too, the scene is kept whole as before.
+    for _ in 0..3 {
+        screen.frame(&mut r, &gpu, &w, &view);
+    }
+    assert!(r.stats.still, "{:?}", r.stats);
 }

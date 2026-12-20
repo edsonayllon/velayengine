@@ -18,7 +18,7 @@ struct Post {
     source_taps: f32,     // >0: fs_composite averages four HDR taps this many HDR texels apart
     raw: f32,             // 1: the scene wrote display values (a debug channel); pass them through
     keep_alpha: f32,      // 1: passthrough; the final image keeps the scene's alpha
-    pad1: f32,
+    edge_filter: f32,     // 1: smooth the scene's edges here (a frame drawn with one sample)
     pad2: f32,
     wb: vec4f,            // grade: white-balance gains (rgb), saturation (w)
     lift: vec4f,          // grade: lift (rgb), warm darks amount (w)
@@ -49,8 +49,9 @@ fn luma(c: vec3f) -> f32 {
 }
 
 // 13-tap downsample (Jimenez 2014): five overlapping 2x2 boxes, no aliasing or pulsing.
-fn down13(uv: vec2f, karis: bool) -> vec3f {
-    let t = 1.0 / vec2f(textureDimensions(tex_a));
+// `spread` 1 halves the source; 2 quarters it, each tap then the mean of a 2x2 block of it.
+fn down13(uv: vec2f, karis: bool, spread: f32) -> vec3f {
+    let t = spread / vec2f(textureDimensions(tex_a));
     let a = textureSampleLevel(tex_a, samp, uv + t * vec2f(-2.0, -2.0), 0.0).rgb;
     let b = textureSampleLevel(tex_a, samp, uv + t * vec2f(0.0, -2.0), 0.0).rgb;
     let c = textureSampleLevel(tex_a, samp, uv + t * vec2f(2.0, -2.0), 0.0).rgb;
@@ -97,12 +98,20 @@ fn bright_pass(c: vec3f) -> vec3f {
 
 @fragment
 fn fs_down_first(i: Out) -> @location(0) vec4f {
-    return vec4f(bright_pass(min(down13(i.uv, true), vec3f(6.0e4))), 1.0);
+    return vec4f(bright_pass(min(down13(i.uv, true, 1.0), vec3f(6.0e4))), 1.0);
+}
+
+// The first level at a quarter of the frame's size, for a glow of the whole picture (no
+// threshold): a haze is soft at every scale, so the half-size level it would start from adds
+// nothing to see and is most of what the glow costs.
+@fragment
+fn fs_down_quarter(i: Out) -> @location(0) vec4f {
+    return vec4f(bright_pass(min(down13(i.uv, true, 2.0), vec3f(6.0e4))), 1.0);
 }
 
 @fragment
 fn fs_down(i: Out) -> @location(0) vec4f {
-    return vec4f(down13(i.uv, false), 1.0);
+    return vec4f(down13(i.uv, false, 1.0), 1.0);
 }
 
 // 3x3 tent upsample, added onto the next larger level by the blend state.
@@ -185,11 +194,56 @@ fn display(perceptual: vec3f) -> vec4f {
     return vec4f(to_linear(c), 1.0);
 }
 
+// ----- edges -----
+
+// How bright a scene colour looks, for finding edges: luma after the exposure, squeezed as tone
+// mapping squeezes it, so an edge against the bright sky counts no more than one against stone.
+fn edge_luma(c: vec3f) -> f32 {
+    let l = luma(c) * post.exposure;
+    return l / (1.0 + l);
+}
+
+// The scene's colour at `uv` with its edges smoothed, for a frame drawn with one sample a pixel
+// (FXAA, after Timothy Lottes): the four diagonal neighbours give the edge's direction, and the
+// colour is blended along it from two and then four taps, keeping two where four would reach
+// past the neighbourhood's range (a thin line, a corner). Flat areas return the plain tap. The
+// blend is of scene (HDR) colour before tone mapping, where multisampling averages too.
+fn smoothed(uv: vec2f) -> vec3f {
+    let px = 1.0 / vec2f(textureDimensions(tex_a));
+    let m = textureSampleLevel(tex_a, samp, uv, 0.0).rgb;
+    let nw = edge_luma(textureSampleLevel(tex_a, samp, uv + vec2f(-1.0, -1.0) * px, 0.0).rgb);
+    let ne = edge_luma(textureSampleLevel(tex_a, samp, uv + vec2f(1.0, -1.0) * px, 0.0).rgb);
+    let sw = edge_luma(textureSampleLevel(tex_a, samp, uv + vec2f(-1.0, 1.0) * px, 0.0).rgb);
+    let se = edge_luma(textureSampleLevel(tex_a, samp, uv + vec2f(1.0, 1.0) * px, 0.0).rgb);
+    let lm = edge_luma(m);
+    let lo = min(lm, min(min(nw, ne), min(sw, se)));
+    let hi = max(lm, max(max(nw, ne), max(sw, se)));
+    // No edge worth smoothing: most of the picture stops here.
+    if (hi - lo < max(0.0312, hi * 0.125)) {
+        return m;
+    }
+    var dir = vec2f(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    let reduce = max((nw + ne + sw + se) * 0.25 * (1.0 / 8.0), 1.0 / 128.0);
+    let scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * scale, vec2f(-8.0), vec2f(8.0)) * px;
+    let a = 0.5 * (textureSampleLevel(tex_a, samp, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb
+        + textureSampleLevel(tex_a, samp, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+    let b = a * 0.5 + 0.25 * (textureSampleLevel(tex_a, samp, uv - dir * 0.5, 0.0).rgb
+        + textureSampleLevel(tex_a, samp, uv + dir * 0.5, 0.0).rgb);
+    let lb = edge_luma(b);
+    return select(b, a, lb < lo || lb > hi);
+}
+
 // HDR + bloom → tone mapped. In direct mode this is the final image; otherwise it writes
 // perceptual (sRGB-encoded) color for the painterly passes, which compare colors as the eye does.
 @fragment
 fn fs_composite(i: Out) -> @location(0) vec4f {
-    var hdr = textureSampleLevel(tex_a, samp, i.uv, 0.0).rgb;
+    var hdr: vec3f;
+    if (post.edge_filter > 0.5 && post.source_taps <= 0.0) {
+        hdr = smoothed(i.uv);
+    } else {
+        hdr = textureSampleLevel(tex_a, samp, i.uv, 0.0).rgb;
+    }
     if (post.raw > 0.5) {
         return display(hdr);
     }

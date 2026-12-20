@@ -112,6 +112,12 @@ impl Embedded {
     pub fn frame(&mut self) {
         let input = &mut self.input;
         self.session.advance_with(|| input.next_tick());
+        // A dev build's stand-in for a hand on the screen, for measuring play at the rate a finger
+        // gets (`tools/soak.py --held`): while the world holds an entity named `dev_touch`, the
+        // player counts as touching, so rest waits and the fast rate holds as under a finger.
+        if self.session.dev_addr().is_some() && self.session.world.find("dev_touch").is_some() {
+            self.woken();
+        }
         self.haptics();
         let view = self.session.view();
         self.screen.render(&self.session.world, &view);
@@ -381,6 +387,43 @@ pub fn haptic_requests(ev: &velay_sim::Events, since: u64) -> (Vec<serde_json::V
     (taps, last)
 }
 
+/// Makes a panic in the host's calls say what it was. A panic can't unwind out of a C entry, so
+/// it aborted at the entry with its message on stderr, which an iOS app has nowhere to show: a
+/// crash report then named only `velay_embed_frame`. Now the message, where it was raised and a
+/// backtrace are written to `Library/Caches/velay-panic.txt` in the app's container (read it
+/// with `xcrun devicectl device copy from --domain-type appDataContainer`) and to the log, and
+/// the hook aborts there, so the crash report's stack is the one that raised it.
+fn keep_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let what = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "(no message)".into());
+            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+            let when =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let trace = std::backtrace::Backtrace::force_capture();
+            let text = format!("panic at {at} (unix time {when}): {what}\n{trace}\n\n");
+            log::error!("panic at {at}: {what}");
+            if let Ok(home) = std::env::var("HOME") {
+                let path = Path::new(&home).join("Library/Caches/velay-panic.txt");
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = f.write_all(text.as_bytes());
+                    let _ = f.sync_all();
+                }
+            }
+            default(info);
+            std::process::abort();
+        }));
+    });
+}
+
 /// C entry: see [`Embedded::create`]. Returns null (and logs) on failure.
 ///
 /// # Safety
@@ -393,6 +436,7 @@ pub unsafe fn create_raw(
     height: u32,
 ) -> *mut c_void {
     super::init_logging();
+    keep_panics();
     if bundle_dir.is_null() || layer.is_null() {
         log::error!("velay_embed_create: null bundle_dir or layer");
         return std::ptr::null_mut();

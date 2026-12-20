@@ -14,6 +14,7 @@ use base64::Engine as _;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 use velay_core::mesh::MeshData;
@@ -234,6 +235,23 @@ struct Entry {
     mesh: Result<Arc<MeshData>, String>,
 }
 
+static WATCH: AtomicBool = AtomicBool::new(true);
+
+/// Whether files can change while the process runs (default on): an editor's or a development
+/// build's hot reload, or the web's late arrivals; a file is then looked at on every use, so an
+/// edit is seen at once. Off (a shipped native game), a file once read is trusted and never
+/// looked at again: picking reads the mesh of every visible entity each tick a pointer is down,
+/// and on an iPhone the stamp of every garden piece, read that often, was most of a tick
+/// (2026-12-19).
+pub fn set_watch_files(on: bool) {
+    WATCH.store(on, Ordering::Relaxed);
+}
+
+/// See [`set_watch_files`].
+pub fn watching_files() -> bool {
+    WATCH.load(Ordering::Relaxed)
+}
+
 fn cache() -> &'static Mutex<HashMap<PathBuf, Entry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -243,6 +261,11 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, Entry>> {
 /// changed since it was last read. Errors (missing file, bad glTF) are cached the same way, so a
 /// broken asset costs one `stat` per call, not a parse.
 pub fn load_mesh(path: &Path) -> Result<Arc<MeshData>> {
+    if !watching_files()
+        && let Some(e) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(path)
+    {
+        return e.mesh.clone().map_err(|s| anyhow!(s));
+    }
     let stamp = file_stamp(path);
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = c.get(path)
@@ -596,6 +619,17 @@ mod tests {
         let c = load_mesh(&path).unwrap();
         assert_eq!(c.bounds().1, Vec3::splat(2.0), "edited file is re-read");
         assert!(load_mesh(&dir.join("missing.glb")).is_err());
+
+        // Not watching (a shipped game), a file once read is trusted: an edit isn't looked for.
+        // (In this test rather than its own: the switch is process-wide, and tests run at once.)
+        set_watch_files(false);
+        std::fs::write(&path, glb_from_mesh(&cube)).unwrap();
+        let even_later = SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(even_later).unwrap();
+        let d = load_mesh(&path).unwrap();
+        set_watch_files(true);
+        assert!(Arc::ptr_eq(&c, &d), "not watching, the cached mesh is used without looking at the file");
+        assert_eq!(load_mesh(&path).unwrap().bounds().1, Vec3::splat(1.0), "watching again, the edit is seen");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

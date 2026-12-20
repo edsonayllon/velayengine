@@ -123,6 +123,9 @@ pub struct FrameSample {
     /// The scene was the one kept from the frame before (`FrameStats::still`): only what lies
     /// over it was drawn.
     pub still: bool,
+    /// Only the water's clock moved, so only the water was drawn over the kept scene
+    /// (`FrameStats::calm`).
+    pub calm: bool,
     pub thermal: Option<u8>,
     /// A timed frame's GPU time, when one came back since the last sample (they arrive a frame
     /// or two late, so this isn't always this frame's).
@@ -234,6 +237,11 @@ impl FrameLog {
             "still": if self.ring.is_empty() { 0.0 } else {
                 round3(self.ring.iter().filter(|f| f.still).count() as f64 / self.ring.len() as f64)
             },
+            // The share whose scene under the water was kept and only the water drawn again (a
+            // still view over rippling water), 0 to 1.
+            "calm": if self.ring.is_empty() { 0.0 } else {
+                round3(self.ring.iter().filter(|f| f.calm).count() as f64 / self.ring.len() as f64)
+            },
             // What the player asks for now (the last frame's): `hz` under `cap` means it gave
             // the fast rate up, `falls` times since it started.
             "pace": self.ring.back().and_then(|f| f.pace).map(|p| json!({"hz": p.hz, "cap": p.cap, "falls": p.falls})),
@@ -257,7 +265,14 @@ mod tests {
         for i in 0..99 {
             let gpu = if i % 2 == 0 { timed(10.0 + i as f32 * 0.01, 6.0) } else { None };
             log.push(
-                FrameSample { interval_ms: Some(1000.0 / 72.0), cpu_ms: 2.0, tick_ms: 0.5, gpu, thermal: Some(i % 3), ..Default::default() },
+                FrameSample {
+                    interval_ms: Some(1000.0 / 72.0),
+                    cpu_ms: 2.0,
+                    tick_ms: 0.5,
+                    gpu,
+                    thermal: Some(i % 3),
+                    ..Default::default()
+                },
                 true,
             );
         }

@@ -11,6 +11,8 @@ pub(crate) const SHADOW_SIZE: u32 = 2048;
 const MAX_SHADOW_DISTANCE: f32 = 250.0;
 /// Blend between logarithmic (1) and uniform (0) split spacing.
 const SPLIT_LAMBDA: f32 = 0.8;
+/// The grid the farther cascades stand on, as a share of their radius (see `fit_cover`).
+const FAR_STEP: f32 = 0.125;
 
 /// One cascade: its light-space matrix and the data culling needs.
 #[derive(Clone, Copy, Debug, Default)]
@@ -177,11 +179,23 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
         let radius = r_at(start).max(r_at(end)) + view.pad;
         let radius = (radius * 16.0).ceil() / 16.0;
         let center_ws = view.eye + fwd * mid;
-        let texel = radius * 2.0 / SHADOW_SIZE as f32;
         let c = light_rot * center_ws;
-        let cx = (c.x / texel).floor() * texel;
-        let cy = (c.y / texel).floor() * texel;
-        let cd = -c.z;
+        // The nearest cascade follows the view to the texel. The farther ones stand on a grid an
+        // eighth of their size (widened by one step to keep covering their slice), so a view
+        // that turns or moves leaves them where they are for most frames, and a map that holds
+        // still isn't drawn again (`Renderer::shadow_drawn`): four maps a frame became about one
+        // while the view turns. They are an eighth coarser, where the shadows are far off.
+        let (radius, step) = if i == 0 {
+            (radius, radius * 2.0 / SHADOW_SIZE as f32)
+        } else {
+            let wide = radius * (1.0 + FAR_STEP);
+            let texel = wide * 2.0 / SHADOW_SIZE as f32;
+            (wide, ((radius * FAR_STEP) / texel).round().max(1.0) * texel)
+        };
+        let texel = radius * 2.0 / SHADOW_SIZE as f32;
+        let cx = (c.x / step).floor() * step;
+        let cy = (c.y / step).floor() * step;
+        let cd = if i == 0 { -c.z } else { (-c.z / step).floor() * step };
         // Depth: from the nearest caster in the scene to the far side of this slice.
         let d_near = zmin.min(cd - radius) - 1.0;
         let d_far = (cd + radius).min(zmax).max(d_near + 1.0) + 1.0;
@@ -216,6 +230,55 @@ pub(crate) fn frustum_planes(vp: Mat4) -> [Vec4; 6] {
 #[inline]
 pub(crate) fn sphere_in_frustum(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
+}
+
+#[cfg(test)]
+mod steady_tests {
+    use super::*;
+
+    /// A camera circling a statue, as the player turns the block: the farther cascades keep
+    /// their place for most frames (so their maps aren't drawn again), and every slice of the
+    /// view stays inside its cascade throughout.
+    #[test]
+    fn far_cascades_hold_still_while_the_view_turns() {
+        let sun = Vec3::new(-0.4, -0.8, -0.3).normalize();
+        let (lo, hi) = (Vec3::new(-60.0, -2.0, -60.0), Vec3::new(60.0, 12.0, 60.0));
+        let mut last: Option<Cascades> = None;
+        let mut redrawn = [0usize; CASCADES];
+        let frames = 240;
+        for f in 0..frames {
+            // 45 degrees a second at 120 frames a second, 24 m out and 6.5 m up.
+            let a = (f as f32 * 45.0 / 120.0).to_radians();
+            let eye = Vec3::new(24.0 * a.sin(), 6.5, 24.0 * a.cos());
+            let v = View::look_at(eye, Vec3::new(0.0, 1.0, 0.0), 21.0);
+            let c = fit(&v, 0.46, sun, lo, hi);
+            if let Some(p) = &last {
+                for i in 0..c.count {
+                    if p.list[i].view_proj != c.list[i].view_proj {
+                        redrawn[i] += 1;
+                    }
+                }
+            }
+            // Every corner of every slice lies inside its cascade.
+            let (ty, tx) = ((21.0f32.to_radians() * 0.5).tan(), (21.0f32.to_radians() * 0.5).tan() * 0.46);
+            let mut start = v.near;
+            for cascade in &c.list[..c.count] {
+                for depth in [start, cascade.split] {
+                    for (x, y) in [(-tx, ty), (tx, ty), (-tx, -ty), (tx, -ty)] {
+                        let p = c.light_rot * (v.eye + v.rotation * Vec3::new(x * depth, y * depth, -depth));
+                        let reach = cascade.radius + cascade.texel;
+                        assert!((p.x - cascade.center.x).abs() <= reach && (p.y - cascade.center.y).abs() <= reach);
+                    }
+                }
+                start = cascade.split;
+            }
+            last = Some(c);
+        }
+        assert_eq!(redrawn[0], frames - 1, "the nearest follows the view");
+        for (i, n) in redrawn.iter().enumerate().skip(1) {
+            assert!(*n < (frames - 1) / 4, "cascade {i} moved in {n} of {} frames", frames - 1);
+        }
+    }
 }
 
 #[cfg(test)]

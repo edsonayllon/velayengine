@@ -95,6 +95,24 @@ fn panel_extra(panel: &velay_core::UiPanel, unit: f32) -> [f32; 4] {
     [sketch * 1.4 * unit, 60.0 * unit, if dash > 0.0 && gap > 0.0 { dash } else { 0.0 }, gap]
 }
 
+/// Whether a panel's fill is painted from noise per pixel (stone, grain, bleeding, a dry
+/// brush, a hand-drawn edge, a stroke or veins): tens of times a plain fill's cost, for a
+/// picture that is the same every frame, so the renderer keeps it (`UiPass::prepare`). Not a
+/// `wash`: its blotches are drawn from where it is on the screen, so a kept one that moved
+/// would look unlike one drawn there.
+fn paints_dearly(panel: &velay_core::UiPanel) -> bool {
+    panel.orb <= 0.0
+        && panel.wash <= 0.0
+        && (panel_paint(panel).iter().any(|v| *v > 0.0)
+            || panel.sketch > 0.0
+            || panel.stroke > 0.0
+            || panel.veins > 0.0
+            || panel.crisp > 0.0)
+}
+
+/// How long a fill the renderer kept by itself stays once it is no longer laid down.
+const AUTO_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// A panel's rectangle grown by its outline's waver, so the shader has room to draw it.
 fn grown(r: [f32; 4], extra: [f32; 4]) -> [f32; 4] {
     let m = extra[0];
@@ -263,6 +281,8 @@ pub(crate) struct UiPass {
     /// Of those, the ones drawn again only in the part that changed.
     panels_partial: u32,
     panels_kept: u32,
+    /// Kept pictures painted since the count was last taken (`FrameStats::ui_pictures_painted`).
+    pictures_painted: u32,
     /// Layouts built since the counts were last taken (`FrameStats::ui_layouts`).
     layouts: u32,
     buffer: wgpu::Buffer,
@@ -343,6 +363,8 @@ struct KeptDraw {
     /// What the quads would draw (as [`UiPass::signature`]): the picture is drawn again when
     /// this changes.
     signature: u64,
+    /// Kept by the renderer itself (a costly fill, `paints_dearly`), not by a `UiKeep`.
+    auto: bool,
 }
 
 /// A kept element's picture on the GPU.
@@ -353,6 +375,10 @@ struct KeptPicture {
     format: wgpu::TextureFormat,
     /// The [`KeptDraw::signature`] it was drawn from.
     signature: u64,
+    /// A picture the renderer kept by itself ([`KeptDraw::auto`]), and when it was last laid
+    /// down: it is let go once it hasn't been for a while.
+    auto: bool,
+    used: web_time::Instant,
 }
 
 /// A kept subtree being laid out.
@@ -368,6 +394,7 @@ struct Keeping {
     /// fade of the screen around it doesn't draw it again.
     outer: f32,
     members: rustc_hash::FxHashSet<EntityId>,
+    auto: bool,
 }
 
 /// What a quad samples.
@@ -542,6 +569,7 @@ impl UiPass {
             panel_layout_ms: 0.0,
             panel_paint_ms: 0.0,
             panels_partial: 0,
+            pictures_painted: 0,
             panels_kept: 0,
             layouts: 0,
             buffer: Self::make_buffer(device, capacity),
@@ -779,6 +807,20 @@ impl UiPass {
                 }
                 let extra = if panel.orb > 0.0 { NO_EXTRA } else { panel_extra(panel, unit) };
                 let blend = if panel.orb > 0.0 { Blend::Over } else { Blend::of(panel) };
+                // A fill painted from noise (stone, grain, a wash...) comes out the same every
+                // frame but costs tens of times a plain one to paint: it is painted once into a
+                // picture of its own, and laid down from that until it changes. Its fade is
+                // applied where it is laid down, so fading it doesn't paint it again.
+                let mut alone = None;
+                let (mut color, mut border) = (color, border);
+                if keeping.is_none() && spin.is_none() && blend == Blend::Over && paints_dearly(panel) {
+                    alone = self.begin_keep_box(el, grown(el.rect, extra), opacity, most, true);
+                    if alone.is_some() {
+                        self.clip = None;
+                        color = linear(panel.color, 1.0);
+                        border = linear(panel.border_color, 1.0);
+                    }
+                }
                 self.blend = blend;
                 self.push(
                     Source::Atlas,
@@ -799,6 +841,10 @@ impl UiPass {
                         turn: [0.0, 0.0, 0.0, if panel.orb > 0.0 { 0.0 } else { panel.crisp.clamp(0.0, 1.0) }],
                     },
                 );
+                if let Some(k) = alone {
+                    self.end_keep(k, &mut kept);
+                    (self.clip, self.turn) = (clip, panel_turn);
+                }
                 self.blend = Blend::Over;
                 if !panel.texture.is_empty() && panel.orb <= 0.0 {
                     // The texture over the fill: a crop of it as big as the panel when it has a
@@ -924,7 +970,18 @@ impl UiPass {
     /// device holds. `None` when it can't be a picture (no area, or too large): it is then
     /// drawn as if it weren't kept.
     fn begin_keep(&mut self, el: &velay_ui::Element, outer: f32, most: f32) -> Option<Keeping> {
-        let r = el.rect;
+        self.begin_keep_box(el, el.rect, outer, most, false)
+    }
+
+    /// [`UiPass::begin_keep`] for the box `r`; `auto` when the renderer keeps it by itself.
+    fn begin_keep_box(
+        &mut self,
+        el: &velay_ui::Element,
+        r: [f32; 4],
+        outer: f32,
+        most: f32,
+        auto: bool,
+    ) -> Option<Keeping> {
         // Whole pixels, so the picture is laid down texel for pixel.
         let origin = [r[0].floor(), r[1].floor()];
         let (w, h) = ((r[0] + r[2]).ceil() - origin[0], (r[1] + r[3]).ceil() - origin[1]);
@@ -941,6 +998,7 @@ impl UiPass {
             clip: el.clip,
             outer,
             members: std::iter::once(el.entity).collect(),
+            auto,
         })
     }
 
@@ -969,7 +1027,15 @@ impl UiPass {
                 c[1] -= oy;
             }
         }
-        kept.push(KeptDraw { entity: k.entity, size: k.size, origin: k.origin, quads, batches, signature: 0 });
+        kept.push(KeptDraw {
+            entity: k.entity,
+            size: k.size,
+            origin: k.origin,
+            quads,
+            batches,
+            signature: 0,
+            auto: k.auto,
+        });
         (self.clip, self.blend, self.mask, self.turn) = (k.clip, Blend::Over, None, NO_TURN);
         self.push(
             Source::Kept(k.entity),
@@ -1184,6 +1250,11 @@ impl UiPass {
         self.panels_redrawn
     }
 
+    /// The kept pictures painted (not only laid down) since this was last called.
+    pub fn take_pictures_painted(&mut self) -> u32 {
+        std::mem::take(&mut self.pictures_painted)
+    }
+
     pub fn take_panel_counts(&mut self) -> (u32, u32, u32) {
         let out = (self.panels_redrawn, self.panels_kept, self.panels_partial);
         self.panels_redrawn = 0;
@@ -1242,6 +1313,9 @@ impl UiPass {
         let mut drawn = FxHashMap::default();
         let kept = self.kept.clone();
         for k in kept.iter() {
+            if let Some(p) = self.pictures.get_mut(&k.entity) {
+                p.used = web_time::Instant::now();
+            }
             let fits = self.pictures.get(&k.entity).is_some_and(|p| p.size == k.size && p.format == format);
             if fits && self.pictures[&k.entity].signature == k.signature {
                 continue;
@@ -1255,6 +1329,7 @@ impl UiPass {
             };
             self.kept_quads.insert(k.entity, keys);
             drawn.insert(k.entity, part);
+            self.pictures_painted += 1;
             if !fits {
                 // One level: the picture is only ever laid down texel for pixel.
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1281,7 +1356,18 @@ impl UiPass {
                         },
                     ],
                 });
-                self.pictures.insert(k.entity, KeptPicture { texture, bind_group, size: k.size, format, signature: 0 });
+                self.pictures.insert(
+                    k.entity,
+                    KeptPicture {
+                        texture,
+                        bind_group,
+                        size: k.size,
+                        format,
+                        signature: 0,
+                        auto: k.auto,
+                        used: web_time::Instant::now(),
+                    },
+                );
             }
             // Only the part that changed, in strips, as a panel is (`draw_panel`).
             let texture = self.pictures[&k.entity].texture.clone();
@@ -1413,8 +1499,15 @@ impl UiPass {
         let keeps = world.view::<UiKeep>();
         if keeps.stamp() != self.keep_stamp {
             self.keep_stamp = keeps.stamp();
-            self.pictures.retain(|e, _| keeps.contains(*e));
-            self.kept_quads.retain(|e, _| keeps.contains(*e));
+            self.pictures.retain(|e, p| p.auto || keeps.contains(*e));
+            let pictures = &self.pictures;
+            self.kept_quads.retain(|e, _| pictures.contains_key(e));
+        }
+        // Fills kept by the renderer itself go once they haven't been laid down for a while.
+        if self.pictures.values().any(|p| p.auto && p.used.elapsed() > AUTO_KEPT_FOR) {
+            self.pictures.retain(|_, p| !p.auto || p.used.elapsed() <= AUTO_KEPT_FOR);
+            let pictures = &self.pictures;
+            self.kept_quads.retain(|e, _| pictures.contains_key(e));
         }
         let key = self.ui_key(world, panel, layer, fw, fh);
         if let Some(kept) = self.laid.get(&(panel, layer))

@@ -888,6 +888,14 @@ pub struct Environment {
     /// values count as 4, and 2 falls back to 4 on a device that can't do it.
     #[serde(skip_serializing_if = "is_four")]
     pub edge_samples: u32,
+    /// With one sample a pixel (`edge_samples` 1), the edges are smoothed after the scene is drawn
+    /// instead (default on): a filter in the tone-mapping pass finds each edge in the image and
+    /// blends across it, as the samples' average would have. It costs a fraction of what a second
+    /// sample does: on an iPhone 17 Pro two samples cost the main pass 2.3 to 2.5 times one, far
+    /// beyond what the extra edge pixels explain (2026-12-19), while the filter adds no pass of
+    /// its own. Off, a one-sample frame keeps its hard edges. No effect with 2 or 4 samples.
+    #[serde(skip_serializing_if = "is_true")]
+    pub edge_filter: bool,
     /// A frame that would draw the same scene from the same place as the frame before copies the
     /// one it drew instead, and draws only what lies over it: particles, sprites and the UI.
     /// The picture is the same to the pixel, and a still view costs the GPU a fraction (on a
@@ -1058,6 +1066,7 @@ impl Default for Environment {
             soft_shadows: true,
             edge_samples: 4,
             still_frames: true,
+            edge_filter: true,
             room_blur: None,
         }
     }

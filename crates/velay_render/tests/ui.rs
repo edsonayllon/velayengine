@@ -1440,3 +1440,53 @@ fn a_change_inside_a_kept_picture_draws_only_that_part_of_it_and_of_the_panel() 
         worst(&partial, &full, whole_frame)
     );
 }
+
+/// A fill painted from noise (stone and grain here) is painted once into a picture of its own
+/// and laid down from it after: painted again only when it changes, not when it fades, with
+/// its shadow still cast outside its box, and a plain fill isn't kept at all.
+#[test]
+fn a_stone_fill_is_painted_once_and_laid_down_after() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let scene = |button: serde_json::Value| {
+        world(json!([
+            black_env(),
+            {"op": "spawn", "name": "ground", "components": {
+                "UiPanel": {"anchor": "top_left", "size": [720, 720], "color": [1.0, 1.0, 1.0, 1.0], "z": -1}}},
+            {"op": "spawn", "name": "button", "components": {"UiPanel": button}},
+            {"op": "spawn", "components": {"Parent": {"entity": "button"},
+                "UiText": {"text": "MARK", "font_size": 40, "color": [0.1, 0.1, 0.11, 1]}}},
+        ]))
+    };
+    let stone = |color: [f32; 4], opacity: f32| {
+        json!({"anchor": "center", "size": [300, 120], "color": color, "corner_radius": 16, "border_width": 3,
+            "border_color": [0.3, 0.25, 0.2, 1.0], "cloud": 0.35, "grain": 0.3, "opacity": opacity,
+            "shadow_color": [0.0, 0.0, 0.0, 1.0], "shadow_offset": [0.0, 12.0]})
+    };
+    let shot = |r: &mut Renderer, w: &World| r.capture(&gpu, w, &head_on(), 720, 720).unwrap();
+    let pale = [0.8, 0.77, 0.7, 0.97];
+
+    let first = shot(&mut r, &scene(stone(pale, 1.0)));
+    assert_eq!(r.stats.ui_pictures_painted, 1, "the stone is painted when it first shows");
+    let again = shot(&mut r, &scene(stone(pale, 1.0)));
+    assert_eq!(r.stats.ui_pictures_painted, 0, "and laid down after");
+    assert_eq!(again.as_raw(), first.as_raw(), "the same picture");
+    // The hard shadow below the button's box is still there, over the white ground.
+    assert!(first.get_pixel(360, 425).0[0] < 40, "its shadow, outside its box: {:?}", first.get_pixel(360, 425).0);
+    assert!(first.get_pixel(360, 445).0[0] > 240, "and past the shadow, the ground");
+
+    let blue = shot(&mut r, &scene(stone([0.3, 0.5, 0.7, 0.97], 1.0)));
+    assert_eq!(r.stats.ui_pictures_painted, 1, "a change paints it again");
+    assert!(worst(&blue, &first, [220, 310, 500, 410]) > 60, "in its new colour");
+
+    shot(&mut r, &scene(stone(pale, 1.0)));
+    let faded = shot(&mut r, &scene(stone(pale, 0.5)));
+    assert_eq!(r.stats.ui_pictures_painted, 0, "a fade is applied where it is laid down");
+    // Above where its own shadow shows through it.
+    let (f, o) = (faded.get_pixel(360, 307).0[0] as f32, first.get_pixel(360, 307).0[0] as f32);
+    assert!(f > o + 10.0 && f < 250.0, "half faded over white: {f} against {o}");
+
+    let plain = json!({"anchor": "center", "size": [300, 120], "color": pale, "corner_radius": 16});
+    shot(&mut r, &scene(plain));
+    assert_eq!(r.stats.ui_pictures_painted, 0, "a plain fill is drawn as it is, not kept");
+}

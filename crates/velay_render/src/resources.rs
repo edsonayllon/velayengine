@@ -486,7 +486,10 @@ impl Resources {
     fn asset_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> Option<u32> {
         let now = Instant::now();
         if let Some(slot) = self.assets.get(key) {
-            let due = slot.path.is_some() && slot.checked.is_none_or(|t| now.duration_since(t) >= POLL);
+            // A shipped game's files don't change: once read, a file isn't looked at again.
+            let due = slot.path.is_some()
+                && velay_assets::watching_files()
+                && slot.checked.is_none_or(|t| now.duration_since(t) >= POLL);
             if !due {
                 return slot.id;
             }
@@ -605,7 +608,7 @@ impl Resources {
         let key = slot;
         let now = Instant::now();
         if let Some(slot) = self.texture_files.get(key)
-            && slot.checked.is_some_and(|t| now.duration_since(t) < POLL)
+            && slot.checked.is_some_and(|t| !velay_assets::watching_files() || now.duration_since(t) < POLL)
         {
             return slot.id.unwrap_or(WHITE);
         }

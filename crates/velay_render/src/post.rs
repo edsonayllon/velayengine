@@ -33,7 +33,9 @@ struct PostUniform {
     raw: f32,
     /// 1 in passthrough: the final image keeps the scene's alpha (0 where nothing was drawn).
     keep_alpha: f32,
-    _pad: [f32; 2],
+    /// 1: smooth the scene's edges here (`Environment::edge_filter`, a one-sample frame).
+    edge_filter: f32,
+    _pad: f32,
     /// Grade: white-balance gains (rgb) and saturation (w).
     wb: [f32; 4],
     /// Lift (rgb) and the warm-darks amount (w).
@@ -62,6 +64,8 @@ pub(crate) struct PostParams {
     /// Lay the image over what the target already holds, by the scene's alpha (a UI backdrop
     /// drawn behind the world). Needs `passthrough`.
     pub over: bool,
+    /// Smooth the scene's edges in the composite (a frame drawn with one sample a pixel).
+    pub edge_filter: bool,
 }
 
 /// How a pass meets what its target holds.
@@ -96,6 +100,9 @@ struct Sized {
     /// `up[i]` reads bloom mip i + 1 and is added onto mip i.
     up: Vec<wgpu::BindGroup>,
     composite: wgpu::BindGroup,
+    /// The composite reading the glow from its second level (a glow started at a quarter of
+    /// the size), where there is one.
+    composite_quarter: Option<wgpu::BindGroup>,
     tensor_bg: wgpu::BindGroup,
     blur_h: wgpu::BindGroup,
     blur_v: wgpu::BindGroup,
@@ -283,6 +290,7 @@ impl PostFx {
             paint_height: ph,
             levels,
             composite: bg(hdr, &bloom_mips[0]),
+            composite_quarter: (levels > 1).then(|| bg(hdr, &bloom_mips[1])),
             tensor_bg: bg(&ldr, &ldr),
             blur_h: bg(&tensor[0], &ldr),
             blur_v: bg(&tensor[1], &ldr),
@@ -313,6 +321,10 @@ impl PostFx {
         let (h, paint_height, all_levels) = (sized.size.1, sized.paint_height, sized.levels);
         // Fewer levels = a tighter glow: small bright things stay small.
         let levels = ((all_levels as f32 * p.bloom_radius.clamp(0.0, 1.0)).round() as u32).clamp(1, all_levels);
+        // A glow of the whole picture (no threshold) starts at a quarter of the size: its
+        // half-size level, most of what it costs, is a haze too fine to tell from the image.
+        // A glow of bright things only keeps it: that level is the tight glow round a small light.
+        let skip = (p.bloom_threshold <= 0.0 && levels > 1 && sized.composite_quarter.is_some()) as u32;
         let painterly = p.painterly.clamp(0.0, 1.0);
         let bloom = p.bloom.clamp(0.0, 1.0);
         let (grain_radius, radius) = stroke_radii(h, paint_height, painterly);
@@ -325,7 +337,7 @@ impl PostFx {
             vignette: p.vignette.clamp(0.0, 1.0),
             radius,
             direct: if painterly > 0.0 { 0.0 } else { 1.0 },
-            bloom_levels: levels as f32,
+            bloom_levels: (levels - skip) as f32,
             bloom_threshold: p.bloom_threshold.max(0.0),
             flat_grain: 0.3,
             grain_radius,
@@ -333,7 +345,8 @@ impl PostFx {
             source_taps: if painterly > 0.0 && paint_scale > 1.0 { 0.25 * paint_scale } else { 0.0 },
             raw: if p.raw { 1.0 } else { 0.0 },
             keep_alpha: if p.passthrough { 1.0 } else { 0.0 },
-            _pad: [0.0; 2],
+            edge_filter: if p.edge_filter && !p.raw { 1.0 } else { 0.0 },
+            _pad: 0.0,
             wb: {
                 let w = white_balance(p.grade.temperature, p.grade.tint);
                 [w[0], w[1], w[2], p.grade.saturation.max(0.0)]
@@ -381,14 +394,22 @@ impl PostFx {
         };
 
         if bloom > 0.0 {
-            let first = self.pipeline(device, "fs_down_first", WORK_FORMAT, Mix::Replace);
+            let first = self.pipeline(
+                device,
+                if skip == 1 { "fs_down_quarter" } else { "fs_down_first" },
+                WORK_FORMAT,
+                Mix::Replace,
+            );
             let down = self.pipeline(device, "fs_down", WORK_FORMAT, Mix::Replace);
             let up = self.pipeline(device, "fs_up", WORK_FORMAT, Mix::Add);
             let s = self.sized.as_ref().unwrap();
-            for i in 0..levels as usize {
-                fullscreen(enc, &s.bloom_mips[i], if i == 0 { &first } else { &down }, &s.down[i], false, "bloom");
+            let skip = skip as usize;
+            for i in skip..levels as usize {
+                // The first level reads the frame itself (`down[0]`), whichever level it is.
+                let (pipeline, bg) = if i == skip { (&first, &s.down[0]) } else { (&down, &s.down[i]) };
+                fullscreen(enc, &s.bloom_mips[i], pipeline, bg, false, "bloom");
             }
-            for i in (0..levels as usize - 1).rev() {
+            for i in (skip..levels as usize - 1).rev() {
                 fullscreen(enc, &s.bloom_mips[i], &up, &s.up[i], true, "bloom");
             }
         }
@@ -400,7 +421,8 @@ impl PostFx {
             let kuwahara = self.pipeline(device, "fs_kuwahara", WORK_FORMAT, Mix::Replace);
             let finish = self.pipeline(device, "fs_finish", format, Mix::Replace);
             let s = self.sized.as_ref().unwrap();
-            fullscreen(enc, &s.ldr, &composite, &s.composite, false, "tonemap");
+            let glow = if skip == 1 { s.composite_quarter.as_ref().unwrap_or(&s.composite) } else { &s.composite };
+            fullscreen(enc, &s.ldr, &composite, glow, false, "tonemap");
             fullscreen(enc, &s.tensor[0], &tensor, &s.tensor_bg, false, "painterly");
             fullscreen(enc, &s.tensor[1], &blur_h, &s.blur_h, false, "painterly");
             fullscreen(enc, &s.tensor[0], &blur_v, &s.blur_v, false, "painterly");
@@ -410,7 +432,8 @@ impl PostFx {
             let over = p.over && p.passthrough;
             let composite = self.pipeline(device, "fs_composite", format, if over { Mix::Over } else { Mix::Replace });
             let s = self.sized.as_ref().unwrap();
-            fullscreen(enc, target, &composite, &s.composite, over, "tonemap");
+            let glow = if skip == 1 { s.composite_quarter.as_ref().unwrap_or(&s.composite) } else { &s.composite };
+            fullscreen(enc, target, &composite, glow, over, "tonemap");
         }
     }
 }

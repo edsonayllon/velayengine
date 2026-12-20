@@ -37,10 +37,13 @@ fn a_direct_frame_looks_like_one_through_the_post_pass() {
     let Some(gpu) = gpu() else { return };
     for samples in [1, 2, 4] {
         let mut r = Renderer::new(&gpu);
-        let direct = r.capture(&gpu, &room(json!({"edge_samples": samples})), &view(), 320, 240).unwrap();
+        // A direct frame has no composite to smooth its edges in, so the filter is off for the
+        // comparison (`edge_filter_smooths_a_one_sample_frame` covers it).
+        let direct =
+            r.capture(&gpu, &room(json!({"edge_samples": samples, "edge_filter": false})), &view(), 320, 240).unwrap();
         assert!(r.drew_direct(), "a passthrough frame with no bloom is drawn direct ({samples} samples)");
         // A warm-darks grade of 0 changes nothing, but it is a grade: the HDR path draws it.
-        let graded = room(json!({"edge_samples": samples, "grade": {"warm_darks": 0.0}}));
+        let graded = room(json!({"edge_samples": samples, "edge_filter": false, "grade": {"warm_darks": 0.0}}));
         let post = r.capture(&gpu, &graded, &view(), 320, 240).unwrap();
         assert!(!r.drew_direct(), "a grade keeps the post pass");
         direct.save(out_dir().join(format!("direct_{samples}.png"))).unwrap();
@@ -60,6 +63,61 @@ fn a_direct_frame_looks_like_one_through_the_post_pass() {
         assert!(mean < 0.5, "{samples} samples: the direct frame differs by {mean:.2} on average");
         assert!(worst <= 48, "{samples} samples: a pixel differs by {worst}");
     }
+}
+
+/// One sample a pixel with the edge filter comes out closer to four samples than without it:
+/// the filter does the work the samples did, on the edges, and leaves the rest alone.
+#[test]
+fn edge_filter_smooths_a_one_sample_frame() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    // Bloom keeps the post pass, where the filter runs.
+    let shot = |r: &mut Renderer, env: serde_json::Value| r.capture(&gpu, &room(env), &view(), 320, 240).unwrap();
+    // Opaque, against the sky: passthrough leaves the filter off.
+    let sky = |v: Value| {
+        let mut e =
+            json!({"passthrough": false, "bloom": 0.04, "sky_zenith": [0.1, 0.2, 0.5], "sky_horizon": [0.5, 0.6, 0.8]});
+        e.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+        e
+    };
+    let four = shot(&mut r, sky(json!({"edge_samples": 4})));
+    let hard = shot(&mut r, sky(json!({"edge_samples": 1, "edge_filter": false})));
+    let smooth = shot(&mut r, sky(json!({"edge_samples": 1})));
+    smooth.save(out_dir().join("edge_filter_1.png")).unwrap();
+    hard.save(out_dir().join("edge_filter_off_1.png")).unwrap();
+    four.save(out_dir().join("edge_filter_ref_4.png")).unwrap();
+    let off = |a: &image::RgbaImage, b: &image::RgbaImage| -> f64 {
+        a.pixels()
+            .zip(b.pixels())
+            .map(|(x, y)| (0..3).map(|c| (x.0[c] as i32 - y.0[c] as i32).abs() as f64).sum::<f64>())
+            .sum()
+    };
+    // Measured where the edges are: the pixels one sample gets visibly wrong.
+    let edges: Vec<usize> = hard
+        .pixels()
+        .zip(four.pixels())
+        .enumerate()
+        .filter(|(_, (x, y))| (0..3).map(|c| (x.0[c] as i32 - y.0[c] as i32).abs()).sum::<i32>() > 30)
+        .map(|(i, _)| i)
+        .collect();
+    let at = |img: &image::RgbaImage, i: usize| *img.get_pixel(i as u32 % 320, i as u32 / 320);
+    let err = |img: &image::RgbaImage| -> f64 {
+        edges
+            .iter()
+            .map(|&i| (0..3).map(|c| (at(img, i).0[c] as i32 - at(&four, i).0[c] as i32).abs() as f64).sum::<f64>())
+            .sum()
+    };
+    let _ = off;
+    let (hard_off, smooth_off) = (err(&hard), err(&smooth));
+    assert!(edges.len() > 100, "the scene has edges to smooth ({})", edges.len());
+    assert!(
+        smooth_off < hard_off * 0.7,
+        "on {} edge pixels: filtered {smooth_off:.0} against unfiltered {hard_off:.0} from four samples",
+        edges.len()
+    );
+    // Flat areas are untouched: most pixels are the same as without the filter.
+    let same = hard.pixels().zip(smooth.pixels()).filter(|(x, y)| x == y).count();
+    assert!(same as f64 > 0.85 * (320.0 * 240.0), "only {same} pixels unchanged");
 }
 
 #[test]

@@ -80,7 +80,9 @@ fn stereo_draws_the_shadow_maps_once_and_both_eyes_keep_their_shadows() {
 
     let [l, stereo_right] = r.capture_stereo(&gpu, &w, [&left, &right], S, S).unwrap();
     let stats = r.stats;
-    assert_eq!(stats.shadow_passes, 4, "once for both eyes, not 8");
+    // Once for both eyes, not 8; a far map the right eye's own frame already drew in the same
+    // place is kept (the far cascades stand on a coarse grid).
+    assert!((1..=4).contains(&stats.shadow_passes), "once for both eyes, not 8: {}", stats.shadow_passes);
     assert!(stats.draw_calls > mono_stats.draw_calls, "both eyes were drawn: {stats:?}");
     assert!(difference(&l, &stereo_right) > 0.5, "the eyes see different images");
 

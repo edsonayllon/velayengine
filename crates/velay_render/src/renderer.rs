@@ -20,6 +20,11 @@ pub use ids::{IdBuffer, PixelStats};
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// How wide (in pixels) the lens must spread a point before that point is shaded the cheap way
+/// (`FrameUniform::lens`): a disc this wide averages away a filtered shadow edge and the sky's
+/// reflection. On an iPhone 17 Pro the garden behind the stone, most of it past this, was two
+/// thirds of the main pass (2026-12-19).
+const SOFT_SHADING_PX: f32 = 6.0;
 /// Samples a pixel for smoothing edges, unless the world's `Environment::edge_samples` says
 /// otherwise.
 const DEFAULT_SAMPLES: u32 = 4;
@@ -96,6 +101,9 @@ struct FrameUniform {
     rt: [f32; 4],
     /// x light count, y shadow map size, z shadow rays, w occlusion rays
     counts: [u32; 4],
+    /// x: the view depth past which the lens blurs a point at least `SOFT_SHADING_PX` wide, so
+    /// a surface there is shaded the cheap way (0: no lens, shade everything fully).
+    lens: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     figures: [GpuFigure; MAX_FIGURES],
 }
@@ -145,6 +153,10 @@ pub struct FrameStats {
     /// The scene was the one kept from the frames before (see [`Renderer::set_still_frames`]):
     /// nothing up to the lens was drawn, only what lies over it.
     pub still: bool,
+    /// Only the water's clock moved since the last frame, and the scene under the water was the
+    /// one kept from the frames before: the reflection, the meshes and the sky weren't drawn,
+    /// only the water's own pixels and what lies over the scene.
+    pub calm: bool,
     /// Nothing the scene is drawn from changed since the last frame except the clock that
     /// ripples water: the camera, the meshes, lights and environment are as they were. A host
     /// can show such a frame less often without anything looking slower (see the player's
@@ -171,6 +183,10 @@ pub struct FrameStats {
     /// Of `panels_redrawn`, those drawn again only in the part that changed (a hovered row),
     /// not whole.
     pub panels_partial: u32,
+    /// Kept UI pictures painted this frame rather than only laid down: `UiKeep` elements, and
+    /// the costly fills (stone, grain...) the renderer keeps by itself, each painted when it
+    /// first shows and again only when it changes. 0 on a frame where the UI holds still.
+    pub ui_pictures_painted: u32,
     /// CPU time spent laying out and drawing world-space panels this frame, in milliseconds
     /// (part of `cpu_ms`).
     pub panel_ms: f32,
@@ -256,6 +272,9 @@ struct Scratch {
     /// The reflecting entity's world matrix and settings, and its static parts' (model, part,
     /// instance). Not bucket ids: buckets are compacted at the end of `gather`.
     mirror: Option<(Mat4, Reflection)>,
+    /// The reflecting surface's four corners in the world (its mesh's top face), for the part of
+    /// the screen the reflection can show in.
+    mirror_top: [Vec3; 4],
     mirror_parts: Vec<(u32, u16, u32)>,
     /// Shadow-catcher parts as (model, part, instance), drawn only by the catcher pipeline.
     catcher_parts: Vec<(u32, u16, u32)>,
@@ -318,6 +337,11 @@ struct Still {
     /// `image` holds the frame drawn from `key`.
     kept: bool,
     image: Option<(wgpu::Texture, (u32, u32))>,
+    /// `calm` holds the scene drawn from `key` as it was before its water: the meshes and the
+    /// sky. The water is the one thing the clock moves, so a frame whose only change is the
+    /// clock lays this back and draws its water again, nothing else.
+    calm_kept: bool,
+    calm: Option<(wgpu::Texture, (u32, u32))>,
 }
 
 /// What a frame does with the still scene.
@@ -337,6 +361,7 @@ impl Still {
         self.env = None;
         self.view = None;
         self.kept = false;
+        self.calm_kept = false;
     }
 
     /// Compares this frame's inputs (`next`, `env`, `view`, the water's `clock`) with the last
@@ -354,6 +379,7 @@ impl Still {
             std::mem::swap(&mut self.key, &mut self.next);
             self.env = Some(env.clone());
             self.view = Some(*view);
+            self.calm_kept = false;
         }
         self.clock = clock;
         self.kept = false;
@@ -1138,9 +1164,11 @@ impl Renderer {
     /// development build's hot reload, or the web's late arrivals. Off, laid-out UI is kept
     /// until something in the world it is laid out from changes, instead of being laid out
     /// again every half second in case a picture or font changed on disk. A shipped native
-    /// game turns it off.
+    /// game turns it off. Off, too, a model, texture or mesh once read is never looked at on
+    /// disk again (`velay_assets::set_watch_files`, process-wide).
     pub fn set_watch_files(&mut self, on: bool) {
         self.ui.watch_files = on;
+        velay_assets::set_watch_files(on);
     }
 
     /// Spreads world-space panels drawn again over frames: once a frame has spent `ms` of CPU on
@@ -1457,13 +1485,17 @@ impl Renderer {
                 // plane, the top face of a cylinder or box.
                 let top = world_m * Mat4::from_translation(Vec3::new(0.0, model.bounds.1.y, 0.0));
                 s.mirror = mirror_entity.as_ref().map(|(_, m)| (top, m.clone()));
+                let (b0, b1) = model.bounds;
+                s.mirror_top = [[b0.x, b0.z], [b1.x, b0.z], [b0.x, b1.z], [b1.x, b1.z]]
+                    .map(|[x, z]| world_m.transform_point3(Vec3::new(x, b1.y, z)));
             }
             let use_asset = model.from_asset && r.material.keeps_asset_materials();
             let tint = r.material.tint;
             let (veins, veins_shape) = match &r.material.veins {
-                Some(v) if v.amount > 0.0 => {
-                    ([v.color[0], v.color[1], v.color[2], v.amount.min(1.0)], [v.scale.max(1e-3), 0.0, 0.0, if v.patches { 1.0 } else { 0.0 }])
-                }
+                Some(v) if v.amount > 0.0 => (
+                    [v.color[0], v.color[1], v.color[2], v.amount.min(1.0)],
+                    [v.scale.max(1e-3), 0.0, 0.0, if v.patches { 1.0 } else { 0.0 }],
+                ),
                 _ => ([0.0; 4], [0.0; 4]),
             };
             let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
@@ -1892,6 +1924,7 @@ impl Renderer {
             ],
             rt: [0.0; 4],
             counts: [0, SHADOW_SIZE, 0, 0],
+            lens: [0.0; 4],
             lights: [GpuLight::default(); MAX_LIGHTS],
             figures: [GpuFigure::default(); MAX_FIGURES],
         };
@@ -2034,6 +2067,21 @@ impl Renderer {
             && !view.is_ortho()
             && !passthrough
             && self.stereo.is_none();
+        // Past the depth where the lens spreads a point over `SOFT_SHADING_PX` or more, surfaces
+        // are shaded the cheap way (`soft_far` in scene.wgsl): one shadow tap, no blend between
+        // cascades, the sky's diffuse light for its reflection. The blur averages away more than
+        // they leave out. With blur B (a share of the picture's height h) and the subject's far
+        // side at s, a point at depth z is spread over B·h·(1 − s/z) pixels.
+        if dof_on {
+            let wide = view.depth_of_field.blur.min(velay_core::MAX_BLUR) * height as f32;
+            if wide > SOFT_SHADING_PX {
+                frame.lens[0] = view.depth_of_field.sharp_to() / (1.0 - SOFT_SHADING_PX / wide);
+            }
+        }
+        // A frame drawn with one sample a pixel has its edges smoothed in the composite
+        // (`Environment::edge_filter`). A direct frame has no composite, and keeps hard edges; so
+        // does passthrough, whose empty pixels hold no colour to blend an edge with.
+        let edge_filter_on = env.edge_filter && self.samples == 1 && self.debug == DebugView::Lit && !passthrough;
 
         // ----- particles: one uniform per emitter, farthest first -----
         let particle_count = if self.debug == DebugView::Lit {
@@ -2084,7 +2132,10 @@ impl Renderer {
         // The mirrored view is the main view of the reflected world (`view_proj * R`), so the
         // reflection of a point lands exactly where the main camera sees it; a horizontal flip
         // undoes the winding change from the reflection, and the water samples at (1 - u, v).
+        // The mirrored image, its size, and the rectangle of it the reflecting surface can show
+        // (x, y, width, height in its pixels): the pass draws only there.
         let mut mirror_frame: Option<(FrameUniform, (u32, u32))> = None;
+        let mut mirror_rect: Option<([u32; 4], Mat4)> = None;
         if let Some((m, refl)) = self.scratch.mirror.clone() {
             let p0 = m.transform_point3(Vec3::ZERO);
             let n = m.transform_vector3(Vec3::Y).normalize_or_zero();
@@ -2110,6 +2161,10 @@ impl Renderer {
                 // its edge) never shows in its own reflection.
                 mf.clip_plane = n.extend(-d - 0.02).into();
                 mf.water[3] = 1.0;
+                // What the water shows is rippled and faint (and blurred as the water is, not by
+                // its own depth): every surface in it is shaded the cheap way (`soft_far`), one
+                // shadow tap and the sky's diffuse light for its reflection.
+                mf.lens = [1e-3, 0.0, 0.0, 0.0];
                 // Its own size, no traced texture to read, and the frame's choice of shadow filter.
                 mf.viewport = [size.0 as f32, size.1 as f32, 0.0, frame.viewport[3]];
                 // No traced light in the mirrored view. It has no traced texture to look up, so
@@ -2117,14 +2172,19 @@ impl Renderer {
                 // times the cost of the whole frame, for a rippled reflection that fades toward
                 // the viewer's feet. The reflection is lit as a world without ray tracing is.
                 (mf.rt[0], mf.rt[2]) = (0.0, 0.0);
+                mirror_rect = mirror_window(&self.scratch.mirror_top, vp, size, refl.ripple);
                 mirror_frame = Some((mf, size));
             }
         }
 
         // ----- culling -----
         let planes = shadow::frustum_planes(view_proj);
-        let mirror_planes =
-            mirror_frame.as_ref().map(|(mf, _)| shadow::frustum_planes(Mat4::from_cols_array_2d(&mf.view_proj)));
+        // Culled against the mirrored view narrowed to the surface's rectangle: what lies outside
+        // it is never seen in the water.
+        let mirror_planes = mirror_frame.as_ref().map(|(mf, _)| {
+            let vp = Mat4::from_cols_array_2d(&mf.view_proj);
+            shadow::frustum_planes(mirror_rect.as_ref().map_or(vp, |(_, crop)| *crop * vp))
+        });
         let mirror_clip = mirror_frame.as_ref().map_or(Vec4::ZERO, |(mf, _)| Vec4::from_array(mf.clip_plane));
         self.cull(&planes, cascades.as_ref(), mirror_planes.as_ref(), mirror_clip);
         {
@@ -2346,7 +2406,8 @@ impl Renderer {
                 }
             }
             for b in &s.buckets {
-                for v in [b.model, b.part as u32, b.set, b.skinned as u32, b.cut as u32, b.maps as u32, b.panel as u32] {
+                for v in [b.model, b.part as u32, b.set, b.skinned as u32, b.cut as u32, b.maps as u32, b.panel as u32]
+                {
                     put(k, &v);
                 }
             }
@@ -2373,9 +2434,46 @@ impl Renderer {
             StillStep::Draw
         };
         let reuse = still == StillStep::Reuse;
+        // Only the water's clock moved: the scene under the water can be laid back as it was
+        // kept, the reflection left as it is (it never reads the clock) and the water drawn
+        // again. Kept only for a single-sampled frame whose water is the last thing the main
+        // pass draws: no traced light, contact shadows, splats, shadow catchers or silhouettes,
+        // which are drawn over the water or read the frame's own depth before it.
+        let calm_possible = keepable
+            && settled
+            && self.samples == 1
+            && !tracing
+            && !ssao_on
+            && !passthrough
+            && mirror_frame.is_some()
+            && self.splats.is_empty()
+            && s.catcher_parts.is_empty()
+            && s.silhouette_parts.is_empty();
+        if !calm_possible {
+            self.still.calm_kept = false;
+        }
+        let water_only = calm_possible && still == StillStep::Draw && self.still.calm_kept;
+        let keep_calm = calm_possible && still == StillStep::Draw && !self.still.calm_kept;
+        if keep_calm {
+            let size = self.targets.as_ref().map(|t| t.size).unwrap_or((1, 1));
+            if self.still.calm.as_ref().is_none_or(|(_, s)| *s != size) {
+                let image = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("calm scene"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.still.calm = Some((image, size));
+            }
+        }
 
         let mut stats = FrameStats {
             still: reuse,
+            calm: water_only,
             settled,
             missing_meshes: missing,
             splats: splat_count,
@@ -2507,6 +2605,7 @@ impl Renderer {
         // ----- mirrored view -----
         if mirror_frame.is_some()
             && !reuse
+            && !water_only
             && let Some(mt) = &self.mirror_targets
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2532,6 +2631,9 @@ impl Renderer {
             });
             let mirror_pipes = self.other_pipes.get(&mirror_samples).unwrap_or(&self.pipes);
             pass.set_bind_group(0, self.mirror_frame_bg.as_ref().unwrap(), &[]);
+            if let Some(([x, y, w, h], _)) = mirror_rect {
+                pass.set_scissor_rect(x, y, w, h);
+            }
             let mut pipeline_bound: Option<LeanKey> = None;
             let mut tex_bound = u32::MAX;
             // What nothing is left out of goes first, through the shader that can't discard, so
@@ -2577,7 +2679,50 @@ impl Renderer {
                 wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             );
         }
-        if !reuse {
+        if water_only && let Some((image, size)) = &self.still.calm {
+            enc.copy_texture_to_texture(
+                image.as_image_copy(),
+                targets.hdr_texture.as_image_copy(),
+                wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            );
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("water"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.hdr_resolve,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                // The depth the scene left when it was kept: nothing has drawn to it since.
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: self.timer.pass("main"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some(mt) = &self.mirror_targets {
+                pass.set_bind_group(0, frame_bg, &[]);
+                pass.set_pipeline(&self.pipes.water);
+                pass.set_bind_group(1, &mt.bind_group, &[]);
+                for (k, &(model, part, _)) in s.mirror_parts.iter().enumerate() {
+                    let model = res.model(model);
+                    let part = &model.parts[part as usize];
+                    let first = pass_base[WATER_PASS] + k as u32;
+                    pass.set_vertex_buffer(0, model.vertices.slice(..));
+                    pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        part.first_index..part.first_index + part.index_count,
+                        part.base_vertex,
+                        first..first + 1,
+                    );
+                    stats.draw_calls += 1;
+                }
+            }
+        }
+        if !reuse && !water_only {
             // A direct frame draws into the target (through its own multisampled image).
             let direct_msaa = self.direct_msaa.as_ref().filter(|_| direct && self.samples > 1).map(|d| &d.3);
             let (color, resolve) = if !direct {
@@ -2612,7 +2757,7 @@ impl Renderer {
                     // storing MSAA depth isn't free).
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if ssao_on || dof_on || particle_count > 0 {
+                        store: if ssao_on || dof_on || particle_count > 0 || keep_calm {
                             wgpu::StoreOp::Store
                         } else {
                             wgpu::StoreOp::Discard
@@ -2658,6 +2803,36 @@ impl Renderer {
             if !passthrough {
                 pass.set_pipeline(&self.pipes.sky);
                 pass.draw(0..3, 0..1);
+            }
+            // The scene under its water, kept for the frames after whose only change is the
+            // water's clock: the pass ends here, its picture is copied, and the water is drawn
+            // in a pass of its own over it.
+            if keep_calm && let Some((image, size)) = &self.still.calm {
+                drop(pass);
+                enc.copy_texture_to_texture(
+                    targets.hdr_texture.as_image_copy(),
+                    image.as_image_copy(),
+                    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                );
+                self.still.calm_kept = true;
+                pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("water"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.hdr_resolve,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, frame_bg, &[]);
             }
             // The reflecting surface again, with the mirrored image blended over its own colour.
             if mirror_frame.is_some()
@@ -2798,6 +2973,7 @@ impl Renderer {
             grade: env.grade.clone(),
             passthrough,
             over: backdrop,
+            edge_filter: edge_filter_on,
         };
         let mut ui_counts = (0, 0);
         let mut ui_same = true;
@@ -2880,6 +3056,7 @@ impl Renderer {
         let front = self.ui.screen_counts();
         (stats.ui_quads, stats.ui_draw_calls) = (ui_counts.0 + front.0, ui_counts.1 + front.1);
         (stats.panels_redrawn, stats.panels_kept, stats.panels_partial) = self.ui.take_panel_counts();
+        stats.ui_pictures_painted = self.ui.take_pictures_painted();
         stats.panel_ms = self.panel_ms;
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
@@ -3229,6 +3406,7 @@ impl Renderer {
         s.panels_redrawn += first.panels_redrawn;
         s.panels_kept += first.panels_kept;
         s.panels_partial += first.panels_partial;
+        s.ui_pictures_painted += first.ui_pictures_painted;
         s.panel_layout_ms += first.panel_layout_ms;
         s.panel_paint_ms += first.panel_paint_ms;
         s.panel_mips_ms += first.panel_mips_ms;
@@ -3599,6 +3777,48 @@ fn shadow_print(s: &Scratch, res: &Resources, cascades: Option<&Cascades>, c: us
     }
     // Never the value an unlit layer has.
     Some(h.finish() | 1)
+}
+
+/// Where in the mirrored image (of `size` pixels, drawn with `vp`) the reflecting surface whose
+/// top face has the corners `top` can show the reflection: its rectangle in pixels, padded for
+/// the ripple's reach and the filter, and the clip-space crop that maps that rectangle to the
+/// whole view (for culling). `None` when the whole image is wanted: a corner behind the eye, or
+/// a rectangle that covers almost all of it anyway. A point on the mirror's plane is its own
+/// reflection, so the mirrored view projects the corners where the camera sees them (flipped).
+/// On the Courtyard Pool the water is a third of the screen, and the mirror pass cost the phone
+/// as much as the main pass (2026-12-19).
+fn mirror_window(top: &[Vec3; 4], vp: Mat4, size: (u32, u32), ripple: f32) -> Option<([u32; 4], Mat4)> {
+    let (mut lo, mut hi) = (glam::Vec2::splat(f32::INFINITY), glam::Vec2::splat(f32::NEG_INFINITY));
+    for p in top {
+        let c = vp * p.extend(1.0);
+        if c.w <= 1e-4 {
+            return None;
+        }
+        let n = c.truncate().truncate() / c.w;
+        lo = lo.min(n);
+        hi = hi.max(n);
+    }
+    // The water reads the mirrored image up to 0.009 of its width off each pixel per unit of
+    // ripple (`fs_water`), and bilinear filtering a texel more: half again over that, in NDC.
+    let pad = 0.03 + 0.03 * ripple.max(0.0);
+    let (lo, hi) = ((lo - pad).max(glam::Vec2::splat(-1.0)), (hi + pad).min(glam::Vec2::splat(1.0)));
+    if hi.x <= lo.x || hi.y <= lo.y || (hi.x - lo.x) * (hi.y - lo.y) > 0.9 * 4.0 {
+        return None;
+    }
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    // NDC y runs up, pixels down.
+    let x0 = ((lo.x + 1.0) * 0.5 * w).floor().clamp(0.0, w - 1.0);
+    let x1 = ((hi.x + 1.0) * 0.5 * w).ceil().clamp(x0 + 1.0, w);
+    let y0 = ((1.0 - hi.y) * 0.5 * h).floor().clamp(0.0, h - 1.0);
+    let y1 = ((1.0 - lo.y) * 0.5 * h).ceil().clamp(y0 + 1.0, h);
+    let (sx, sy) = (2.0 / (hi.x - lo.x), 2.0 / (hi.y - lo.y));
+    let crop = Mat4::from_cols(
+        Vec4::new(sx, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, sy, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, 1.0, 0.0),
+        Vec4::new(-(hi.x + lo.x) * 0.5 * sx, -(hi.y + lo.y) * 0.5 * sy, 0.0, 1.0),
+    );
+    Some(([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32], crop))
 }
 
 /// The asset key uploaded `MeshGeometry` goes under: by what its arrays hold, not by entity, so
