@@ -9,6 +9,7 @@ mod fuzz;
 mod gpu;
 mod history;
 mod hot;
+pub use hot::load_project_game;
 mod inspect;
 mod lookdev;
 pub mod net;

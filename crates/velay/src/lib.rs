@@ -404,6 +404,12 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             // Only the windowed player opens an audio device; headless sessions stay silent.
             velay_sim::enable_audio_output(Some(root.clone()));
             let project = Project::open(&root)?;
+            // The project's own game code, as it is on disk now, never the game this binary was
+            // built with (the engine's stock game, or an old copy of this one).
+            let game = match velay_server::load_project_game(&root, &project.game_crate_dir())? {
+                Some(g) => g,
+                None => game,
+            };
             let mut saved = World::new();
             saved.insert_resource(velay_core::AssetRoot(root.clone()));
             (game.setup)(&mut saved);

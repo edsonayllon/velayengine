@@ -1023,6 +1023,27 @@ fn load(_path: &Path, _build: u64, _id: &str) -> Result<HotGame> {
 
 /// Gets the project's game crate as a loaded library (without activating it): a kept build if
 /// nothing it was built from has changed, else a fresh compile. One at a time per engine.
+/// The project's own game, for a player that runs it in this process (`velay play`): built
+/// against this binary, or a kept build reused as the server does, and loaded. `None` when the
+/// project has no game crate, so the game compiled into the binary is the one to run. Its code
+/// is called directly, without the shims a server's sessions go through: a panic in it ends the
+/// process, as it would in a game built on its own.
+pub fn load_project_game(project_root: &Path, crate_dir: &Path) -> Result<Option<Game>> {
+    if !crate_dir.join("Cargo.toml").exists() {
+        return Ok(None);
+    }
+    let state = Mutex::new(HotState::default());
+    match build(project_root, crate_dir, &state)? {
+        BuildOutcome::Built { code: GameCode::Hot(h), .. } => Ok(Some(h.game)),
+        BuildOutcome::Built { code: GameCode::Static(g), .. } => Ok(Some(g)),
+        BuildOutcome::Failed { errors, .. } => {
+            let first =
+                errors.first().map(|e| if e.rendered.is_empty() { e.message.clone() } else { e.rendered.clone() });
+            bail!("the game's code doesn't build ({} errors)\n{}", errors.len(), first.unwrap_or_default())
+        }
+    }
+}
+
 pub(crate) fn build(project_root: &Path, crate_dir: &Path, state: &Mutex<HotState>) -> Result<BuildOutcome> {
     let turn = locked(state).turn.clone();
     let _one = turn.lock().unwrap_or_else(|e| e.into_inner());
