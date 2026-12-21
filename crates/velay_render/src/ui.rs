@@ -1997,13 +1997,10 @@ fn dirty_rects(
     for r in changed_rects(old, new, changed) {
         let mut r = r;
         // Merge until nothing it overlaps is left (a merge can reach another part).
-        loop {
-            let Some(i) = parts
-                .iter()
-                .position(|p| p[0] - GAP < r[2] && r[0] - GAP < p[2] && p[1] - GAP < r[3] && r[1] - GAP < p[3])
-            else {
-                break;
-            };
+        while let Some(i) = parts
+            .iter()
+            .position(|p| p[0] - GAP < r[2] && r[0] - GAP < p[2] && p[1] - GAP < r[3] && r[1] - GAP < p[3])
+        {
             let p = parts.swap_remove(i);
             r = [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[2]), r[3].max(p[3])];
         }

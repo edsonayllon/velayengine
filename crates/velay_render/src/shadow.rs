@@ -253,9 +253,9 @@ mod steady_tests {
             let v = View::look_at(eye, Vec3::new(0.0, 1.0, 0.0), 21.0);
             let c = fit(&v, 0.46, sun, lo, hi);
             if let Some(p) = &last {
-                for i in 0..c.count {
+                for (i, n) in redrawn.iter_mut().enumerate().take(c.count) {
                     if p.list[i].view_proj != c.list[i].view_proj {
-                        redrawn[i] += 1;
+                        *n += 1;
                     }
                 }
             }
