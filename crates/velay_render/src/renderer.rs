@@ -204,6 +204,9 @@ pub struct FrameStats {
     pub ui_layouts: u32,
     /// CPU time spent in [`Renderer::render`] (gather, cull, upload, encode), in milliseconds.
     pub cpu_ms: f32,
+    /// Scene pipelines made this frame: the first frame a combination of shader variant,
+    /// samples and target is drawn builds it, inside the frame (a few ms each on a phone).
+    pub pipelines_built: u32,
     /// GPU time of a frame, first pass start to last pass end, in milliseconds (the stages are in
     /// [`Renderer::gpu_times`]). After a capture it is that capture's frame; in a window it is
     /// the newest frame whose timestamps have come back, a frame or two behind. `None` when the
@@ -2233,6 +2236,7 @@ impl Renderer {
         self.direct = direct;
         let out = direct.then_some(format);
         // The shader variant each bucket is drawn with, made now if this is its first frame.
+        let mut built = 0u32;
         let features = (if direct { LeanKey::DIRECT } else { 0 })
             | (if self.debug != DebugView::Lit { LeanKey::DEBUG } else { 0 })
             | (if frame.counts[0] > 0 { LeanKey::LIGHTS } else { 0 })
@@ -2261,6 +2265,7 @@ impl Renderer {
                         })
                     });
                     self.lean.insert(key, lean_pipeline(device, kit, module, key));
+                    built += 1;
                 }
             }
         }
@@ -2472,6 +2477,7 @@ impl Renderer {
         }
 
         let mut stats = FrameStats {
+            pipelines_built: built,
             still: reuse,
             calm: water_only,
             settled,

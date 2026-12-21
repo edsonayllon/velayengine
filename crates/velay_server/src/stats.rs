@@ -130,6 +130,8 @@ pub struct FrameSample {
     pub dev_ms: f32,
     /// Of `cpu_ms`: laying out and painting world-space panels.
     pub panel_ms: f32,
+    /// Scene pipelines the renderer built for this frame (`FrameStats::pipelines_built`).
+    pub pipelines_built: u32,
     /// How hot the device says it is, where the host can tell: 0 nominal, 1 fair, 2 serious,
     /// 3 critical (iOS's `ProcessInfo.ThermalState`). A device slows itself from serious on.
     /// The scene was the one kept from the frame before (`FrameStats::still`): only what lies
@@ -166,9 +168,9 @@ pub(crate) struct FrameLog {
     /// the next one.
     slow: std::collections::VecDeque<(u64, SlowTick)>,
     /// The last [`SLOW_TICKS`] frames that took over two periods, with what the CPU did in
-    /// them: `(frame, interval, tick, draw, panels, dev)` in ms. A late frame whose CPU parts
+    /// them: `(frame, interval, tick, draw, panels, dev)` in ms, and the pipelines built. A late frame whose CPU parts
     /// are small was the GPU's or the display's.
-    slow_frames: std::collections::VecDeque<(u64, f32, f32, f32, f32, f32)>,
+    slow_frames: std::collections::VecDeque<(u64, f32, f32, f32, f32, f32, u32)>,
     /// Whether the game's GPU has timestamp queries (as last reported).
     gpu_timing: bool,
 }
@@ -186,7 +188,7 @@ impl FrameLog {
             if self.slow_frames.len() == SLOW_TICKS {
                 self.slow_frames.pop_front();
             }
-            self.slow_frames.push_back((self.total, iv, f.tick_ms, f.cpu_ms, f.panel_ms, f.dev_ms));
+            self.slow_frames.push_back((self.total, iv, f.tick_ms, f.cpu_ms, f.panel_ms, f.dev_ms, f.pipelines_built));
         }
         if let Some(slow) = &f.slow_tick {
             if self.slow.len() == SLOW_TICKS {
@@ -290,9 +292,10 @@ impl FrameLog {
             })).collect::<Vec<_>>(),
             // The last frames that took over two periods (a quarter second or more is the app
             // held up or away, left out), each with the CPU's parts of it.
-            "slow_frames": self.slow_frames.iter().map(|&(frame, iv, tick, draw, panels, dev)| json!({
+            "slow_frames": self.slow_frames.iter().map(|&(frame, iv, tick, draw, panels, dev, built)| json!({
                 "frame": frame, "interval_ms": round3(iv as f64), "tick_ms": round3(tick as f64),
                 "draw_ms": round3(draw as f64), "panel_ms": round3(panels as f64), "dev_ms": round3(dev as f64),
+                "pipelines_built": built,
             })).collect::<Vec<_>>(),
         })
     }

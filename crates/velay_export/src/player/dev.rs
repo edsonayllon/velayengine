@@ -126,6 +126,7 @@ impl Dev {
             tick_ms,
             dev_ms,
             panel_ms: renderer.stats.panel_ms,
+            pipelines_built: renderer.stats.pipelines_built,
             slow_tick,
             still: renderer.stats.still,
             calm: renderer.stats.calm,
