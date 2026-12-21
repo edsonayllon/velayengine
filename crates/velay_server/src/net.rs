@@ -41,7 +41,7 @@ pub fn serve(engine: Engine, addr: &str) -> Result<()> {
     if let Some(p) = engine.project() {
         p.write_server_info(&ServerInfo { addr: local.clone(), pid: std::process::id() })?;
     }
-    eprintln!("velay server listening on {local}");
+    velay_core::stderr_line(format_args!("velay server listening on {local}"));
     accept_loop(engine.shared(), listener, Arc::new(AtomicBool::new(false)));
     Ok(())
 }

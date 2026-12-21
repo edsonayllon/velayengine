@@ -577,7 +577,7 @@ pub fn main(game: Game) {
         init_logging();
         if let Err(e) = main_native(game) {
             log::error!("{e:#}");
-            eprintln!("error: {e:#}");
+            velay_core::stderr_line(format_args!("error: {e:#}"));
             std::process::exit(1);
         }
     }
@@ -670,7 +670,7 @@ fn init_logging() {
         }
         fn log(&self, r: &log::Record) {
             if self.enabled(r.metadata()) {
-                eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
+                velay_core::stderr_line(format_args!("[{} {}] {}", r.level(), r.target(), r.args()));
             }
         }
         fn flush(&self) {}
@@ -1081,6 +1081,32 @@ macro_rules! entry_points {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone run from a cable (`devicectl ... --console`) loses its stderr when the cable is
+    /// pulled, and a line logged after that must not end the game: `eprintln!` panics when it
+    /// can't write, which aborted a game inside `velay_embed_frame` (iPhone, 2026-12-19). The
+    /// test runs itself again as a child whose stderr has nobody reading it.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn a_line_logged_with_stderr_gone_does_not_panic() {
+        if std::env::var_os("VELAY_TEST_STDERR_GONE").is_some() {
+            init_logging();
+            log::error!("nobody is reading this");
+            return;
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let name = "player::tests::a_line_logged_with_stderr_gone_does_not_panic";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("VELAY_TEST_STDERR_GONE", "1")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("running 1 test"), "the child ran this test: {said}");
+        assert!(out.status.success(), "logging ended the game: {said}");
+    }
 
     #[test]
     fn bundle_parses_without_a_world() {

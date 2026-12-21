@@ -457,5 +457,13 @@ fn canonical_json(v: &Value) -> String {
 }
 
 fn log_warn(msg: &str) {
-    eprintln!("[velay_core] warning: {msg}");
+    stderr_line(format_args!("[velay_core] warning: {msg}"));
+}
+
+/// Writes a line to stderr, or drops it if stderr can't be written to. A running game says things
+/// this way and never with `eprintln!`, which panics when it can't write: a phone run from a cable
+/// loses its stderr when the cable is pulled, and the next line logged ended the game.
+pub fn stderr_line(line: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }

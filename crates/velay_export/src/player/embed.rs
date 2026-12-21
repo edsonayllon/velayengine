@@ -452,7 +452,7 @@ pub unsafe fn create_raw(
         Ok(e) => Box::into_raw(Box::new(e)).cast(),
         Err(e) => {
             log::error!("velay_embed_create: {e:#}");
-            eprintln!("velay: {e:#}");
+            velay_core::stderr_line(format_args!("velay: {e:#}"));
             std::ptr::null_mut()
         }
     }
