@@ -36,7 +36,7 @@ pub use game::{
 pub use history::{CodeSnapshot, Step};
 pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};
 pub use ops::{Op, OpError, OpOutcome};
-pub use schedule::{Schedule, System};
+pub use schedule::{Schedule, Span, System, span};
 pub use time::Time;
 pub use world::{World, WorldSnapshot};
 

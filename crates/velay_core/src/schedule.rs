@@ -1,6 +1,34 @@
 use crate::time::Time;
 use crate::world::World;
 
+thread_local! {
+    /// Steps timed inside the system running now ([`span`]), gathered by [`Schedule::step`].
+    static SPANS: std::cell::RefCell<Vec<(&'static str, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Times a step of a system until the guard is dropped: `let _t = velay_core::span("update_ui");`.
+/// The schedule keeps each tick's steps by system ([`Schedule::slowest_spans`]), so a slow tick
+/// can say which part of a big system took the time, not only which system. A game made of
+/// one system (all its logic in one tick function) is otherwise a single name. Steps are
+/// collected on the thread that runs the schedule, from code linked into the same program (a
+/// game loaded as a library for hot reload has its own copy, and its steps aren't seen).
+pub fn span(name: &'static str) -> Span {
+    Span { name, started: web_time::Instant::now() }
+}
+
+/// See [`span`].
+pub struct Span {
+    name: &'static str,
+    started: web_time::Instant,
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let ms = self.started.elapsed().as_secs_f32() * 1000.0;
+        SPANS.with(|s| s.borrow_mut().push((self.name, ms)));
+    }
+}
+
 /// One named piece of per-tick game logic.
 pub struct System {
     pub name: String,
@@ -16,11 +44,14 @@ pub struct Schedule {
     /// How long each system took on the last tick, in milliseconds, in the order they ran
     /// ([`Schedule::last_times`]).
     times: Vec<f32>,
+    /// The steps timed inside systems on the last tick ([`span`]): the system's place in the
+    /// order run, the step, its milliseconds.
+    spans: Vec<(usize, &'static str, f32)>,
 }
 
 impl Schedule {
     pub const fn new() -> Self {
-        Schedule { systems: Vec::new(), last: Vec::new(), times: Vec::new() }
+        Schedule { systems: Vec::new(), last: Vec::new(), times: Vec::new(), spans: Vec::new() }
     }
 
     /// Adds a system to the end of the schedule. Systems run in the order they were added.
@@ -84,10 +115,13 @@ impl Schedule {
         t.tick += 1;
         t.elapsed += t.dt as f64;
         self.times.clear();
-        for s in self.systems.iter_mut().chain(&mut self.last) {
+        self.spans.clear();
+        for (i, s) in self.systems.iter_mut().chain(&mut self.last).enumerate() {
+            SPANS.with(|sp| sp.borrow_mut().clear());
             let started = web_time::Instant::now();
             (s.run)(world);
             self.times.push(started.elapsed().as_secs_f32() * 1000.0);
+            SPANS.with(|sp| self.spans.extend(sp.borrow_mut().drain(..).map(|(n, ms)| (i, n, ms))));
         }
         world.bump_version();
     }
@@ -102,9 +136,59 @@ impl Schedule {
         all
     }
 
+    /// The last tick's slowest steps timed inside systems ([`span`]), slowest first, each named
+    /// `system/step`; a step timed more than once in the tick is added up.
+    pub fn slowest_spans(&self, n: usize) -> Vec<(String, f32)> {
+        let names: Vec<&str> = self.systems.iter().chain(&self.last).map(|s| s.name.as_str()).collect();
+        let mut all: Vec<(String, f32)> = Vec::new();
+        for &(i, step, ms) in &self.spans {
+            let name = format!("{}/{step}", names.get(i).copied().unwrap_or("?"));
+            match all.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, t)) => *t += ms,
+                None => all.push((name, ms)),
+            }
+        }
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all.truncate(n);
+        all
+    }
+
     pub fn run_ticks(&mut self, world: &mut World, ticks: u64) {
         for _ in 0..ticks {
             self.step(world);
         }
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_tick_says_which_step_of_a_system_took_the_time() {
+        let mut sched = Schedule::new();
+        sched.add("quick", |_| {});
+        sched.add("game", |_| {
+            {
+                let _t = span("layout");
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+            for _ in 0..2 {
+                let _t = span("input");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        let mut w = World::new();
+        sched.step(&mut w);
+        let steps = sched.slowest_spans(5);
+        assert_eq!(steps[0].0, "game/layout");
+        assert!(steps[0].1 >= 6.0, "{steps:?}");
+        assert_eq!(steps[1].0, "game/input");
+        assert!(steps[1].1 >= 2.0, "a step timed twice is added up: {steps:?}");
+        assert_eq!(sched.slowest(1)[0].0, "game");
+        // The next tick starts afresh.
+        sched.remove("game");
+        sched.step(&mut w);
+        assert!(sched.slowest_spans(5).is_empty());
     }
 }

@@ -192,7 +192,11 @@ impl Session {
         self.schedule.step(&mut self.world);
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         if ms >= SLOW_TICK_MS && self.slow_tick.as_ref().is_none_or(|(worst, _)| ms > *worst) {
-            let systems = self.schedule.slowest(3).into_iter().map(|(n, t)| (n.to_string(), t)).collect();
+            // The slowest systems, then the slowest steps timed inside them (`velay_core::span`),
+            // named `system/step`.
+            let mut systems: Vec<(String, f32)> =
+                self.schedule.slowest(3).into_iter().map(|(n, t)| (n.to_string(), t)).collect();
+            systems.extend(self.schedule.slowest_spans(4));
             self.slow_tick = Some((ms, systems));
         }
     }
