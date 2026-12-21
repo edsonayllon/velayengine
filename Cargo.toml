@@ -10,6 +10,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Third-party crates carried with a fix of ours (see each one's VELAY.md); not ours to test or lint.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -65,3 +67,8 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 16
+
+# kira with a fix of ours: an audio stream iOS takes away is started again later rather than
+# aborting the game (vendor/kira/VELAY.md).
+[patch.crates-io]
+kira = { path = "vendor/kira" }
