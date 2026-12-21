@@ -158,3 +158,29 @@ fn forged_models_come_back_with_a_lookdev_sheet_and_measures() {
     let err = e.call("forge.preview", json!({"name": "nope"})).unwrap_err();
     assert!(format!("{err:#}").contains("no asset at"), "{err:#}");
 }
+
+/// A live game copies its world for tools only while one is reading it: a read keeps it copying
+/// for seconds, but a change asks for no more than the one copy its ops are checked against.
+/// (Five seconds of copies after each change cost an iPhone enough frames to lose 120.)
+#[test]
+fn a_change_to_a_live_game_wants_one_copy_not_seconds_of_them() {
+    let (e, _dir) = engine("want_once");
+    let e = std::sync::Arc::new(e);
+    let mut world = velay_core::World::new();
+    let g = world.spawn();
+    world.set_name(g, Some("Game".into())).unwrap();
+    let link = e.attach_live("device", &world).unwrap();
+    assert!(!link.wanted());
+
+    e.call("world.apply_ops", json!({"session": "device", "ops": [{"op": "spawn", "name": "dev_touch"}]})).unwrap();
+    // The game copies once for it (here, after the call gave up waiting), and then no more.
+    assert!(link.wanted(), "a change must get the copy its ops are checked against");
+    link.publish(&world);
+    assert!(!link.wanted(), "a change still had the game copying its world after one copy");
+
+    e.call("world.query", json!({"session": "device", "entities": ["Game"]})).unwrap();
+    assert!(link.wanted(), "a read must keep the game copying for the reader");
+    // A change while a reader is at work doesn't cut the reader's copies short.
+    e.call("world.apply_ops", json!({"session": "device", "ops": [{"op": "spawn", "name": "other"}]})).unwrap();
+    assert!(link.wanted());
+}

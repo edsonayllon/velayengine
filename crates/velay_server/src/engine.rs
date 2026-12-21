@@ -114,6 +114,9 @@ pub(crate) struct Live {
     /// its world for readers only while one asked lately ([`LiveLink::wanted`]). A copy (and the
     /// world hash that marks it) took a Quest 3 25 to 40 ms, ten times a second.
     pub wanted_at: Mutex<Option<Instant>>,
+    /// A change asked for one fresh copy to check its ops against: the game's next copy is
+    /// for it, and clears this.
+    pub wanted_once: std::sync::atomic::AtomicBool,
     /// Copies published so far, so a call can wait for a fresh one.
     pub publishes: std::sync::atomic::AtomicU64,
     pub published_at: Mutex<Option<Instant>>,
@@ -186,6 +189,7 @@ impl LiveLink {
             s.world = copy;
         }
         *lock(&self.live.published_at) = Some(Instant::now());
+        self.live.wanted_once.store(false, std::sync::atomic::Ordering::Relaxed);
         self.live.publishes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.engine.changes.notify();
     }
@@ -193,7 +197,8 @@ impl LiveLink {
     /// Whether a call read or changed this session lately: the game copies its world for
     /// readers only then, so a game nobody is querying runs as it would without the engine.
     pub fn wanted(&self) -> bool {
-        lock(&self.live.wanted_at).is_some_and(|t| t.elapsed() < WANTED_FOR)
+        self.live.wanted_once.load(std::sync::atomic::Ordering::Relaxed)
+            || lock(&self.live.wanted_at).is_some_and(|t| t.elapsed() < WANTED_FOR)
     }
 
     /// Records one frame the game drew, after presenting it. `gpu_timing` says whether its GPU
@@ -726,7 +731,7 @@ impl Engine {
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let p = if params.is_null() { json!({}) } else { params };
         if !PASSIVE.contains(&method) {
-            self.want_live(&p);
+            self.want_live(&p, method == "world.apply_ops");
         }
         let t0 = Instant::now();
         let focus_params = p.clone();
@@ -744,11 +749,21 @@ impl Engine {
     /// A call about to read or change a live session marks it wanted, and waits (briefly) for a
     /// fresh copy of the game's world when the last one is stale: the game copies only while
     /// wanted, so after a quiet spell the session holds an old one.
-    fn want_live(&self, p: &Value) {
+    ///
+    /// A call that only changes the session (`once`: ops) wants a single fresh copy to check its
+    /// ops against, not the [`WANTED_FOR`] of copies a reader gets; the game publishes again by
+    /// itself once the ops are in. Otherwise every change a tool made (turning the view for a
+    /// soak) cost the game five seconds of copies, 36 ms each on an iPhone 17 Pro, ten a second:
+    /// enough late frames to make the pacer give up 120 (2026-12-21).
+    fn want_live(&self, p: &Value, once: bool) {
         let Some(name) = p.get("session").and_then(Value::as_str) else { return };
         let Ok(cell) = self.session_cell(name) else { return };
         let Some(live) = lock(&cell.session).live.clone() else { return };
-        *lock(&live.wanted_at) = Some(Instant::now());
+        if once {
+            live.wanted_once.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            *lock(&live.wanted_at) = Some(Instant::now());
+        }
         let fresh = lock(&live.published_at).is_some_and(|t| t.elapsed() < FRESH_ENOUGH);
         if fresh {
             return;
