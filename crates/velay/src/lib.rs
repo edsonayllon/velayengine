@@ -583,6 +583,7 @@ fn export(args: &Args) -> Result<()> {
         out: args.flag("out").map(PathBuf::from),
         generate_only: args.has("generate-only"),
         lib_only: args.has("lib-only"),
+        simulator: args.has("simulator"),
         smoke: args.has("smoke"),
         jobs: args.flag("jobs").and_then(|j| j.parse().ok()),
         dev: args.has("dev"),

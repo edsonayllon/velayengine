@@ -146,7 +146,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     bundle::stage_project(&ctx.project, &out.join(PROJECT_DIR))?;
     util::write_if_changed(
         &out.join("Host/App.swift"),
-        &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev, c.max_fps),
+        &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev, c.max_fps, (spec.orientation, spec.tablet_orientation)),
     )?;
     match xcode::entitlements(&c.sign_in, c.cloud_save) {
         Some(e) => util::write_if_changed(&out.join("Host/App.entitlements"), &e)?,
@@ -201,16 +201,27 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
 
     // The Rust side: player + game as a static library.
     let dir = runner::generate(ctx, &[])?;
-    let mut build = if platform == Platform::VisionOs {
-        // visionOS is a tier-3 Rust target: no prebuilt std, so build it with nightly.
-        Build::with_toolchain(ctx, &dir, Kind::StaticLib, Some("nightly"), &["-Zbuild-std=std,panic_abort"])
-    } else {
-        Build::new(ctx, &dir, Kind::StaticLib)
+    let library = |target: Target| -> Result<Vec<String>> {
+        let ctx = &Ctx { target, ..ctx.clone() };
+        let mut build = if platform == Platform::VisionOs {
+            // visionOS is a tier-3 Rust target: no prebuilt std, so build it with nightly.
+            Build::with_toolchain(ctx, &dir, Kind::StaticLib, Some("nightly"), &["-Zbuild-std=std,panic_abort"])
+        } else {
+            Build::new(ctx, &dir, Kind::StaticLib)
+        };
+        let env = if platform == Platform::Ios { "IPHONEOS_DEPLOYMENT_TARGET" } else { "XROS_DEPLOYMENT_TARGET" };
+        build.cmd.env(env, min_os);
+        let (lib, flags) = build.run_staticlib(target)?;
+        let simulator = matches!(target, Target::IosSim | Target::VisionOsSim);
+        let to = if simulator { xcode::SIMULATOR_LIB } else { xcode::DEVICE_LIB };
+        util::write(&out.join(to), std::fs::read(&lib)?)?;
+        Ok(flags)
     };
-    let env = if platform == Platform::Ios { "IPHONEOS_DEPLOYMENT_TARGET" } else { "XROS_DEPLOYMENT_TARGET" };
-    build.cmd.env(env, min_os);
-    let (lib, flags) = build.run_staticlib(ctx.target)?;
-    util::write(&out.join("lib/libvelay_game.a"), std::fs::read(&lib)?)?;
+    let flags = library(ctx.target)?;
+    // The same project run from Xcode on a simulator links a library of its own.
+    if ctx.opts.simulator && !sim {
+        library(if platform == Platform::Ios { Target::IosSim } else { Target::VisionOsSim })?;
+    }
     util::write_if_changed(&link, &xcode::link_xcconfig(&merge_link_flags(&flags)))?;
     if ctx.opts.lib_only {
         // The library and the game's files are in place; whoever archives the project (Xcode,

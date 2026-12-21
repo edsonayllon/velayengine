@@ -64,7 +64,7 @@ renders N frames offscreen and exits 0 (no window).
 | `version`, `build` | `0.1.0`, `1` | marketing version, build number / versionCode |
 | `icon` | generated | square PNG, 1024² recommended; opaque |
 | `orientation` | `landscape` | `landscape`, `portrait`, `any` (iOS, Android) |
-| `tablet_orientation` | `orientation` | iPad: the same choices, where a tablet allows more than a phone (an upright game with a wide layout for a tablet on its side) |
+| `tablet_orientation` | `orientation` | iPad: the same choices, where a tablet allows more than a phone (an upright game with a wide layout for a tablet on its side). A folding phone's inner display takes them too: with `any` the game fills it either way up, while the outer display and every other phone keep to `orientation`. Opening or shutting the phone resizes the running game (`Input::screen`, `HostState::safe_area`, whose left and right margins matter there) |
 | `team_id` | none | Apple developer Team ID: signs `ios` and `visionos` device builds |
 | `cloud_save` | `false` | Apple: the iCloud key-value entitlement, so `CloudSave` syncs between the player's devices |
 | `storekit` | none | Apple: a `.storekit` file in the project, set on the Xcode scheme so purchases can be tried without App Store Connect |
@@ -116,7 +116,9 @@ a 640×360 capture takes about a second.
 ### iOS / iOS simulator
 Prerequisites: Xcode with the iOS SDK, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
 Output: `dist/ios*/<Product>.xcodeproj` with `Host/App.swift` (UIKit app, scene delegate, a
-`CAMetalLayer` view driven by `CADisplayLink`), `lib/libvelay_game.a`, `project/` (folder
+`CAMetalLayer` view driven by `CADisplayLink`), `lib/libvelay_game.a` (for the simulator
+`lib/simulator/libvelay_game.a`; `velay export ios --simulator` builds both, so Xcode's Run works on
+either), `project/` (folder
 reference), and the built `.app` under `build/`. For a device: set `export.team_id` to your
 Apple developer Team ID and the build is signed for it (Xcode must be signed in to that
 account), then `xcrun devicectl device install app --device <name> <the .app>`. Without a

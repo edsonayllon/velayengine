@@ -79,6 +79,10 @@ import AVFoundation
 let velayKeepAwake = false
 /// The most frames a second the game asks the screen for (`export.max_fps` in velay.json).
 let velayMaxFps = 60
+/// The ways up the game may be held on a phone, and on a large screen: an iPad, or a folding
+/// phone's inner display (`export.orientation` and `export.tablet_orientation` in velay.json).
+let velayOrientations: UIInterfaceOrientationMask = .landscape
+let velayLargeOrientations: UIInterfaceOrientationMask = .landscape
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -120,6 +124,28 @@ final class GameViewController: UIViewController {
     #if os(iOS)
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
+
+    /// Whether the window is on a large screen. A folding phone is a phone both shut and open, and
+    /// moves the app from one screen to the other while it runs, so the window's size is asked,
+    /// never the kind of device: no phone that doesn't unfold is 600 points across its short side.
+    private var large: Bool {
+        guard traitCollection.userInterfaceIdiom != .pad else { return true }
+        let size = viewIfLoaded?.window?.bounds.size ?? .zero
+        return min(size.width, size.height) >= 600
+    }
+    private var wasLarge: Bool?
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        large ? velayLargeOrientations : velayOrientations
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // Opened or shut: the other screen may be held other ways up.
+        guard wasLarge != large else { return }
+        wasLarge = large
+        if #available(iOS 16.0, *) { setNeedsUpdateOfSupportedInterfaceOrientations() }
+    }
     #endif
 }
 
@@ -274,6 +300,10 @@ final class GameView: UIView {
         contentScaleFactor = scale
         let (w, h) = pixelSize
         velay_embed_resize(game, w, h)
+        // A folding phone opened or shut has moved the game to another screen, which may have
+        // margins and a frame rate of its own.
+        sendSafeArea()
+        sendMaxFps()
     }
 
     @objc private func tick() {
@@ -908,7 +938,18 @@ let velayAutoImmersive = ProcessInfo.processInfo.environment["VELAY_AUTO_IMMERSI
 /// The Swift host for a platform: iOS's UIKit app, or visionOS's SwiftUI app with the immersive
 /// space; both with the same StoreKit and iCloud services. A `dev` build's iOS host keeps the
 /// screen awake.
-pub fn app_swift(platform: Platform, sign_in: &[String], dev: bool, max_fps: u32) -> String {
+pub fn app_swift(
+    platform: Platform,
+    sign_in: &[String],
+    dev: bool,
+    max_fps: u32,
+    (phone, large): (Orientation, Orientation),
+) -> String {
+    let mask = |o: Orientation| match o {
+        Orientation::Landscape => ".landscape",
+        Orientation::Portrait => ".portrait",
+        Orientation::Any => ".all",
+    };
     let swift = match platform {
         Platform::Ios => APP_SWIFT.to_string(),
         Platform::VisionOs => {
@@ -921,6 +962,14 @@ pub fn app_swift(platform: Platform, sign_in: &[String], dev: bool, max_fps: u32
         .replace("let velaySignIn: [String] = []", &format!("let velaySignIn: [String] = [{}]", list.join(", ")))
         .replace("let velayKeepAwake = false", &format!("let velayKeepAwake = {dev}"))
         .replace("let velayMaxFps = 60", &format!("let velayMaxFps = {}", max_fps.clamp(60, 120)))
+        .replace(
+            "let velayOrientations: UIInterfaceOrientationMask = .landscape",
+            &format!("let velayOrientations: UIInterfaceOrientationMask = {}", mask(phone)),
+        )
+        .replace(
+            "let velayLargeOrientations: UIInterfaceOrientationMask = .landscape",
+            &format!("let velayLargeOrientations: UIInterfaceOrientationMask = {}", mask(large)),
+        )
 }
 
 /// `App.entitlements` for the sign-in providers turned on and for iCloud saves, or `None`
@@ -993,12 +1042,19 @@ pub fn info_plist(s: &Spec) -> String {
         };
         names.iter().map(|o| format!("\t\t<string>{o}</string>\n")).collect()
     };
-    let (orient, orient_tablet) = (orientations(s.orientation), orientations(s.tablet_orientation));
+    // A folding phone reads the phone's keys on both its screens. Where the large one may be held
+    // any way up, the phone's list has to allow that, and the host keeps the small screen to
+    // `orientation` (`GameViewController`); and the app mustn't claim the full screen, or the
+    // inner display shows it scaled, with bars at its sides. An iPad keeps the claim.
+    let unfolds = s.tablet_orientation == Orientation::Any;
+    let (orient, orient_tablet) =
+        (orientations(if unfolds { Orientation::Any } else { s.orientation }), orientations(s.tablet_orientation));
+    let full = if unfolds { "UIRequiresFullScreen~ipad" } else { "UIRequiresFullScreen" };
     // Without this key an iPhone holds every display link to 60 frames a second.
     let fast = if s.max_fps > 60 { "\t<key>CADisableMinimumFrameDurationOnPhone</key>\n\t<true/>\n" } else { "" };
     let platform_keys = match s.platform {
         Platform::Ios => format!(
-            "{fast}\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>UIRequiresFullScreen</key>\n\t<true/>\n\
+            "{fast}\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>{full}</key>\n\t<true/>\n\
              \t<key>UIStatusBarHidden</key>\n\t<true/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
              \t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n{orient}\t</array>\n\
              \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient_tablet}\t</array>\n"
@@ -1058,16 +1114,29 @@ pub fn info_plist(s: &Spec) -> String {
     )
 }
 
+/// The game's library for devices, in the export's folder.
+pub const DEVICE_LIB: &str = "lib/libvelay_game.a";
+/// The game's library for the simulator, beside it (`ios-sim`, or `ios --simulator`).
+pub const SIMULATOR_LIB: &str = "lib/simulator/libvelay_game.a";
+
 /// `lib/Link.xcconfig`: what the game's library needs linked, kept out of the project file so
 /// the project is the same whether or not the library has been built yet (it can then be
 /// committed, and a CI step that builds the library changes nothing a repository tracks).
+///
+/// A device and a simulator need different builds of the library, so its path depends on the SDK
+/// (a variable, because a second `OTHER_LDFLAGS` for the simulator would add to the first).
 pub fn link_xcconfig(flags: &[String]) -> String {
-    let mut line = String::from("OTHER_LDFLAGS = $(inherited) \"$(PROJECT_DIR)/lib/libvelay_game.a\"");
+    let mut line = String::from("OTHER_LDFLAGS = $(inherited) \"$(VELAY_LIB)\"");
     for f in flags {
         line.push(' ');
         line.push_str(f);
     }
-    format!("// Written by `velay export` with the game's library. Not for hand edits.\n{line}\n")
+    format!(
+        "// Written by `velay export` with the game's library. Not for hand edits.\n\
+         VELAY_LIB = $(PROJECT_DIR)/{DEVICE_LIB}\n\
+         VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/{SIMULATOR_LIB}\n\
+         VELAY_LIB[sdk=xrsimulator*] = $(PROJECT_DIR)/{SIMULATOR_LIB}\n{line}\n"
+    )
 }
 
 /// `Host/PrivacyInfo.xcprivacy`: the privacy manifest the App Store asks every app for. The
@@ -1545,7 +1614,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("App.swift"),
-            app_swift(Platform::VisionOs, &["apple".into(), "game_center".into()], false, 60),
+            app_swift(
+                Platform::VisionOs,
+                &["apple".into(), "game_center".into()],
+                false,
+                60,
+                (Orientation::Landscape, Orientation::Landscape),
+            ),
         )
         .unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
@@ -1573,7 +1648,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("App.swift"),
-            app_swift(Platform::Ios, &["apple".into(), "game_center".into()], true, 120),
+            app_swift(
+                Platform::Ios,
+                &["apple".into(), "game_center".into()],
+                true,
+                120,
+                (Orientation::Landscape, Orientation::Landscape),
+            ),
         )
         .unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
@@ -1639,7 +1720,10 @@ mod tests {
             info_plist(&spec).contains("$(MARKETING_VERSION)")
                 && info_plist(&spec).contains("$(CURRENT_PROJECT_VERSION)")
         );
-        assert!(link_xcconfig(&["-framework".into(), "Metal".into()]).contains("libvelay_game.a\" -framework Metal"));
+        assert!(link_xcconfig(&["-framework".into(), "Metal".into()]).contains("$(VELAY_LIB)\" -framework Metal"));
+        let link = link_xcconfig(&[]);
+        assert!(link.contains("VELAY_LIB = $(PROJECT_DIR)/lib/libvelay_game.a\n"));
+        assert!(link.contains("VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/lib/simulator/libvelay_game.a\n"));
         // A StoreKit file is listed in the project and set on the scheme's Run action.
         let shop = Spec { storekit: Some("Shop.storekit"), ..spec.clone() };
         let (with, without) = (pbxproj(&shop), scheme(&spec));
@@ -1647,9 +1731,12 @@ mod tests {
         assert!(scheme(&shop).contains("identifier = \"../../Host/Shop.storekit\"") && !without.contains("StoreKit"));
         assert!(p.contains("PrivacyInfo.xcprivacy in Resources") && PRIVACY_MANIFEST.contains("NSPrivacyTracking"));
         assert!(e.contains("com.apple.developer.applesignin") && e.contains("com.apple.developer.game-center"));
-        assert!(app_swift(Platform::Ios, &signed.sign_in, true, 60).contains("let velayKeepAwake = true"));
         assert!(
-            app_swift(Platform::Ios, &signed.sign_in, false, 60)
+            app_swift(Platform::Ios, &signed.sign_in, true, 60, (Orientation::Landscape, Orientation::Landscape))
+                .contains("let velayKeepAwake = true")
+        );
+        assert!(
+            app_swift(Platform::Ios, &signed.sign_in, false, 60, (Orientation::Landscape, Orientation::Landscape))
                 .contains(r#"let velaySignIn: [String] = ["apple", "game_center"]"#)
         );
         assert!(info_plist(&spec).contains("UIInterfaceOrientationLandscapeLeft"));
@@ -1660,17 +1747,35 @@ mod tests {
             ..spec.clone()
         });
         let (phone, tablet) = tall.split_once("UISupportedInterfaceOrientations~ipad").unwrap();
-        let phone = phone.rsplit_once("UISupportedInterfaceOrientations").unwrap().1;
-        assert!(phone.contains("UIInterfaceOrientationPortrait") && !phone.contains("Landscape"));
         assert!(tablet.contains("UIInterfaceOrientationLandscapeLeft") && tablet.contains("PortraitUpsideDown"));
+        // A folding phone's inner display is a phone's to the plist: its list allows every way up,
+        // the full screen is claimed on an iPad only, and the host holds a small screen upright.
+        assert!(phone.contains("UIInterfaceOrientationLandscapeLeft"));
+        assert!(tall.contains("UIRequiresFullScreen~ipad") && !tall.contains("<key>UIRequiresFullScreen</key>"));
+        let host = app_swift(Platform::Ios, &[], false, 60, (Orientation::Portrait, Orientation::Any));
+        assert!(host.contains("let velayOrientations: UIInterfaceOrientationMask = .portrait\n"));
+        assert!(host.contains("let velayLargeOrientations: UIInterfaceOrientationMask = .all\n"));
+        // Upright on every screen: the plist says so, as before.
+        let upright = info_plist(&Spec {
+            orientation: Orientation::Portrait,
+            tablet_orientation: Orientation::Portrait,
+            ..spec.clone()
+        });
+        assert!(!upright.contains("Landscape") && upright.contains("<key>UIRequiresFullScreen</key>"));
         // More than 60 frames a second is asked for: the key an iPhone needs, and the host's limit.
         let fast = Spec { max_fps: 120, ..spec.clone() };
         assert!(
             info_plist(&fast).contains("CADisableMinimumFrameDurationOnPhone")
                 && !info_plist(&spec).contains("CADisableMinimumFrameDuration")
         );
-        assert!(app_swift(Platform::Ios, &[], false, 120).contains("let velayMaxFps = 120"));
-        assert!(app_swift(Platform::Ios, &[], false, 60).contains("let velayMaxFps = 60"));
+        assert!(
+            app_swift(Platform::Ios, &[], false, 120, (Orientation::Landscape, Orientation::Landscape))
+                .contains("let velayMaxFps = 120")
+        );
+        assert!(
+            app_swift(Platform::Ios, &[], false, 60, (Orientation::Landscape, Orientation::Landscape))
+                .contains("let velayMaxFps = 60")
+        );
         let scenes = |p: &str| {
             let at = p.find("UIApplicationSupportsMultipleScenes").unwrap();
             p[at..].lines().nth(1).unwrap().trim().to_string()

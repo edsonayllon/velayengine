@@ -161,6 +161,9 @@ pub struct ExportOptions {
     /// iOS and visionOS: build the game's library and stage its files beside the Xcode project,
     /// but leave building the app to Xcode (a CI service that archives the project itself).
     pub lib_only: bool,
+    /// `ios` and `visionos`: build the library for the simulator as well as for devices, so the
+    /// one Xcode project runs on both.
+    pub simulator: bool,
     /// After building, launch the result briefly to check it starts (where the host can run it).
     pub smoke: bool,
     /// Cargo `-j` jobs (other builds may share the machine).
@@ -191,6 +194,7 @@ pub struct ExportReport {
 }
 
 /// Everything a target builder needs.
+#[derive(Clone)]
 pub(crate) struct Ctx {
     pub project: PathBuf,
     pub cfg: ExportConfig,
@@ -253,7 +257,7 @@ pub fn export(project: &Path, target: Target, opts: ExportOptions) -> Result<Exp
 
 /// One-line help for every target, for the CLI.
 pub const HELP: &str = "\
-velay export <target> [--release] [--dev] [--out DIR] [--generate-only] [--lib-only] [--smoke]
+velay export <target> [--release] [--dev] [--out DIR] [--generate-only] [--lib-only] [--simulator] [--smoke]
                       [--app-id ID] [--name NAME] [--version X.Y.Z] [--build N]
 
 TARGETS
@@ -273,6 +277,9 @@ The project's world.json and assets/ ship as `project/` inside the build; the ga
 play mode. Settings live in velay.json under \"export\" (app_id, display_name, version, build,
 icon, orientation, game, steam_app_id); --app-id, --name, --version and --build stand in
 for theirs. Output goes to <project>/dist/<target>/.
+
+--simulator (ios, visionos) builds the library for the simulator too, so the one Xcode project
+runs on a device and on a simulator.
 
 --dev embeds the engine server in the game (port 7878, or VELAY_DEV_ADDR), so agents query,
 capture, inspect and tune the running game on the device with `session: \"device\"`.
