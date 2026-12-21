@@ -1131,7 +1131,7 @@ fn builtin_font(name: &str) -> Option<&'static FontArc> {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AccessibleElement {
     pub entity: EntityId,
-    /// What it says: a button's own text (or its action), or a text element's words.
+    /// What it says: a button's `label`, else its own text (or its action), or a text element's words.
     pub label: String,
     /// `button` or `text`.
     pub role: &'static str,
@@ -1140,7 +1140,7 @@ pub struct AccessibleElement {
 }
 
 /// The screen's accessibility tree, in reading order (top to bottom, then left to right): every
-/// drawn, enabled button (labelled by the text inside it) and every text that isn't part of one.
+/// drawn, enabled button (by its `label`, else the text inside it) and every text that isn't part of one.
 pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
     let buttons = world.view::<UiButton>();
     let texts = world.view::<UiText>();
@@ -1152,16 +1152,16 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
             if !b.enabled {
                 continue;
             }
-            // The button's words: its own text, else the first text inside it, else its action.
+            // The button's words: its label, its own text, else the first text inside it, else its
+            // action.
             let inner = layout
                 .elements
                 .iter()
                 .filter(|c| c.entity != e && layout.up(c.entity, |a| a == e).is_some())
                 .find_map(|c| texts.get(c.entity).filter(|t| !t.text.is_empty()).map(|t| t.text.clone()));
-            let label = texts
-                .get(e)
-                .filter(|t| !t.text.is_empty())
-                .map(|t| t.text.clone())
+            let label = Some(b.label.clone())
+                .filter(|l| !l.is_empty())
+                .or_else(|| texts.get(e).filter(|t| !t.text.is_empty()).map(|t| t.text.clone()))
                 .or(inner)
                 .unwrap_or_else(|| b.action.clone());
             out.push(AccessibleElement { entity: e, label, role: "button", frame: el.rect });
@@ -1784,6 +1784,18 @@ mod tests {
             tree.iter().map(|a| (a.role, a.label.as_str())).collect::<Vec<_>>(),
             [("text", "Restore"), ("button", "Play")]
         );
+    }
+
+    #[test]
+    fn a_buttons_label_is_what_a_screen_reader_says() {
+        let w = world(serde_json::json!([
+            {"op": "spawn", "name": "picture", "components": {"UiPanel": {"anchor": "top", "size": [60, 60]}, "UiButton": {"action": "item:3", "label": "Item 4, locked"}}},
+            {"op": "spawn", "name": "numbered", "components": {"UiPanel": {"anchor": "center", "size": [60, 60]}, "UiButton": {"action": "item:4", "label": "Item 5"}, "UiText": {"text": "5"}}},
+            {"op": "spawn", "name": "worded", "components": {"UiPanel": {"anchor": "bottom", "size": [60, 60]}, "UiButton": {"action": "play"}, "UiText": {"text": "Play"}}}
+        ]));
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let said: Vec<String> = accessibility(&w, &l).into_iter().map(|a| a.label).collect();
+        assert_eq!(said, ["Item 4, locked", "Item 5", "Play"]);
     }
 
     #[test]

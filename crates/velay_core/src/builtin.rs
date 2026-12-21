@@ -1948,6 +1948,10 @@ impl Default for UiSlider {
 pub struct UiButton {
     /// What the click means to the game, e.g. `"play"` or `"level:12"`; sent in `ui_click`.
     pub action: String,
+    /// What a screen reader says for it. Empty (the default) reads the text on or inside the
+    /// button; set it where that isn't enough: a button that is only a picture, or a bare number.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
     /// Disabled buttons don't click or take focus.
     pub enabled: bool,
     /// Pad and keyboard navigation (`ui_up/down/left/right`) can move focus here.
@@ -1969,6 +1973,7 @@ impl Default for UiButton {
     fn default() -> Self {
         UiButton {
             action: String::new(),
+            label: String::new(),
             enabled: true,
             focusable: true,
             focus_color: [1.0, 0.85, 0.35, 1.0],
