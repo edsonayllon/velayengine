@@ -106,6 +106,11 @@ pub(crate) fn stages_json(g: &velay_render::GpuTimes) -> Value {
 
 /// Frames a live session keeps: about eight seconds at 72 Hz.
 const FRAMES: usize = 600;
+/// Slow ticks a live session keeps (`FrameSample::slow_tick`).
+const SLOW_TICKS: usize = 64;
+
+/// A tick that ran long: its milliseconds, and its slowest systems with theirs, slowest first.
+pub type SlowTick = (f32, Vec<(String, f32)>);
 
 /// One frame a running game drew, as its player measured it.
 #[derive(Clone, Debug, Default)]
@@ -118,6 +123,9 @@ pub struct FrameSample {
     /// CPU time the game's own ticks took for this frame (all of them, when it ran more than
     /// one): the simulation, as `cpu_ms` is the drawing.
     pub tick_ms: f32,
+    /// The frame's slowest tick, when one ran long (the player's `SLOW_TICK_MS`): its time in
+    /// milliseconds and its three slowest systems with theirs.
+    pub slow_tick: Option<SlowTick>,
     /// How hot the device says it is, where the host can tell: 0 nominal, 1 fair, 2 serious,
     /// 3 critical (iOS's `ProcessInfo.ThermalState`). A device slows itself from serious on.
     /// The scene was the one kept from the frame before (`FrameStats::still`): only what lies
@@ -149,6 +157,10 @@ pub struct FramePace {
 pub(crate) struct FrameLog {
     ring: std::collections::VecDeque<FrameSample>,
     total: u64,
+    /// The last [`SLOW_TICKS`] slow ticks with the frame each was in (counted from the start),
+    /// kept past the frame window and a `clear`: a stutter a reading missed is still there for
+    /// the next one.
+    slow: std::collections::VecDeque<(u64, SlowTick)>,
     /// Whether the game's GPU has timestamp queries (as last reported).
     gpu_timing: bool,
 }
@@ -157,6 +169,12 @@ impl FrameLog {
     pub fn push(&mut self, f: FrameSample, gpu_timing: bool) {
         if self.ring.len() == FRAMES {
             self.ring.pop_front();
+        }
+        if let Some(slow) = &f.slow_tick {
+            if self.slow.len() == SLOW_TICKS {
+                self.slow.pop_front();
+            }
+            self.slow.push_back((self.total, slow.clone()));
         }
         self.ring.push_back(f);
         self.total += 1;
@@ -174,7 +192,7 @@ impl FrameLog {
     }
 
     /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, tick_ms, gpu_ms, gpu_stages, gpu_timing,
-    /// thermal, pace}`
+    /// thermal, pace, slow_ticks}`
     /// over the frames kept; each `*_ms` is `{p50, p95, max}`, and `late` counts the frames that
     /// took over half as long again as the usual one.
     pub fn summary(&self) -> Value {
@@ -245,6 +263,13 @@ impl FrameLog {
             // What the player asks for now (the last frame's): `hz` under `cap` means it gave
             // the fast rate up, `falls` times since it started.
             "pace": self.ring.back().and_then(|f| f.pace).map(|p| json!({"hz": p.hz, "cap": p.cap, "falls": p.falls})),
+            // The last slow ticks, oldest first (`frame` counts from the start, as `total`):
+            // each one's time and the systems that took most of it.
+            "slow_ticks": self.slow.iter().map(|(frame, (ms, systems))| json!({
+                "frame": frame,
+                "ms": round3(*ms as f64),
+                "systems": systems.iter().map(|(n, t)| json!([n, round3(*t as f64)])).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
         })
     }
 }
@@ -293,5 +318,31 @@ mod tests {
         assert_eq!(s["gpu_ms"], Value::Null);
         assert_eq!(s["gpu_timing"], false);
         assert_eq!(s["thermal"], Value::Null, "a host that doesn't say: {s}");
+    }
+
+    #[test]
+    fn slow_ticks_say_which_systems_took_the_time_and_outlast_the_window() {
+        let mut log = FrameLog::default();
+        let slow = |ms: f32| Some((ms, vec![("carve".to_string(), ms - 1.0), ("pick".to_string(), 0.5)]));
+        log.push(FrameSample { interval_ms: Some(8.3), ..Default::default() }, true);
+        log.push(FrameSample { interval_ms: Some(40.0), slow_tick: slow(36.0), ..Default::default() }, true);
+        let s = log.summary();
+        assert_eq!(s["slow_ticks"].as_array().unwrap().len(), 1, "{s}");
+        assert_eq!(s["slow_ticks"][0]["frame"], 1);
+        assert_eq!(s["slow_ticks"][0]["ms"], 36.0);
+        assert_eq!(s["slow_ticks"][0]["systems"][0], json!(["carve", 35.0]));
+        // Kept past a clear and past the frame window, and only the latest are kept.
+        log.clear();
+        for _ in 0..FRAMES {
+            log.push(FrameSample { interval_ms: Some(8.3), ..Default::default() }, true);
+        }
+        assert_eq!(log.summary()["slow_ticks"].as_array().unwrap().len(), 1);
+        for i in 0..SLOW_TICKS + 5 {
+            log.push(FrameSample { interval_ms: Some(8.3), slow_tick: slow(5.0 + i as f32), ..Default::default() }, true);
+        }
+        let s = log.summary();
+        let ticks = s["slow_ticks"].as_array().unwrap();
+        assert_eq!(ticks.len(), SLOW_TICKS);
+        assert_eq!(ticks.last().unwrap()["ms"], 5.0 + (SLOW_TICKS + 4) as f64);
     }
 }

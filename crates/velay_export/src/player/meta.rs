@@ -674,8 +674,8 @@ mod tests {
         let mut c = EntitlementCheck::default();
         c.asked(0.0);
         assert_eq!(state(c.answer(1.0, Some((NETWORK_ERROR, "offline".into())))), "limited");
-        assert_eq!(c.tick(30.0).1, false);
-        assert_eq!(c.tick(31.0).1, true, "asked again after {RETRY_INTERVAL} s");
+        assert!(!c.tick(30.0).1);
+        assert!(c.tick(31.0).1, "asked again after {RETRY_INTERVAL} s");
         c.asked(31.0);
         assert_eq!(state(c.answer(32.0, Some((1, "not entitled".into())))), "refused");
         assert!(!c.settled_entitled());

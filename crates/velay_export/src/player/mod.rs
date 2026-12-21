@@ -101,6 +101,10 @@ impl Bundle {
     }
 }
 
+/// A tick this long (milliseconds) or longer is a slow one: a dev build's frame log names its
+/// slowest systems. Half a frame at 120 a second.
+pub const SLOW_TICK_MS: f32 = 4.0;
+
 /// A running game: the saved world, the live world and its schedule on a fixed tick.
 pub struct Session {
     game: Game,
@@ -121,6 +125,9 @@ pub struct Session {
     /// device is (0 nominal to 3 critical). For a dev build's frame log.
     tick_ms: f32,
     thermal: Option<u8>,
+    /// The slowest tick of the last frame, when one ran over [`SLOW_TICK_MS`]: its time and its
+    /// three slowest systems. For a dev build's frame log, so a stutter says what took the time.
+    slow_tick: Option<(f32, Vec<(String, f32)>)>,
     /// Dev builds (`velay export --dev`): the embedded engine server's link to this game.
     #[cfg(feature = "dev")]
     dev: Option<dev::Dev>,
@@ -167,6 +174,7 @@ impl Session {
             tick_hz: 60.0,
             pace: None,
             tick_ms: 0.0,
+            slow_tick: None,
             thermal: None,
             #[cfg(feature = "dev")]
             dev,
@@ -177,6 +185,18 @@ impl Session {
         })
     }
 
+    /// One tick of the game's schedule. A tick that runs over [`SLOW_TICK_MS`] keeps its three
+    /// slowest systems for the frame log (the slowest such tick of the frame).
+    fn step_timed(&mut self) {
+        let started = Instant::now();
+        self.schedule.step(&mut self.world);
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        if ms >= SLOW_TICK_MS && self.slow_tick.as_ref().is_none_or(|(worst, _)| ms > *worst) {
+            let systems = self.schedule.slowest(3).into_iter().map(|(n, t)| (n.to_string(), t)).collect();
+            self.slow_tick = Some((ms, systems));
+        }
+    }
+
     /// Runs as many fixed ticks as wall-clock time allows (at most 8, so a stall can't spiral).
     pub fn advance(&mut self, input: Input) {
         self.dev_before();
@@ -185,9 +205,10 @@ impl Session {
         let now = self.t0.elapsed().as_secs_f64();
         let mut steps = 0;
         let ticking = Instant::now();
+        self.slow_tick = None;
         while self.accum + dt <= now && steps < 8 {
             self.dev_record();
-            self.schedule.step(&mut self.world);
+            self.step_timed();
             self.accum += dt;
             steps += 1;
         }
@@ -206,10 +227,11 @@ impl Session {
         let now = self.t0.elapsed().as_secs_f64();
         let mut steps = 0;
         let ticking = Instant::now();
+        self.slow_tick = None;
         while self.accum + dt <= now && steps < 8 {
             self.world.insert_resource(stamped(next()));
             self.dev_record();
-            self.schedule.step(&mut self.world);
+            self.step_timed();
             self.accum += dt;
             steps += 1;
         }
@@ -363,7 +385,7 @@ impl Session {
         #[cfg(feature = "dev")]
         if let Some(d) = &mut self.dev {
             let pace = self.pace.map(|(hz, cap, falls)| velay_server::FramePace { hz, cap, falls });
-            d.frame(_renderer, pace, self.tick_ms, self.thermal);
+            d.frame(_renderer, pace, self.tick_ms, self.slow_tick.take(), self.thermal);
         }
     }
 
