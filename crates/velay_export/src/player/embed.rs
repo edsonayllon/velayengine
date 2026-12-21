@@ -124,7 +124,8 @@ impl Embedded {
         // How the frames are coming decides whether a rate above 60 is kept.
         let now = self.clock.elapsed().as_secs_f64();
         if let Some(last) = self.last_frame.replace(now) {
-            let changed = self.pacer.frame((now - last) as f32, now);
+            let work = self.session.tick_ms() / 1000.0;
+            let changed = self.pacer.frame_with_work((now - last) as f32, work, now);
             self.apply_rate(changed);
         }
         // At rest when nothing has been touched and nothing in the scene has moved for a while;

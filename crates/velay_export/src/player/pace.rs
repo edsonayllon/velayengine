@@ -117,6 +117,8 @@ const SETTLE_START_S: f64 = 3.0;
 const SETTLE_CHANGE_S: f64 = 1.0;
 /// A gap this long is the app held up or away, not a frame.
 const GAP_S: f32 = 0.25;
+/// Frames a second that a stall of the game's own may leave unjudged ([`Pacer::frame_with_work`]).
+const MAX_EXCUSED: u32 = 4;
 /// How long after falling back the fast rate is tried again: this long at first, and twice as
 /// long, up to the most, each time a try is given up before it has held for `HELD_S` (a phone on
 /// the edge holds a try for ten seconds, warms up and loses it: without the longer wait that
@@ -153,6 +155,9 @@ pub struct Pacer {
     falls: u32,
     /// At rest: the rate is the rest's, and frames aren't judged.
     rest: Option<Rest>,
+    /// Frames left unjudged in this second because the game's own tick stalled them
+    /// ([`Pacer::frame_with_work`]).
+    excused: u32,
 }
 
 impl Default for Pacer {
@@ -171,6 +176,7 @@ impl Default for Pacer {
             wait: RETRY_FIRST_S,
             falls: 0,
             rest: None,
+            excused: 0,
         }
     }
 }
@@ -260,6 +266,26 @@ impl Pacer {
     /// A frame was shown `interval` seconds after the one before. Returns the new rate when
     /// this frame changes it.
     pub fn frame(&mut self, interval: f32, now: f64) -> Option<f32> {
+        self.frame_with_work(interval, 0.0, now)
+    }
+
+    /// [`Pacer::frame`], told how long the game's own ticks took for this frame (seconds). A
+    /// frame late because a tick ran longer than a frame (the game building a statue's block,
+    /// 25 to 39 ms on an iPhone) isn't the device failing to keep the rate: the same stall drops
+    /// frames at 60 too, and falling back only costs the fast rate for half a minute after
+    /// (seen 2026-12-21, three times in six minutes of play). So such a frame isn't judged, up
+    /// to [`MAX_EXCUSED`] a second: a game whose ticks always run that long can't hold the rate,
+    /// and still falls back.
+    pub fn frame_with_work(&mut self, interval: f32, work: f32, now: f64) -> Option<f32> {
+        let period = 1.0 / self.rate.max(1.0);
+        if work > period && self.excused < MAX_EXCUSED && self.rate > BASE_HZ {
+            self.excused += 1;
+            return None;
+        }
+        self.judge(interval, now)
+    }
+
+    fn judge(&mut self, interval: f32, now: f64) -> Option<f32> {
         if self.cap <= BASE_HZ || self.pinned || self.rest.is_some() {
             return None;
         }
@@ -286,6 +312,7 @@ impl Pacer {
         if self.window.0 < WINDOW_S {
             return None;
         }
+        self.excused = 0;
         let (seconds, frames, late) = std::mem::take(&mut self.window);
         let shown = frames as f32 / seconds / self.rate;
         if shown >= MIN_SHOWN && late as f32 <= frames as f32 * MAX_LATE {
@@ -343,6 +370,45 @@ mod tests {
     }
 
     const FAST: f32 = 1.0 / 120.0;
+
+    #[test]
+    fn a_stall_of_the_games_own_doesnt_give_up_the_fast_rate() {
+        let (mut p, mut now) = fast();
+        now += SETTLE_START_S + 0.01;
+        // Two seconds running, each with two frames held up 37 ms by a tick that long (a statue's
+        // block built): without the excuse, each second shows fewer than 96% of its frames.
+        for _ in 0..2 {
+            for n in 0..118 {
+                let (dt, work) = if n % 59 == 0 { (0.037, 0.036) } else { (FAST, 0.0005) };
+                now += dt as f64;
+                assert_eq!(p.frame_with_work(dt, work, now), None, "fell back over the game's own stall");
+            }
+        }
+        assert_eq!(p.falls(), 0);
+        // The same frames with no word on the work: two bad seconds, and it falls back.
+        let mut fell = false;
+        for _ in 0..3 {
+            for n in 0..118 {
+                let dt = if n % 59 == 0 { 0.037 } else { FAST };
+                now += dt as f64;
+                fell |= p.frame(dt, now) == Some(BASE_HZ);
+            }
+        }
+        assert!(fell, "a stall it isn't told about counts");
+    }
+
+    #[test]
+    fn a_game_whose_ticks_never_fit_the_fast_rate_still_falls_back() {
+        let (mut p, mut now) = fast();
+        now += SETTLE_START_S + 0.01;
+        let mut fell = false;
+        // Every tick 12 ms: each frame late, far more than the few a second that are excused.
+        for _ in 0..400 {
+            now += 0.0125;
+            fell |= p.frame_with_work(0.0125, 0.012, now) == Some(BASE_HZ);
+        }
+        assert!(fell);
+    }
 
     fn fast() -> (Pacer, f64) {
         let mut p = Pacer::default();

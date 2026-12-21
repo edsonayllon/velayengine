@@ -201,6 +201,11 @@ impl Session {
         }
     }
 
+    /// How long the last frame's ticks took, in milliseconds (the game's own work, not drawing).
+    pub fn tick_ms(&self) -> f32 {
+        self.tick_ms
+    }
+
     /// Runs as many fixed ticks as wall-clock time allows (at most 8, so a stall can't spiral).
     pub fn advance(&mut self, input: Input) {
         self.dev_before();
