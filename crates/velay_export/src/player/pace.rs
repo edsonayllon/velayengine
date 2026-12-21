@@ -117,8 +117,6 @@ const SETTLE_START_S: f64 = 3.0;
 const SETTLE_CHANGE_S: f64 = 1.0;
 /// A gap this long is the app held up or away, not a frame.
 const GAP_S: f32 = 0.25;
-/// Frames a second that a stall of the game's own may leave unjudged ([`Pacer::frame_with_work`]).
-const MAX_EXCUSED: u32 = 4;
 /// How long after falling back the fast rate is tried again: this long at first, and twice as
 /// long, up to the most, each time a try is given up before it has held for `HELD_S` (a phone on
 /// the edge holds a try for ten seconds, warms up and loses it: without the longer wait that
@@ -155,8 +153,8 @@ pub struct Pacer {
     falls: u32,
     /// At rest: the rate is the rest's, and frames aren't judged.
     rest: Option<Rest>,
-    /// Frames left unjudged in this second because the game's own tick stalled them
-    /// ([`Pacer::frame_with_work`]).
+    /// Frames left unjudged in this window because the game's own work held them up
+    /// ([`Pacer::frame_with_work`]); never more than the frames judged.
     excused: u32,
 }
 
@@ -208,6 +206,7 @@ impl Pacer {
         self.rest = rest;
         if rest.is_none() {
             self.window = (0.0, 0, 0);
+        self.excused = 0;
             self.bad = 0;
             self.settle_until = self.settle_until.max(now + SETTLE_CHANGE_S);
         }
@@ -259,6 +258,7 @@ impl Pacer {
         let changed = self.go(self.cap, now, SETTLE_START_S, false);
         self.settle_until = now + SETTLE_START_S;
         self.window = (0.0, 0, 0);
+        self.excused = 0;
         self.bad = 0;
         changed
     }
@@ -269,16 +269,18 @@ impl Pacer {
         self.frame_with_work(interval, 0.0, now)
     }
 
-    /// [`Pacer::frame`], told how long the game's own ticks took for this frame (seconds). A
-    /// frame late because a tick ran longer than a frame (the game building a statue's block,
-    /// 25 to 39 ms on an iPhone) isn't the device failing to keep the rate: the same stall drops
-    /// frames at 60 too, and falling back only costs the fast rate for half a minute after
-    /// (seen 2026-12-21, three times in six minutes of play). So such a frame isn't judged, up
-    /// to [`MAX_EXCUSED`] a second: a game whose ticks always run that long can't hold the rate,
-    /// and still falls back.
+    /// [`Pacer::frame`], told how much of this frame the CPU was busy with work of the game's
+    /// own (its ticks and drawing; seconds). A frame late because that ran longer than a frame
+    /// (the game building a statue and its garden, 25 to 40 ms on an iPhone) isn't the device
+    /// failing to keep the rate: the same stall drops frames at 60 too, and falling back only
+    /// cost the fast rate for half a minute and more after (seen 2026-12-21: browsing statues,
+    /// one every tenth of a second, gave it up, and the carving after ran at 60). So such frames
+    /// aren't judged, however many, as long as they are the fewer: a second most of whose
+    /// frames are held up so is a game that can't keep the rate (every frame's work too long)
+    /// and counts against it.
     pub fn frame_with_work(&mut self, interval: f32, work: f32, now: f64) -> Option<f32> {
         let period = 1.0 / self.rate.max(1.0);
-        if work > period && self.excused < MAX_EXCUSED && self.rate > BASE_HZ {
+        if work > period && self.rate > BASE_HZ && self.excused <= self.window.1 {
             self.excused += 1;
             return None;
         }
@@ -303,6 +305,7 @@ impl Pacer {
         }
         if !(interval > 0.0 && interval < GAP_S) {
             self.window = (0.0, 0, 0);
+        self.excused = 0;
             return None;
         }
         let period = 1.0 / self.rate;
@@ -335,6 +338,7 @@ impl Pacer {
 
     fn go(&mut self, rate: f32, now: f64, settle: f64, trial: bool) -> Option<f32> {
         self.window = (0.0, 0, 0);
+        self.excused = 0;
         self.bad = 0;
         self.held = 0.0;
         self.trial = trial;
@@ -395,6 +399,20 @@ mod tests {
             }
         }
         assert!(fell, "a stall it isn't told about counts");
+    }
+
+    #[test]
+    fn browsing_statues_a_tenth_of_a_second_apart_keeps_the_fast_rate() {
+        let (mut p, mut now) = fast();
+        now += SETTLE_START_S + 0.01;
+        // Five seconds of a 30 ms stall (a statue and its garden built) every tenth frame, the
+        // frames between on time: an iPhone on 2026-12-21 gave 120 up over this.
+        for n in 0..600u32 {
+            let (dt, work) = if n % 10 == 0 { (0.031, 0.030) } else { (FAST, 0.003) };
+            now += dt as f64;
+            assert_eq!(p.frame_with_work(dt, work, now), None, "fell back while browsing, frame {n}");
+        }
+        assert_eq!(p.falls(), 0);
     }
 
     #[test]
