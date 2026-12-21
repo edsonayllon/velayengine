@@ -124,7 +124,10 @@ impl Embedded {
         // How the frames are coming decides whether a rate above 60 is kept.
         let now = self.clock.elapsed().as_secs_f64();
         if let Some(last) = self.last_frame.replace(now) {
-            let work = self.session.tick_ms() / 1000.0;
+            // The CPU's part of the frame: the game's ticks (and a dev build's own work), and
+            // drawing. A frame late with that over a frame long was held up by the work, which
+            // a lower rate wouldn't cure; one late without it is the GPU or the display.
+            let work = (self.session.work_ms() + self.screen.renderer.stats.cpu_ms) / 1000.0;
             let changed = self.pacer.frame_with_work((now - last) as f32, work, now);
             self.apply_rate(changed);
         }

@@ -128,6 +128,9 @@ pub struct Session {
     /// The slowest tick of the last frame, when one ran over [`SLOW_TICK_MS`]: its time and its
     /// three slowest systems. For a dev build's frame log, so a stutter says what took the time.
     slow_tick: Option<(f32, Vec<(String, f32)>)>,
+    /// A development build's own work in the last frame (copying the world for the tools), in
+    /// milliseconds: not the game's, and never in a shipped build.
+    dev_ms: f32,
     /// Dev builds (`velay export --dev`): the embedded engine server's link to this game.
     #[cfg(feature = "dev")]
     dev: Option<dev::Dev>,
@@ -175,6 +178,7 @@ impl Session {
             pace: None,
             tick_ms: 0.0,
             slow_tick: None,
+            dev_ms: 0.0,
             thermal: None,
             #[cfg(feature = "dev")]
             dev,
@@ -201,9 +205,10 @@ impl Session {
         }
     }
 
-    /// How long the last frame's ticks took, in milliseconds (the game's own work, not drawing).
-    pub fn tick_ms(&self) -> f32 {
-        self.tick_ms
+    /// How long the last frame's ticks took, in milliseconds, with a development build's own
+    /// work for its tools: the CPU's part of the frame before drawing.
+    pub fn work_ms(&self) -> f32 {
+        self.tick_ms + self.dev_ms
     }
 
     /// Runs as many fixed ticks as wall-clock time allows (at most 8, so a stall can't spiral).
@@ -384,7 +389,9 @@ impl Session {
     fn dev_after(&mut self) {
         #[cfg(feature = "dev")]
         if let Some(d) = &mut self.dev {
+            let started = Instant::now();
             d.publish(&self.world);
+            self.dev_ms = started.elapsed().as_secs_f32() * 1000.0;
         }
     }
 
@@ -394,7 +401,7 @@ impl Session {
         #[cfg(feature = "dev")]
         if let Some(d) = &mut self.dev {
             let pace = self.pace.map(|(hz, cap, falls)| velay_server::FramePace { hz, cap, falls });
-            d.frame(_renderer, pace, self.tick_ms, self.slow_tick.take(), self.thermal);
+            d.frame(_renderer, pace, self.tick_ms, self.dev_ms, self.slow_tick.take(), self.thermal);
         }
     }
 

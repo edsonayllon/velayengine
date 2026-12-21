@@ -113,6 +113,7 @@ impl Dev {
         renderer: &mut velay_render::Renderer,
         pace: Option<velay_server::FramePace>,
         tick_ms: f32,
+        dev_ms: f32,
         slow_tick: Option<velay_server::SlowTick>,
         thermal: Option<u8>,
     ) {
@@ -123,6 +124,8 @@ impl Dev {
             interval_ms,
             cpu_ms: renderer.stats.cpu_ms,
             tick_ms,
+            dev_ms,
+            panel_ms: renderer.stats.panel_ms,
             slow_tick,
             still: renderer.stats.still,
             calm: renderer.stats.calm,

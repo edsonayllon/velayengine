@@ -126,6 +126,10 @@ pub struct FrameSample {
     /// The frame's slowest tick, when one ran long (the player's `SLOW_TICK_MS`): its time in
     /// milliseconds and its three slowest systems with theirs.
     pub slow_tick: Option<SlowTick>,
+    /// A development build's own work this frame (copying its world for the tools), in ms.
+    pub dev_ms: f32,
+    /// Of `cpu_ms`: laying out and painting world-space panels.
+    pub panel_ms: f32,
     /// How hot the device says it is, where the host can tell: 0 nominal, 1 fair, 2 serious,
     /// 3 critical (iOS's `ProcessInfo.ThermalState`). A device slows itself from serious on.
     /// The scene was the one kept from the frame before (`FrameStats::still`): only what lies
@@ -161,6 +165,10 @@ pub(crate) struct FrameLog {
     /// kept past the frame window and a `clear`: a stutter a reading missed is still there for
     /// the next one.
     slow: std::collections::VecDeque<(u64, SlowTick)>,
+    /// The last [`SLOW_TICKS`] frames that took over two periods, with what the CPU did in
+    /// them: `(frame, interval, tick, draw, panels, dev)` in ms. A late frame whose CPU parts
+    /// are small was the GPU's or the display's.
+    slow_frames: std::collections::VecDeque<(u64, f32, f32, f32, f32, f32)>,
     /// Whether the game's GPU has timestamp queries (as last reported).
     gpu_timing: bool,
 }
@@ -169,6 +177,16 @@ impl FrameLog {
     pub fn push(&mut self, f: FrameSample, gpu_timing: bool) {
         if self.ring.len() == FRAMES {
             self.ring.pop_front();
+        }
+        let period = 1000.0 / f.pace.map_or(60.0, |p| p.hz.max(1.0));
+        if let Some(iv) = f.interval_ms
+            && iv > 2.0 * period
+            && iv < 250.0
+        {
+            if self.slow_frames.len() == SLOW_TICKS {
+                self.slow_frames.pop_front();
+            }
+            self.slow_frames.push_back((self.total, iv, f.tick_ms, f.cpu_ms, f.panel_ms, f.dev_ms));
         }
         if let Some(slow) = &f.slow_tick {
             if self.slow.len() == SLOW_TICKS {
@@ -192,7 +210,7 @@ impl FrameLog {
     }
 
     /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, tick_ms, gpu_ms, gpu_stages, gpu_timing,
-    /// thermal, pace, slow_ticks}`
+    /// thermal, pace, slow_ticks, slow_frames}`
     /// over the frames kept; each `*_ms` is `{p50, p95, max}`, and `late` counts the frames that
     /// took over half as long again as the usual one.
     pub fn summary(&self) -> Value {
@@ -270,6 +288,12 @@ impl FrameLog {
                 "ms": round3(*ms as f64),
                 "systems": systems.iter().map(|(n, t)| json!([n, round3(*t as f64)])).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
+            // The last frames that took over two periods (a quarter second or more is the app
+            // held up or away, left out), each with the CPU's parts of it.
+            "slow_frames": self.slow_frames.iter().map(|&(frame, iv, tick, draw, panels, dev)| json!({
+                "frame": frame, "interval_ms": round3(iv as f64), "tick_ms": round3(tick as f64),
+                "draw_ms": round3(draw as f64), "panel_ms": round3(panels as f64), "dev_ms": round3(dev as f64),
+            })).collect::<Vec<_>>(),
         })
     }
 }
@@ -344,5 +368,14 @@ mod tests {
         let ticks = s["slow_ticks"].as_array().unwrap();
         assert_eq!(ticks.len(), SLOW_TICKS);
         assert_eq!(ticks.last().unwrap()["ms"], 5.0 + (SLOW_TICKS + 4) as f64);
+        // A frame over two periods long is kept with its CPU's parts.
+        let pace = Some(FramePace { hz: 120.0, cap: 120.0, falls: 0 });
+        log.push(FrameSample { interval_ms: Some(8.3), pace, ..Default::default() }, true);
+        log.push(FrameSample { interval_ms: Some(30.0), cpu_ms: 3.0, panel_ms: 2.0, dev_ms: 20.0, pace, ..Default::default() }, true);
+        let s = log.summary();
+        let late = s["slow_frames"].as_array().unwrap();
+        assert_eq!(late.len(), 2, "the 40 ms frame above and this one: {s}");
+        let last = late.last().unwrap();
+        assert_eq!((last["interval_ms"].as_f64(), last["dev_ms"].as_f64()), (Some(30.0), Some(20.0)));
     }
 }
