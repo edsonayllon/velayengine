@@ -151,13 +151,116 @@ struct Device {
     listener: kira::listener::ListenerHandle,
 }
 
-/// Runtime audio state: the device (opened lazily on first use) and what is playing.
+/// A sound file made ready to play, off the game's thread ([`Loader`]).
+enum Loaded {
+    Whole(StaticSoundData),
+    #[cfg(not(target_arch = "wasm32"))]
+    Streamed(StreamingSoundData<FromFileError>),
+}
+
+/// A source waiting for its file before it starts: decoded whole (shared by every play of that
+/// file, so waited for by `asset`) or opened for streaming (one per play, by `job`).
+struct Waiting {
+    entity: EntityId,
+    asset: String,
+    job: Option<u64>,
+}
+
+/// Decodes and opens sound files on a thread of its own, so a tick never waits on a file: a
+/// sound's first play decoded it on the game's thread, about 3 ms a file on an iPhone 17 Pro and
+/// far more for a long one (the music, a garden's bed, a finishing phrase), each a dropped
+/// frame at 120 a second (2026-12-21). A sound then starts on the tick after its file is ready,
+/// a few milliseconds late the first time only. The web has no threads here: it loads at once.
+struct Loader {
+    #[cfg(not(target_arch = "wasm32"))]
+    jobs: std::sync::mpsc::Sender<(u64, PathBuf, bool)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    done: std::sync::mpsc::Receiver<(u64, Result<Loaded, String>)>,
+    #[cfg(target_arch = "wasm32")]
+    done: Vec<(u64, Result<Loaded, String>)>,
+    next: u64,
+}
+
+impl Loader {
+    fn new() -> Loader {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (jobs, rx) = std::sync::mpsc::channel::<(u64, PathBuf, bool)>();
+            let (tx, done) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new().name("velay-audio-load".into()).spawn(move || {
+                for (id, path, stream) in rx {
+                    if tx.send((id, load(&path, stream))).is_err() {
+                        break;
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                log::warn!("audio: no thread to load sounds on ({e}); they won't play");
+            }
+            Loader { jobs, done, next: 0 }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Loader { done: Vec::new(), next: 0 }
+        }
+    }
+
+    /// Asks for a file; its result comes from [`Loader::finished`] under the returned id.
+    fn submit(&mut self, path: PathBuf, stream: bool) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.jobs.send((id, path, stream)).is_err() {
+            log::warn!("audio: the loading thread is gone");
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.done.push((id, load(&path, stream)));
+        id
+    }
+
+    /// Files finished since the last call.
+    fn finished(&mut self) -> Vec<(u64, Result<Loaded, String>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.done.try_iter().collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            std::mem::take(&mut self.done)
+        }
+    }
+}
+
+/// Decodes a file whole, or opens it for streaming.
+fn load(path: &std::path::Path, stream: bool) -> Result<Loaded, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if stream {
+        return StreamingSoundData::from_file(path).map(Loaded::Streamed).map_err(|e| e.to_string());
+    }
+    let _ = stream;
+    load_sound(path).map(Loaded::Whole)
+}
+
+/// Runtime audio state: the device (opened on first use, off the game's thread) and what is
+/// playing.
 #[derive(Default)]
 struct AudioState {
     // Mutex because kira's manager is Send but not Sync, and resources must be both.
     device: Option<Mutex<Device>>,
+    /// The device being opened (it took an iPhone 112 ms, all of one tick).
+    #[cfg(not(target_arch = "wasm32"))]
+    opening: Option<Mutex<std::sync::mpsc::Receiver<Result<Device, String>>>>,
     failed: bool,
+    loader: Option<Mutex<Loader>>,
     cache: HashMap<String, StaticSoundData>,
+    /// Files being decoded whole: the job of each, by asset.
+    decoding: HashMap<u64, String>,
+    /// Streams opened and not yet started, by job (a Mutex as `device`: a stream is Send, not
+    /// Sync).
+    opened: Mutex<HashMap<u64, Loaded>>,
+    /// Files that failed to load, so they aren't asked for again.
+    unloadable: std::collections::HashSet<String>,
+    waiting: Vec<Waiting>,
     playing: BTreeMap<EntityId, Vec<Playing>>,
     autoplayed: std::collections::BTreeSet<EntityId>,
     last_event_tick: u64,
@@ -189,20 +292,82 @@ pub fn audio(world: &mut World) {
     world.insert_resource(st);
 }
 
-fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
-    if st.failed {
-        return;
+/// Whether the device is open, opening it (off the game's thread where there are threads) the
+/// first time. Sources that ask to start meanwhile are heard once it is.
+fn device_ready(st: &mut AudioState) -> bool {
+    if st.device.is_some() {
+        return true;
     }
-    if st.device.is_none() {
-        match open_device() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if st.opening.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new().name("velay-audio-open".into()).spawn(move || {
+                let _ = tx.send(open_device());
+            });
+            if let Err(e) = spawned {
+                log::warn!("audio disabled: no thread to open the device on ({e})");
+                st.failed = true;
+                return false;
+            }
+            st.opening = Some(Mutex::new(rx));
+        }
+        let got = st.opening.as_ref().and_then(|o| o.lock().ok()).map(|rx| rx.try_recv());
+        let opened = match got {
+            Some(Ok(r)) => r,
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return false,
+            _ => Err("the thread opening it stopped".into()),
+        };
+        st.opening = None;
+        st.take_device(opened)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        st.take_device(open_device())
+    }
+}
+
+impl AudioState {
+    fn take_device(&mut self, opened: Result<Device, String>) -> bool {
+        match opened {
             Ok(d) => {
                 log::debug!("audio: sound device opened");
-                st.device = Some(Mutex::new(d));
+                self.device = Some(Mutex::new(d));
+                true
             }
             Err(e) => {
                 log::warn!("audio disabled: {e}");
-                st.failed = true;
-                return;
+                self.failed = true;
+                false
+            }
+        }
+    }
+}
+
+fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
+    if st.failed || !device_ready(st) {
+        return;
+    }
+    let loader = st.loader.get_or_insert_with(|| Mutex::new(Loader::new()));
+    // Files finished since the last tick: decoded ones are kept for every play, opened streams
+    // wait for the play that asked for them.
+    let finished = loader.get_mut().map(|l| l.finished()).unwrap_or_default();
+    for (job, result) in finished {
+        let asset = st.decoding.remove(&job);
+        match (result, asset) {
+            (Ok(Loaded::Whole(d)), Some(asset)) => {
+                st.cache.insert(asset, d);
+            }
+            (Ok(stream), None) => {
+                st.opened.get_mut().unwrap_or_else(|e| e.into_inner()).insert(job, stream);
+            }
+            (Ok(_), Some(_)) => {}
+            (Err(err), asset) => {
+                let asset = asset.or_else(|| st.waiting.iter().find(|w| w.job == Some(job)).map(|w| w.asset.clone()));
+                log::warn!("audio: can't load {}: {err}", asset.as_deref().unwrap_or("a sound"));
+                if let Some(a) = asset {
+                    st.unloadable.insert(a);
+                }
             }
         }
     }
@@ -221,7 +386,6 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
     }
 
     // Which sources should start this tick: autoplay once, plus event-triggered plays.
-    let mut start = Vec::new();
     let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
     let events = world.resource::<Events>();
     let (fresh, seen) = match events {
@@ -230,100 +394,72 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
     };
     for e in sorted(&sources) {
         let s = sources.get(e).unwrap();
-        if s.autoplay && st.autoplayed.insert(e) {
-            start.push(e);
+        let asked = (s.autoplay && st.autoplayed.insert(e))
+            || (!s.play_on_event.is_empty() && fresh.iter().any(|x| x.entity == Some(e) && x.kind == s.play_on_event));
+        if !asked || st.unloadable.contains(&s.asset) {
+            continue;
         }
-        if !s.play_on_event.is_empty() && fresh.iter().any(|x| x.entity == Some(e) && x.kind == s.play_on_event) {
-            start.push(e);
-        }
-    }
-    st.last_event_tick = tick;
-    st.seen_on_last_tick = seen;
-
-    for e in start {
-        let s = sources.get(e).unwrap().clone();
-        let path = velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset);
-        let pitch = (s.pitch != 1.0 && s.pitch > 0.0).then(|| s.pitch.clamp(0.25, 4.0) as f64);
-        let Device { manager, listener } = &mut *dev;
-        // A spatial sound plays on a track of its own, placed at its entity.
-        let mut track = None;
-        if s.spatial {
-            let pos = world_pose(&transforms, &parents, e).translation;
-            let builder = SpatialTrackBuilder::new().distances((1.0, s.max_distance.max(1.1)));
-            match manager.add_spatial_sub_track(listener.id(), pos, builder) {
-                Ok(t) => track = Some(t),
-                Err(err) => {
-                    log::warn!("audio: {err}");
-                    continue;
-                }
-            }
-        }
+        // Every play waits its turn below, even one whose file is ready, so plays start in the
+        // order they were asked for.
         #[cfg(not(target_arch = "wasm32"))]
         let streamed = s.stream;
         #[cfg(target_arch = "wasm32")]
         let streamed = false;
-        let sound = if streamed {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                match StreamingSoundData::from_file(&path) {
-                    Ok(data) => {
-                        let mut data = data.volume(volume_db(s.volume));
-                        if let Some(rate) = pitch {
-                            data = data.playback_rate(rate);
-                        }
-                        if s.looping {
-                            data = data.loop_region(..);
-                        }
-                        match &mut track {
-                            Some(t) => t.play(data).ok().map(Sound::Streamed),
-                            None => manager.play(data).ok().map(Sound::Streamed),
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("audio: can't load {}: {err}", path.display());
-                        continue;
-                    }
+        let job = if streamed {
+            let path = velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset);
+            Some(st.loader.as_mut().unwrap().get_mut().map(|l| l.submit(path, true)).unwrap_or(0))
+        } else {
+            if !st.cache.contains_key(&s.asset) && !st.decoding.values().any(|a| a == &s.asset) {
+                let path = velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset);
+                if let Ok(l) = st.loader.as_mut().unwrap().get_mut() {
+                    let id = l.submit(path, false);
+                    st.decoding.insert(id, s.asset.clone());
                 }
             }
-            #[cfg(target_arch = "wasm32")]
-            {
-                None
-            }
-        } else {
-            let data = match st.cache.get(&s.asset) {
-                Some(d) => d.clone(),
-                None => match load_sound(&path) {
-                    Ok(d) => {
-                        st.cache.insert(s.asset.clone(), d.clone());
-                        d
-                    }
-                    Err(err) => {
-                        log::warn!("audio: can't load {}: {err}", path.display());
-                        continue;
-                    }
-                },
-            };
-            let mut data = data.volume(volume_db(s.volume));
-            if let Some(rate) = pitch {
-                data = data.playback_rate(rate);
-            }
-            if s.looping {
-                data = data.loop_region(..);
-            }
-            match &mut track {
-                Some(t) => t.play(data).ok().map(Sound::Whole),
-                None => manager.play(data).ok().map(Sound::Whole),
-            }
+            None
         };
-        let played = sound.map(|sound| Playing { sound, track });
-        // Said in the log, because whoever is building the game may not be able to hear it.
-        match &played {
-            Some(_) => log::debug!("audio: playing {} at volume {:.2}", s.asset, s.volume),
-            None => log::warn!("audio: {} did not start", s.asset),
+        st.waiting.push(Waiting { entity: e, asset: s.asset.clone(), job });
+    }
+    st.last_event_tick = tick;
+    st.seen_on_last_tick = seen;
+
+    // Start what is ready; drop what can't load or whose source has gone.
+    let waiting = std::mem::take(&mut st.waiting);
+    for w in waiting {
+        let Some(s) = sources.get(w.entity) else {
+            if let Some(job) = w.job {
+                st.opened.get_mut().unwrap_or_else(|e| e.into_inner()).remove(&job);
+            }
+            continue;
+        };
+        if st.unloadable.contains(&w.asset) {
+            continue;
         }
-        if let Some(p) = played {
-            st.started.push((e, s.asset.clone(), s.volume));
-            st.playing.entry(e).or_default().push(p);
+        let data = match w.job {
+            Some(job) => match st.opened.get_mut().unwrap_or_else(|e| e.into_inner()).remove(&job) {
+                Some(d) => d,
+                None => {
+                    st.waiting.push(w);
+                    continue;
+                }
+            },
+            None => match st.cache.get(&w.asset) {
+                Some(d) => Loaded::Whole(d.clone()),
+                None => {
+                    st.waiting.push(w);
+                    continue;
+                }
+            },
+        };
+        let pos = world_pose(&transforms, &parents, w.entity).translation;
+        let Device { manager, listener } = &mut *dev;
+        if let Some(p) = begin(manager, listener, s, pos, data) {
+            // Said in the log, because whoever is building the game may not be able to hear it.
+            log::debug!("audio: playing {} at volume {:.2}", s.asset, s.volume);
+            st.started.push((w.entity, s.asset.clone(), s.volume));
+            st.playing.entry(w.entity).or_default().push(p);
+        } else {
+            log::warn!("audio: {} did not start", s.asset);
         }
     }
 
@@ -345,6 +481,59 @@ fn run(world: &World, st: &mut AudioState, enabled: &AudioEnabled) {
         !list.is_empty()
     });
     st.autoplayed.retain(|e| sources.contains(*e));
+}
+
+/// Starts one play of a ready file: on a spatial track of its own at `pos` when the source is
+/// spatial, at the source's volume and pitch, looped if it loops.
+fn begin(
+    manager: &mut AudioManager<DefaultBackend>,
+    listener: &kira::listener::ListenerHandle,
+    s: &AudioSource,
+    pos: glam::Vec3,
+    data: Loaded,
+) -> Option<Playing> {
+    let pitch = (s.pitch != 1.0 && s.pitch > 0.0).then(|| s.pitch.clamp(0.25, 4.0) as f64);
+    let mut track = None;
+    if s.spatial {
+        let builder = SpatialTrackBuilder::new().distances((1.0, s.max_distance.max(1.1)));
+        match manager.add_spatial_sub_track(listener.id(), pos, builder) {
+            Ok(t) => track = Some(t),
+            Err(err) => {
+                log::warn!("audio: {err}");
+                return None;
+            }
+        }
+    }
+    let sound = match data {
+        Loaded::Whole(data) => {
+            let mut data = data.volume(volume_db(s.volume));
+            if let Some(rate) = pitch {
+                data = data.playback_rate(rate);
+            }
+            if s.looping {
+                data = data.loop_region(..);
+            }
+            match &mut track {
+                Some(t) => t.play(data).ok().map(Sound::Whole),
+                None => manager.play(data).ok().map(Sound::Whole),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Loaded::Streamed(data) => {
+            let mut data = data.volume(volume_db(s.volume));
+            if let Some(rate) = pitch {
+                data = data.playback_rate(rate);
+            }
+            if s.looping {
+                data = data.loop_region(..);
+            }
+            match &mut track {
+                Some(t) => t.play(data).ok().map(Sound::Streamed),
+                None => manager.play(data).ok().map(Sound::Streamed),
+            }
+        }
+    }?;
+    Some(Playing { sound, track })
 }
 
 fn open_device() -> Result<Device, String> {
