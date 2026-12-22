@@ -978,3 +978,34 @@ fn an_xr_ray_throws_a_list_but_a_slow_release_leaves_it() {
     assert!(released < 0.0, "stretched: {released}");
     assert_eq!(later, 0.0);
 }
+
+/// A pencil's tip slides a few points in a tap: on a screen of two pixels to the point that is a tap
+/// still, and past ten points it scrolls.
+#[test]
+fn a_tap_may_slide_a_few_points_on_a_dense_screen() {
+    for (points, slide, taps) in [
+        ([0, 0], 12.0, false),
+        ([SCREEN[0] as u32 / 2, SCREEN[1] as u32 / 2], 12.0, true),
+        ([SCREEN[0] as u32 / 2, SCREEN[1] as u32 / 2], 24.0, false),
+    ] {
+        let (mut w, mut s) = new_world();
+        level_grid(&mut w);
+        let mut ev = Vec::new();
+        for (phase, y) in
+            [(PointerPhase::Down, 80.0), (PointerPhase::Held, 80.0 + slide), (PointerPhase::Up, 80.0 + slide)]
+        {
+            let mut input = Input {
+                screen: SCREEN,
+                pointers: vec![Pointer::at(0, PointerKind::Touch, phase, [80.0, y])],
+                ..Default::default()
+            };
+            input.host.screen_points = points;
+            w.insert_resource(input);
+            s.step(&mut w);
+            let events = w.resource::<velay_sim::Events>().unwrap();
+            let tick = w.resource::<Time>().unwrap().tick;
+            ev.extend(events.events.iter().filter(|e| e.tick == tick).map(|e| e.kind.clone()));
+        }
+        assert_eq!(ev.iter().any(|k| k == "ui_click"), taps, "{points:?} {slide}: {ev:?}");
+    }
+}

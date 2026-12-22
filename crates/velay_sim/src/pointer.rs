@@ -41,6 +41,10 @@ use velay_ui::{Fonts, Layout};
 
 /// A drag must move this many pixels before it scrolls instead of tapping.
 const DRAG_SLOP: f32 = 8.0;
+/// The same for a finger or a pen where the host gives the screen's size in points
+/// (`HostState::screen_points`), in points, as iOS has it. A pixel there is a half or a third of one,
+/// and a pencil's tip slides 4 or 5 points in an ordinary tap.
+const TOUCH_SLOP: f32 = 10.0;
 /// An XR aim ray's press stays pinned where it began until the ray has turned this far (degrees):
 /// pulling a trigger rocks the controller, and at a metre a pixel slop is a few millimetres. A
 /// controller's tap slop as tuned on a Quest 3.
@@ -550,6 +554,12 @@ pub fn ui_pointers(world: &mut World) {
         active.insert(p.id);
         // An XR ray (a beam's trigger, a poking hand) throws a list as a finger does; a mouse doesn't.
         let finger = p.kind != PointerKind::Mouse;
+        let slop = match (p.kind, input.host.screen_points) {
+            (PointerKind::Touch | PointerKind::Pen, [w, h]) if w > 0 && h > 0 => {
+                DRAG_SLOP.max(TOUCH_SLOP * screen[1] / h as f32)
+            }
+            _ => DRAG_SLOP,
+        };
         let (mut target, mut space, mut at) = locate(world, &mut layouts, p, screen);
         // An XR ray within its slop of the press is where it pressed: a flinch can't slide the
         // press off a small button, and its release clicks what was pressed. Past the slop it
@@ -632,7 +642,7 @@ pub fn ui_pointers(world: &mut World) {
                     if let Some(s) = press.slider {
                         // A slider follows the pointer from the first pixel.
                         slide(world, &layouts[&space], s, at, &mut events);
-                    } else if moved > DRAG_SLOP {
+                    } else if moved > slop {
                         press.dragged = true;
                     }
                     if press.dragged
@@ -666,7 +676,7 @@ pub fn ui_pointers(world: &mut World) {
                     let here = press.space == space;
                     // A flick can be over before a tick has seen the finger move.
                     let moved = ((at[0] - press.start[0]).powi(2) + (at[1] - press.start[1]).powi(2)).sqrt();
-                    press.dragged |= here && moved > DRAG_SLOP;
+                    press.dragged |= here && moved > slop;
                     if press.dragged {
                         if here {
                             let d = [(press.last[0] - at[0]) / unit, (press.last[1] - at[1]) / unit];
