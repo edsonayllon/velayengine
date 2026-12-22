@@ -284,7 +284,7 @@ fn lips(h: &Head) -> Node {
     // Set back from the muzzle so the mouth sits in the face rather than on it. Fuller lips
     // (`lips`) are set back further by their growth, so they fill out rather than push forward.
     let back = 0.0042 * (h.shape.lip_k() - 1.0).max(0.0);
-    let lp = |x: f32, y: f32, z: f32| h.p(x, y, z + 0.0028 + back);
+    let lp = |x: f32, y: f32, z: f32| h.p(x, y, z + 0.0044 - 0.0016 * h.fem + back);
     uni(
         h.k(0.0025),
         vec![
@@ -379,7 +379,7 @@ fn sculpt(h: &Head) -> Node {
     let f = h.fem;
     let o = h.old;
     let sh = h.shape;
-    let jw = 1.0 - 0.16 * f;
+    let jw = 1.0 - 0.11 * f;
     let brow = 1.0 - 0.72 * f;
     let n = h.nose_k();
     let nw = sh.nose_w();
@@ -412,7 +412,7 @@ fn sculpt(h: &Head) -> Node {
         // slacker with age), so the front of the face reads as one plane turning into the sides.
         ell(p(0.0, -0.062 - 0.004 * o, -0.05), e(0.056 * (1.0 - 0.02 * f), 0.046, 0.041 + 0.004 * f), [0.0; 3]),
         // The jaw's fill and the chin.
-        ell(p(0.0, -0.1 - 0.004 * o, -0.045), e(0.045 * jw, 0.032, 0.048), [0.0; 3]),
+        ell(p(0.0, -0.1 - 0.004 * o, -0.045), e(0.048 * jw, 0.032, 0.048), [0.0; 3]),
         ell(p(0.0, -0.13, -0.081), e(0.021 * (1.0 - 0.18 * f), 0.017 * sh.chin_k(), 0.016), [0.0; 3]),
         mirror_x(side),
     ];
@@ -422,16 +422,17 @@ fn sculpt(h: &Head) -> Node {
     }
     let base = uni(k(0.015 + 0.008 * f), masses);
 
-    // Brow ridge, glabella and the nose's bony sides.
+    // Brow ridge, glabella and the nose's bony sides. The ridge sinks into the temple at its outer
+    // end and blends broadly, so it reads as bone under skin rather than a bar laid on it.
     let brows = uni(
-        k(0.008),
+        k(0.012),
         vec![
             base,
             mirror_x(cap(
                 p(0.006, -0.0125, -0.0885),
-                p(0.047, -0.0095, -0.0785),
-                k(0.0056 * brow + 0.002),
-                k(0.004 * brow + 0.002),
+                p(0.045, -0.0095, -0.0735),
+                k(0.0048 * brow + 0.002),
+                k(0.0026 * brow + 0.0015),
             )),
             sph(p(0.0, -0.016, -0.0895), k(0.0048 * brow + 0.0025)),
             ell(p(0.0, ny(-0.05), -0.093), e(0.0095 * n * nw, 0.02, 0.0095), [0.0; 3]),
@@ -439,11 +440,11 @@ fn sculpt(h: &Head) -> Node {
     );
     // Orbits carved under the brow.
     let socket = mirror_x(ell(p(0.032, -0.0265, -0.0875), e(0.0185, 0.0118, 0.0105), [0.0; 3]));
-    let carved = sub(k(0.006), vec![brows, socket]);
+    let carved = sub(k(0.009), vec![brows, socket]);
 
     // Nose: bridge, tip, wings and the base between the nostrils.
     let nose = uni(
-        k(0.0055),
+        k(0.0075),
         vec![
             carved,
             cap(
@@ -454,8 +455,8 @@ fn sculpt(h: &Head) -> Node {
             ),
             ell(p(0.0, ny(-0.0725 + 0.0025 * f), -0.1115 + 0.005 * f), e(0.0094, 0.0088, 0.0088) * n * nv, [0.0; 3]),
             mirror_x(ell(
-                p(0.0118 * n * nw, ny(-0.0755 + 0.0015 * f), -0.0975),
-                e(0.0066, 0.0058, 0.0074) * n * nv,
+                p(0.0104 * n * nw, ny(-0.0752 + 0.0015 * f), -0.0985),
+                e(0.0058, 0.0058, 0.0084) * n * nv,
                 [0.0; 3],
             )),
             ell(p(0.0, ny(-0.0805), -0.1025), e(0.0055, 0.0042, 0.0075) * n * nv, [0.0; 3]),
@@ -464,18 +465,19 @@ fn sculpt(h: &Head) -> Node {
         ],
     );
     // The skin between nose and mouth, the philtrum's two ridges, then the lips.
-    let muzzle = uni(k(0.008), vec![nose, ell(p(0.0, -0.092, -0.0895), e(0.023, 0.0115, 0.0125), [0.0; 3])]);
+    let muzzle =
+        uni(k(0.008), vec![nose, ell(p(0.0, -0.092, -0.0895), e(0.023, 0.0115, 0.0125 - 0.0016 * f), [0.0; 3])]);
     let philtrum = uni(
         k(0.0022),
         vec![muzzle, mirror_x(cap(p(0.0042, -0.0838, -0.1017), p(0.0052, -0.0935, -0.1027), k(0.0017), k(0.0019)))],
     );
-    let mouth = uni(k(0.0035), vec![philtrum, lips(h)]);
+    let mouth = uni(k(0.0045), vec![philtrum, lips(h)]);
 
     // Carves: the mouth line and its corners, the fold under the lower lip, the nostrils, and
     // (with age) the nasolabial fold.
     let mut carves = vec![
         mouth,
-        ell(p(0.0, MOUTH_Y, -0.1048), e(0.0205 * mw, 0.0008, 0.0042), [0.0; 3]),
+        ell(p(0.0, MOUTH_Y, -0.1032), e(0.0205 * mw, 0.0008, 0.0042), [0.0; 3]),
         mirror_x(sph(p(0.0233 * mw, MOUTH_Y, -0.0897), k(0.0017))),
         ell(p(0.0, -0.1158, -0.0992), e(0.0155 * mw, 0.005, 0.003), [0.0; 3]),
         mirror_x(ell(p(0.0072 * n * nw, ny(-0.082), -0.1015), e(0.0037, 0.0021, 0.005) * n * nv, [0.0; 3])),
@@ -497,11 +499,11 @@ fn sculpt(h: &Head) -> Node {
     let lid =
         sub(k(0.0012), vec![sph(h.pv(ec), k(EYE_R + 0.0023)), ell(h.pv(ec + oc), e(ow, oh, 0.0125), [0.0, 0.0, tilt])]);
     let fold = ell(
-        h.pv(ec + Vec3::new(0.001, 0.0084 - 0.0012 * o, -0.0088)),
-        e(0.0148 * sh.eye_w(), (0.0022 + 0.001 * o) * (1.0 - 0.5 * f), 0.0055),
+        h.pv(ec + Vec3::new(0.001, 0.0080 - 0.0012 * o, -0.0078)),
+        e(0.0146 * sh.eye_w(), (0.0020 + 0.001 * o) * (1.0 - 0.4 * f), 0.0050),
         [0.0, 0.0, -4.0],
     );
-    uni(k(0.0028), vec![carved, mirror_x(uni(k(0.003), vec![lid, fold]))])
+    uni(k(0.0028), vec![carved, mirror_x(uni(k(0.0045), vec![lid, fold]))])
 }
 
 /// Where a beard grows: the lower face below a line from the sideburns to the moustache, plus
@@ -525,6 +527,14 @@ pub fn beard_region(h: &Head) -> Node {
         ],
     );
     sub(h.k(0.003), vec![grow, ell(h.p(0.0, -0.1005, -0.103), h.e(0.0235, 0.0095, 0.02), [0.0; 3])])
+}
+
+/// How far a beard's edge wanders at head-local `q` (head units): it grows in clumps, so its
+/// border is broken up rather than the clean line of a mask. The beard's mesh and the stubble
+/// painted under it share it, so they agree on where the hair stops.
+pub fn beard_ragged(q: Vec3) -> f32 {
+    let q = Vec3::new(q.x.abs(), q.y, q.z);
+    0.0045 * fbm3(q * Vec3::new(150.0, 70.0, 150.0), 3, 91)
 }
 
 // ----- Eyes -----
@@ -1233,7 +1243,7 @@ fn paint_point(
     // Cheeks, nose and ears flush; the forehead is a touch paler and yellower. A portrait
     // brings its own flush, so ours is halved under one rather than doubled.
     let flush = if fp.portrait.is_some() { 0.5 } else { 1.0 };
-    let blush = (gauss(d2(Vec3::new(0.043, -0.06, -0.074)), 0.016) * (0.55 + 0.2 * h.fem)
+    let blush = (gauss(d2(Vec3::new(0.043, -0.06, -0.074)), 0.016) * (0.38 + 0.12 * h.fem)
         + gauss(d2(Vec3::new(0.0, -0.074, -0.112)), 0.01) * 0.45
         + gauss(d2(Vec3::new(0.074, -0.04, 0.012)), 0.016) * 0.45)
         * flush;
@@ -1292,10 +1302,11 @@ fn paint_point(
     }
     // A man's beard shadow (and the base of a short beard).
     if beard_amt > 0.0 {
-        let db = beard_c.sdf.dist(pw) / hs;
+        let db = beard_c.sdf.dist(pw) / hs + beard_ragged(qa);
         // Down to the jaw's underside, never onto the throat.
         let under = h.dy(-0.145);
-        let mb = (1.0 - smooth(-0.004, 0.004, db)) * smooth(-0.152 + under, -0.138 + under, qa.y);
+        // It thins over a centimetre past the hair, so the beard grows out of the skin.
+        let mb = (1.0 - smooth(-0.004, 0.0075, db)) * smooth(-0.152 + under, -0.138 + under, qa.y);
         if mb > 0.0 {
             let stub = 0.75 + 0.25 * fbm3(qa * 900.0, 2, 77);
             let shadow = c * Vec3::new(0.62, 0.6, 0.64) * 0.6 + fp.hair * 0.4;

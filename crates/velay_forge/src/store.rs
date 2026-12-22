@@ -128,11 +128,23 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Raised when a method makes something visibly different from the same params, so files made
+/// before are made again when asked for. Kept per method, apart from [`FORGE_VERSION`]: that one
+/// covers `forge.generate` too, whose results are paid for and must not be thrown away.
+fn method_revision(method: &str) -> &'static str {
+    match method {
+        // 2: softer brow, nose and lips, shoulders that slope, open armholes, ragged beards.
+        "forge.humanoid" => "2",
+        _ => "",
+    }
+}
+
 /// Hash of a request: stable across key order and runs.
 pub fn request_hash(method: &str, params: &Value) -> String {
     let mut h = blake3::Hasher::new();
     h.update(FORGE_VERSION.as_bytes());
     h.update(method.as_bytes());
+    h.update(method_revision(method).as_bytes());
     h.update(canonical(params).as_bytes());
     h.finalize().to_hex()[..16].to_string()
 }
@@ -161,6 +173,8 @@ mod tests {
     fn hash_ignores_key_order() {
         assert_eq!(request_hash("m", &json!({"a": 1, "b": [1, 2]})), request_hash("m", &json!({"b": [1, 2], "a": 1})));
         assert_ne!(request_hash("m", &json!({"a": 1})), request_hash("m", &json!({"a": 2})));
+        // What was paid for keeps its hash, whatever the other methods' revisions do.
+        assert_eq!(request_hash("forge.generate", &json!({"a": 1})), "4c506a45349f69a4");
     }
 
     #[test]

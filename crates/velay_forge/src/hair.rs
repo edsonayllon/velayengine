@@ -210,7 +210,7 @@ pub fn hair_node(h: &Head, spec: &HairSpec, body: Arc<Compiled>) -> anyhow::Resu
         "short" => (0.0065, 0.004),
         "curly" => (0.002, 0.002),
         "wavy" => (0.009, 0.006),
-        "long" => (0.0095, 0.007),
+        "long" => (0.0065, 0.0055),
         other => anyhow::bail!("hair.style must be none, short, curly, wavy or long, got {other:?}"),
     };
     // Hair lies on the skin itself (not an idealised skull), so it meets the forehead exactly.
@@ -279,12 +279,15 @@ pub fn hair_node(h: &Head, spec: &HairSpec, body: Arc<Compiled>) -> anyhow::Resu
             let wave = if long { 0.012 } else { 0.016 } * hs;
             let body2 = body.clone();
             let skin = |p: Vec3| body2.sdf.dist(p);
-            for (i, dir) in fib(if long { 760 } else { 560 }).enumerate() {
+            for (i, dir) in fib(if long { 950 } else { 560 }).enumerate() {
                 if dir.y < -0.6 || scalp(h.local(on_skull(&sk, h, dir, 0.0)), fem, old) < 0.5 {
                     continue;
                 }
                 let i = i as u32;
-                let r0 = (0.0075 + 0.003 * rnd(i, 6)) * hs;
+                // Fine at the hairline and full behind it, so the hair rises off the forehead
+                // instead of ending there in a thick edge.
+                let root = above_hairline(h.local(on_skull(&sk, h, dir, 0.0)), fem, old);
+                let r0 = (0.0064 + 0.0026 * rnd(i, 6)) * (0.45 + 0.55 * smooth(0.0, 0.035, root)) * hs;
                 let clear = |rr: f32| (thick * 0.5) * hs + rr * 0.8;
                 let mut p = on_skull(&sk, h, dir, clear(r0));
                 let side = if dir.x.abs() < 0.03 { if rnd(i, 7) < 0.5 { -1.0 } else { 1.0 } } else { dir.x.signum() };
@@ -393,9 +396,9 @@ pub fn beard_node(h: &Head, spec: &HairSpec, face: Arc<Compiled>) -> anyhow::Res
     let pad = Vec3::splat(0.04 * hs);
     let field = Field::new(flo - pad, fhi + pad, 1.8, move |p| {
         let q = hc.local(p);
-        let rd = region.sdf.dist(p);
+        let rd = region.sdf.dist(p) + crate::face::beard_ragged(q) * hc.hs;
         // Fuller under the chin and along the jaw, thinning to the cheeks' edge.
-        let t = depth * smooth(0.0, 0.006 * hc.hs, -rd) * (0.6 + 0.6 * smooth(-0.07, -0.13, q.y)) * hc.hs;
+        let t = depth * smooth(0.0, 0.012 * hc.hs, -rd) * (0.6 + 0.6 * smooth(-0.07, -0.13, q.y)) * hc.hs;
         let shell = face.sdf.dist(p) - t - 0.0008 * hc.hs;
         let band = shell.max(-face.sdf.dist(p) - 0.003 * hc.hs);
         let inside = band.max(rd - 0.001 * hc.hs);

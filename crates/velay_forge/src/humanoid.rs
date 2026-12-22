@@ -743,11 +743,12 @@ fn body_node(r: &Rig, skin: &MaterialSpec) -> Node {
         cap(v(0.0, 1.43, 0.02), v(0.0, 1.62, 0.035), k(lerp(0.057, 0.047) * bw), k(lerp(0.05, 0.042) * bw)),
     ];
     let mut torso_side = vec![
-        cap(v(0.03, 1.5, 0.03), v(0.17 * chest_w, 1.45, 0.02), k(0.04 * bw), k(0.032 * bw)),
-        // Deltoid capping the shoulder.
+        cap(v(0.03, 1.508, 0.03), v(0.155 * chest_w, 1.458, 0.02), k(0.042 * bw), k(0.036 * bw)),
+        // Deltoid capping the shoulder: centred down the arm and slim enough that it stays a
+        // slope from the neck, not a pad, once the arm hangs.
         ell(
-            Vec3::new(r.j("upper_arm_r").x, r.j("upper_arm_r").y, r.j("upper_arm_r").z) + r.arm_dir * 0.03 * s,
-            Vec3::new(0.058, 0.07, 0.06) * s * bw * (0.92 + 0.15 * mu),
+            Vec3::new(r.j("upper_arm_r").x, r.j("upper_arm_r").y, r.j("upper_arm_r").z) + r.arm_dir * 0.04 * s,
+            Vec3::new(0.05, 0.07, 0.053) * s * bw * (0.92 + 0.15 * mu),
             [0.0, 0.0, A_POSE_DEG * 0.6],
         ),
         // Glute.
@@ -962,12 +963,20 @@ fn garment(r: &Rig, g: &Garment, body: &Node) -> Result<GarmentShape> {
             if sl > 0.01 {
                 upper_region.push(sleeves(sl));
             }
-            let upper = inter(k(0.008), vec![fitted(0.004), uni(0.0, upper_region)]);
+            let mut upper = inter(k(0.008), vec![fitted(0.004), uni(0.0, upper_region)]);
+            if sl <= 0.01 {
+                // Sleeveless: cut the armholes, or the bodice keeps a stiff cap over each shoulder.
+                let ua = r.j("upper_arm_r");
+                let hole = cap(ua - v(0.012, 0.0, 0.0), ua + r.arm_dir * 0.3 * s, k(0.078), k(0.085));
+                upper = sub(k(0.012), vec![upper, mirror_x(hole)]);
+            }
             // Skirt: a cone from the waist that encloses both legs, falling to the hem.
             let waist_y = 1.02 * s;
             let flare = if robe { 0.25 } else { 0.2 } * hip_w;
+            // The hem is turned under a little: a sharp edge would share its shading normals with
+            // the underside, and the cloth above it would shade as if it faced the ground.
             let skirt = inter(
-                0.0,
+                k(0.014),
                 vec![
                     cap(v(0.0, waist_y, 0.01), Vec3::new(0.0, hem, 0.02 * s), k(0.16 * hip_w), flare * s),
                     band(hem, waist_y + 0.1 * s),
