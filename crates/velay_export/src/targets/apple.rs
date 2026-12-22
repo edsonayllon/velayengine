@@ -154,7 +154,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         None => util::remove(&out.join("Host/App.entitlements"))?,
     }
     if spec.mac_catalyst {
-        let mac = xcode::mac_entitlements(&c.sign_in, c.cloud_save, storekit.is_some(), ctx.opts.dev);
+        let mac = xcode::mac_entitlements(&c.sign_in, c.cloud_save, ctx.opts.dev);
         util::write_if_changed(&out.join("Host/Mac.entitlements"), &mac)?;
     } else {
         util::remove(&out.join("Host/Mac.entitlements"))?;

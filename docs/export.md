@@ -148,7 +148,7 @@ purchase opens the game on both. `rustup target add aarch64-apple-ios-macabi`, t
 key is set the scheme has no Mac destination, and Xcode Cloud offers no "Archive - macOS".
 - Apple silicon only, macOS 12 up (iOS 15's equal), which is what the store asks of an app without
   Intel code.
-- `Host/Mac.entitlements` is the app's entitlements and the sandbox. A `--dev` build also may listen
+- `Host/Mac.entitlements` is the app's entitlements, the sandbox and outgoing connections. A `--dev` build also may listen
   on the network, for its engine server.
 - The icon gets the Mac's own sizes, on a rounded plate; from the iPhone's picture alone the Mac app
   has only an iPad's square icon. (`AppIcon.icns` stops at 256 pixels either way, as Apple's own apps'
@@ -156,7 +156,7 @@ key is set the scheme has no Mac destination, and Xcode Cloud offers no "Archive
 - A click arrives as a touch, a wheel, two fingers sliding and a pinch as the desktop window's
   (`Pointer::scroll`, `pan`, `pinch`), and the keyboard as its keys. The title bar is over the
   picture and in `HostState::safe_area`. Closing the window quits. The game plays while its window can
-  be seen and rests, its save written, when it can't (minimised, hidden, covered, quitting).
+  be seen and rests, silent and its save written, when it can't (minimised, hidden, covered, quitting).
 
 ### visionOS
 Prerequisites: Xcode with the visionOS SDK and simulator runtime;

@@ -286,6 +286,18 @@ impl Session {
         let _ = self.save.pump(&mut self.world);
     }
 
+    /// Hands the game's cloud save to the host now, if it has changed (as [`Session::flush_save`],
+    /// otherwise done at the start of the next tick).
+    pub fn flush_cloud(&mut self) {
+        if let Some((host, st)) = &mut self.store {
+            let host: &mut dyn store::StoreHost = match host {
+                StoreHostKind::Channel(c) => c,
+                StoreHostKind::Direct(d) => d.as_mut(),
+            };
+            store::push_cloud(&self.world, host, st);
+        }
+    }
+
     /// One fixed tick regardless of the clock (smoke tests, XR frame pacing).
     pub fn step(&mut self, input: Input) {
         let leaving = input.host.backgrounded;

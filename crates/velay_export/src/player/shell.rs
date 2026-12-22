@@ -164,6 +164,8 @@ impl App {
             r.session.reset_clock();
         }
         self.input.host.fullscreen = window.fullscreen().is_some();
+        let shows = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+        self.input.set_max_fps(shows.map_or(0.0, |mhz| mhz as f32 / 1000.0));
         let input = &mut self.input;
         r.session.advance_with(|| input.next_tick());
         // What the game asked of its host on the ticks just run. This shell answers

@@ -214,6 +214,7 @@ impl Embedded {
         self.input.host.backgrounded = !active;
         if active {
             self.session.reset_clock();
+            velay_sim::pause_audio(&mut self.session.world, false);
             self.woken();
             let now = self.clock.elapsed().as_secs_f64();
             self.last_frame = None;
@@ -225,6 +226,8 @@ impl Embedded {
             let input = self.input.next_tick();
             self.session.step(input);
             self.session.flush_save();
+            self.session.flush_cloud();
+            velay_sim::pause_audio(&mut self.session.world, true);
         }
     }
 
@@ -239,7 +242,7 @@ impl Embedded {
     /// is in Low Power Mode or hot. The game reads it as `HostState::max_fps`. Above 60 the game is ticked and drawn that often while the device
     /// holds it ([`Pacer`]).
     pub fn set_max_fps(&mut self, hz: f32) {
-        self.input.host.max_fps = if hz.is_finite() { hz.round().clamp(0.0, 1000.0) as u16 } else { 0 };
+        self.input.set_max_fps(hz);
         let now = self.clock.elapsed().as_secs_f64();
         let changed = self.pacer.set_cap(hz, now);
         self.apply_rate(changed);

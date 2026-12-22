@@ -126,6 +126,18 @@ impl InputState {
         }
     }
 
+    /// The most frames a second the display can show now ([`velay_core::HostState::max_fps`]). How
+    /// long frames took on the display before says nothing about this one, so that is forgotten.
+    pub fn set_max_fps(&mut self, hz: f32) {
+        let fps = if hz.is_finite() { hz.round().clamp(0.0, 1000.0) as u16 } else { 0 };
+        if fps != self.host.max_fps {
+            self.host.max_fps = fps;
+            (self.host.frame_ms, self.host.frames_late) = (0, 0);
+            self.drawn = None;
+            self.paces.clear();
+        }
+    }
+
     /// A frame was drawn at rest (the host showing fewer frames on purpose, see
     /// [`super::pace::Pacer::set_rest`]): it says nothing about whether the device keeps up, so it
     /// isn't counted, and `host.frame_ms` keeps the figure from before (a game would otherwise read
@@ -548,6 +560,17 @@ mod tests {
         let i = s.next_tick();
         assert_eq!((i.pointer(0).unwrap().pan, i.pointer(0).unwrap().pinch), ([0.0, 0.0], 0.0));
         assert!(i.host.fullscreen);
+    }
+
+    #[test]
+    fn another_display_starts_the_measuring_again() {
+        let mut s = InputState::new(1000.0, 500.0);
+        s.set_max_fps(30.0);
+        s.host.frame_ms = 33;
+        s.set_max_fps(30.0);
+        assert_eq!((s.host.max_fps, s.host.frame_ms), (30, 33), "the same display");
+        s.set_max_fps(120.0);
+        assert_eq!((s.host.max_fps, s.host.frame_ms), (120, 0), "33 ms was the old one's pace");
     }
 
     #[test]

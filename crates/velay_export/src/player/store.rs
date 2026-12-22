@@ -89,6 +89,10 @@ pub trait StoreHost {
     fn achievement(&mut self, _id: &str) {}
     /// Cloud save values changed in the game (push them out).
     fn cloud_push(&mut self, _values: &BTreeMap<String, Value>) {}
+    /// Whether values from elsewhere are waiting to be pulled in.
+    fn cloud_waiting(&self) -> bool {
+        false
+    }
     /// Cloud save values changed elsewhere (pull them in), if any.
     fn cloud_pull(&mut self) -> Option<BTreeMap<String, Value>> {
         None
@@ -188,6 +192,9 @@ impl StoreHost for ChannelHost {
     fn cloud_push(&mut self, values: &BTreeMap<String, Value>) {
         self.cloud_out = Some(values.clone());
     }
+    fn cloud_waiting(&self) -> bool {
+        self.cloud_in.is_some()
+    }
     fn cloud_pull(&mut self) -> Option<BTreeMap<String, Value>> {
         self.cloud_in.take()
     }
@@ -207,6 +214,16 @@ impl super::auth::AuthHost for ChannelHost {
 
 /// An event to emit: kind, entity and data.
 pub type StoreEvent = (String, Option<EntityId>, Value);
+
+/// Hands the game's cloud save to the host if it has changed, without a tick to follow. Not over
+/// values from elsewhere the game hasn't seen: it joins those with its own first.
+pub fn push_cloud(world: &World, host: &mut dyn StoreHost, st: &mut Services) {
+    let Some(values) = world.view::<CloudSave>().iter().next().map(|(_, c)| c.values.clone()) else { return };
+    if !host.cloud_waiting() && st.cloud_seen.as_ref() != Some(&values) {
+        host.cloud_push(&values);
+        st.cloud_seen = Some(values);
+    }
+}
 
 /// Per-session state for [`pump`]: what cloud values were last synced.
 #[derive(Default)]
@@ -637,6 +654,29 @@ mod tests {
         // Nothing new: nothing pushed, no ops.
         let (ops, _) = pump(&mut w, &mut host, &mut st);
         assert!(ops.is_empty());
+        assert_eq!(host.take_requests(), "[]");
+    }
+
+    #[test]
+    fn leaving_hands_over_the_cloud_save_without_another_tick() {
+        let (mut w, e) = world();
+        let (mut host, mut st) = (ChannelHost::default(), Services::default());
+        pump(&mut w, &mut host, &mut st);
+        host.take_requests();
+        let set = |w: &mut World, n: i32| {
+            let mut c = w.get::<CloudSave>(e).unwrap();
+            c.values.insert("level".into(), json!(n));
+            w.insert(e, c);
+        };
+        set(&mut w, 4);
+        push_cloud(&w, &mut host, &mut st);
+        assert!(host.take_requests().contains(r#""level":4"#));
+        push_cloud(&w, &mut host, &mut st);
+        assert_eq!(host.take_requests(), "[]", "once");
+        // Another device's values are here and the game hasn't joined them: they aren't written over.
+        host.push_json(r#"{"type":"cloud","values":{"level":9}}"#);
+        set(&mut w, 5);
+        push_cloud(&w, &mut host, &mut st);
         assert_eq!(host.take_requests(), "[]");
     }
 

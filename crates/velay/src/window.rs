@@ -144,7 +144,9 @@ pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
         unfocused: false,
         // The play window runs the game being made.
         development: true,
-        max_fps: 0,
+        max_fps: window
+            .and_then(|w| w.current_monitor()?.refresh_rate_millihertz())
+            .map_or(0, |mhz| (mhz as f32 / 1000.0).round() as u16),
     }
 }
 

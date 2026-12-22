@@ -41,7 +41,9 @@ pub mod pointer;
 pub mod store;
 mod util;
 
-pub use audio::{AudioEnabled, AudioListener, AudioSource, allow_audio, audio_output, enable_audio_output};
+pub use audio::{
+    AudioEnabled, AudioListener, AudioSource, allow_audio, audio_output, enable_audio_output, pause_audio,
+};
 pub use behaviours::{
     Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, SpriteAnimation, Timer, Tween, TweenStart, Waypoints,
 };

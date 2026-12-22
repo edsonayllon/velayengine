@@ -114,6 +114,15 @@ pub fn allow_audio(world: &mut World) {
     }
 }
 
+/// Stops every sound where it is, or takes them all up again from there. For a host whose game has
+/// left the screen and is no longer ticked: nothing else would ever stop what is playing.
+pub fn pause_audio(world: &mut World, paused: bool) {
+    let Some(st) = world.resource_mut::<AudioState>() else { return };
+    for p in st.playing.values_mut().flatten() {
+        p.sound.pause(paused);
+    }
+}
+
 /// A sound that is playing: decoded whole, or streamed from its file.
 enum Sound {
     Whole(StaticSoundHandle),
@@ -127,6 +136,18 @@ impl Sound {
             Sound::Whole(h) => h.stop(Tween::default()),
             #[cfg(not(target_arch = "wasm32"))]
             Sound::Streamed(h) => h.stop(Tween::default()),
+        }
+    }
+
+    fn pause(&mut self, paused: bool) {
+        let t = Tween::default();
+        match (self, paused) {
+            (Sound::Whole(h), true) => h.pause(t),
+            (Sound::Whole(h), false) => h.resume(t),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Sound::Streamed(h), true) => h.pause(t),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Sound::Streamed(h), false) => h.resume(t),
         }
     }
 
