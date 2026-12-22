@@ -4,12 +4,15 @@
 
 const PI: f32 = 3.14159265;
 const MAX_LIGHTS: u32 = 24u;
+const LAMP_FACES: u32 = 24u;
 
 struct Light {
     pos_range: vec4f,       // xyz position, w range
     color_intensity: vec4f, // rgb color, w intensity
     dir_cos: vec4f,         // xyz direction the spot points, w cos(cone half-angle)
-    kind: vec4f,            // x: 1 point, 2 spot
+    // x: 1 point, 2 spot; y its first shadow map + 1 (0 = casts none; a point light has six, for
+    // +X -X +Y -Y +Z -Z); z the width of a shadow texel a metre from the light
+    kind: vec4f,
 }
 
 // A figure's own key and rim (FigureLight), already placed for this view. They light only the
@@ -52,6 +55,10 @@ struct Frame {
                            // is shaded the cheap way (`soft_far`); 0 = shade everything fully
     lights: array<Light, MAX_LIGHTS>,
     figures: array<Figure, MAX_FIGURES>,
+    probe_min: vec4f,  // xyz the first light probe's place, w how strong they are (0 = none)
+    probe_size: vec4f, // xyz the box the probes stand in, w metres between them
+    mist: vec4f,       // x the height the fog lies up to, y the metres it thins over (0 = even fog)
+    lamp_vp: array<mat4x4f, LAMP_FACES>, // each lamp shadow map's view and projection
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -63,6 +70,13 @@ struct Frame {
 // The slow fields veined stone is drawn from (`veined`).
 @group(0) @binding(12) var vein_noise: texture_3d<f32>;
 @group(0) @binding(13) var vein_sampler: sampler;
+// The shadow maps of point and spot lights (`Light::kind`.y), one layer a face.
+@group(0) @binding(14) var lamp_map: texture_depth_2d_array;
+// Baked light (LightProbes; probes.rs), a texture for each of red, green and blue: the light from
+// +x, +y and +z, and the even part.
+@group(0) @binding(15) var probes_r: texture_3d<f32>;
+@group(0) @binding(16) var probes_g: texture_3d<f32>;
+@group(0) @binding(17) var probes_b: texture_3d<f32>;
 const ENV_LEVELS: f32 = 6.0;
 // Material maps (glTF conventions). The water pass binds only 0 and 1 (the mirrored view).
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
@@ -123,6 +137,40 @@ fn vs_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(ver
     return vs_out(idx, model_point(inst, p), model_normal(inst, n), v.uv, model_tangent(inst, t));
 }
 
+// Fog that thins with height (`Environment::fog_falloff`): full up to a base, then falling off.
+// This is its density summed from the base up to `y`.
+fn fog_rise(y: f32, base: f32, falloff: f32) -> f32 {
+    let up = y - base;
+    return select(falloff * (1.0 - exp(-max(up, 0.0) / falloff)), up, up <= 0.0);
+}
+
+// How much fog (metres of it at full density) lies on the straight way from height `a` to `b`,
+// `len` metres long.
+fn fog_between(a: f32, b: f32, len: f32, base: f32, falloff: f32) -> f32 {
+    if (falloff <= 0.0) {
+        return len;
+    }
+    if (abs(b - a) < 0.01) {
+        return len * exp(-max((a + b) * 0.5 - base, 0.0) / falloff);
+    }
+    return len * (fog_rise(b, base, falloff) - fog_rise(a, base, falloff)) / (b - a);
+}
+
+// The fog between the eye and a point. The mirrored view's eye stands under the mirror; the light
+// it sees came down to the mirror and back up, so the part below counts at the height above.
+fn fog_to(p: vec3f) -> f32 {
+    let eye = frame.camera_pos.xyz;
+    let len = length(eye - p);
+    let clip = frame.clip_plane;
+    if (frame.water.w > 0.5 && clip.y > 0.5 && frame.mist.y > 0.0) {
+        let top = -clip.w / clip.y;
+        let share = clamp((top - eye.y) / max(p.y - eye.y, 1e-3), 0.0, 1.0);
+        return fog_between(2.0 * top - eye.y, top, len * share, frame.mist.x, frame.mist.y)
+            + fog_between(top, p.y, len * (1.0 - share), frame.mist.x, frame.mist.y);
+    }
+    return fog_between(eye.y, p.y, len, frame.mist.x, frame.mist.y);
+}
+
 // The sky as a function of direction; also the ambient light source unless `ambient` is set.
 // Above the horizon: horizon -> zenith, halfway at the band height; or, with a band colour,
 // horizon -> band (purest at the band height) -> zenith, so a warm band can sit low under a
@@ -165,6 +213,30 @@ fn ambient_light(n: vec3f) -> vec3f {
     let own = frame.ambient.rgb * mix(0.55, 1.0, up);
     return mix(own, hemi, mix_sky);
 }
+
+// <if probes>
+// The baked light a surface facing `n` receives, and in w how much of it to use: 1 in the box,
+// fading to 0 over the space between two probes past its sides.
+fn probe_light(world_pos: vec3f, n: vec3f) -> vec4f {
+    let gap = frame.probe_size.w;
+    let past = max(frame.probe_min.xyz - world_pos, world_pos - frame.probe_min.xyz - frame.probe_size.xyz);
+    let share = 1.0 - clamp(max(past.x, max(past.y, past.z)) / gap, 0.0, 1.0);
+    if (share <= 0.0) {
+        return vec4f(0.0);
+    }
+    // Read a little way off the surface, so a wall takes the light of its own side.
+    let p = world_pos + n * gap * 0.35;
+    let counts = vec3f(textureDimensions(probes_r));
+    let at = (clamp((p - frame.probe_min.xyz) / frame.probe_size.xyz, vec3f(0.0), vec3f(1.0)) * (counts - 1.0) + 0.5) / counts;
+    let facing = vec4f(n, 1.0);
+    let light = vec3f(
+        dot(textureSampleLevel(probes_r, env_sampler, at, 0.0), facing),
+        dot(textureSampleLevel(probes_g, env_sampler, at, 0.0), facing),
+        dot(textureSampleLevel(probes_b, env_sampler, at, 0.0), facing),
+    );
+    return vec4f(max(light, vec3f(0.0)) * frame.probe_min.w, share);
+}
+// </if probes>
 
 fn d_ggx(nh: f32, a: f32) -> f32 {
     let a2 = a * a;
@@ -217,8 +289,65 @@ fn point_light(lt: Light, world_pos: vec3f, n: vec3f, v: vec3f, base: vec3f, met
         let cd = dot(-l, normalize(lt.dir_cos.xyz));
         atten *= smoothstep(lt.dir_cos.w, mix(lt.dir_cos.w, 1.0, 0.2), cd);
     }
+    // <if lamp_shadows>
+    if (lt.kind.y > 0.5) {
+        let nl = dot(n, l);
+        if (nl <= 0.0 || atten <= 0.0) {
+            return vec3f(0.0);
+        }
+        atten *= lamp_shadow(lt, world_pos, n, nl, -to_l);
+    }
+    // </if lamp_shadows>
     return brdf(n, v, l, base, metallic, rough) * lt.color_intensity.rgb * lt.color_intensity.w * atten;
 }
+
+// <if lamp_shadows>
+// How much of a point or spot light reaches a surface past what stands between them. `out` is
+// the way from the light to the point.
+fn lamp_shadow(lt: Light, world_pos: vec3f, n: vec3f, nl: f32, out: vec3f) -> f32 {
+    var face = u32(lt.kind.y) - 1u;
+    let a = abs(out);
+    var along = dot(out, lt.dir_cos.xyz);
+    if (lt.kind.x < 1.5) {
+        // The face of the cube around a point light that this point is seen through.
+        if (a.x >= a.y && a.x >= a.z) {
+            face += select(0u, 1u, out.x < 0.0);
+        } else if (a.y >= a.z) {
+            face += select(2u, 3u, out.y < 0.0);
+        } else {
+            face += select(4u, 5u, out.z < 0.0);
+        }
+        along = max(a.x, max(a.y, a.z));
+    }
+    // Lifted off the surface by the width of a texel there, as the sun's cascades are.
+    let texel = lt.kind.z * along;
+    let p = frame.lamp_vp[face] * vec4f(world_pos + n * texel * (1.5 + 2.0 * (1.0 - nl)), 1.0);
+    if (p.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = p.xyz / p.w;
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let px = 1.0 / f32(textureDimensions(lamp_map).x);
+    if (frame.viewport.w > 0.5) {
+        let h = 0.5 * px;
+        return 0.25 * (textureSampleCompareLevel(lamp_map, shadow_sampler, uv + vec2f(-h, -h), face, ndc.z)
+            + textureSampleCompareLevel(lamp_map, shadow_sampler, uv + vec2f(h, -h), face, ndc.z)
+            + textureSampleCompareLevel(lamp_map, shadow_sampler, uv + vec2f(-h, h), face, ndc.z)
+            + textureSampleCompareLevel(lamp_map, shadow_sampler, uv + vec2f(h, h), face, ndc.z));
+    }
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let w = f32((2 - abs(x)) * (2 - abs(y)));
+            sum += w * textureSampleCompareLevel(lamp_map, shadow_sampler, uv + vec2f(f32(x), f32(y)) * px * 1.3, face, ndc.z);
+        }
+    }
+    return sum / 16.0;
+}
+// </if lamp_shadows>
 
 // Skin: wrapped diffuse minus Lambert, the light that travels under the skin past the
 // terminator. Reddened, because blood scatters red farthest; this is what keeps a shadowed
@@ -605,6 +734,8 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     }
     let slot = u32(inst.figure.y);
     var amb = frame.sky_zenith.w;
+    // The share of the ambient light a figure lit by its own lights receives.
+    var own_share = 1.0;
     // <if figures>
     if (slot > 0u && slot <= MAX_FIGURES) {
         // The figure's own key and rim: unshadowed painter's light that only this figure receives.
@@ -612,7 +743,8 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         let kl = fg.key_dir.xyz;
         color += (brdf(n, v, kl, base, metallic, rough) + scatter(n, kl, base, sss)) * fg.key_color.rgb * fg.key_dir.w;
         color += brdf(n, v, fg.rim_dir.xyz, base, metallic, rough) * fg.rim_color.rgb * fg.rim_dir.w;
-        amb *= fg.key_color.w;
+        own_share = fg.key_color.w;
+        amb *= own_share;
     }
     // </if figures>
     // <if lights>
@@ -647,13 +779,24 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     let spec_env = mix(spec_sky, hemi, to_hemi);
     // Baked occlusion darkens only the ambient: direct light has its own shadows.
     // Traced occlusion does the same for what stands near the surface.
-    color += (base * (1.0 - metallic) * hemi * (1.0 - fr) + spec_env * fr) * amb * occlusion * traced.y;
+    var diffuse_amb = hemi * amb;
+    var spec_amb = spec_env * amb;
+    // <if probes>
+    let baked = probe_light(i.world_pos, n);
+    if (baked.w > 0.0) {
+        diffuse_amb = mix(diffuse_amb, baked.rgb * own_share, baked.w);
+        // Where less light reaches than the open sky gives, less of the sky is mirrored too.
+        let luma = vec3f(0.2126, 0.7152, 0.0722);
+        let seen = clamp(dot(baked.rgb, luma) / max(dot(hemi, luma) * frame.sky_zenith.w, 1e-4), 0.0, 1.0);
+        spec_amb *= mix(1.0, seen, baked.w);
+    }
+    // </if probes>
+    color += (base * (1.0 - metallic) * diffuse_amb * (1.0 - fr) + spec_amb * fr) * occlusion * traced.y;
     color += emissive;
 
     let fog = frame.ground.w;
     if (fog > 0.0) {
-        let dist = length(frame.camera_pos.xyz - i.world_pos);
-        color = mix(frame.fog_color.rgb, color, exp(-fog * dist));
+        color = mix(frame.fog_color.rgb, color, exp(-fog * fog_to(i.world_pos)));
     }
     return finish(vec4f(color, 1.0));
 }
@@ -698,6 +841,11 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
         let s = max(dot(dir, -frame.sun_dir.xyz), 0.0);
         let sharp = 1200.0 / (disc * disc);
         c += frame.sun_color.rgb * (pow(s, sharp) * 8.0 + pow(s, 12.0) * 0.08 * min(disc, 1.0));
+    }
+    // Fog that thins with height ends somewhere, so the sky shows through it overhead.
+    if (frame.ground.w > 0.0 && frame.mist.y > 0.0) {
+        let eye = frame.camera_pos.xyz;
+        c = mix(frame.fog_color.rgb, c, exp(-frame.ground.w * fog_to(eye + dir * 1e4)) * smoothstep(-0.02, 0.01, dir.y));
     }
     return vec4f(c, 1.0);
 }

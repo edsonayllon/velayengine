@@ -26,7 +26,7 @@ const POS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 /// The lane of [`InstanceData`] that carries the entity id (`figure.w`), and the same place in
 /// 32-bit words as id.wgsl reads it (`ID_WORD`, `INSTANCE_WORDS`).
-const _: () = assert!(std::mem::size_of::<InstanceData>() == 36 * 4);
+const _: () = assert!(std::mem::size_of::<InstanceData>() == 40 * 4);
 
 /// Stores an entity in an instance's spare lane. Only the low 32 bits fit: ids count up from 1,
 /// so this is exact until a world has spawned 4 billion entities; past that, ids alias.

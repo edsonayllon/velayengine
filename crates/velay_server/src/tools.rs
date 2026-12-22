@@ -109,6 +109,19 @@ fn builtin_json() -> Value {
             }}
         },
         {
+            "name": "light.bake",
+            "description": "Work out the bounce light of a LightProbes volume from the scene as it stands (sun, lamps, sky, glowing \
+    surfaces, and the colours they pick up off walls and ground), write it to assets/probes/ and point the volume at it. Needs no GPU; \
+    seconds for most scenes. Spawn {Transform, LightProbes: {size, spacing}} first (size [0,0,0] = the whole scene). What moves is left out \
+    on its own (dynamic bodies, characters, animated things) and listed as left_out; tag anything else that will move no_bake. Bake again \
+    after changing the scene, the sun or the sky.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "entity": {"description": "The LightProbes entity, by name or id (not needed when there is one)"},
+                "rays": {"type": "integer", "description": "Rays from each probe (default 512; 2048 for a final bake)"},
+                "bounces": {"type": "integer", "description": "Surfaces light may bounce off on its way (default 3)"}
+            }))}
+        },
+        {
             "name": "world.schema",
             "description": "List component types (built-in and game-defined); pass component to get one component's JSON schema, op_schema:true for the op schema.",
             "inputSchema": {"type": "object", "properties": {"component": {"type": "string"}, "op_schema": {"type": "boolean"}}}
@@ -167,7 +180,7 @@ fn builtin_json() -> Value {
         {
             "name": "view.capture",
             "description": "Render the world to images (default 960x540) and return them. Each image carries gpu_ms (the frame's \
-    GPU time) and gpu_stages ([{stage, ms, passes}]: shadow, mirror, main, ssao, bloom, tonemap, painterly, ui, panels; the GPU time each \
+    GPU time) and gpu_stages ([{stage, ms, passes}]: shadow, mirror, main, ssao, shafts, bloom, tonemap, painterly, ui, panels; the GPU time each \
     adds) when the GPU has timestamp queries. That is the capture machine's GPU, and a first capture at a size pays one-off costs: for a \
     device's frame budget read perf_stats frames from the running dev build.",
             "inputSchema": {"type": "object", "properties": with_target(json!({

@@ -33,6 +33,7 @@ pub mod camera;
 pub mod character;
 pub mod debug;
 pub mod events;
+mod feel;
 pub mod particles;
 pub mod physics;
 pub mod pick;
@@ -88,35 +89,39 @@ pub fn setup(world: &mut World) {
 
 /// Adds the sim systems in tick order:
 ///
-/// 1. `events.prune` — drop old events
+/// 1. `events.prune` — drop old events (then `sim.hit_stop` counts down each `HitStop`; while one
+///    holds, 3 to 9 stand still)
 /// 2. `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
 ///    (then `sim.particles` advances each `ParticleEmitter`'s clock and `sim.sprites` shows
-///    each `SpriteAnimation`'s frame)
+///    each `SpriteAnimation`'s frame; `sim.wind` runs the wind's clock)
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
 /// 7. `physics.step` — rapier step, write-back, trigger events
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
-/// 9. `sim.cameras` — `FollowCamera`
+/// 9. `sim.cameras` — `FollowCamera`, then `sim.shake` — `CameraShake`
 /// 10. `audio` — start and position sounds (no-op headless); runs after the game's own systems
 pub fn add_systems(schedule: &mut Schedule) {
     schedule
         .add("events.prune", events::prune_events)
+        .add("sim.hit_stop", feel::hit_stop)
         .add("ui.pointers", pointer::ui_pointers)
         .add("ui.text_fields", pointer::ui_text_fields)
         .add("store.test", store::test_store)
         .add("auth.test", store::test_auth)
-        .add("sim.timers", behaviours::timers)
-        .add("sim.particles", particles::particles)
-        .add("sim.sprites", behaviours::sprite_animations)
-        .add("sim.animate", behaviours::animate)
-        .add("physics.sync", physics::physics_sync)
+        .add("sim.timers", feel::unless_held(behaviours::timers))
+        .add("sim.particles", feel::unless_held(particles::particles))
+        .add("sim.wind", feel::unless_held(feel::wind))
+        .add("sim.sprites", feel::unless_held(behaviours::sprite_animations))
+        .add("sim.animate", feel::unless_held(behaviours::animate))
+        .add("physics.sync", feel::unless_held(physics::physics_sync))
         .add("physics.characters", character::character_move)
-        .add("physics.step", physics::physics_step)
-        .add("sim.follow", behaviours::follow)
-        .add("sim.cameras", camera::follow_cameras)
+        .add("physics.step", feel::unless_held(physics::physics_step))
+        .add("sim.follow", feel::unless_held(behaviours::follow))
+        .add("sim.cameras", feel::unless_held(camera::follow_cameras))
+        .add("sim.shake", feel::camera_shake)
         // Last of all, after whatever the game adds: a sound asked for by an event this tick
         // starts this tick. Run earlier, it would hear the event a tick late, and never at all
         // where events are taken between ticks (a session stepped one tick at a time, as the

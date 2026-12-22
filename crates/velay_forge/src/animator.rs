@@ -452,7 +452,8 @@ fn look_point(
 
 /// Advances every [`Animator`] by one tick and writes its entity's [`Pose`].
 pub fn animate(world: &mut World) {
-    if !world.is_registered(Animator::NAME) {
+    // (A hit stop holds every figure in the pose it was struck in.)
+    if !world.is_registered(Animator::NAME) || velay_core::held_still(world) {
         return;
     }
     // Worlds set up before faces existed still get expressions.

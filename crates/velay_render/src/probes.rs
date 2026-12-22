@@ -1,0 +1,878 @@
+//! Baked indirect light: a grid of probes ([`LightProbes`]), each holding the light that arrives
+//! at its place from every direction after bouncing about the scene.
+//!
+//! The bake runs on the CPU, so it needs no GPU and gives the same file on every machine: rays
+//! from each probe find the scene's own surfaces with their colours and textures, each lit by
+//! the sun, the lamps and the sky past whatever stands between, and carried on for a few
+//! bounces. What a probe keeps is four numbers a colour channel (the first two bands of
+//! spherical harmonics, already turned into the light a surface facing each way receives), so
+//! drawing with them costs a pixel three texture reads.
+
+use crate::assets::{self, ModelData};
+use crate::ibl::{SkyColors, f16};
+use anyhow::{Context, Result, bail};
+use glam::{Mat3, Mat4, Vec3};
+use rustc_hash::FxHashMap;
+use std::path::Path;
+use velay_core::{
+    EntityId, Environment, Light, LightKind, LightProbes, Material, MeshGeometry, MeshRenderer, MeshSource, World,
+    global_transforms,
+};
+
+const MAGIC: &[u8; 8] = b"VPROBES1";
+/// The most probes one grid may have, and the most along one side.
+const MAX_PROBES: usize = 64 * 1024;
+const MAX_SIDE: u32 = 96;
+/// Brighter than this, a single bounced path counts as this much: a tiny lamp hit by one ray in a
+/// thousand would otherwise leave a bright speck.
+const FIREFLY: f32 = 12.0;
+
+/// How a bake is run.
+#[derive(Clone, Copy, Debug)]
+pub struct BakeSettings {
+    /// Rays from each probe.
+    pub rays: u32,
+    /// How many surfaces light may bounce off on its way (1: only light straight off a lit surface).
+    pub bounces: u32,
+}
+
+impl Default for BakeSettings {
+    fn default() -> Self {
+        BakeSettings { rays: 512, bounces: 3 }
+    }
+}
+
+/// Baked probes over a box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeGrid {
+    /// The first probe's place; the last stands at `min + size`.
+    pub min: Vec3,
+    /// The box the probes span, in metres.
+    pub size: Vec3,
+    /// How many probes stand along x, y and z.
+    pub counts: [u32; 3],
+    /// Per probe (x fastest, then y, then z) and colour channel: the light from +x, +y and +z,
+    /// and the even part. A surface facing `n` receives `dot(xyz, n) + w`.
+    pub light: Vec<[[f32; 4]; 3]>,
+    /// Probes that stood inside something, filled in from their neighbours.
+    pub buried: usize,
+}
+
+impl ProbeGrid {
+    /// The light a surface at `p` facing `n` receives, read between the probes as the shader does.
+    pub fn at(&self, p: Vec3, n: Vec3) -> Vec3 {
+        let last = Vec3::new(self.counts[0] as f32, self.counts[1] as f32, self.counts[2] as f32) - 1.0;
+        let g = ((p - self.min) / self.size.max(Vec3::splat(1e-6))).clamp(Vec3::ZERO, Vec3::ONE) * last;
+        let base = g.floor().min(last - 1.0).max(Vec3::ZERO);
+        let f = g - base;
+        let mut out = Vec3::ZERO;
+        for k in 0..8 {
+            let o = Vec3::new((k & 1) as f32, (k >> 1 & 1) as f32, (k >> 2 & 1) as f32);
+            let w = (o * f + (1.0 - o) * (1.0 - f)).element_product();
+            let c = (base + o).min(last);
+            let l = &self.light[self.index(c.x as u32, c.y as u32, c.z as u32)];
+            for ch in 0..3 {
+                out[ch] += w * (l[ch][0] * n.x + l[ch][1] * n.y + l[ch][2] * n.z + l[ch][3]);
+            }
+        }
+        out.max(Vec3::ZERO)
+    }
+
+    fn index(&self, x: u32, y: u32, z: u32) -> usize {
+        (x + self.counts[0] * (y + self.counts[1] * z)) as usize
+    }
+
+    /// The file `light.bake` writes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        for v in self.min.to_array().into_iter().chain(self.size.to_array()) {
+            out.extend(v.to_le_bytes());
+        }
+        for v in self.counts {
+            out.extend(v.to_le_bytes());
+        }
+        for v in self.light.iter().flatten().flatten() {
+            out.extend(v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Reads [`ProbeGrid::to_bytes`] back.
+    pub fn from_bytes(b: &[u8]) -> Result<ProbeGrid> {
+        if b.get(..8) != Some(MAGIC) {
+            bail!("not a baked light file (light.bake writes them)");
+        }
+        let word =
+            |i: usize| b.get(8 + i * 4..12 + i * 4).map(|w| [w[0], w[1], w[2], w[3]]).context("the file is cut short");
+        let f = |i: usize| word(i).map(f32::from_le_bytes);
+        let min = Vec3::new(f(0)?, f(1)?, f(2)?);
+        let size = Vec3::new(f(3)?, f(4)?, f(5)?);
+        let counts = [u32::from_le_bytes(word(6)?), u32::from_le_bytes(word(7)?), u32::from_le_bytes(word(8)?)];
+        if counts.iter().any(|&c| c == 0 || c > MAX_SIDE) {
+            bail!("a grid of {counts:?} probes");
+        }
+        let n = counts.iter().product::<u32>() as usize;
+        if b.len() != 8 + (9 + n * 12) * 4 {
+            bail!("{} bytes for {n} probes: the file is cut short", b.len());
+        }
+        let mut light = vec![[[0.0; 4]; 3]; n];
+        for (i, v) in light.iter_mut().flatten().flatten().enumerate() {
+            *v = f(9 + i)?;
+        }
+        Ok(ProbeGrid { min, size, counts, light, buried: 0 })
+    }
+}
+
+// ----- the scene, for rays -----
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    lo: Vec3,
+    hi: Vec3,
+}
+
+impl Bounds {
+    const NONE: Bounds = Bounds { lo: Vec3::INFINITY, hi: Vec3::NEG_INFINITY };
+    fn with(self, p: Vec3) -> Bounds {
+        Bounds { lo: self.lo.min(p), hi: self.hi.max(p) }
+    }
+    fn join(self, b: Bounds) -> Bounds {
+        Bounds { lo: self.lo.min(b.lo), hi: self.hi.max(b.hi) }
+    }
+    /// Where a ray enters, if it does before `max`.
+    fn enter(&self, o: Vec3, inv: Vec3, max: f32) -> Option<f32> {
+        let (a, b) = ((self.lo - o) * inv, (self.hi - o) * inv);
+        let near = a.min(b).max_element().max(0.0);
+        let far = a.max(b).min_element().min(max);
+        (near <= far).then_some(near)
+    }
+}
+
+struct Node {
+    bounds: Bounds,
+    /// A leaf's items (`start`, `count`), or with `count` 0 the first of two children side by side.
+    start: u32,
+    count: u32,
+}
+
+/// A bounding volume hierarchy over anything with bounds.
+struct Bvh {
+    nodes: Vec<Node>,
+    items: Vec<u32>,
+}
+
+impl Bvh {
+    fn new(bounds: &[Bounds]) -> Bvh {
+        let mut items: Vec<u32> = (0..bounds.len() as u32).collect();
+        let all = |items: &[u32]| items.iter().fold(Bounds::NONE, |b, &i| b.join(bounds[i as usize]));
+        let mut nodes = vec![Node { bounds: all(&items), start: 0, count: items.len() as u32 }];
+        let mut todo = vec![0usize];
+        while let Some(n) = todo.pop() {
+            let (start, count) = (nodes[n].start as usize, nodes[n].count as usize);
+            if count <= 4 {
+                continue;
+            }
+            let span = nodes[n].bounds.hi - nodes[n].bounds.lo;
+            let axis = if span.x >= span.y && span.x >= span.z {
+                0
+            } else if span.y >= span.z {
+                1
+            } else {
+                2
+            };
+            let mid = |i: u32| bounds[i as usize].lo[axis] + bounds[i as usize].hi[axis];
+            let half = count / 2;
+            items[start..start + count]
+                .select_nth_unstable_by(half, |&a, &b| mid(a).total_cmp(&mid(b)).then(a.cmp(&b)));
+            let left = nodes.len();
+            for (s, c) in [(start, half), (start + half, count - half)] {
+                nodes.push(Node { bounds: all(&items[s..s + c]), start: s as u32, count: c as u32 });
+            }
+            (nodes[n].start, nodes[n].count) = (left as u32, 0);
+            todo.extend([left, left + 1]);
+        }
+        Bvh { nodes, items }
+    }
+
+    /// Calls `hit(item, nearest so far)` for the items a ray may meet, which returns the new
+    /// nearest distance.
+    fn walk(&self, o: Vec3, d: Vec3, mut max: f32, mut hit: impl FnMut(u32, f32) -> f32) {
+        if self.items.is_empty() {
+            return;
+        }
+        let inv = d.recip();
+        let mut stack = [0u32; 64];
+        let mut depth = 1;
+        while depth > 0 {
+            depth -= 1;
+            let n = &self.nodes[stack[depth] as usize];
+            if n.bounds.enter(o, inv, max).is_none() {
+                continue;
+            }
+            if n.count > 0 {
+                for &i in &self.items[n.start as usize..(n.start + n.count) as usize] {
+                    max = hit(i, max);
+                }
+            } else {
+                // The nearer child is looked at first.
+                let (a, b) = (n.start, n.start + 1);
+                let t = |i: u32| self.nodes[i as usize].bounds.enter(o, inv, max).unwrap_or(f32::INFINITY);
+                let (near, far) = if t(a) <= t(b) { (a, b) } else { (b, a) };
+                stack[depth] = far;
+                stack[depth + 1] = near;
+                depth += 2;
+            }
+        }
+    }
+}
+
+/// One part of a model: its triangles and what they look like.
+struct Part {
+    model: usize,
+    part: usize,
+    bvh: Bvh,
+}
+
+/// How a surface looks to a ray.
+#[derive(Clone, Copy)]
+struct Look {
+    color: Vec3,
+    alpha: f32,
+    cutoff: f32,
+    emissive: Vec3,
+    unlit: bool,
+    /// The base colour's picture: one of the model's own, or one of the scene's.
+    picture: Picture,
+}
+
+#[derive(Clone, Copy)]
+enum Picture {
+    None,
+    Model(usize),
+    Scene(usize),
+}
+
+struct Instance {
+    part: usize,
+    to_model: Mat4,
+    normals: Mat3,
+    look: Look,
+}
+
+struct Lamp {
+    pos: Vec3,
+    dir: Vec3,
+    /// Cosine of a spot's half-angle; below -1 for a point light.
+    cone: f32,
+    range: f32,
+    color: Vec3,
+}
+
+struct Scene {
+    models: Vec<ModelData>,
+    pictures: Vec<image::RgbaImage>,
+    parts: Vec<Part>,
+    instances: Vec<Instance>,
+    top: Bvh,
+    bounds: Bounds,
+    sun: Option<(Vec3, Vec3)>,
+    lamps: Vec<Lamp>,
+    sky: SkyColors,
+    ambient: Option<(Vec3, f32)>,
+    ambient_intensity: f32,
+}
+
+struct Hit {
+    t: f32,
+    instance: usize,
+    normal: Vec3,
+    color: Vec3,
+    /// The ray came from behind the surface.
+    behind: bool,
+}
+
+fn linear(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+impl Scene {
+    fn new(world: &World, root: Option<&Path>, skip: &dyn Fn(EntityId) -> bool) -> Result<Scene> {
+        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
+        let at = global_transforms(world);
+        let mut s = Scene {
+            models: Vec::new(),
+            pictures: Vec::new(),
+            parts: Vec::new(),
+            instances: Vec::new(),
+            top: Bvh::new(&[]),
+            bounds: Bounds::NONE,
+            sun: None,
+            lamps: Vec::new(),
+            sky: SkyColors {
+                zenith: env.sky_zenith.into(),
+                horizon: env.sky_horizon.into(),
+                ground: env.ground.into(),
+                band: env.sky_band.map(Vec3::from_array),
+                band_height: env.sky_band_height.clamp(0.01, 0.99),
+            },
+            ambient: env.ambient_color.map(|c| (c.into(), env.ambient_sky_mix.clamp(0.0, 1.0))),
+            ambient_intensity: env.ambient_intensity,
+        };
+        for (e, l) in world.view::<Light>().iter() {
+            let m = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+            let (_, rot, pos) = m.to_scale_rotation_translation();
+            let dir = (rot * Vec3::NEG_Z).normalize();
+            let color = Vec3::from_array(l.color) * l.intensity;
+            if l.intensity <= 0.0 {
+                continue;
+            }
+            match l.kind {
+                LightKind::Directional => {
+                    s.sun.get_or_insert((dir, color));
+                }
+                _ if l.range > 0.0 => s.lamps.push(Lamp {
+                    pos,
+                    dir,
+                    cone: if l.kind == LightKind::Spot { l.spot_angle_deg.to_radians().cos() } else { -2.0 },
+                    range: l.range,
+                    color,
+                }),
+                _ => {}
+            }
+        }
+
+        let geometry = world.view::<MeshGeometry>();
+        let mut loaded: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut pictures: FxHashMap<String, usize> = FxHashMap::default();
+        let mut boxes = Vec::new();
+        for (e, r) in world.view::<MeshRenderer>().iter() {
+            let m = &r.material;
+            if !r.visible || m.shadow_catcher > 0.0 || m.silhouette.is_some() || m.opacity < 1.0 || skip(e) {
+                continue;
+            }
+            let own = geometry.get(e);
+            let (key, from_file) = match (&own, &r.mesh) {
+                (Some(_), _) => (format!("entity {}", e.0), false),
+                (None, MeshSource::Asset { asset }) => (asset.clone(), true),
+                (None, MeshSource::Primitive(p)) => (format!("{p:?}"), false),
+            };
+            if !loaded.contains_key(&key) {
+                let model = match (own, &r.mesh) {
+                    (Some(g), _) => ModelData::from_mesh(&velay_core::mesh::MeshData {
+                        positions: g.positions.clone(),
+                        normals: g.normals.clone(),
+                        uvs: g.uvs.clone(),
+                        indices: g.indices.clone(),
+                        ..Default::default()
+                    }),
+                    (None, MeshSource::Asset { asset }) => assets::load_gltf(&velay_assets::resolve(root, asset))
+                        .with_context(|| format!("the bake can't read {asset}"))?,
+                    (None, MeshSource::Primitive(p)) => {
+                        ModelData::from_mesh(&velay_core::mesh::MeshData::from_primitive(p))
+                    }
+                };
+                let model_id = s.models.len();
+                let mut ids = Vec::new();
+                for (pi, part) in model.parts.iter().enumerate() {
+                    // A skinned part moves: it takes this light and doesn't shape it.
+                    if part.mesh.is_skinned() {
+                        continue;
+                    }
+                    let tris: Vec<Bounds> = part
+                        .mesh
+                        .indices
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|t| t.iter().fold(Bounds::NONE, |b, &i| b.with(part.mesh.positions[i as usize].into())))
+                        .collect();
+                    if tris.is_empty() {
+                        continue;
+                    }
+                    ids.push(s.parts.len());
+                    s.parts.push(Part { model: model_id, part: pi, bvh: Bvh::new(&tris) });
+                }
+                s.models.push(model);
+                loaded.insert(key.clone(), ids);
+            }
+            let to_world = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+            if to_world.determinant().abs() < 1e-12 {
+                continue;
+            }
+            let to_model = to_world.inverse();
+            let normals = Mat3::from_mat4(to_model).transpose();
+            for &p in &loaded[&key] {
+                let look = s.look(m, from_file && m.keeps_asset_materials(), p, root, &mut pictures)?;
+                let b = s.parts[p].bvh.nodes[0].bounds;
+                let mut world_box = Bounds::NONE;
+                for k in 0..8 {
+                    let c = Vec3::new(
+                        if k & 1 == 0 { b.lo.x } else { b.hi.x },
+                        if k & 2 == 0 { b.lo.y } else { b.hi.y },
+                        if k & 4 == 0 { b.lo.z } else { b.hi.z },
+                    );
+                    world_box = world_box.with(to_world.transform_point3(c));
+                }
+                s.bounds = s.bounds.join(world_box);
+                boxes.push(world_box);
+                s.instances.push(Instance { part: p, to_model, normals, look });
+            }
+        }
+        s.top = Bvh::new(&boxes);
+        Ok(s)
+    }
+
+    /// The material a part is drawn with, by the renderer's own rule for overrides.
+    fn look(
+        &mut self,
+        m: &Material,
+        own: bool,
+        part: usize,
+        root: Option<&Path>,
+        pictures: &mut FxHashMap<String, usize>,
+    ) -> Result<Look> {
+        let p = &self.models[self.parts[part].model].parts[self.parts[part].part].material;
+        let tint = Vec3::new(m.tint[0], m.tint[1], m.tint[2]);
+        let glow = Vec3::from_array(m.emissive);
+        if own {
+            return Ok(Look {
+                color: Vec3::new(p.base_color[0], p.base_color[1], p.base_color[2]) * tint,
+                alpha: p.base_color[3] * m.tint[3],
+                cutoff: p.alpha_cutoff,
+                emissive: Vec3::from_array(p.emissive) + glow,
+                unlit: p.unlit,
+                picture: p.texture.map_or(Picture::None, Picture::Model),
+            });
+        }
+        let cutoff = m.alpha_cutoff.max(p.alpha_cutoff);
+        let picture = match &m.texture {
+            None => p.texture.map_or(Picture::None, Picture::Model),
+            Some(t) => Picture::Scene(match pictures.get(t) {
+                Some(&i) => i,
+                None => {
+                    self.pictures.push(assets::load_image(&velay_assets::resolve(root, t))?);
+                    pictures.insert(t.clone(), self.pictures.len() - 1);
+                    self.pictures.len() - 1
+                }
+            }),
+        };
+        Ok(Look {
+            color: Vec3::new(m.base_color[0], m.base_color[1], m.base_color[2]) * tint,
+            alpha: m.base_color[3] * m.tint[3],
+            cutoff,
+            emissive: glow,
+            unlit: m.unlit,
+            picture,
+        })
+    }
+
+    /// The nearest surface a ray meets before `max`. Cut-out texels let it through.
+    fn hit(&self, o: Vec3, d: Vec3, max: f32) -> Option<Hit> {
+        let mut best: Option<(f32, usize, u32, f32, f32)> = None;
+        self.top.walk(o, d, max, |i, mut nearest| {
+            let inst = &self.instances[i as usize];
+            let part = &self.parts[inst.part];
+            let mesh = &self.models[part.model].parts[part.part].mesh;
+            // Not normalized, so distances along it stay the world's.
+            let (mo, md) = (inst.to_model.transform_point3(o), inst.to_model.transform_vector3(d));
+            part.bvh.walk(mo, md, nearest, |t, near| {
+                let [a, b, c] = std::array::from_fn(|k| {
+                    Vec3::from_array(mesh.positions[mesh.indices[t as usize * 3 + k] as usize])
+                });
+                let (e1, e2) = (b - a, c - a);
+                let p = md.cross(e2);
+                let det = e1.dot(p);
+                if det.abs() < 1e-14 {
+                    return near;
+                }
+                let s = mo - a;
+                let u = s.dot(p) / det;
+                let q = s.cross(e1);
+                let v = md.dot(q) / det;
+                let dist = e2.dot(q) / det;
+                if u < 0.0 || v < 0.0 || u + v > 1.0 || dist <= 0.0 || dist >= near {
+                    return near;
+                }
+                if inst.look.cutoff > 0.0 && self.texel(inst, mesh, t, u, v).1 < inst.look.cutoff {
+                    return near;
+                }
+                nearest = dist;
+                best = Some((dist, i as usize, t, u, v));
+                dist
+            });
+            nearest
+        });
+        let (t, i, tri, u, v) = best?;
+        let inst = &self.instances[i];
+        let part = &self.parts[inst.part];
+        let mesh = &self.models[part.model].parts[part.part].mesh;
+        let [a, b, c] = std::array::from_fn(|k| mesh.indices[tri as usize * 3 + k] as usize);
+        let flat = |i: usize| Vec3::from_array(mesh.positions[i]);
+        let face = (flat(b) - flat(a)).cross(flat(c) - flat(a));
+        let n = |i: usize| mesh.normals.get(i).map_or(face, |n| Vec3::from_array(*n));
+        let smooth = n(a) * (1.0 - u - v) + n(b) * u + n(c) * v;
+        let mut normal = (inst.normals * smooth).normalize_or(Vec3::Y);
+        let behind = normal.dot(d) > 0.0;
+        if behind {
+            normal = -normal;
+        }
+        Some(Hit { t, instance: i, normal, color: self.texel(inst, mesh, tri, u, v).0, behind })
+    }
+
+    /// A surface's colour and alpha at a point of triangle `t`.
+    fn texel(&self, inst: &Instance, mesh: &velay_core::mesh::MeshData, t: u32, u: f32, v: f32) -> (Vec3, f32) {
+        let l = &inst.look;
+        let img = match l.picture {
+            Picture::None => return (l.color, l.alpha),
+            Picture::Model(i) => &self.models[self.parts[inst.part].model].images[i].pixels,
+            Picture::Scene(i) => &self.pictures[i],
+        };
+        let uv = |k: usize| mesh.uvs.get(mesh.indices[t as usize * 3 + k] as usize).copied().unwrap_or([0.0; 2]);
+        let (a, b, c) = (uv(0), uv(1), uv(2));
+        let at = |k: usize| a[k] * (1.0 - u - v) + b[k] * u + c[k] * v;
+        let (w, h) = img.dimensions();
+        let px = |t: f32, n: u32| ((t.rem_euclid(1.0) * n as f32) as u32).min(n - 1);
+        let p = img.get_pixel(px(at(0), w), px(at(1), h)).0;
+        (l.color * Vec3::new(linear(p[0]), linear(p[1]), linear(p[2])), l.alpha * p[3] as f32 / 255.0)
+    }
+
+    fn blocked(&self, o: Vec3, d: Vec3, max: f32) -> bool {
+        // What glows (a lamp's globe) lets its own lamp's light out.
+        let mut from = o;
+        let mut left = max;
+        for _ in 0..4 {
+            match self.hit(from, d, left) {
+                None => return false,
+                Some(h) => {
+                    let l = &self.instances[h.instance].look;
+                    if !l.unlit && l.emissive == Vec3::ZERO {
+                        return true;
+                    }
+                    from += d * (h.t + 1e-3);
+                    left -= h.t + 1e-3;
+                    if left <= 0.0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The light of the open sky from direction `d`, as the scene shader's ambient has it.
+    fn open(&self, d: Vec3) -> Vec3 {
+        let sky = self.sky.at(d);
+        let c = match self.ambient {
+            Some((own, share)) => (own * (0.55 + 0.45 * (d.y * 0.5 + 0.5))).lerp(sky, share),
+            None => sky,
+        };
+        c * self.ambient_intensity
+    }
+
+    /// The light that reaches a surface straight from the sun and the lamps, over pi (so a
+    /// white surface shows this much).
+    fn direct(&self, p: Vec3, n: Vec3) -> Vec3 {
+        let o = p + n * 2e-3;
+        let mut sum = Vec3::ZERO;
+        if let Some((dir, color)) = self.sun {
+            let nl = -n.dot(dir);
+            if nl > 0.0 && !self.blocked(o, -dir, 1e4) {
+                sum += color * nl;
+            }
+        }
+        for l in &self.lamps {
+            let to = l.pos - p;
+            let d2 = to.length_squared();
+            if d2 >= l.range * l.range {
+                continue;
+            }
+            let d = d2.sqrt().max(1e-4);
+            let dir = to / d;
+            let nl = n.dot(dir);
+            if nl <= 0.0 {
+                continue;
+            }
+            // As `point_light` in scene.wgsl.
+            let q = d2 / (l.range * l.range);
+            let mut k = (1.0 - q * q).powi(2) / (d2 + 1.0);
+            if l.cone > -1.5 {
+                let edge = ((-dir.dot(l.dir) - l.cone) / ((1.0 - l.cone) * 0.2).max(1e-5)).clamp(0.0, 1.0);
+                k *= edge * edge * (3.0 - 2.0 * edge);
+            }
+            if k > 1e-5 && !self.blocked(o, dir, d - 4e-3) {
+                sum += l.color * (nl * k);
+            }
+        }
+        sum / std::f32::consts::PI
+    }
+
+    /// The light arriving from direction `d`, and whether the first thing it met was the back of
+    /// a solid surface (the start is inside something).
+    fn trace(&self, mut o: Vec3, mut d: Vec3, bounces: u32, rng: &mut u32) -> (Vec3, bool) {
+        let (mut sum, mut through, mut inside) = (Vec3::ZERO, Vec3::ONE, false);
+        for bounce in 0..=bounces {
+            let Some(h) = self.hit(o, d, 1e5) else {
+                sum += through * self.open(d);
+                break;
+            };
+            let look = &self.instances[h.instance].look;
+            if bounce == 0 {
+                inside = h.behind && look.cutoff <= 0.0;
+            }
+            sum += through * look.emissive;
+            if look.unlit {
+                sum += through * h.color;
+                break;
+            }
+            // A metal gives back what it mirrors; here that counts as spread, like the rest.
+            through *= h.color.clamp(Vec3::ZERO, Vec3::splat(0.95));
+            let p = o + d * h.t;
+            sum += through * self.direct(p, h.normal);
+            if bounce == bounces || through.max_element() < 0.01 {
+                break;
+            }
+            // On in a direction spread about the normal as a matt surface spreads light.
+            let (a, b) = (random(rng), random(rng));
+            let (z, turn) = (1.0 - 2.0 * a, std::f32::consts::TAU * b);
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            d = (h.normal + Vec3::new(r * turn.cos(), r * turn.sin(), z) * 0.999).normalize();
+            o = p + h.normal * 2e-3;
+        }
+        let top = sum.max_element();
+        (if top > FIREFLY { sum * (FIREFLY / top) } else { sum }, inside)
+    }
+}
+
+/// The next of a fixed sequence of numbers in 0..1 (PCG).
+fn random(state: &mut u32) -> f32 {
+    *state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let w = ((*state >> ((*state >> 28) + 4)) ^ *state).wrapping_mul(277_803_737);
+    ((w >> 22) ^ w) as f32 / 4_294_967_296.0
+}
+
+/// Bakes the light of `world` for `volume`, whose box is centred on `center`. Entities `skip`
+/// says so of (things that move) neither block nor colour the light; skinned meshes never do.
+pub fn bake(
+    world: &World,
+    root: Option<&Path>,
+    volume: &LightProbes,
+    center: Vec3,
+    settings: BakeSettings,
+    skip: &dyn Fn(EntityId) -> bool,
+) -> Result<ProbeGrid> {
+    let scene = Scene::new(world, root, skip)?;
+    if scene.instances.is_empty() {
+        bail!("nothing to bake: no visible, unmoving meshes in the world");
+    }
+    let mut size = Vec3::from_array(volume.size);
+    let mut min = center - size * 0.5;
+    if size.min_element() <= 0.0 {
+        // The whole scene, and a little over its top for what walks about on it.
+        (min, size) = (scene.bounds.lo, scene.bounds.hi - scene.bounds.lo + Vec3::Y * 2.0);
+    }
+    if volume.spacing.is_nan() || volume.spacing <= 0.0 {
+        bail!("LightProbes.spacing is {}: metres between probes, above 0", volume.spacing);
+    }
+    let counts = size.to_array().map(|s| ((s / volume.spacing).ceil() as u32 + 1).max(2));
+    let n: usize = counts.iter().map(|&c| c as usize).product();
+    if n > MAX_PROBES || counts.iter().any(|&c| c > MAX_SIDE) {
+        bail!(
+            "{} x {} x {} probes for a box of {:.0} x {:.0} x {:.0} m: at most {MAX_SIDE} a side and {MAX_PROBES} in all. \
+             Raise LightProbes.spacing (now {}) or set size to the part of the scene that is played in",
+            counts[0],
+            counts[1],
+            counts[2],
+            size.x,
+            size.y,
+            size.z,
+            volume.spacing
+        );
+    }
+    let mut grid = ProbeGrid { min, size, counts, light: vec![[[0.0; 4]; 3]; n], buried: 0 };
+    let step = size / Vec3::new(counts[0] as f32 - 1.0, counts[1] as f32 - 1.0, counts[2] as f32 - 1.0);
+    // The same directions from every probe (spread evenly over the sphere), so neighbours differ
+    // by what they see and not by chance.
+    let rays = settings.rays.clamp(16, 1 << 16);
+    let dirs: Vec<Vec3> = (0..rays)
+        .map(|i| {
+            let z = 1.0 - (2.0 * i as f32 + 1.0) / rays as f32;
+            let r = (1.0 - z * z).sqrt();
+            let turn = i as f32 * 2.399_963_1;
+            Vec3::new(r * turn.cos(), z, r * turn.sin())
+        })
+        .collect();
+    let mut buried = vec![false; n];
+    let one = |i: usize, out: &mut [[f32; 4]; 3], buried: &mut bool| {
+        let (x, y) = (i as u32 % counts[0], i as u32 / counts[0] % counts[1]);
+        let z = i as u32 / (counts[0] * counts[1]);
+        let p = min + step * Vec3::new(x as f32, y as f32, z as f32);
+        let mut rng = (i as u32).wrapping_mul(2_654_435_761) ^ 0x9E37;
+        let mut backs = 0;
+        let (mut even, mut along) = (Vec3::ZERO, [Vec3::ZERO; 3]);
+        for d in &dirs {
+            let (l, inside) = scene.trace(p, *d, settings.bounces.clamp(1, 16), &mut rng);
+            backs += inside as u32;
+            even += l;
+            for (a, sum) in along.iter_mut().enumerate() {
+                *sum += l * d[a];
+            }
+        }
+        *buried = backs * 4 > rays;
+        // Light spread over the sphere, gathered by a surface facing n: mean(L) + 2 mean(L d) . n.
+        let k = 1.0 / rays as f32;
+        for (c, o) in out.iter_mut().enumerate() {
+            *o = [2.0 * k * along[0][c], 2.0 * k * along[1][c], 2.0 * k * along[2][c], k * even[c]];
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    for (i, (l, b)) in grid.light.iter_mut().zip(&mut buried).enumerate() {
+        one(i, l, b);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Each probe is worked out on its own, so the split between threads changes nothing.
+        const CHUNK: usize = 16;
+        let work = std::sync::Mutex::new(grid.light.chunks_mut(CHUNK).zip(buried.chunks_mut(CHUNK)).enumerate());
+        std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+                s.spawn(|| {
+                    loop {
+                        let next = work.lock().unwrap().next();
+                        let Some((c, (light, bad))) = next else { break };
+                        for (k, (l, b)) in light.iter_mut().zip(bad).enumerate() {
+                            one(c * CHUNK + k, l, b);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    fill_buried(&mut grid, buried);
+    Ok(grid)
+}
+
+/// A probe inside a wall or under the ground is black, and would darken what stands near it: it
+/// takes the mean of its neighbours in the open, from the nearest in.
+fn fill_buried(grid: &mut ProbeGrid, mut buried: Vec<bool>) {
+    grid.buried = buried.iter().filter(|b| **b).count();
+    if grid.buried == buried.len() {
+        return;
+    }
+    let [cx, cy, cz] = grid.counts;
+    while buried.iter().any(|b| *b) {
+        let was = buried.clone();
+        let from = grid.light.clone();
+        for z in 0..cz {
+            for y in 0..cy {
+                for x in 0..cx {
+                    let i = grid.index(x, y, z);
+                    if !was[i] {
+                        continue;
+                    }
+                    let (mut sum, mut n) = ([[0.0f32; 4]; 3], 0.0);
+                    for (dx, dy, dz) in [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+                        let (a, b, c) = (x as i32 + dx, y as i32 + dy, z as i32 + dz);
+                        if a < 0 || b < 0 || c < 0 || a >= cx as i32 || b >= cy as i32 || c >= cz as i32 {
+                            continue;
+                        }
+                        let j = grid.index(a as u32, b as u32, c as u32);
+                        if !was[j] {
+                            n += 1.0;
+                            for (s, v) in sum.iter_mut().flatten().zip(from[j].iter().flatten()) {
+                                *s += v;
+                            }
+                        }
+                    }
+                    if n > 0.0 {
+                        grid.light[i] = sum.map(|c| c.map(|v| v / n));
+                        buried[i] = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----- drawing -----
+
+/// The probes a frame is lit by, on the GPU: a small 3D texture a colour channel.
+pub(crate) struct ProbeMaps {
+    pub views: [wgpu::TextureView; 3],
+    /// The file and time these were read from; none for the blank ones.
+    key: Option<(String, Option<std::time::SystemTime>)>,
+    /// Goes up whenever the light changes.
+    pub epoch: u32,
+    /// The box and counts, or why there are none.
+    pub grid: Option<(Vec3, Vec3, [u32; 3])>,
+    pub error: Option<String>,
+}
+
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, grid: Option<&ProbeGrid>) -> [wgpu::TextureView; 3] {
+    let counts = grid.map_or([1; 3], |g| g.counts);
+    std::array::from_fn(|c| {
+        let size = wgpu::Extent3d { width: counts[0], height: counts[1], depth_or_array_layers: counts[2] };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("light probes"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        if let Some(g) = grid {
+            let texels: Vec<u16> = g.light.iter().flat_map(|l| l[c].map(f16)).collect();
+            queue.write_texture(
+                tex.as_image_copy(),
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(counts[0] * 8),
+                    rows_per_image: Some(counts[1]),
+                },
+                size,
+            );
+        }
+        tex.create_view(&Default::default())
+    })
+}
+
+impl ProbeMaps {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> ProbeMaps {
+        ProbeMaps { views: upload(device, queue, None), key: None, epoch: 0, grid: None, error: None }
+    }
+
+    /// Reads `asset` if it isn't what is held (or its file changed). True when the textures are new.
+    pub fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, root: Option<&Path>, asset: &str) -> bool {
+        let same = self.key.as_ref().is_some_and(|k| k.0 == asset);
+        if same && !velay_assets::watching_files() {
+            return false;
+        }
+        let path = velay_assets::resolve(root, asset);
+        let key = (asset.to_string(), velay_assets::file_stamp(&path));
+        if self.key.as_ref() == Some(&key) {
+            return false;
+        }
+        let read = velay_assets::read(&path).map_err(anyhow::Error::from).and_then(|b| ProbeGrid::from_bytes(&b));
+        self.epoch += 1;
+        // A file on its way (the web fetches) is asked for again.
+        self.key = Some(key);
+        match read {
+            Ok(g) => {
+                self.views = upload(device, queue, Some(&g));
+                self.grid = Some((g.min, g.size, g.counts));
+                self.error = None;
+            }
+            Err(e) => {
+                let error = format!("{asset}: {e:#}");
+                log::warn!("light probes {error}");
+                self.views = upload(device, queue, None);
+                self.grid = None;
+                self.error = Some(error);
+            }
+        }
+        true
+    }
+}

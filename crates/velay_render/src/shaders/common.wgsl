@@ -20,6 +20,10 @@ struct Instance {
     veins: vec4f,
     // x the veins' spacing in metres, y how much of the surface is left out (1 - Material::opacity)
     veins_shape: vec4f,
+    // The wind on it (`Sway`): xy the furthest lean along x and z in metres (0 = none), z the
+    // wind's clock in seconds, w two half floats: 1 / the height the lean builds over, and how
+    // much leaves tremble
+    wind: vec4f,
 }
 
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;
@@ -43,7 +47,41 @@ struct SkinIn {
 
 fn model_point(inst: Instance, p: vec3f) -> vec3f {
     let h = vec4f(p, 1.0);
-    return vec3f(dot(inst.row0, h), dot(inst.row1, h), dot(inst.row2, h));
+    let at = vec3f(dot(inst.row0, h), dot(inst.row1, h), dot(inst.row2, h));
+    if (inst.wind.x == 0.0 && inst.wind.y == 0.0) {
+        return at;
+    }
+    return blown(inst, at);
+}
+
+// Where the wind has moved a point that stands at `at`. Every pass comes through here, so a
+// plant, its shadow and what a tap on it finds agree.
+fn blown(inst: Instance, at: vec3f) -> vec3f {
+    let lean = inst.wind.xy;
+    let t = inst.wind.z;
+    let shape = unpack2x16float(bitcast<u32>(inst.wind.w));
+    let up = at.y - inst.row1.w;
+    // Bending like a rod held at one end: hardly at all near it, most at the tip.
+    let k = min(abs(up) * shape.x, 1.5);
+    let bend = k * k;
+    // Gusts are waves that travel with the wind; three that never line up keep it from repeating.
+    let far = length(lean);
+    let dir = lean / far;
+    let along = dot(at.xz, dir);
+    let side = dot(at.xz, vec2f(-dir.y, dir.x));
+    let gust = 0.45 + 0.3 * sin(along * 0.35 + side * 0.11 - t * 1.1)
+        + 0.17 * sin(along * 0.9 - side * 0.4 - t * 2.3 + 1.7) + 0.08 * sin(along * 2.1 + side * 1.3 - t * 4.1);
+    let across = 0.25 * sin(side * 0.7 + along * 0.2 - t * 1.7);
+    var move_by = (dir * gust + vec2f(-dir.y, dir.x) * across) * far * bend;
+    let leaf = vec3f(
+        sin(dot(at, vec3f(9.1, 5.3, 7.7)) - t * 7.3),
+        sin(dot(at, vec3f(6.7, 8.9, 4.1)) - t * 8.9),
+        sin(dot(at, vec3f(4.9, 7.1, 9.7)) - t * 6.1),
+    ) * shape.y * far * 0.25 * min(k, 1.0);
+    move_by += leaf.xz;
+    // The tip comes down as it goes over, so nothing grows longer.
+    let drop = dot(move_by, move_by) / max(2.0 * abs(up), 1e-3);
+    return at + vec3f(move_by.x, leaf.y - sign(up) * min(drop, abs(up) * 0.5), move_by.y);
 }
 
 // The cofactor matrix is the inverse transpose scaled by the determinant: correct normals under

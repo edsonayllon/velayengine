@@ -184,3 +184,45 @@ fn a_change_to_a_live_game_wants_one_copy_not_seconds_of_them() {
     e.call("world.apply_ops", json!({"session": "device", "ops": [{"op": "spawn", "name": "other"}]})).unwrap();
     assert!(link.wanted());
 }
+
+/// `light.bake` finds the volume, leaves out what moves, writes the file and points the volume at
+/// it, on the trunk by an op that is logged and on a branch in a file of its own.
+#[test]
+fn light_bake_writes_the_light_and_points_the_volume_at_it() {
+    let (e, dir) = engine("bake");
+    let cube = |name: &str, extra: serde_json::Value| {
+        let mut c = json!({"Transform": {}, "MeshRenderer": {"mesh": {"shape": "cube"}}});
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"op": "spawn", "name": name, "components": c})
+    };
+    let missing = e.call("light.bake", json!({})).unwrap_err();
+    assert!(format!("{missing:#}").contains("no LightProbes"), "{missing:#}");
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            cube("floor", json!({"RigidBody": {"kind": "fixed"}})),
+            cube("crate", json!({"RigidBody": {}})),
+            cube("lid", json!({"Parent": {"entity": "crate"}})),
+            cube("door", json!({"Tags": ["no_bake"]})),
+            {"op": "spawn", "name": "bounce", "components": {"Transform": {"translation": [0, 1, 0]}, "LightProbes": {"size": [4, 2, 4], "spacing": 2}}}
+        ]}),
+    )
+    .unwrap();
+    let r = e.call("light.bake", json!({"rays": 64})).unwrap();
+    assert_eq!(r["asset"], "assets/probes/bounce.probes");
+    assert_eq!(r["counts"], json!([3, 2, 3]));
+    let mut out: Vec<&str> = r["left_out"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    out.sort();
+    assert_eq!(out, ["crate", "door", "lid"]);
+    assert!(dir.join("assets/probes/bounce.probes").exists());
+    let set = |e: &Engine| {
+        let w = &e.trunk().world;
+        w.get::<velay_core::LightProbes>(w.find("bounce").unwrap()).unwrap().asset
+    };
+    assert_eq!(set(&e), "assets/probes/bounce.probes");
+    e.call("world.branch", json!({"name": "dusk"})).unwrap();
+    let r = e.call("light.bake", json!({"rays": 64, "branch": "dusk", "entity": "bounce"})).unwrap();
+    assert_eq!(r["asset"], "assets/probes/bounce-dusk.probes");
+    assert_eq!(set(&e), "assets/probes/bounce.probes");
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -139,7 +139,7 @@ pub(crate) fn bake(sky: &SkyColors) -> Vec<Vec<Vec<u16>>> {
 }
 
 /// IEEE half from f32 (round to nearest; clamps to the largest finite half).
-fn f16(v: f32) -> u16 {
+pub(crate) fn f16(v: f32) -> u16 {
     let b = v.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let v = v.abs().min(65504.0);

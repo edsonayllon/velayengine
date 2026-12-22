@@ -2,7 +2,7 @@ use crate::lod::LodView;
 use crate::post::{PostFx, PostParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
 use crate::rt::{SceneTlas, TraceParams, TracePass};
-use crate::shadow::{self, CASCADES, Cascades, SHADOW_SIZE};
+use crate::shadow::{self, CASCADES, Cascades, LAMP_FACES, LAMP_SIZE, LampCaster, LampFace, SHADOW_SIZE};
 use crate::splat::Splats;
 use crate::ui::UiPass;
 use crate::{Gpu, View};
@@ -12,8 +12,8 @@ use glam::{Mat4, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 use velay_core::mesh::MeshData;
 use velay_core::{
-    EntityId, Environment, FigureLight, Light, LightKind, MeshGeometry, MeshRenderer, MeshSource, MorphWeights, Parent,
-    Pose, Reflection, Splat, Time, Transform, World, global_transforms, storage::SparseSet,
+    EntityId, Environment, FigureLight, Light, LightKind, LightProbes, MeshGeometry, MeshRenderer, MeshSource,
+    MorphWeights, Parent, Pose, Reflection, Splat, Sway, Time, Transform, World, global_transforms, storage::SparseSet,
 };
 
 mod ids;
@@ -36,8 +36,10 @@ const MAX_LIGHTS: usize = 24;
 /// Figures lit by their own [`FigureLight`] in one frame; more are drawn without it.
 const MAX_FIGURES: usize = 8;
 /// Draw lists: the camera, one per shadow cascade, the mirrored view, the mirror surface, and
-/// the shadow catchers.
-const PASSES: usize = 1 + CASCADES + 3;
+/// the shadow catchers, then one per lamp shadow map.
+const PASSES: usize = LAMP_PASS + LAMP_FACES;
+/// The draw list of the first lamp shadow map (`Scratch::lamp_faces`).
+const LAMP_PASS: usize = 4 + CASCADES;
 /// The draw list of the mirrored (planar reflection) view.
 const REFLECT_PASS: usize = 1 + CASCADES;
 /// The draw list of the reflecting surface itself, drawn again over the main pass.
@@ -110,9 +112,17 @@ struct FrameUniform {
     lens: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     figures: [GpuFigure; MAX_FIGURES],
+    /// xyz the first light probe's place, w how strong the baked light is (0 = none)
+    probe_min: [f32; 4],
+    /// xyz the box the probes stand in, w metres between them
+    probe_size: [f32; 4],
+    /// x the height the fog lies up to, y the metres it thins over (0 = even fog)
+    mist: [f32; 4],
+    /// Each lamp shadow map's view and projection.
+    lamp_vp: [[[f32; 4]; 4]; LAMP_FACES],
 }
 
-/// One drawn instance of one model part. 144 bytes: the normal matrix is derived in the shader.
+/// One drawn instance of one model part. 160 bytes: the normal matrix is derived in the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct InstanceData {
@@ -130,6 +140,9 @@ struct InstanceData {
     /// point and spot lights that reach this instance, one bit a light (a whole number), w 1
     /// when the veins are drawn as patches (`Veins::patches`)
     veins_shape: [f32; 4],
+    /// The wind on it (`Sway`): xy the furthest lean along x and z (0 = none), z the wind's clock,
+    /// w two half floats: 1 / the height the lean builds over, and how much leaves tremble
+    wind: [f32; 4],
 }
 
 /// What the last frame drew.
@@ -155,6 +168,8 @@ pub struct FrameStats {
     /// Shadow map layers drawn (a stereo frame draws them once, for the first eye; a layer whose
     /// casters and fit haven't changed since it was last drawn is kept and not counted).
     pub shadow_passes: u32,
+    /// Shadow maps of point and spot lights drawn, counted the same way.
+    pub lamp_shadow_passes: u32,
     /// Draw calls in the mirrored (planar reflection) view.
     pub mirror_draw_calls: u32,
     /// The scene was the one kept from the frames before (see [`Renderer::set_still_frames`]):
@@ -273,6 +288,10 @@ struct Scratch {
     /// World bounding sphere per instance (xyz center, w radius) and whether it casts shadows.
     spheres: Vec<Vec4>,
     casts: Vec<bool>,
+    /// How each instance stands in the light of lamps.
+    lamp_casts: Vec<LampCaster>,
+    /// This frame's lamp shadow maps, in the order of their layers.
+    lamp_faces: Vec<LampFace>,
     joints: Vec<[f32; 16]>,
     pass_indices: [Vec<u32>; PASSES],
     pass_draws: [Vec<Draw>; PASSES],
@@ -315,6 +334,45 @@ struct MirrorTargets {
     /// The resolved mirrored image, bound as the water pass's texture.
     bind_group: wgpu::BindGroup,
     hdr_resolve: wgpu::TextureView,
+}
+
+/// The shadow maps of point and spot lights.
+struct LampMaps {
+    array: wgpu::TextureView,
+    layers: Vec<wgpu::TextureView>,
+    /// What each was last drawn from, as [`Renderer::shadow_drawn`].
+    drawn: Vec<Option<u64>>,
+}
+
+impl LampMaps {
+    /// Room for `faces` maps; with none, a single texel to bind.
+    fn new(device: &wgpu::Device, faces: usize) -> LampMaps {
+        let size = if faces == 0 { 1 } else { LAMP_SIZE };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lamp shadows"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: faces.max(1) as u32 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = |dimension, base, count| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("lamp shadow"),
+                dimension: Some(dimension),
+                base_array_layer: base,
+                array_layer_count: count,
+                ..Default::default()
+            })
+        };
+        LampMaps {
+            array: view(wgpu::TextureViewDimension::D2Array, 0, None),
+            layers: (0..faces as u32).map(|i| view(wgpu::TextureViewDimension::D2, i, Some(1))).collect(),
+            drawn: vec![None; faces],
+        }
+    }
 }
 
 struct Targets {
@@ -485,16 +543,22 @@ impl LeanKey {
     /// The main pass draws straight into the target, tone mapped as it shades (see
     /// `Renderer::direct`): no HDR image and no full-screen pass after it.
     const DIRECT: u8 = 16;
+    /// A point or spot light casts shadows.
+    const LAMP_SHADOWS: u8 = 32;
+    /// The world has baked light (`LightProbes`).
+    const PROBES: u8 = 64;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
-    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 15, out: None };
+    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 111, out: None };
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 7] {
+    fn parts(self) -> [(&'static str, bool); 9] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
             ("debug", self.frame & Self::DEBUG != 0),
             ("lights", self.frame & Self::LIGHTS != 0),
+            ("lamp_shadows", self.frame & Self::LAMP_SHADOWS != 0),
+            ("probes", self.frame & Self::PROBES != 0),
             ("figures", self.frame & Self::FIGURES != 0),
             ("painted", self.frame & Self::PAINTED != 0),
             ("direct", self.frame & Self::DIRECT != 0),
@@ -586,6 +650,10 @@ pub struct Renderer {
     /// What each shadow map layer was last drawn from ([`shadow_print`]): a layer whose casters
     /// and fit are the same this frame is kept as it is, not drawn again.
     shadow_drawn: [Option<u64>; CASCADES],
+    /// The shadow maps of point and spot lights, made when the first one casts.
+    lamp_maps: LampMaps,
+    /// The baked light in use (`LightProbes`).
+    probes: crate::probes::ProbeMaps,
     /// The lit scene of a still view, kept for the frames that would draw it again.
     still: Still,
     /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
@@ -605,6 +673,7 @@ pub struct Renderer {
     vein_noise: wgpu::TextureView,
     vein_sampler: wgpu::Sampler,
     ssao: crate::ssao::Ssao,
+    shafts: crate::shafts::Shafts,
     dof: crate::dof::Dof,
     particles: crate::particles::Particles,
     /// The ray-traced scene, on devices with ray queries.
@@ -864,6 +933,28 @@ impl Renderer {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         });
+        frame_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 14,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        });
+        for binding in 15..=17 {
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
             entries: &frame_entries,
@@ -980,8 +1071,9 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        // One slot per cascade, and one more for the camera's view (the trace pass's depth).
-        let cascade_buf = uniform("cascades", CASCADE_STRIDE * (CASCADES as u64 + 1));
+        // One slot per cascade, one for the camera's view (the trace pass's depth), then one per
+        // lamp shadow map.
+        let cascade_buf = uniform("cascades", CASCADE_STRIDE * (CASCADES + 1 + LAMP_FACES) as u64);
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow cascades"),
@@ -1058,6 +1150,8 @@ impl Renderer {
             shadow_bg: None,
             shadow_layers,
             shadow_drawn: [None; CASCADES],
+            lamp_maps: LampMaps::new(device, 0),
+            probes: crate::probes::ProbeMaps::new(device, &gpu.queue),
             still: Still::default(),
             still_on: true,
             lights_skipped: 0,
@@ -1073,6 +1167,7 @@ impl Renderer {
             debug_scale: 1.0,
             env_cube: crate::ibl::EnvCube::new(device),
             ssao: crate::ssao::Ssao::new(device, HDR_FORMAT, true),
+            shafts: crate::shafts::Shafts::new(device, HDR_FORMAT, true),
             dof: crate::dof::Dof::new(device, HDR_FORMAT, DEFAULT_SAMPLES, crate::dof::default_taps()),
             particles: crate::particles::Particles::new(device, HDR_FORMAT, true),
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
@@ -1135,6 +1230,7 @@ impl Renderer {
     pub fn asset_errors(&self) -> Vec<String> {
         let mut e = self.res.errors();
         e.extend(self.splats.errors());
+        e.extend(self.probes.error.clone());
         e.extend(self.ui.errors().iter().cloned());
         e
     }
@@ -1166,6 +1262,7 @@ impl Renderer {
         // texture with one sample than with several.
         if (samples > 1) != (self.samples > 1) {
             self.ssao = crate::ssao::Ssao::new(device, HDR_FORMAT, samples > 1);
+            self.shafts = crate::shafts::Shafts::new(device, HDR_FORMAT, samples > 1);
             self.particles = crate::particles::Particles::new(device, HDR_FORMAT, samples > 1);
         }
         // Depth of field weighs every sample of a pixel's depth, so it is built for their number.
@@ -1258,6 +1355,7 @@ impl Renderer {
         // Sampleable for SSAO; it is only stored when SSAO is on.
         let depth = tex("depth", DEPTH_FORMAT, samples, ra | wgpu::TextureUsages::TEXTURE_BINDING);
         self.ssao.resize(device, &depth, w, h);
+        self.shafts.resize(w, h);
         self.particles.resize(device, &depth);
         self.dof.resize(device, &hdr_resolve, &depth, w, h);
         let hdr_msaa = (samples > 1).then(|| tex("hdr msaa", HDR_FORMAT, samples, ra));
@@ -1279,6 +1377,7 @@ impl Renderer {
         s.instances.clear();
         s.spheres.clear();
         s.casts.clear();
+        s.lamp_casts.clear();
         s.joints.clear();
         s.parent_cache.clear();
         s.figures.clear();
@@ -1297,6 +1396,8 @@ impl Renderer {
         let morphs = world.view::<MorphWeights>();
         let renderers = world.view::<MeshRenderer>();
         let figure_lights = world.view::<FigureLight>();
+        let sways = world.view::<Sway>();
+        let air = world.view::<Environment>().values().first().map(|e| e.wind.clone()).unwrap_or_default();
         let geometry = world.view::<MeshGeometry>();
         for seen in s.geometry.values_mut() {
             seen.1 = false;
@@ -1478,7 +1579,34 @@ impl Renderer {
                 .length()
                 .max(world_m.y_axis.truncate().length())
                 .max(world_m.z_axis.truncate().length());
-            let radius = (lhi - llo).length() * 0.5 * max_scale;
+            let mut radius = (lhi - llo).length() * 0.5 * max_scale;
+            // The wind goes with the instance, so every pass bends the plant alike and a still
+            // one costs nothing. A hand's or a glass's outline doesn't blow about.
+            let sway = if air.strength > 0.0 && r.material.silhouette.is_none() { sways.get(e) } else { None };
+            let wind = match sway {
+                Some(w) if w.amount > 0.0 => {
+                    // The furthest any of it stands above or below the entity's origin.
+                    let foot = world_m.w_axis.y;
+                    let tall = (0..8)
+                        .map(|k| {
+                            let pick = |b: usize, a: f32, c: f32| if k >> b & 1 == 0 { a } else { c };
+                            let corner = Vec3::new(pick(0, llo.x, lhi.x), pick(1, llo.y, lhi.y), pick(2, llo.z, lhi.z));
+                            (world_m.transform_point3(corner).y - foot).abs()
+                        })
+                        .fold(1e-3f32, f32::max);
+                    let height = if w.height > 0.0 { w.height } else { tall };
+                    let lean = w.amount * height * air.strength;
+                    // As far as `blown` in common.wgsl may move a point.
+                    radius += lean * ((tall / height).min(1.5).powi(2) * 1.1 + 0.45);
+                    let (z, x) = air.heading_deg.to_radians().sin_cos();
+                    // Never quite zero: the pair would then be too small a float to survive.
+                    let tremble = crate::ibl::f16(w.flutter.clamp(0.001, 1.0));
+                    let shape = f32::from_bits((tremble as u32) << 16 | crate::ibl::f16(1.0 / height) as u32);
+                    [x * lean, z * lean, air.clock, shape]
+                }
+                _ => [0.0; 4],
+            };
+            let swaying = wind[0] != 0.0 || wind[1] != 0.0;
             let silhouette = r.material.silhouette.clone();
             // A silhouette, like a catcher, is no solid surface: no shadow, no rays.
             let catcher = r.material.shadow_catcher > 0.0 || silhouette.is_some();
@@ -1513,9 +1641,10 @@ impl Renderer {
             };
             let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
             let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
-            // Rays hit this entity's static parts as they stand: not a morphed shape, and not
+            // Rays hit this entity's static parts as they stand: not swaying, not a morphed shape, and not
             // the holes of a cut-out.
             let in_rays = traced.is_some()
+                && !swaying
                 && r.cast_shadows
                 && !catcher
                 && model.blas.is_some()
@@ -1538,7 +1667,11 @@ impl Renderer {
             // rays hit (they are cast against the full surface, and a level a hair inside it would
             // shadow itself), for the mirror (drawn again as water, to the same depth) and for a
             // part being morphed (its error was measured on the face at rest).
-            let unseen = if model.parts.len() == model.full_parts || in_rays || is_mirror { 0.0 } else { lod.unseen(center, radius) / max_scale.max(1e-9) };
+            let unseen = if model.parts.len() == model.full_parts || in_rays || is_mirror {
+                0.0
+            } else {
+                lod.unseen(center, radius) / max_scale.max(1e-9)
+            };
 
             for (pi, part) in model.parts[..model.full_parts].iter().enumerate() {
                 if let Some(sil) = &silhouette {
@@ -1552,9 +1685,11 @@ impl Renderer {
                             figure: [0.0; 4],
                             veins: sil.outline,
                             veins_shape: [sil.outline_width.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                            wind: [0.0; 4],
                         });
                         s.spheres.push(sphere);
                         s.casts.push(false);
+                        s.lamp_casts.push(LampCaster::No);
                         s.silhouette_parts.push((model_id, pi as u16, idx));
                     }
                     continue;
@@ -1570,9 +1705,11 @@ impl Renderer {
                             figure: [0.0; 4],
                             veins: [0.0; 4],
                             veins_shape: [0.0; 4],
+                            wind: [0.0; 4],
                         });
                         s.spheres.push(sphere);
                         s.casts.push(false);
+                        s.lamp_casts.push(LampCaster::No);
                         s.catcher_parts.push((model_id, pi as u16, idx));
                     }
                     continue;
@@ -1642,10 +1779,18 @@ impl Renderer {
                     figure: [subsurface, figure_slot, normal_scale, ids::entity_bits(e)],
                     veins,
                     veins_shape,
+                    wind,
                 });
                 s.spheres.push(sphere);
                 // A part the sun's rays hit needs no place in the shadow maps.
                 s.casts.push(r.cast_shadows && !(rays_shadow && !part.skinned));
+                s.lamp_casts.push(if !r.cast_shadows {
+                    LampCaster::No
+                } else if unlit || emissive.iter().any(|c| *c > 0.0) {
+                    LampCaster::Glows
+                } else {
+                    LampCaster::Yes
+                });
                 s.buckets[b as usize].items.push(idx);
                 if is_mirror && !part.skinned {
                     s.mirror_parts.push((model_id, pi as u16, idx));
@@ -1734,9 +1879,11 @@ impl Renderer {
                 figure: [0.0, 0.0, 0.0, ids::entity_bits(e)],
                 veins: [0.0; 4],
                 veins_shape: [0.0; 4],
+                wind: [0.0; 4],
             });
             s.spheres.push(center.extend(radius));
             s.casts.push(false);
+            s.lamp_casts.push(LampCaster::No);
             s.buckets[b as usize].items.push(idx);
         }
 
@@ -1776,6 +1923,7 @@ impl Renderer {
     ) {
         let s = &mut self.scratch;
         let (buckets, order, spheres, casts) = (&s.buckets, &s.order, &s.spheres, &s.casts);
+        let (instances, lamp_casts, lamp_faces) = (&s.instances, &s.lamp_casts, &s.lamp_faces);
         let run = |pass: usize, indices: &mut Vec<u32>, draws: &mut Vec<Draw>| {
             indices.clear();
             draws.clear();
@@ -1783,6 +1931,8 @@ impl Renderer {
                 WATER_PASS | CATCHER_PASS => return,
                 REFLECT_PASS if mirror_planes.is_none() => return,
                 REFLECT_PASS | 0 => {}
+                LAMP_PASS.. if pass - LAMP_PASS >= lamp_faces.len() => return,
+                LAMP_PASS.. => {}
                 _ if cascades.is_none_or(|c| pass > c.count) => return,
                 _ => {}
             }
@@ -1808,6 +1958,9 @@ impl Renderer {
                         } else {
                             true
                         }
+                    } else if pass >= LAMP_PASS {
+                        let owner = instances[i as usize].figure[3].to_bits();
+                        lamp_faces[pass - LAMP_PASS].sees(lamp_casts[i as usize], c, sp.w, owner)
                     } else {
                         casts[i as usize] && cascades.unwrap().casts_into(pass - 1, c, sp.w)
                     };
@@ -1957,6 +2110,10 @@ impl Renderer {
             lens: [0.0; 4],
             lights: [GpuLight::default(); MAX_LIGHTS],
             figures: [GpuFigure::default(); MAX_FIGURES],
+            probe_min: [0.0; 4],
+            probe_size: [1.0; 4],
+            mist: [env.fog_base, env.fog_falloff.max(0.0), 0.0, 0.0],
+            lamp_vp: [Mat4::IDENTITY.to_cols_array_2d(); LAMP_FACES],
         };
         self.env_cube.update(
             &gpu.queue,
@@ -1968,13 +2125,33 @@ impl Renderer {
                 band_height: frame.sky_band[3],
             },
         );
+        // Baked light: the volume the camera is in, or else the first.
+        {
+            let transforms = world.view::<Transform>();
+            let probes = world.view::<LightProbes>();
+            let inside = |e: EntityId, p: &LightProbes| {
+                let c = transforms.get(e).map_or(Vec3::ZERO, |t| t.translation);
+                ((view.eye - c).abs() * 2.0).cmple(Vec3::from_array(p.size)).all()
+            };
+            let baked = || probes.iter().filter(|(_, p)| !p.asset.is_empty() && p.intensity > 0.0);
+            if let Some((_, p)) = baked().find(|(e, p)| inside(*e, p)).or_else(|| baked().next()) {
+                if self.probes.load(device, &gpu.queue, self.res.asset_root.as_deref(), &p.asset) {
+                    self.frame_bg = None;
+                }
+                if let Some((min, size, counts)) = self.probes.grid {
+                    let gap = (0..3).map(|a| size[a] / (counts[a] - 1).max(1) as f32).fold(f32::INFINITY, f32::min);
+                    frame.probe_min = min.extend(p.intensity).into();
+                    frame.probe_size = size.max(Vec3::splat(1e-3)).extend(gap.max(1e-3)).into();
+                }
+            }
+        }
         let mut cascades: Option<Cascades> = None;
         {
             let transforms = world.view::<Transform>();
             let parents = world.view::<Parent>();
             let lights = world.view::<Light>();
             // Every point and spot light with how much it matters to this view.
-            let mut lamps: Vec<(f32, GpuLight)> = Vec::new();
+            let mut lamps: Vec<(f32, (GpuLight, bool, u32))> = Vec::new();
             let planes = shadow::frustum_planes(view_proj);
             let (eye, one_view) = match &self.stereo {
                 Some(st) => (st.cover.eye, false),
@@ -2032,7 +2209,7 @@ impl Renderer {
                             dir_cos: dir.extend(l.spot_angle_deg.to_radians().cos()).into(),
                             kind: [if l.kind == LightKind::Point { 1.0 } else { 2.0 }, 0.0, 0.0, 0.0],
                         };
-                        lamps.push((matters, lamp));
+                        lamps.push((matters, (lamp, l.cast_shadows, ids::entity_bits(e).to_bits())));
                     }
                     _ => {}
                 }
@@ -2040,8 +2217,32 @@ impl Renderer {
             let skipped = keep_brightest(&mut lamps, MAX_LIGHTS);
             self.lights_skipped = skipped as u32;
             let n = lamps.len();
-            for (slot, (_, lamp)) in frame.lights.iter_mut().zip(&lamps) {
+            for (slot, (_, (lamp, ..))) in frame.lights.iter_mut().zip(&lamps) {
                 *slot = *lamp;
+            }
+            // Shadow maps for the lamps that matter most, while there are maps left.
+            self.scratch.lamp_faces.clear();
+            let mut casting: Vec<usize> = (0..n).filter(|&i| lamps[i].1.1).collect();
+            casting.sort_by(|&a, &b| lamps[b].0.total_cmp(&lamps[a].0).then(a.cmp(&b)));
+            casting.truncate(env.lamp_shadows as usize);
+            // Handed out in the lamps' own order, so a map keeps its light while the view turns.
+            casting.sort_unstable();
+            for i in casting {
+                let g = &mut frame.lights[i];
+                let pos = Vec3::new(g.pos_range[0], g.pos_range[1], g.pos_range[2]);
+                let spot = (g.kind[0] > 1.5).then(|| {
+                    (Vec3::new(g.dir_cos[0], g.dir_cos[1], g.dir_cos[2]), g.dir_cos[3].clamp(-1.0, 1.0).acos())
+                });
+                let first = self.scratch.lamp_faces.len();
+                if first + if spot.is_some() { 1 } else { 6 } > LAMP_FACES {
+                    continue;
+                }
+                let (faces, texel) = shadow::lamp_faces(pos, g.pos_range[3], spot, lamps[i].1.2);
+                for (k, f) in faces.iter().enumerate() {
+                    frame.lamp_vp[first + k] = f.view_proj.to_cols_array_2d();
+                }
+                g.kind = [g.kind[0], (first + 1) as f32, texel, 0.0];
+                self.scratch.lamp_faces.extend(faces);
             }
             frame.counts[0] = n as u32;
             // Which point and spot lights reach each instance, as bits: a surface is lit only by
@@ -2161,6 +2362,7 @@ impl Renderer {
                     ambient: amb * env.ambient_intensity,
                     fog_color: Vec3::from_array(env.fog_color),
                     fog_density: env.fog_density,
+                    mist: [env.fog_base, env.fog_falloff.max(0.0)],
                     // The lens spreads a particle behind its subject into a disc, as it does the
                     // scene: `blur` is the disc's width as a share of the picture's height, and
                     // the picture is `2 / proj[1][1]` metres tall a metre in front of the camera.
@@ -2286,6 +2488,8 @@ impl Renderer {
         let features = (if direct { LeanKey::DIRECT } else { 0 })
             | (if self.debug != DebugView::Lit { LeanKey::DEBUG } else { 0 })
             | (if frame.counts[0] > 0 { LeanKey::LIGHTS } else { 0 })
+            | (if frame.probe_min[3] > 0.0 { LeanKey::PROBES } else { 0 })
+            | (if !self.scratch.lamp_faces.is_empty() { LeanKey::LAMP_SHADOWS } else { 0 })
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
             | (if self.scratch.painted { LeanKey::PAINTED } else { 0 });
         for (pass, samples, out) in [(0, self.samples, out), (REFLECT_PASS, mirror_samples, None)] {
@@ -2357,6 +2561,10 @@ impl Renderer {
                 build_tlas = true;
             }
         }
+        if self.scratch.lamp_faces.len() > self.lamp_maps.layers.len() {
+            self.lamp_maps = LampMaps::new(device, self.scratch.lamp_faces.len().next_multiple_of(6));
+            self.frame_bg = None;
+        }
         self.reserve_buffers(device, index_total);
         // Bulk per-frame data goes through reused staging chunks: `Queue::write_buffer` would
         // allocate a fresh staging buffer per call, which at 100k instances is most of the cost.
@@ -2394,6 +2602,13 @@ impl Renderer {
                 );
             }
         }
+        for (i, f) in self.scratch.lamp_faces.iter().enumerate() {
+            gpu.queue.write_buffer(
+                &self.cascade_buf,
+                (CASCADES + 1 + i) as u64 * CASCADE_STRIDE,
+                bytemuck::bytes_of(&f.view_proj.to_cols_array_2d()),
+            );
+        }
         if trace_size.is_some() {
             gpu.queue.write_buffer(
                 &self.cascade_buf,
@@ -2406,6 +2621,13 @@ impl Renderer {
         // Kept only for a lit, flat frame that draws through the HDR image, with every mesh
         // loaded, no splats (sorted per frame) and no world-space panel drawn again this frame.
         let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
+        // With the sun's shadow traced, the shadow maps lack what the rays see to.
+        let shafts_on = env.light_shafts > 0.0
+            && self.debug == DebugView::Lit
+            && !view.is_ortho()
+            && !passthrough
+            && cascades.is_some()
+            && frame.rt[0] == 0.0;
         // Compared (to say whether the frame is settled) whenever the inputs say everything; the
         // scene kept and reused only where it can be copied back (not drawn straight to the
         // target, nor over a backdrop).
@@ -2423,9 +2645,10 @@ impl Renderer {
             for v in [width, height, self.samples, mirror_samples, features as u32, particle_count.min(1)] {
                 put(k, &v);
             }
-            for v in [dof_on, ssao_on, tracing] {
+            for v in [dof_on, ssao_on, shafts_on, tracing] {
                 put(k, &(v as u8));
             }
+            put(k, &self.probes.epoch);
             put(k, &trace_size.unwrap_or((0, 0)).0);
             put(k, &trace_size.unwrap_or((0, 0)).1);
             for v in [self.res.model_epoch, self.res.content_epoch, self.res.morph_generation] {
@@ -2495,6 +2718,7 @@ impl Renderer {
             && self.samples == 1
             && !tracing
             && !ssao_on
+            && !shafts_on
             && !passthrough
             && mirror_frame.is_some()
             && self.splats.is_empty()
@@ -2541,7 +2765,8 @@ impl Renderer {
         for c in 0..if second_eye || reuse { 0 } else { CASCADES } {
             // A layer that would be drawn from just what it already holds is left alone: with
             // the camera and the world still, that is every layer, every frame.
-            let print = shadow_print(s, res, cascades.as_ref(), c);
+            // No sun: the layer is cleared and nothing is drawn into it.
+            let print = cascades.as_ref().map_or(Some(0), |k| shadow_print(s, res, &k.list[c].view_proj, c + 1));
             if print.is_some() && print == self.shadow_drawn[c] {
                 continue;
             }
@@ -2571,6 +2796,40 @@ impl Renderer {
                     skinned_bound = Some(b.skinned);
                 }
                 draw_bucket(&mut pass, res.model(b.model), b, pass_base[c + 1] + d.first, d.count);
+                stats.shadow_draw_calls += 1;
+            }
+        }
+
+        // ----- lamp shadow maps -----
+        for i in 0..if second_eye || reuse { 0 } else { s.lamp_faces.len() } {
+            let list = LAMP_PASS + i;
+            let print = shadow_print(s, res, &s.lamp_faces[i].view_proj, list);
+            if print.is_some() && print == self.lamp_maps.drawn[i] {
+                continue;
+            }
+            self.lamp_maps.drawn[i] = print;
+            stats.lamp_shadow_passes += 1;
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lamp shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.lamp_maps.layers[i],
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: self.timer.pass("shadow"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, shadow_bg, &[((CASCADES + 1 + i) as u64 * CASCADE_STRIDE) as u32]);
+            let mut skinned_bound: Option<bool> = None;
+            for d in &s.pass_draws[list] {
+                let b = &s.buckets[d.bucket as usize];
+                if skinned_bound != Some(b.skinned) {
+                    pass.set_pipeline(if b.skinned { &self.shadow_skinned_pipeline } else { &self.shadow_pipeline });
+                    skinned_bound = Some(b.skinned);
+                }
+                draw_bucket(&mut pass, res.model(b.model), b, pass_base[list] + d.first, d.count);
                 stats.shadow_draw_calls += 1;
             }
         }
@@ -2809,7 +3068,7 @@ impl Renderer {
                     // storing MSAA depth isn't free).
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if ssao_on || dof_on || particle_count > 0 || keep_calm {
+                        store: if ssao_on || shafts_on || dof_on || particle_count > 0 || keep_calm {
                             wgpu::StoreOp::Store
                         } else {
                             wgpu::StoreOp::Discard
@@ -2972,6 +3231,35 @@ impl Renderer {
                     far: view.far,
                     radius: env.ssao_radius,
                     strength: env.ssao,
+                },
+                &self.timer,
+            );
+        }
+
+        // ----- the sun in the air -----
+        if shafts_on
+            && !reuse
+            && let Some(c) = &cascades
+        {
+            let [fx, fy, fz, _] = frame.camera_fwd;
+            // No farther than the shadow maps say anything about.
+            let end = frame.cascade_splits[c.count - 1].min(120.0);
+            self.shafts.run(
+                device,
+                &gpu.queue,
+                &mut enc,
+                &targets.hdr_resolve,
+                &targets.depth,
+                (&self.shadow_array, &self.shadow_sampler),
+                &crate::shafts::ShaftsUniform {
+                    inv_view_proj: frame.inv_view_proj,
+                    cascade_vp: frame.cascade_vp,
+                    cascade_splits: frame.cascade_splits,
+                    eye: view.eye.extend(c.count as f32).into(),
+                    forward: [fx, fy, fz, end],
+                    sun_dir: [frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2], env.light_shafts],
+                    sun_color: frame.sun_color,
+                    mist: frame.mist,
                 },
                 &self.timer,
             );
@@ -3289,6 +3577,16 @@ impl Renderer {
                 binding: 13,
                 resource: wgpu::BindingResource::Sampler(&self.vein_sampler),
             });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&self.lamp_maps.array),
+            });
+            for (i, view) in self.probes.views.iter().enumerate() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 15 + i as u32,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
+            }
             if let Some(rt) = &self.rt {
                 entries.push(wgpu::BindGroupEntry { binding: 9, resource: rt.tlas.as_binding() });
             }
@@ -3368,6 +3666,7 @@ impl Renderer {
         // A capture is one picture, and reports what its whole frame costs: shadow maps and
         // the scene included, never a still frame kept from before.
         self.shadow_drawn = [None; CASCADES];
+        self.lamp_maps.drawn.fill(None);
         self.still.forget();
         self.render(gpu, world, view, &view_tex, format, width, height);
         let image = readback(gpu, &tex, width, height);
@@ -3406,6 +3705,7 @@ impl Renderer {
             // Each frame draws its shadow maps, as a frame does while anything moves: a run of
             // one still frame would otherwise be timed without them.
             self.shadow_drawn = [None; CASCADES];
+            self.lamp_maps.drawn.fill(None);
             self.still.forget();
             self.render(gpu, world, view, &view_tex, format, width, height);
             self.timer.wait(device);
@@ -3798,20 +4098,17 @@ fn scene_variant(source: &str, key: LeanKey) -> String {
     text
 }
 
-/// A fingerprint of everything shadow map layer `c` would be drawn from this frame: its fit, and
+/// A fingerprint of everything the shadow map of draw list `list` would be drawn from this frame
+/// with `view_proj`: its fit, and
 /// each caster's model, placement and the two instance values the shadow shader reads. `None`
 /// when the layer has to be drawn whatever it holds: a skinned or morphing caster is moved by
 /// joint and weight data this doesn't look at.
-fn shadow_print(s: &Scratch, res: &Resources, cascades: Option<&Cascades>, c: usize) -> Option<u64> {
+fn shadow_print(s: &Scratch, res: &Resources, view_proj: &Mat4, list: usize) -> Option<u64> {
     use std::hash::Hasher;
     let mut h = rustc_hash::FxHasher::default();
-    let Some(cascades) = cascades else {
-        // No sun: the layer is cleared and nothing is drawn into it.
-        return Some(0);
-    };
     h.write_u64(res.model_epoch);
-    h.write(bytemuck::cast_slice(&cascades.list[c].view_proj.to_cols_array()));
-    for d in &s.pass_draws[c + 1] {
+    h.write(bytemuck::cast_slice(&view_proj.to_cols_array()));
+    for d in &s.pass_draws[list] {
         let b = &s.buckets[d.bucket as usize];
         if b.skinned {
             return None;
@@ -3819,13 +4116,14 @@ fn shadow_print(s: &Scratch, res: &Resources, cascades: Option<&Cascades>, c: us
         h.write_u32(b.model);
         h.write_u32(b.part as u32);
         h.write_u32(d.count);
-        for &i in &s.pass_indices[c + 1][d.first as usize..(d.first + d.count) as usize] {
+        for &i in &s.pass_indices[list][d.first as usize..(d.first + d.count) as usize] {
             let inst = &s.instances[i as usize];
             if inst.params[2] < 0.0 {
                 return None;
             }
             h.write(bytemuck::cast_slice(&inst.rows));
             h.write_u32(inst.veins_shape[1].to_bits());
+            h.write(bytemuck::cast_slice(&inst.wind));
         }
     }
     // Never the value an unlit layer has.
@@ -4034,7 +4332,7 @@ fn figure_uniform(f: &FigureLight, fwd: Vec3, sun: Option<Vec3>) -> GpuFigure {
 
 /// Keeps the `max` lights that matter most, in the order they were in (so a world with room for
 /// all of them draws exactly as it did), and returns how many were left out.
-fn keep_brightest(lamps: &mut Vec<(f32, GpuLight)>, max: usize) -> usize {
+fn keep_brightest<T: Copy>(lamps: &mut Vec<(f32, T)>, max: usize) -> usize {
     let skipped = lamps.len().saturating_sub(max);
     if skipped > 0 {
         let mut order: Vec<usize> = (0..lamps.len()).collect();
@@ -4066,13 +4364,16 @@ mod variant_tests {
         ];
         let mut seen = 0;
         for (enable, tail) in &tails {
-            for bits in 0..128u8 {
+            for bits in 0..512u16 {
                 let key = LeanKey {
                     samples: 0,
                     skinned: false,
                     cut: bits & 16 != 0,
                     maps: bits & 32 != 0,
-                    frame: (bits & 15) | if bits & 64 != 0 { LeanKey::DIRECT } else { 0 },
+                    frame: (bits & 15) as u8
+                        | if bits & 256 != 0 { LeanKey::PROBES } else { 0 }
+                        | if bits & 64 != 0 { LeanKey::DIRECT } else { 0 }
+                        | if bits & 128 != 0 { LeanKey::LAMP_SHADOWS } else { 0 },
                     out: None,
                 };
                 let text = format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key));
@@ -4088,7 +4389,7 @@ mod variant_tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 256);
+        assert_eq!(seen, 1024);
         // The whole shader has every part, and a variant without a part has none of its code.
         let all = scene_variant(scene, LeanKey::ALL);
         let none =

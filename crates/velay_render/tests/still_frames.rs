@@ -279,3 +279,36 @@ fn rippling_water_alone_redraws_only_the_water_and_is_the_same_to_the_pixel() {
     }
     assert!(r.stats.still, "{:?}", r.stats);
 }
+
+/// A plant in still air is as still as a stone, with the sun in the air as well; once the wind
+/// blows every frame is drawn, its shadow too, and when it drops the view is kept again.
+#[test]
+fn a_view_is_still_until_the_wind_blows() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = garden();
+    patch(&mut w, json!({"op": "set", "entity": "ball", "component": "Sway", "value": {}}));
+    let air = |strength: f32, clock: f32| {
+        json!({"op": "patch", "entity": "env", "component": "Environment",
+            "value": {"light_shafts": 0.4, "wind": {"strength": strength, "clock": clock}}})
+    };
+    let view = camera();
+    let screen = Screen::new(&gpu);
+    patch(&mut w, air(0.0, 0.0));
+    screen.frame(&mut r, &gpu, &w, &view);
+    let drawn = screen.read(&gpu);
+    screen.frame(&mut r, &gpu, &w, &view);
+    screen.frame(&mut r, &gpu, &w, &view);
+    assert!(r.stats.still, "{:?}", r.stats);
+    assert_eq!(screen.read(&gpu).as_raw(), drawn.as_raw(), "the kept scene has its shafts, once");
+    for t in 1..4 {
+        patch(&mut w, air(1.0, t as f32 * 0.1));
+        screen.frame(&mut r, &gpu, &w, &view);
+        assert!(!r.stats.still && r.stats.shadow_passes > 0, "{:?}", r.stats);
+    }
+    patch(&mut w, air(0.0, 0.3));
+    for _ in 0..3 {
+        screen.frame(&mut r, &gpu, &w, &view);
+    }
+    assert!(r.stats.still, "{:?}", r.stats);
+}

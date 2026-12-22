@@ -24,7 +24,8 @@ struct Emitter {
     fog: vec4f,        // rgb, w density
     extra: vec4f,      // jets, fade in, fade out (shares of life), -
     water: vec4f,      // nozzle bore (world units; 0: not water), surface height (world), splash share, world units per metre
-    water2: vec4f,     // laminar (1) or turbulent (0), has a surface (1), -, -
+    water2: vec4f,     // laminar (1) or turbulent (0), has a surface (1), the height the fog lies
+                       // up to, the metres it thins over (0 = even fog)
 }
 
 // ----- water (`ParticleEmitter::water`) -----
@@ -204,6 +205,24 @@ fn pcg(v: u32) -> u32 {
 fn rnd(slot: u32, life: u32, k: u32) -> f32 {
     let seed = u32(e.wind.w);
     return f32(pcg(pcg(pcg(slot + seed * 7919u) + life) + k)) / 4294967295.0;
+}
+
+// Fog that thins with height, as in scene.wgsl.
+fn fog_rise(y: f32, base: f32, falloff: f32) -> f32 {
+    let up = y - base;
+    return select(falloff * (1.0 - exp(-max(up, 0.0) / falloff)), up, up <= 0.0);
+}
+
+// How much fog (metres of it at full density) lies on the straight way from height `a` to `b`,
+// `len` metres long.
+fn fog_between(a: f32, b: f32, len: f32, base: f32, falloff: f32) -> f32 {
+    if (falloff <= 0.0) {
+        return len;
+    }
+    if (abs(b - a) < 0.01) {
+        return len * exp(-max((a + b) * 0.5 - base, 0.0) / falloff);
+    }
+    return len * (fog_rise(b, base, falloff) - fog_rise(a, base, falloff)) / (b - a);
 }
 
 @vertex
@@ -430,7 +449,7 @@ fn fs_main(i: Out) -> @location(0) vec4f {
         rgb *= e.sun_color.rgb * (0.25 + 0.75 * wrap * wrap) * 0.32 + e.ambient.rgb;
     }
     if (e.fog.w > 0.0) {
-        rgb = mix(e.fog.rgb, rgb, exp(-e.fog.w * distance(e.cam_pos.xyz, i.world)));
+        rgb = mix(e.fog.rgb, rgb, exp(-e.fog.w * fog_between(e.cam_pos.y, i.world.y, distance(e.cam_pos.xyz, i.world), e.water2.z, e.water2.w)));
     }
     // Premultiplied: additive particles add their light and cover nothing.
     return vec4f(rgb * alpha, select(alpha, 0.0, e.sun_dir.w > 0.5));

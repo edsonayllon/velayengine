@@ -43,6 +43,10 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<LocalSave>();
     w.register::<UiSettings>();
     w.register::<Reflection>();
+    w.register::<LightProbes>();
+    w.register::<Sway>();
+    w.register::<CameraShake>();
+    w.register::<HitStop>();
     w.register::<crate::approve::Approved>();
 }
 
@@ -531,6 +535,10 @@ pub struct Light {
     pub range: f32,
     /// Spot cone half-angle in degrees.
     pub spot_angle_deg: f32,
+    /// Whether things block this light. The first directional light always gets its shadows; of
+    /// the point and spot lights, those that matter most to the view do, up to
+    /// [`Environment::lamp_shadows`]. A glowing or unlit mesh around the lamp (its globe, its
+    /// flame) and the lamp's own mesh never block it.
     pub cast_shadows: bool,
     /// Directional only: size of the sun disc drawn in the sky (1 = the default, about 2
     /// degrees across; 0 hides the disc and its halo).
@@ -814,6 +822,26 @@ pub struct Environment {
     pub fog_color: [f32; 3],
     /// Exponential fog density per meter (0 disables fog).
     pub fog_density: f32,
+    /// How many metres up the fog thins out over: above `fog_base` it is down to a third this far
+    /// up, a seventh at twice as far. 0 (default) is the same fog at every height. 1 to 3 lays a
+    /// mist along the ground, 20 fills a valley. The sky is then fogged too, thickest at the
+    /// horizon, as it isn't with even fog.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fog_falloff: f32,
+    /// The height (world y, metres) the fog lies up to at its full `fog_density`, when
+    /// `fog_falloff` thins it above.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fog_base: f32,
+    /// How strongly the sun lights the air, 0 (off) to about 1: shafts of light between trees or
+    /// through a window, wherever something casts a shadow through it. Strongest looking toward
+    /// the sun, and thinner above ground fog (`fog_falloff`). It needs a sun that casts shadows
+    /// from shadow maps (not `ray_tracing.shadows`) and a perspective camera, and costs a pass
+    /// over the screen at half its size. 0.2 to 0.4 is a hazy morning.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub light_shafts: f32,
+    /// The wind that moves what has a [`Sway`].
+    #[serde(skip_serializing_if = "Wind::is_default")]
+    pub wind: Wind,
     pub exposure: f32,
     /// 0 = photographic; 1 = full painterly (the NPR look).
     pub painterly: f32,
@@ -882,6 +910,13 @@ pub struct Environment {
     /// where every pixel counts. No effect on shadows that are ray traced.
     #[serde(skip_serializing_if = "is_true")]
     pub soft_shadows: bool,
+    /// How many point and spot lights may cast shadows at once (default 4, at most 24): those
+    /// with `Light::cast_shadows` that matter most to the view. The rest light through walls. A
+    /// point light draws up to six shadow maps and a spot one, 24 in all, but only again when
+    /// something that casts into them moves; each also costs every pixel it lights a few reads.
+    /// 0 turns them off, for a device that can't afford them.
+    #[serde(skip_serializing_if = "is_four")]
+    pub lamp_shadows: u32,
     /// Samples a pixel for smoothing the edges of the 3D scene: 4 (the default), 2 or 1 (none).
     /// Fewer cost less wherever many small triangles meet, which on a phone is most of a detailed
     /// scene's cost, and leave edges rougher; a `render_scale` below 1 softens them again. Other
@@ -931,6 +966,166 @@ impl Default for RoomBlur {
         RoomBlur { focus: [0.0; 3], radius: 0.3 }
     }
 }
+
+/// The wind over the whole scene ([`Environment::wind`]). It moves only what has a [`Sway`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Wind {
+    /// How hard it blows: 1 (default) moves each plant by its own `Sway::amount`, 0 is still air.
+    /// While anything sways every frame is drawn afresh, where a still view costs next to nothing
+    /// (`still_frames`), so ease this to 0 when a game on a phone is left alone.
+    pub strength: f32,
+    /// Where it blows to, in degrees about y: 0 is toward +x, 90 toward +z.
+    pub heading_deg: f32,
+    /// How fast the gusts come (1 = a light breeze).
+    pub speed: f32,
+    /// How long it has blown, in seconds times `speed`. The simulation runs it, only while the wind
+    /// blows on something that sways.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub clock: f32,
+}
+
+impl Default for Wind {
+    fn default() -> Self {
+        Wind { strength: 1.0, heading_deg: 0.0, speed: 1.0, clock: 0.0 }
+    }
+}
+
+impl Wind {
+    fn is_default(&self) -> bool {
+        *self == Wind::default()
+    }
+}
+
+/// Lets the wind ([`Environment::wind`]) move this entity's mesh: grass, a tree, a hanging vine,
+/// a flag of ivy. The mesh stays put at the height of the entity's origin and leans further the
+/// farther a part is above it (or below, for what hangs), in gusts that cross the scene. Its
+/// shadow moves with it. Only the drawing moves: colliders, and entities parented to it, don't.
+/// The mesh needs vertices along its height to bend (a plain cylinder has them at its ends alone).
+/// Give trees, tufts and shrubs each their own entity, or one mesh for a flat lawn of them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Sway {
+    /// How far the far end leans at the strongest of a gust, as a share of its height: 0.03 a
+    /// tree, 0.08 a shrub, 0.2 long grass.
+    pub amount: f32,
+    /// How much single leaves tremble on top of that, 0 to 1. 0 for trunks and grass blades.
+    pub flutter: f32,
+    /// The height (metres) over which the lean builds up to `amount`. 0 (default) takes the
+    /// mesh's own, from its origin.
+    pub height: f32,
+}
+
+impl Default for Sway {
+    fn default() -> Self {
+        Sway { amount: 0.06, flutter: 0.3, height: 0.0 }
+    }
+}
+component!(Sway, "Sway");
+
+/// Shakes the picture of the camera it is on: a blow landing, a heavy door, a distant quake. The
+/// game adds to `trauma` when something happens (0.3 a knock, 0.6 a hit, 1 an explosion) and the
+/// simulation lets it die away; the shaking goes as its square, so it ends softly. Only the
+/// picture moves: the camera's `Transform` stays where the game put it, so following and aiming go
+/// on undisturbed. (A tap is read against the camera at rest, so while the view shakes it lands off
+/// by as much as the picture is.) A headset never shakes its view, which would make people ill.
+/// Offer a setting that lowers `strength`, since some people can't bear it on a screen either.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct CameraShake {
+    /// How shaken the view is, 0 to 1.
+    pub trauma: f32,
+    /// How much `trauma` drains away each second.
+    pub decay: f32,
+    /// Scales all of it: 0 turns shaking off.
+    pub strength: f32,
+    /// The most it turns (degrees) and moves (metres), at a trauma of 1.
+    pub max_turn_deg: f32,
+    /// See `max_turn_deg`.
+    pub max_move: f32,
+    /// How quickly it shakes, in swings a second.
+    pub frequency: f32,
+    /// Where the picture is off to this tick: turned about the view's own x, y and z (degrees),
+    /// and moved along them (metres). Written by the simulation.
+    #[serde(skip_serializing_if = "is_origin")]
+    pub turn_deg: [f32; 3],
+    #[serde(skip_serializing_if = "is_origin")]
+    pub offset: [f32; 3],
+}
+
+impl Default for CameraShake {
+    fn default() -> Self {
+        CameraShake {
+            trauma: 0.0,
+            decay: 1.4,
+            strength: 1.0,
+            max_turn_deg: 2.5,
+            max_move: 0.12,
+            frequency: 14.0,
+            turn_deg: [0.0; 3],
+            offset: [0.0; 3],
+        }
+    }
+}
+component!(CameraShake, "CameraShake");
+
+/// Holds the world still for an instant, so a blow is felt: 0.05 a light hit, 0.1 a heavy one,
+/// 0.2 the last. Set `seconds` (on any entity) when it lands. Until it has run down, physics,
+/// characters, animation, particles, timers, wind and following cameras stand still; the UI, sound,
+/// a [`CameraShake`] and the game's own systems go on. A game's system that moves things asks
+/// [`held_still`] first. A jump asked for meanwhile is remembered.
+/// (`Bob` is placed by the world's clock, which runs on, so it takes up a little further along.)
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct HitStop {
+    /// How much longer to hold. Set again before it runs out, the new value stands.
+    pub seconds: f32,
+    /// The world is held this tick. Written by the simulation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub holding: bool,
+}
+component!(HitStop, "HitStop");
+
+/// Whether a [`HitStop`] holds the world still this tick.
+pub fn held_still(world: &World) -> bool {
+    world.view::<HitStop>().values().iter().any(|h| h.holding)
+}
+
+fn is_origin(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
+/// Baked bounce light over a box: light that has come off the lawn onto the wall, a red carpet's
+/// glow on the ceiling, the dark at the back of a cave. Without it every surface gets the same
+/// soft light from the sky, wherever it stands.
+///
+/// Add it to an entity, then call `light.bake`, which works the light out from the scene as it
+/// stands and writes the file `asset` names. Everything in the box is lit by it, what moves
+/// included; bake again after changing the scene, the sun or the sky. Things that will move
+/// should not be baked in: skinned meshes, dynamic bodies and characters never are, nor is
+/// anything tagged `no_bake`. The first of these in a world whose box holds the camera is used,
+/// or else the first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct LightProbes {
+    /// The box to bake, in metres, centred on the entity (it isn't turned or scaled). [0, 0, 0]
+    /// takes in the whole scene. Past the box, surfaces go back to the light of the sky.
+    pub size: [f32; 3],
+    /// Metres between probes. About half a room's height catches a room's light; 4 or more does
+    /// for open ground.
+    pub spacing: f32,
+    /// The baked light, a project path. `light.bake` writes it and fills this in.
+    pub asset: String,
+    /// Scales the light (1 = as baked).
+    pub intensity: f32,
+}
+
+impl Default for LightProbes {
+    fn default() -> Self {
+        LightProbes { size: [0.0; 3], spacing: 2.0, asset: String::new(), intensity: 1.0 }
+    }
+}
+component!(LightProbes, "LightProbes");
 
 /// Ray-traced light ([`Environment::ray_tracing`]). Rays are cast per pixel against the meshes
 /// that cast shadows, so shadows meet their casters exactly at any distance and scale, soften
@@ -1053,6 +1248,10 @@ impl Default for Environment {
             ambient_intensity: 0.6,
             fog_color: [0.72, 0.80, 0.90],
             fog_density: 0.0,
+            fog_falloff: 0.0,
+            fog_base: 0.0,
+            light_shafts: 0.0,
+            wind: Wind::default(),
             exposure: 1.0,
             painterly: 0.0,
             bloom: 0.04,
@@ -1070,6 +1269,7 @@ impl Default for Environment {
             ray_tracing: RayTracing::default(),
             render_scale: 1.0,
             soft_shadows: true,
+            lamp_shadows: 4,
             edge_samples: 4,
             still_frames: true,
             lod_pixels: DEFAULT_LOD_PIXELS,

@@ -214,6 +214,68 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
     out
 }
 
+/// Shadow maps for point and spot lights in one frame: six for a point light, one for a spot.
+/// Matches `LAMP_FACES` in scene.wgsl.
+pub(crate) const LAMP_FACES: usize = 24;
+pub(crate) const LAMP_SIZE: u32 = 512;
+
+/// One shadow map of a point or spot light: where it looks from, and what it can see.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LampFace {
+    pub view_proj: Mat4,
+    planes: [Vec4; 6],
+    pos: Vec3,
+    range: f32,
+    /// The light's entity (`ids::entity_bits`): its own mesh doesn't block it.
+    owner: u32,
+}
+
+/// Whether, and how, an instance stands in a lamp's light.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LampCaster {
+    No,
+    Yes,
+    /// It glows or is unlit: a lamp inside it shines through (a globe, a flame, a shade lit up).
+    Glows,
+}
+
+impl LampFace {
+    /// Whether an instance (bounding sphere `c`, `r`; entity `owner`) shades what this map sees.
+    pub fn sees(&self, caster: LampCaster, c: Vec3, r: f32, owner: u32) -> bool {
+        if caster == LampCaster::No || owner == self.owner {
+            return false;
+        }
+        let d = self.pos.distance(c);
+        if d > self.range + r || (caster == LampCaster::Glows && d < r) {
+            return false;
+        }
+        sphere_in_frustum(&self.planes, c, r)
+    }
+}
+
+/// The shadow maps of a lamp at `pos`: six around a point light (`spot` None: +X -X +Y -Y +Z -Z,
+/// each a little wider than its quarter turn so the filter never reads past an edge), or one
+/// down a spot's cone (its direction and half-angle in radians). Also the width of a texel a
+/// metre away.
+pub(crate) fn lamp_faces(pos: Vec3, range: f32, spot: Option<(Vec3, f32)>, owner: u32) -> (Vec<LampFace>, f32) {
+    let near = (range * 0.005).clamp(0.01, 0.05);
+    let (dirs, tan) = match spot {
+        // Past 80 degrees one map can't hold the cone; what lies beyond it goes unshadowed.
+        Some((dir, half)) => (vec![dir], half.clamp(0.02, 1.4).tan() * 1.02),
+        None => (vec![Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z], 1.02),
+    };
+    let proj = glam::camera::rh::proj::directx::perspective(2.0 * tan.atan(), 1.0, near, range.max(near * 2.0));
+    let faces = dirs
+        .into_iter()
+        .map(|dir| {
+            let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            let view_proj = proj * glam::camera::rh::view::look_at_mat4(pos, pos + dir, up);
+            LampFace { view_proj, planes: frustum_planes(view_proj), pos, range, owner }
+        })
+        .collect();
+    (faces, 2.0 * tan / LAMP_SIZE as f32)
+}
+
 /// Frustum planes (inward-facing, normalized) from a view-projection with 0..1 depth.
 pub(crate) fn frustum_planes(vp: Mat4) -> [Vec4; 6] {
     let r0 = vp.row(0);

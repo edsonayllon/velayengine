@@ -79,6 +79,10 @@ struct LocomotionState(BTreeMap<EntityId, (Vec3, f32)>);
 /// Playback is scaled so feet don't slide. Entities whose agent set a non-locomotion clip (a
 /// gesture) are left alone, and so are entities with `Locomotion {enabled: false}`.
 pub fn locomotion(world: &mut World) {
+    // Held still by a hit stop, nothing covers ground; that isn't standing about.
+    if velay_core::held_still(world) {
+        return;
+    }
     let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0).max(1e-6);
     let mut state = world.take_resource::<LocomotionState>().unwrap_or_default();
     let mut ids: Vec<EntityId> = world.view::<velay_forge::Animator>().entities().to_vec();

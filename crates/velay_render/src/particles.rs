@@ -65,6 +65,8 @@ pub(crate) struct ParticleFrame {
     pub ambient: Vec3,
     pub fog_color: Vec3,
     pub fog_density: f32,
+    /// The height the fog lies up to, and the metres it thins over (`Environment::fog_falloff`).
+    pub mist: [f32; 2],
     /// The camera's depth of field: how far in front of the camera its blur begins (metres), and
     /// how wide a disc a point is spread into for every metre beyond that (metres). Zeros: no lens.
     pub lens: [f32; 2],
@@ -241,12 +243,22 @@ impl Particles {
                 fog: f.fog_color.extend(f.fog_density.max(0.0)).into(),
                 extra: [p.jets.min(count) as f32, p.fade[0].clamp(0.0, 1.0), p.fade[1].clamp(0.0, 1.0), 0.0],
                 water: match &p.water {
-                    Some(w) => [w.nozzle.max(1e-4) * w.scale.max(1e-4), w.surface.unwrap_or(0.0), w.splash.clamp(0.0, 1.0), w.scale.max(1e-4)],
+                    Some(w) => [
+                        w.nozzle.max(1e-4) * w.scale.max(1e-4),
+                        w.surface.unwrap_or(0.0),
+                        w.splash.clamp(0.0, 1.0),
+                        w.scale.max(1e-4),
+                    ],
                     None => [0.0; 4],
                 },
                 water2: match &p.water {
-                    Some(w) => [if w.laminar { 1.0 } else { 0.0 }, if w.surface.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
-                    None => [0.0; 4],
+                    Some(w) => [
+                        if w.laminar { 1.0 } else { 0.0 },
+                        if w.surface.is_some() { 1.0 } else { 0.0 },
+                        f.mist[0],
+                        f.mist[1],
+                    ],
+                    None => [0.0, 0.0, f.mist[0], f.mist[1]],
                 },
             };
             self.staging.extend_from_slice(bytemuck::bytes_of(&u));

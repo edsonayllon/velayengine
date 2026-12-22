@@ -780,6 +780,7 @@ impl Engine {
             "world.apply_ops" => self.apply_ops(p),
             "world.query" => self.query(p),
             "assets.info" => self.assets_info(p),
+            "light.bake" => self.light_bake(p),
             "sim.input" => self.sim_input(p),
             "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
                 Some(me) => me.sim_run(p),
@@ -1300,6 +1301,104 @@ impl Engine {
         let (w, h) = image::image_dimensions(&full)
             .with_context(|| format!("{path} isn't a mesh (.glb/.gltf) or an image I can read"))?;
         Ok(json!({"path": path, "kind": "image", "width": w, "height": h}))
+    }
+
+    /// `light.bake {entity?, rays?, bounces?, branch?|session?}`: works out the bounce light of a
+    /// [`velay_core::LightProbes`] volume from the world as it stands, writes it under
+    /// `assets/probes/` and points the volume at it (an op, like any other change).
+    fn light_bake(&self, p: Value) -> Result<Value> {
+        use velay_core::{LightProbes, Parent, Tags};
+        let t: Target = serde_json::from_value(p.clone())?;
+        let root = self.project.as_ref().map(|p| p.root.clone()).context("light.bake needs a project")?;
+        let world = self.clone_world(&t)?;
+        let (entity, volume) = match p.get("entity") {
+            Some(v) => {
+                let r: velay_core::EntityRef =
+                    serde_json::from_value(v.clone()).context("entity is a name or an id")?;
+                let e = world.resolve(&r)?;
+                let l = world.get::<LightProbes>(e).with_context(|| {
+                    format!(
+                        "{v} has no LightProbes: add one with {{op: \"set\", component: \"LightProbes\", value: {{}}}}"
+                    )
+                })?;
+                (e, l)
+            }
+            None => {
+                let all = world.view::<LightProbes>();
+                anyhow::ensure!(all.len() < 2, "the world has {} LightProbes: say which with {{entity}}", all.len());
+                let (e, l) = all.iter().next().context(
+                    "no LightProbes in the world: spawn {components: {Transform: {}, LightProbes: {}}} first \
+                     (size [0,0,0] takes in the whole scene)",
+                )?;
+                (e, l.clone())
+            }
+        };
+        // What will move is lit by this light but mustn't leave its own mark where it stands now.
+        const MOVERS: [&str; 8] =
+            ["CharacterController", "Waypoints", "Spin", "Bob", "Tween", "Follow", "Velocity", "Animator"];
+        let parents = world.view::<Parent>();
+        let moves = |e: velay_core::EntityId| {
+            let mut at = Some(e);
+            // (Bounded, in case of a ring of parents.)
+            for _ in 0..64 {
+                let Some(e) = at else { break };
+                let body = world.get_json(e, "RigidBody");
+                if body.is_some_and(|b| b.get("kind").and_then(Value::as_str) != Some("fixed"))
+                    || MOVERS.iter().any(|m| world.get_json(e, m).is_some())
+                    || world.get::<Tags>(e).is_some_and(|t| t.0.iter().any(|t| t == "no_bake"))
+                {
+                    return true;
+                }
+                at = parents.get(e).map(|p| p.entity);
+            }
+            false
+        };
+        let left_out: Vec<String> = world
+            .view::<velay_core::MeshRenderer>()
+            .iter()
+            .filter(|(e, _)| moves(*e))
+            .map(|(e, _)| world.name(e).map_or_else(|| e.0.to_string(), String::from))
+            .collect();
+        let center =
+            velay_core::global_transforms(&world).get(&entity).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
+        let number = |k: &str, d: u32| p.get(k).and_then(Value::as_u64).map_or(d, |v| v.min(1 << 16) as u32);
+        let standard = velay_render::BakeSettings::default();
+        let settings = velay_render::BakeSettings {
+            rays: number("rays", standard.rays),
+            bounces: number("bounces", standard.bounces),
+        };
+        let t0 = Instant::now();
+        let grid = velay_render::bake_probes(&world, self.asset_root.as_deref(), &volume, center, settings, &moves)?;
+        // A branch's or a session's bake keeps to a file of its own: the trunk goes on reading its.
+        let mut name = world.name(entity).map_or_else(|| format!("probes_{}", entity.0), String::from);
+        if let Some(b) = t.session.as_ref().or(t.branch.as_ref()) {
+            name = format!("{name}-{b}");
+        }
+        let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let asset = format!("assets/probes/{name}.probes");
+        let file = root.join(&asset);
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        let bytes = grid.to_bytes();
+        // Whole or not at all: a view that is open may be reading it.
+        let part = file.with_extension("part");
+        std::fs::write(&part, &bytes)
+            .and_then(|_| std::fs::rename(&part, &file))
+            .with_context(|| format!("writing {asset}"))?;
+        let mut set = json!({
+            "ops": [{"op": "patch", "entity": entity, "component": "LightProbes", "value": {"asset": asset}}]
+        });
+        for k in ["author", "branch", "session"] {
+            if let Some(v) = p.get(k) {
+                set[k] = v.clone();
+            }
+        }
+        self.apply_ops(set)?;
+        Ok(json!({
+            "asset": asset, "bytes": bytes.len(), "probes": grid.light.len(), "counts": grid.counts,
+            "min": grid.min.to_array(), "size": grid.size.to_array(), "inside_something": grid.buried,
+            "rays": settings.rays, "bounces": settings.bounces, "left_out": left_out,
+            "ms": round3(t0.elapsed().as_secs_f64() * 1000.0),
+        }))
     }
 
     /// `sim.input {session, events, held?, text?, screen?}`: a person's device input for a

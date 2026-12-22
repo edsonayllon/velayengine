@@ -23,6 +23,12 @@ pub struct CharacterController {
     pub run_speed: f32,
     /// Upward speed at the start of a jump, in m/s (7 ≈ a 1.2 m jump with the default gravity).
     pub jump_speed: f32,
+    /// How long after walking off an edge a jump still counts, in seconds: people press a moment
+    /// late and see themselves still on the ledge. 0 turns it off.
+    pub coyote_time: f32,
+    /// How long before landing a jump may be pressed and still happen on touching down, in
+    /// seconds. 0 turns it off.
+    pub jump_buffer: f32,
     /// Downward acceleration in m/s² (characters usually fall harder than real gravity).
     pub gravity: f32,
     /// Steepest slope the character can walk up, in degrees.
@@ -56,6 +62,8 @@ impl Default for CharacterController {
             speed: 4.0,
             run_speed: 7.0,
             jump_speed: 7.0,
+            coyote_time: 0.1,
+            jump_buffer: 0.12,
             gravity: 20.0,
             max_slope_deg: 45.0,
             step_height: 0.35,
@@ -81,6 +89,10 @@ pub struct CharacterState {
     pub vertical_speed: f32,
     /// Whether `jump` was held last tick, so holding it doesn't bunny-hop.
     pub jump_held: bool,
+    /// Seconds left in which a jump still counts though the ground is gone (`coyote_time`).
+    pub coyote: f32,
+    /// Seconds left in which a jump already pressed still waits for the ground (`jump_buffer`).
+    pub jump_wait: f32,
 }
 impl Component for CharacterState {
     const NAME: &'static str = "CharacterState";
@@ -197,10 +209,28 @@ fn ground_snap(
     }
 }
 
+/// While the world is held still ([`velay_core::HitStop`]) nothing moves, but a jump pressed then is
+/// kept for when it goes on.
+fn remember_jumps(world: &mut World) {
+    let jump = world.resource::<Input>().is_some_and(|i| i.held("jump"));
+    let ccs = world.view::<CharacterController>();
+    let mut states = world.view_mut::<CharacterState>();
+    for e in sorted(&ccs) {
+        let cc = ccs.get(e).unwrap();
+        let Some(state) = states.get(e).copied() else { continue };
+        let jump = jump && !cc.disabled;
+        let wait = if jump && !state.jump_held { cc.jump_buffer.max(0.0) } else { state.jump_wait };
+        states.insert(e, CharacterState { jump_held: jump, jump_wait: wait, ..state });
+    }
+}
+
 /// System: moves every character for this tick. Runs after `physics_sync`, before `physics_step`.
 pub fn character_move(world: &mut World) {
     if world.view::<CharacterController>().is_empty() {
         return;
+    }
+    if velay_core::held_still(world) {
+        return remember_jumps(world);
     }
     let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0);
     let input = world.resource::<Input>().cloned().unwrap_or_default();
@@ -251,8 +281,18 @@ pub fn character_move(world: &mut World) {
 
             // Vertical: jump on the press edge while grounded, otherwise fall.
             let jump = !cc.disabled && input.held("jump");
-            if jump && !state.jump_held && standing {
+            let pressed = jump && !state.jump_held;
+            if pressed {
+                state.jump_wait = cc.jump_buffer.max(0.0);
+            }
+            if cc.disabled {
+                state.jump_wait = 0.0;
+            }
+            // (Falling only: a jump on the way up doesn't get a second one from the same ledge.)
+            let late = !standing && state.coyote > 0.0 && state.vertical_speed <= 0.0;
+            if (pressed && (standing || late)) || (standing && state.jump_wait > 0.0) {
                 state.vertical_speed = cc.jump_speed;
+                (state.coyote, state.jump_wait) = (0.0, 0.0);
             } else if standing {
                 // Standing on ground: walk level and let the ground probe follow the floor.
                 // Feeding gravity into a grounded move makes every tick's cast start inside the
@@ -265,6 +305,14 @@ pub fn character_move(world: &mut World) {
                 state.vertical_speed -= cc.gravity * dt;
             }
             state.jump_held = jump;
+            state.coyote = if standing && state.vertical_speed <= 0.0 {
+                cc.coyote_time.max(0.0)
+            } else {
+                (state.coyote - dt).max(0.0)
+            };
+            if !pressed {
+                state.jump_wait = (state.jump_wait - dt).max(0.0);
+            }
 
             // What the world lays on top (wind, a current): it moves the character like its own
             // walking does, and collides the same way.

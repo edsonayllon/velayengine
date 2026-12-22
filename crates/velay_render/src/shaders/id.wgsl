@@ -16,7 +16,7 @@ struct IdFrame {
 // as a u32 keeps every bit (a small id is a subnormal float, which a float path may flush).
 @group(0) @binding(9) var<storage, read> instance_words: array<u32>;
 // Words per instance and the word holding the entity id (`InstanceData` in renderer.rs).
-const INSTANCE_WORDS: u32 = 36u;
+const INSTANCE_WORDS: u32 = 40u;
 const ID_WORD: u32 = 27u;
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;

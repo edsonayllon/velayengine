@@ -1,6 +1,6 @@
 use glam::{Mat4, Quat, Vec3};
 
-use velay_core::{Camera, DepthOfField, Transform, World, global_transforms, look_rotation};
+use velay_core::{Camera, CameraShake, DepthOfField, Transform, World, global_transforms, look_rotation};
 
 /// Where the picture is taken from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,9 +46,17 @@ impl View {
         let globals = global_transforms(world);
         let m = globals.get(&e).copied().unwrap_or_else(|| world.get::<Transform>(e).unwrap_or_default().matrix());
         let (_, rot, pos) = m.to_scale_rotation_translation();
+        // Shaken for the picture alone (`CameraShake`): the camera itself stays put.
+        let (eye, rotation) = match world.get::<CameraShake>(e) {
+            Some(s) => {
+                let [x, y, z] = s.turn_deg.map(f32::to_radians);
+                (pos + rot * Vec3::from_array(s.offset), rot * Quat::from_euler(glam::EulerRot::XYZ, x, y, z))
+            }
+            None => (pos, rot),
+        };
         Some(View {
-            eye: pos,
-            rotation: rot,
+            eye,
+            rotation,
             fov_y_deg: cam.fov_y_deg,
             ortho_height: cam.ortho_height,
             near: cam.near,
