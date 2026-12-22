@@ -18,7 +18,7 @@
 //! ([`Pacer::set_rest`]) the rate is lower, and a touch brings the full rate straight back:
 //! [`Rest::Untouched`] while the picture moves by itself (a view turning, an animation playing
 //! out), [`Rest::Moving`] while only slow things move (water, drifting particles), [`Rest::Still`]
-//! while the picture doesn't change at all. A fast rate is for what moves under the player's
+//! while the picture doesn't change at all, or only ticks (a clock's seconds: [`TICK_APART_S`]). A fast rate is for what moves under the player's
 //! hand: untouched, a turning view at 60 is as smooth to the eye, keeps the device cooler, and
 //! is never a try at 120 that fails in front of the player.
 
@@ -43,6 +43,10 @@ pub const STILL_HZ: f32 = 10.0;
 /// as long.
 pub const REST_AFTER_S: f64 = 2.0;
 
+/// UI changes at least this far apart, over a scene that doesn't change, are a tick (a clock's
+/// seconds) and leave the picture still. Closer together the UI is animating.
+pub const TICK_APART_S: f64 = 0.5;
+
 /// Decides when a game is at rest, for any host: from when the player last did something and
 /// what the renderer said of each frame (`FrameStats::settled`, `unchanged`). Times are seconds
 /// on any steady clock.
@@ -51,6 +55,8 @@ pub struct RestWatch {
     last_input: f64,
     settled_since: Option<f64>,
     unchanged_since: Option<f64>,
+    /// When the UI over an unchanged scene last changed.
+    ticked: Option<f64>,
 }
 
 impl RestWatch {
@@ -62,7 +68,15 @@ impl RestWatch {
 
     /// A frame was drawn: whether its scene was settled and its whole picture unchanged.
     /// Returns how the game rests now (`None`: at its full rate).
-    pub fn frame(&mut self, settled: bool, unchanged: bool, now: f64) -> Option<Rest> {
+    ///
+    /// `scene_unchanged` is the same of the picture under the screen UI
+    /// (`FrameStats::scene_unchanged`).
+    pub fn frame(&mut self, settled: bool, unchanged: bool, scene_unchanged: bool, now: f64) -> Option<Rest> {
+        let ticks = scene_unchanged && !unchanged;
+        let apart = !ticks || self.ticked.replace(now).is_none_or(|t| now - t >= TICK_APART_S);
+        // A UI that animates is something moving by itself, not a slow thing over a settled scene.
+        let settled = settled && apart;
+        let unchanged = unchanged || (ticks && apart);
         for (on, since) in [(settled, &mut self.settled_since), (unchanged, &mut self.unchanged_since)] {
             if on {
                 since.get_or_insert(now);
@@ -206,7 +220,7 @@ impl Pacer {
         self.rest = rest;
         if rest.is_none() {
             self.window = (0.0, 0, 0);
-        self.excused = 0;
+            self.excused = 0;
             self.bad = 0;
             self.settle_until = self.settle_until.max(now + SETTLE_CHANGE_S);
         }
@@ -305,7 +319,7 @@ impl Pacer {
         }
         if !(interval > 0.0 && interval < GAP_S) {
             self.window = (0.0, 0, 0);
-        self.excused = 0;
+            self.excused = 0;
             return None;
         }
         let period = 1.0 / self.rate;
@@ -375,6 +389,25 @@ mod tests {
 
     const FAST: f32 = 1.0 / 120.0;
 
+    /// A puzzle being thought about, its clock running: the seconds don't wake it, an animation does.
+    #[test]
+    fn a_clock_ticking_over_a_still_scene_rests_as_still_and_an_animation_wakes_it() {
+        let mut w = RestWatch::default();
+        w.input(0.0);
+        let mut rest = None;
+        let mut second = 0;
+        for i in 0..100 {
+            let now = 0.1 * i as f64;
+            let ticked = now as u32 != second;
+            second = now as u32;
+            rest = w.frame(true, !ticked, true, now);
+        }
+        assert_eq!(rest, Some(Rest::Still));
+        // A panel sliding in changes the UI every frame: awake by its second frame.
+        w.frame(true, false, true, 10.2);
+        assert_eq!(w.frame(true, false, true, 10.3), Some(Rest::Untouched));
+    }
+
     #[test]
     fn a_stall_of_the_games_own_doesnt_give_up_the_fast_rate() {
         let (mut p, mut now) = fast();
@@ -439,25 +472,25 @@ mod tests {
         let mut w = RestWatch::default();
         w.input(0.0);
         // Settled, but touched too recently.
-        assert_eq!(w.frame(true, false, 1.0), None);
-        assert_eq!(w.frame(true, false, 2.5), Some(Rest::Untouched), "settled since 1.0: not yet two seconds");
-        assert_eq!(w.frame(true, false, 3.1), Some(Rest::Moving));
-        assert_eq!(w.frame(true, true, 3.2), Some(Rest::Moving), "unchanged only since 3.2");
-        assert_eq!(w.frame(true, true, 5.3), Some(Rest::Still));
+        assert_eq!(w.frame(true, false, false, 1.0), None);
+        assert_eq!(w.frame(true, false, false, 2.5), Some(Rest::Untouched), "settled since 1.0: not yet two seconds");
+        assert_eq!(w.frame(true, false, false, 3.1), Some(Rest::Moving));
+        assert_eq!(w.frame(true, true, true, 3.2), Some(Rest::Moving), "unchanged only since 3.2");
+        assert_eq!(w.frame(true, true, true, 5.3), Some(Rest::Still));
         // Something moves: back up to 60 on that frame, not to the fast rate, since nobody is
         // touching it.
-        assert_eq!(w.frame(false, false, 5.4), Some(Rest::Untouched));
-        assert_eq!(w.frame(true, true, 6.0), Some(Rest::Untouched));
+        assert_eq!(w.frame(false, false, false, 5.4), Some(Rest::Untouched));
+        assert_eq!(w.frame(true, true, true, 6.0), Some(Rest::Untouched));
         // A touch, with everything still.
-        assert_eq!(w.frame(true, true, 8.1), Some(Rest::Still));
+        assert_eq!(w.frame(true, true, true, 8.1), Some(Rest::Still));
         w.input(8.2);
-        assert_eq!(w.frame(true, true, 8.3), None);
-        assert_eq!(w.frame(true, true, 10.3), Some(Rest::Still));
+        assert_eq!(w.frame(true, true, true, 8.3), None);
+        assert_eq!(w.frame(true, true, true, 10.3), Some(Rest::Still));
         // A view that turns by itself, untouched: never settled, held at 60.
         w.input(20.0);
-        assert_eq!(w.frame(false, false, 21.0), None);
-        assert_eq!(w.frame(false, false, 22.1), Some(Rest::Untouched));
-        assert_eq!(w.frame(false, false, 60.0), Some(Rest::Untouched));
+        assert_eq!(w.frame(false, false, false, 21.0), None);
+        assert_eq!(w.frame(false, false, false, 22.1), Some(Rest::Untouched));
+        assert_eq!(w.frame(false, false, false, 60.0), Some(Rest::Untouched));
     }
 
     #[test]

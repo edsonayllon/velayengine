@@ -556,7 +556,13 @@ fn layout_tree(
     let texts = world.view::<UiText>();
     let panels = world.view::<UiPanel>();
     let images = world.view::<UiImage>();
-    let mut out = Layout { width: w, height: h, unit: h / UI_HEIGHT, ..Default::default() };
+    // Only the screen's own UI: a world panel is always `UI_HEIGHT` tall.
+    let units = match root {
+        None => world.view::<velay_core::UiSettings>().values().first().map_or(UI_HEIGHT, |s| s.ui_height),
+        Some(_) => UI_HEIGHT,
+    };
+    let units = if units.is_finite() && units >= 1.0 { units } else { UI_HEIGHT };
+    let mut out = Layout { width: w, height: h, unit: h / units, ..Default::default() };
     if texts.is_empty() && panels.is_empty() && images.is_empty() {
         return out;
     }
@@ -1815,6 +1821,21 @@ mod tests {
             tree.iter().map(|a| (a.role, a.label.as_str())).collect::<Vec<_>>(),
             [("text", "Restore"), ("button", "Play")]
         );
+    }
+
+    #[test]
+    fn a_game_says_how_many_ui_units_tall_its_screen_is() {
+        let lay = |ui_height: f32| {
+            let w = world(serde_json::json!([
+                {"op": "spawn", "name": "settings", "components": {"UiSettings": {"ui_height": ui_height}}},
+                {"op": "spawn", "name": "card", "components": {"UiPanel": {"anchor": "top_left", "offset": [20, 20], "size": [300, 60]}}}
+            ]));
+            let card = w.resolve(&velay_core::EntityRef::Name("card".into())).unwrap();
+            layout_world(&w, &mut Fonts::default(), 720.0, 1440.0, &mut |_| None).get(card).unwrap().rect
+        };
+        assert_eq!(lay(720.0), [40.0, 40.0, 600.0, 120.0], "two pixels a unit");
+        assert_eq!(lay(1440.0), [20.0, 20.0, 300.0, 60.0], "one");
+        assert_eq!(lay(0.0), lay(720.0), "no height at all is the usual one");
     }
 
     #[test]

@@ -376,6 +376,24 @@ unsafe fn jni_env(vm: *mut c_void) -> Option<*mut c_void> {
     (unsafe { attach(vm, &mut env, std::ptr::null_mut()) } == 0 && !env.is_null()).then_some(env)
 }
 
+/// Detaches the calling thread from Java, if anything attached it. A thread must do this before
+/// it ends; nothing on it may use its `JNIEnv` afterwards.
+#[cfg(all(target_os = "android", feature = "xr"))]
+#[allow(clippy::missing_transmute_annotations)]
+pub(super) fn detach_thread(vm: *mut c_void) {
+    type Detach = unsafe extern "C" fn(*mut c_void) -> i32;
+    if vm.is_null() {
+        return;
+    }
+    // SAFETY: `vm` is the process's live `JavaVM*`, whose sixth entry is DetachCurrentThread (see
+    // `jni_env`); on a thread that was never attached it does nothing.
+    unsafe {
+        let table = *(vm as *const *const *const c_void);
+        let detach: Detach = std::mem::transmute(*table.add(5));
+        detach(vm);
+    }
+}
+
 impl MetaStore {
     /// Initialises the SDK for `app_id` on the activity, and asks for the entitlement check the
     /// store requires before the game runs.

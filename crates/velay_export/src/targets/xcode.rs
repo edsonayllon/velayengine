@@ -14,8 +14,8 @@
 //! The project has one app target and no schemes, so `xcodebuild -target` builds it without
 //! Xcode ever opening. Open it in Xcode to set a team and run on a device.
 
-use crate::Orientation;
 use crate::util::xml_escape;
+use crate::{Orientation, StatusBar};
 
 /// Which Apple platform the project is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,8 @@ pub struct Spec<'a> {
     pub storekit: Option<&'a str>,
     /// The most frames a second the game asks the screen for (`export.max_fps`).
     pub max_fps: u32,
+    /// The status bar over the game (`export.status_bar`).
+    pub status_bar: StatusBar,
     /// The project builds a Mac app too (`export.mac_catalyst`).
     pub mac_catalyst: bool,
     /// The launch screen has a picture (`export.launch_image`) on its ground.
@@ -96,7 +98,23 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // Sound that keeps to the ring/silent switch and plays alongside the player's own music:
         // the manners of a game, not of a music player.
         try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        // An update over an app of the same id built another way (SwiftUI, say): the system brings
+        // back that app's saved scene, whose delegate isn't this one, and nothing would ever open
+        // the window. Such a scene is given this app's delegate as it connects.
+        NotificationCenter.default.addObserver(forName: UIScene.willConnectNotification, object: nil, queue: nil) { note in
+            guard let scene = note.object as? UIWindowScene, !(scene.delegate is SceneDelegate) else { return }
+            let delegate = SceneDelegate()
+            scene.delegate = delegate
+            delegate.open(scene)
+        }
         return true
+    }
+
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: nil, sessionRole: session.role)
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
     }
 
     #if targetEnvironment(macCatalyst)
@@ -115,6 +133,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
+        open(windowScene)
+    }
+
+    func open(_ windowScene: UIWindowScene) {
+        guard window == nil else { return }
         let window = UIWindow(windowScene: windowScene)
         window.rootViewController = GameViewController()
         window.makeKeyAndVisible()
@@ -221,7 +244,7 @@ final class LaunchCover: UIView {
 final class GameView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
-    private var game: UnsafeMutableRawPointer?
+    fileprivate var game: UnsafeMutableRawPointer?
     private var link: CADisplayLink?
     private var started = false
     /// Over the game until it has drawn itself.
@@ -286,9 +309,24 @@ final class GameView: UIView {
         sendSafeArea()
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
         addGestureRecognizer(hover)
-        #if targetEnvironment(macCatalyst)
-        listenToMac()
+        listenToKeysAndTrackpad()
+        #if os(iOS)
+        let pencil = UIPencilInteraction()
+        pencil.delegate = self
+        addInteraction(pencil)
         #endif
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if #available(iOS 27.1, *) {
+            // The hinge moving changes the crease; `layoutSubviews` reads it again.
+            addInteraction(UIHingeInteraction { [weak self] _, _ in self?.setNeedsLayout() })
+        }
+        #endif
+        sendAccessibility()
+        for name in [UIAccessibility.reduceMotionStatusDidChangeNotification, UIAccessibility.voiceOverStatusDidChangeNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.sendAccessibility()
+            }
+        }
         // The frame rate: the game is told the most this device can show now, and the link is
         // set to what the game then asks for (`applyFrameRate`). That changes with Low Power
         // Mode and with heat, so both are watched. (They may be posted on any thread.)
@@ -364,6 +402,17 @@ final class GameView: UIView {
     private func sendSafeArea() {
         let i = safeAreaInsets
         velay_embed_set_safe_area(game, Float(i.top * scale), Float(i.right * scale), Float(i.bottom * scale), Float(i.left * scale))
+        velay_embed_set_points(game, Float(bounds.width), Float(bounds.height))
+        sendFold()
+    }
+
+    /// Where a half-open iPhone Duo creases; nowhere on any other device, or laid flat.
+    private func sendFold() {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        guard #available(iOS 27.1, *) else { return }
+        let r = reservedRegions(kind: .division).first?.frame ?? .zero
+        velay_embed_set_fold(game, Float(r.minX * scale), Float(r.minY * scale), Float(r.width * scale), Float(r.height * scale))
+        #endif
     }
 
     override func safeAreaInsetsDidChange() {
@@ -400,12 +449,15 @@ final class GameView: UIView {
         velay_embed_hover(game, kind, phase, Float(p.x * scale), Float(p.y * scale))
     }
 
-    #if targetEnvironment(macCatalyst)
-    // A Mac's wheel, trackpad and keyboard. (A click arrives as a touch.)
+    private func sendAccessibility() {
+        velay_embed_set_accessibility(game, UIAccessibility.isReduceMotionEnabled ? 1 : 0, UIAccessibility.isVoiceOverRunning ? 1 : 0)
+    }
+
+    // A wheel, trackpad and keyboard, on a Mac or an iPad. (A click arrives as a touch.)
 
     override var canBecomeFirstResponder: Bool { true }
 
-    private func listenToMac() {
+    private func listenToKeysAndTrackpad() {
         for (mask, action) in [(UIScrollTypeMask.discrete, #selector(wheeled(_:))), (.continuous, #selector(slid(_:)))] {
             let pan = UIPanGestureRecognizer(target: self, action: action)
             pan.allowedScrollTypesMask = mask
@@ -417,6 +469,7 @@ final class GameView: UIView {
         pinch.allowedTouchTypes = []
         addGestureRecognizer(pinch)
         becomeFirstResponder()
+        #if targetEnvironment(macCatalyst)
         // Told of a change at once by any of these, and once a second whatever was or wasn't said.
         for name in ["NSApplicationDidChangeOcclusionStateNotification", "NSWindowDidChangeOcclusionStateNotification",
                      "NSApplicationDidResignActiveNotification", "NSWindowDidResignKeyNotification",
@@ -432,8 +485,10 @@ final class GameView: UIView {
         }
         timer.tolerance = 0.3
         RunLoop.main.add(timer, forMode: .common)
+        #endif
     }
 
+    #if targetEnvironment(macCatalyst)
     /// AppKit's window round the game's: not the About panel, nor a menu, which are the app's too.
     private var macWindow: NSObject? {
         let all = velayMacApp?.value(forKey: "windows") as? [NSObject]
@@ -469,6 +524,7 @@ final class GameView: UIView {
         if let fps = screen?.value(forKey: "maximumFramesPerSecond") as? Int, fps > 0 { macFps = fps }
         return macFps
     }
+    #endif
 
     /// The keys the game has been told are down.
     private var held = Set<UInt32>()
@@ -507,11 +563,16 @@ final class GameView: UIView {
         if by != 0 { gesture(2, g, by, 0) }
     }
 
-    /// Sends the keys the game hears on and returns the rest. With Command held a key is the menu's.
+    /// Sends the keys the game hears on and returns the rest. On a Mac, with Command held a key is
+    /// the menu's.
     private func keys(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
+        #if targetEnvironment(macCatalyst)
         let command = { (k: UIKey) in
             k.modifierFlags.contains(.command) || k.keyCode == .keyboardLeftGUI || k.keyCode == .keyboardRightGUI
         }
+        #else
+        let command = { (_: UIKey) in false }
+        #endif
         if down, presses.contains(where: { $0.key.map(command) ?? false }) { releaseKeys() }
         // A release is the game's only if the press was.
         let ours = presses.filter { p in
@@ -540,7 +601,6 @@ final class GameView: UIView {
         let rest = keys(presses, down: false)
         if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
     }
-    #endif
 
     // VoiceOver reads the game's buttons and text, and activating one taps it.
     override var isAccessibilityElement: Bool {
@@ -798,15 +858,25 @@ final class VelayServices {
             }
         case "cloud":
             if let values = r["values"] as? [String: Any] { pushCloud(values) }
+        case "open_url":
+            // Only a web page: the game never opens another app or the system's settings.
+            if let text = r["url"] as? String, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) {
+                UIApplication.shared.open(url)
+            }
         case "haptic":
             #if os(iOS)
             let style: UIImpactFeedbackGenerator.FeedbackStyle
             switch r["style"] as? String {
+            case "success": return UINotificationFeedbackGenerator().notificationOccurred(.success)
+            case "warning": return UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            case "error": return UINotificationFeedbackGenerator().notificationOccurred(.error)
             case "heavy": style = .heavy
             case "medium": style = .medium
+            case "soft": style = .soft
+            case "rigid": style = .rigid
             default: style = .light
             }
-            UIImpactFeedbackGenerator(style: style).impactOccurred()
+            UIImpactFeedbackGenerator(style: style).impactOccurred(intensity: r["intensity"] as? Double ?? 1)
             #endif
         default:
             break
@@ -946,15 +1016,61 @@ final class VelayServices {
     }
 
     private func pushCloud(_ values: [String: Any]) {
-        for (k, v) in values where !(v is NSNull) { cloud.set(v, forKey: k) }
+        // Only what differs: setting a value again, even to itself, is a change to sync.
+        for (k, v) in values where !(v is NSNull) {
+            let new = velayStored(v)
+            if let old = cloud.object(forKey: k) as? NSObject, old.isEqual(new) { continue }
+            cloud.set(new, forKey: k)
+        }
         cloud.synchronize()
     }
 
     private func pullCloud() {
         let all = cloud.dictionaryRepresentation
-        if !all.isEmpty { results.append(["type": "cloud", "values": all]) }
+        if !all.isEmpty { results.append(["type": "cloud", "values": all.compactMapValues(velayJSON)]) }
     }
 }
+
+/// A stored value as JSON can carry it, or nil for one it can't. Bytes become `{"$data": base64}`
+/// (`velay_core::CloudSave`). Handing `JSONSerialization` anything it has no word for (an earlier
+/// build's `Data`, a date, an infinite number) raises an exception Swift can't catch.
+func velayJSON(_ value: Any) -> Any? {
+    switch value {
+    case let d as Data: return ["$data": d.base64EncodedString()]
+    case let s as String: return s
+    case let n as NSNumber: return n.doubleValue.isFinite ? n : nil
+    case let a as [Any]: return a.compactMap(velayJSON)
+    case let m as [String: Any]: return m.compactMapValues(velayJSON)
+    default: return nil
+    }
+}
+
+/// The value to store for one from the game: `velayJSON` undone, without nulls (a property list
+/// has none).
+func velayStored(_ value: Any) -> Any {
+    if let m = value as? [String: Any] {
+        if m.count == 1, let text = m["$data"] as? String, let d = Data(base64Encoded: text) { return d }
+        return m.filter { !($0.value is NSNull) }.mapValues(velayStored)
+    }
+    if let a = value as? [Any] { return a.filter { !($0 is NSNull) }.map(velayStored) }
+    return value
+}
+
+#if os(iOS)
+/// The Pencil's double tap and squeeze, unless the player turned them off.
+extension GameView: UIPencilInteractionDelegate {
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
+        velay_embed_pen_tap(game)
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard squeeze.phase == .ended, UIPencilInteraction.preferredSqueezeAction != .ignore else { return }
+        velay_embed_pen_tap(game)
+    }
+}
+#endif
 
 /// One element of the game's VoiceOver tree; activating it taps its centre.
 final class VelayAccessibleElement: UIAccessibilityElement {
@@ -1360,6 +1476,21 @@ pub fn app_swift(
         )
 }
 
+/// `swift` (from [`app_swift`]) with the status bar shown as `bar` says; hidden is how it comes.
+pub fn with_status_bar(swift: String, bar: StatusBar) -> String {
+    let style = match bar {
+        StatusBar::Hidden => return swift,
+        StatusBar::Dark => "darkContent",
+        StatusBar::Light => "lightContent",
+    };
+    swift.replace(
+        "    override var prefersStatusBarHidden: Bool { true }\n",
+        &format!(
+            "    override var prefersStatusBarHidden: Bool {{ false }}\n    override var preferredStatusBarStyle: UIStatusBarStyle {{ .{style} }}\n"
+        ),
+    )
+}
+
 /// `App.entitlements` for the sign-in providers turned on and for iCloud saves, or `None`
 /// when the app needs none.
 pub fn entitlements(sign_in: &[String], cloud_save: bool) -> Option<String> {
@@ -1416,6 +1547,10 @@ void velay_embed_set_max_fps(void *game, float hz);
 void velay_embed_set_thermal(void *game, uint32_t state);
 float velay_embed_frame_rate(void *game);
 void velay_embed_set_safe_area(void *game, float top, float right, float bottom, float left);
+void velay_embed_set_points(void *game, float width, float height);
+void velay_embed_set_fold(void *game, float x, float y, float width, float height);
+void velay_embed_set_accessibility(void *game, uint32_t reduce_motion, uint32_t screen_reader);
+void velay_embed_pen_tap(void *game);
 void velay_embed_set_active(void *game, uint32_t active);
 const char *velay_embed_accessibility(void *game, float scale);
 uint32_t velay_embed_accessibility_scroll(void *game, float x, float y);
@@ -1470,10 +1605,11 @@ pub fn info_plist(s: &Spec) -> String {
         launch.push_str("\t\t<key>UIImageName</key>\n\t\t<string>LaunchPicture</string>\n");
         launch.push_str("\t\t<key>UIImageRespectsSafeAreaInsets</key>\n\t\t<false/>\n");
     }
+    let no_bar = s.status_bar == StatusBar::Hidden;
     let platform_keys = match s.platform {
         Platform::Ios => format!(
             "{stays}{fast}\t<key>UILaunchScreen</key>\n\t<dict>\n{launch}\t</dict>\n\t<key>{full}</key>\n\t<true/>\n\
-             \t<key>UIStatusBarHidden</key>\n\t<true/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
+             \t<key>UIStatusBarHidden</key>\n\t<{no_bar}/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
              \t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n{orient}\t</array>\n\
              \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient_tablet}\t</array>\n"
         ),
@@ -1563,7 +1699,8 @@ pub fn link_xcconfig(flags: &[String]) -> String {
 /// `Host/PrivacyInfo.xcprivacy`: the privacy manifest the App Store asks every app for. The
 /// engine tracks nobody and collects nothing; of the APIs Apple wants a reason for, it uses two
 /// through the Rust standard library: file timestamps (reading its own files in the app's
-/// container, C617.1) and the system's uptime clock (timing its own frames, 35F9.1). A game that
+/// container, C617.1) and the system's uptime clock (timing its own frames, 35F9.1), and one
+/// through Foundation: the app's own preferences (`LocalSave::preferences`, CA92.1). A game that
 /// adds an SDK which collects data must add that SDK's own manifest.
 pub const PRIVACY_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1591,6 +1728,14 @@ pub const PRIVACY_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 			<key>NSPrivacyAccessedAPITypeReasons</key>
 			<array>
 				<string>35F9.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
 			</array>
 		</dict>
 	</array>
@@ -2187,6 +2332,40 @@ mod tests {
         }
     }
 
+    /// What iCloud already holds (an earlier native build's bytes among it) becomes JSON without
+    /// raising, and comes back as it was. Runs the host's own two functions. Needs Xcode; skips elsewhere.
+    #[test]
+    fn stored_values_survive_the_trip_through_json() {
+        if !std::process::Command::new("xcrun").args(["--find", "swift"]).output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no Xcode: skipping");
+            return;
+        }
+        let from = APP_SWIFT.find("/// A stored value as JSON can carry it").expect("the functions are there");
+        let to = APP_SWIFT[from..].find("#if os(iOS)\n/// The Pencil's double tap and squeeze").unwrap() + from;
+        let script = format!(
+            r#"import Foundation
+{}
+let all: [String: Any] = ["old": Data([1, 2, 255]), "on": true, "n": 3, "x": 0.5, "s": "a",
+    "list": ["b", Data([9])], "map": ["k": Data()], "when": Date(), "bad": Double.infinity]
+let sent = all.compactMapValues(velayJSON)
+precondition(sent["when"] == nil && sent["bad"] == nil, "what JSON can't carry is left out")
+let text = try! JSONSerialization.data(withJSONObject: sent)
+let back = (try! JSONSerialization.jsonObject(with: text) as! [String: Any]).mapValues(velayStored)
+for key in ["old", "on", "n", "x", "s", "list", "map"] {{
+    precondition((back[key] as! NSObject).isEqual(all[key]!), key)
+}}
+precondition(back["old"] is Data)
+print("same")
+"#,
+            &APP_SWIFT[from..to]
+        );
+        let path = std::env::temp_dir().join(format!("velay_stored_{}.swift", std::process::id()));
+        std::fs::write(&path, script).unwrap();
+        let out = std::process::Command::new("xcrun").arg("swift").arg(&path).output().unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("same"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
     #[test]
     fn product_names_are_identifiers() {
         assert_eq!(product_name("Velay Demo!"), "VelayDemo");
@@ -2211,6 +2390,7 @@ mod tests {
             cloud_save: false,
             storekit: None,
             max_fps: 60,
+            status_bar: StatusBar::Hidden,
             mac_catalyst: false,
             launch_picture: false,
         };
@@ -2320,6 +2500,13 @@ mod tests {
         });
         assert!(!upright.contains("Landscape") && upright.contains("<key>UIRequiresFullScreen</key>"));
         // More than 60 frames a second is asked for: the key an iPhone needs, and the host's limit.
+        assert!(info_plist(&spec).contains("<key>UIStatusBarHidden</key>\n\t<true/>"));
+        let bar = Spec { status_bar: StatusBar::Dark, ..spec.clone() };
+        assert!(info_plist(&bar).contains("<key>UIStatusBarHidden</key>\n\t<false/>"));
+        let host = app_swift(Platform::Ios, &[], false, 60, (Orientation::Landscape, Orientation::Landscape));
+        assert_eq!(with_status_bar(host.clone(), StatusBar::Hidden), host);
+        let shown = with_status_bar(host, StatusBar::Dark);
+        assert!(shown.contains("prefersStatusBarHidden: Bool { false }") && shown.contains("{ .darkContent }"));
         let fast = Spec { max_fps: 120, ..spec.clone() };
         assert!(
             info_plist(&fast).contains("CADisableMinimumFrameDurationOnPhone")

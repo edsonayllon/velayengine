@@ -196,7 +196,8 @@ impl App {
         r.screen.render(&r.session.world, &view);
         r.session.rendered(&mut r.screen.renderer);
         let stats = &r.screen.renderer.stats;
-        let rest = self.rest.frame(stats.settled, stats.unchanged, self.clock.elapsed().as_secs_f64());
+        let rest =
+            self.rest.frame(stats.settled, stats.unchanged, stats.scene_unchanged, self.clock.elapsed().as_secs_f64());
         self.rest_hz = rest.map(|rest| {
             let screen = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
             rest.hz(screen.map_or(60.0, |mhz| mhz as f32 / 1000.0))

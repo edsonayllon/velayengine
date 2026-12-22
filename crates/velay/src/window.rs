@@ -134,8 +134,13 @@ pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
     velay_core::HostState {
         fullscreen: window.is_some_and(|w| w.fullscreen().is_some()),
         utc_offset_minutes: utc_offset_minutes(),
+        unix_seconds: chrono::Utc::now().timestamp(),
         // A desktop window has nothing of the device in the way.
         safe_area: [0; 4],
+        screen_points: [0; 2],
+        fold: [0; 4],
+        reduce_motion: false,
+        screen_reader: false,
         // The play window doesn't report its frame pace: a game being built is judged on the
         // device it ships to.
         frame_ms: 0,

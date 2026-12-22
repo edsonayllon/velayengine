@@ -23,6 +23,10 @@
 //! void  velay_embed_set_thermal(void *h, uint32_t state);  // 0 nominal .. 3 critical
 //! float velay_embed_frame_rate(void *h);             // what to set the display link to
 //! void  velay_embed_set_safe_area(void *h, float top, float right, float bottom, float left);  // pixels
+//! void  velay_embed_set_accessibility(void *h, uint32_t reduce_motion, uint32_t screen_reader);
+//! void  velay_embed_pen_tap(void *h);  // the Pencil's double tap or squeeze
+//! void  velay_embed_set_fold(void *h, float x, float y, float width, float height);  // pixels; zeros for none
+//! void  velay_embed_set_points(void *h, float width, float height);  // the view, in points
 //! void  velay_embed_set_active(void *h, uint32_t active);  // 0 leaving the foreground, 1 back
 //! const char *velay_embed_accessibility(void *h);  // the VoiceOver tree (JSON)
 //! uint32_t velay_embed_accessibility_scroll(void *h, float x, float y);  // turns a page; 1 if it moved
@@ -85,6 +89,8 @@ impl Embedded {
         let bundle = Bundle::load_dir(bundle_dir)?;
         if let Some(root) = &bundle.root {
             screen.renderer.set_asset_root(root.clone());
+            // A page's or a skin's pictures go a minute after the player leaves it.
+            screen.renderer.set_texture_keep(Some(std::time::Duration::from_secs(60)));
         }
         velay_sim::enable_audio_output(bundle.root.clone());
         let mut session = Session::new(game, &bundle)?;
@@ -137,7 +143,7 @@ impl Embedded {
         // At rest when nothing has been touched and nothing in the scene has moved for a while;
         // anything that moves wakes it on the frame it moves (a touch wakes it at once).
         let stats = &self.screen.renderer.stats;
-        let rest = self.rest.frame(stats.settled, stats.unchanged, now);
+        let rest = self.rest.frame(stats.settled, stats.unchanged, stats.scene_unchanged, now);
         let changed = self.pacer.set_rest(rest, now);
         self.apply_rate(changed);
         self.session.set_pace(self.pacer.rate(), self.pacer.cap(), self.pacer.falls());
@@ -149,15 +155,15 @@ impl Embedded {
         }
     }
 
-    /// Button presses (and the game's own `haptic` events) since the last frame, as haptic
-    /// requests for the host, unless the player turned haptics off.
+    /// Button presses since the last frame, as haptic requests for the host (unless
+    /// `UiSettings.haptics` is off), and the game's own `haptic` and `open_url` events.
     fn haptics(&mut self) {
         let world = &self.session.world;
         let on = world.view::<velay_core::UiSettings>().values().first().is_none_or(|s| s.haptics);
         let Some(ev) = world.resource::<velay_sim::Events>() else { return };
-        let (taps, last) = haptic_requests(ev, self.haptic_tick);
+        let (taps, last) = haptic_requests(ev, self.haptic_tick, on);
         self.haptic_tick = last;
-        if on && let Some(c) = self.session.store_channel() {
+        if let Some(c) = self.session.store_channel() {
             for t in taps {
                 c.push_host(t);
             }
@@ -229,6 +235,32 @@ impl Embedded {
             self.session.flush_cloud();
             velay_sim::pause_audio(&mut self.session.world, true);
         }
+    }
+
+    /// What the player asked their device for (`HostState::reduce_motion`, `screen_reader`).
+    pub fn set_accessibility(&mut self, reduce_motion: bool, screen_reader: bool) {
+        self.input.host.reduce_motion = reduce_motion;
+        self.input.host.screen_reader = screen_reader;
+        self.woken();
+    }
+
+    /// A Pencil was double-tapped or squeezed: the input `pen_tap`, held for a tick.
+    pub fn pen_tap(&mut self) {
+        self.woken();
+        for down in [true, false] {
+            self.input.key(super::input::Key::Named("pen_tap"), down);
+        }
+    }
+
+    /// Where the screen creases (`HostState::fold`), in pixels; all zero for nowhere.
+    pub fn set_fold(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        self.input.host.fold = [x, y, width, height].map(|v| v.max(0.0).round() as u32);
+        self.woken();
+    }
+
+    /// The view's size in points (`HostState::screen_points`).
+    pub fn set_points(&mut self, width: f32, height: f32) {
+        self.input.host.screen_points = [width, height].map(|v| v.max(0.0).round() as u32);
     }
 
     /// The margins of the screen something of the device covers (`HostState::safe_area`), in
@@ -429,17 +461,31 @@ impl Embedded {
     }
 }
 
-/// The haptic requests for events after `since` (a `ui_click` taps lightly; the game's own
-/// `haptic` events carry a style), and the last tick seen.
-pub fn haptic_requests(ev: &velay_sim::Events, since: u64) -> (Vec<serde_json::Value>, u64) {
+/// The host's requests for events after `since` (with `buttons`, a `ui_click` taps lightly; the game's own
+/// `haptic` events carry a style) and the pages the game asks to open (`open_url`), and the last
+/// tick seen.
+pub fn haptic_requests(ev: &velay_sim::Events, since: u64, buttons: bool) -> (Vec<serde_json::Value>, u64) {
     let mut taps = Vec::new();
     let mut last = since;
     for e in ev.since(since + 1) {
         last = last.max(e.tick);
         match e.kind.as_str() {
-            "ui_click" => taps.push(serde_json::json!({"type": "haptic", "style": "light"})),
+            "ui_click" if buttons => taps.push(serde_json::json!({"type": "haptic", "style": "light"})),
             "haptic" => {
-                taps.push(serde_json::json!({"type": "haptic", "style": e.data["style"].as_str().unwrap_or("medium")}))
+                let mut tap =
+                    serde_json::json!({"type": "haptic", "style": e.data["style"].as_str().unwrap_or("medium")});
+                if let Some(intensity) = e.data["intensity"].as_f64() {
+                    tap["intensity"] = serde_json::json!(intensity.clamp(0.0, 1.0));
+                }
+                taps.push(tap);
+            }
+            "open_url" => {
+                if let Some(velay_core::HostRequest::OpenUrl(url)) =
+                    velay_core::HostRequest::from_event(&e.kind, &e.data)
+                    && velay_core::is_web_url(&url)
+                {
+                    taps.push(serde_json::json!({"type": "open_url", "url": url}));
+                }
             }
             _ => {}
         }
@@ -581,6 +627,38 @@ pub unsafe fn key_raw(h: *mut c_void, usage: u32, down: bool) {
 pub unsafe fn set_active_raw(h: *mut c_void, active: bool) {
     // SAFETY: caller guarantee; null is ignored.
     unsafe { with(h, |e| e.set_active(active)) }
+}
+
+/// C entry: [`Embedded::set_accessibility`].
+///
+/// # Safety
+/// As for [`frame_raw`].
+pub unsafe fn set_accessibility_raw(h: *mut c_void, reduce_motion: bool, screen_reader: bool) {
+    unsafe { with(h, |e| e.set_accessibility(reduce_motion, screen_reader)) }
+}
+
+/// C entry: [`Embedded::pen_tap`].
+///
+/// # Safety
+/// As for [`frame_raw`].
+pub unsafe fn pen_tap_raw(h: *mut c_void) {
+    unsafe { with(h, |e| e.pen_tap()) }
+}
+
+/// C entry: [`Embedded::set_fold`].
+///
+/// # Safety
+/// As for [`frame_raw`].
+pub unsafe fn set_fold_raw(h: *mut c_void, x: f32, y: f32, width: f32, height: f32) {
+    unsafe { with(h, |e| e.set_fold(x, y, width, height)) }
+}
+
+/// C entry: [`Embedded::set_points`].
+///
+/// # Safety
+/// As for [`frame_raw`].
+pub unsafe fn set_points_raw(h: *mut c_void, width: f32, height: f32) {
+    unsafe { with(h, |e| e.set_points(width, height)) }
 }
 
 /// C entry: [`Embedded::set_safe_area`].
@@ -742,15 +820,21 @@ mod tests {
         ev.events.push_back(at(3, "ui_click", serde_json::json!({"action": "play"})));
         ev.events.push_back(at(4, "tap", serde_json::Value::Null));
         ev.events.push_back(at(5, "haptic", serde_json::json!({"style": "heavy"})));
-        let (taps, last) = haptic_requests(&ev, 0);
+        ev.events.push_back(at(5, "haptic", serde_json::json!({"style": "soft", "intensity": 0.7})));
+        ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "https://velay.dev"})));
+        ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "file:///etc/passwd"})));
+        let (taps, last) = haptic_requests(&ev, 0, true);
         assert_eq!(
             taps,
             vec![
                 serde_json::json!({"type": "haptic", "style": "light"}),
-                serde_json::json!({"type": "haptic", "style": "heavy"})
+                serde_json::json!({"type": "haptic", "style": "heavy"}),
+                serde_json::json!({"type": "haptic", "style": "soft", "intensity": 0.7}),
+                serde_json::json!({"type": "open_url", "url": "https://velay.dev"})
             ]
         );
         assert_eq!(last, 5);
-        assert!(haptic_requests(&ev, last).0.is_empty(), "each event taps once");
+        assert!(haptic_requests(&ev, last, true).0.is_empty(), "each event taps once");
+        assert_eq!(haptic_requests(&ev, 0, false).0, taps[1..], "without the buttons' taps, only the game's own");
     }
 }

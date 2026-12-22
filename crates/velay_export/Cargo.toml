@@ -57,10 +57,15 @@ steamworks = { version = "0.13", optional = true }
 [target.'cfg(not(target_os = "visionos"))'.dependencies]
 winit = { workspace = true, optional = true }
 
-# The visionOS compositor's Metal textures, wrapped for wgpu (`player::metal_eye`).
+# The visionOS compositor's Metal textures, wrapped for wgpu (`player::metal_eye`), and the
+# player's command queue on a phone (`player::metal_queue`).
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = { version = "0.6", optional = true }
-objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = ["std", "MTLTexture", "MTLResource", "MTLTypes"] }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = ["std", "MTLCommandBuffer", "MTLCommandQueue", "MTLDevice", "MTLTexture", "MTLResource", "MTLTypes"] }
+
+# The device's offset from UTC (`HostState::utc_offset_minutes`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

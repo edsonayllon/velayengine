@@ -91,6 +91,9 @@ pub struct ExportConfig {
     /// its pixels to a point (480 is a good width). The ground behind it is the icon's colour at
     /// its corner. Without it the ground is plain; a wheel turns below if the wait is long.
     pub launch_image: Option<String>,
+    /// The icon of the `ios` and `visionos` apps, where it differs from `icon` (a headset's
+    /// launcher tile isn't an App Store icon).
+    pub apple_icon: Option<String>,
     /// Allowed orientation on phones and tablets.
     pub orientation: Orientation,
     /// Allowed orientation on iPad, where it differs from `orientation`: a game that stands
@@ -119,6 +122,13 @@ pub struct ExportConfig {
     /// its time steps from `Time` and not from a constant. A device with a 60 Hz screen runs
     /// exactly as it does at 60.
     pub max_fps: u32,
+    /// The clock and battery along the top of an iPhone or iPad: hidden, as most games have it, or
+    /// shown in dark or light marks over the game. The strip it takes is in `safe_area`.
+    pub status_bar: StatusBar,
+    /// Whether a phone or headset build may trace rays (`Environment.ray_tracing`) on a device
+    /// that can. Off, such a world draws there as on a device that can't. It costs over 100 MB
+    /// of memory while the game runs, used or not. Computers trace whenever a world asks.
+    pub ray_tracing: bool,
     /// A game crate to build in place of the stock game (`velay::standard_game`).
     pub game: Option<GameCrate>,
     /// Steam App ID for the `steam` target (480 is Valve's public test app, Spacewar).
@@ -141,6 +151,18 @@ pub struct ExportConfig {
     pub android_target_api: Option<u32>,
     /// What a `quest` build's manifest says to Horizon OS and the Horizon Store.
     pub quest: QuestConfig,
+}
+
+/// The iOS status bar over the game (`export.status_bar`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusBar {
+    #[default]
+    Hidden,
+    /// Dark marks, for a game with a light ground.
+    Dark,
+    /// Light marks, for a game with a dark ground.
+    Light,
 }
 
 /// The Quest manifest's choices (`"export": {"quest": {...}}`). The store reads them: an update
@@ -213,6 +235,7 @@ impl Default for ExportConfig {
             build: 1,
             icon: None,
             launch_image: None,
+            apple_icon: None,
             orientation: Orientation::default(),
             tablet_orientation: None,
             team_id: None,
@@ -220,6 +243,8 @@ impl Default for ExportConfig {
             storekit: None,
             mac_catalyst: false,
             max_fps: 60,
+            status_bar: StatusBar::default(),
+            ray_tracing: false,
             game: None,
             steam_app_id: None,
             meta_app_id: None,

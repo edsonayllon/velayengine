@@ -152,12 +152,31 @@ pub struct HostState {
     /// Minutes the player's clock is ahead of UTC (negative west of Greenwich), daylight saving
     /// included, so a game can show dates in local time. 0 when the host doesn't say.
     pub utc_offset_minutes: i32,
+    /// The time by the player's clock, in whole seconds since 1970 (UTC): what a game dates its
+    /// saves with, as the simulation reads no clock of its own. 0 when the host doesn't say
+    /// (every headless run). It can jump, either way, when the player sets the clock.
+    pub unix_seconds: i64,
     /// How far in from the screen's top, right, bottom and left edges (in pixels of
     /// [`Input::screen`]) something of the device is in the way: a camera island or notch,
     /// rounded corners, the home indicator. The game draws to the edges all the same, and keeps
     /// what must be read or touched inside these margins. All zero when the host doesn't say or
     /// nothing is in the way.
     pub safe_area: [u32; 4],
+    /// The size in points of the screen [`Input::screen`] gives in pixels, on a device held in
+    /// the hand: a point is the same size to the eye and the finger on every phone and tablet,
+    /// so a game sizes its text and buttons with it ([`crate::UiSettings::ui_height`]). Zero
+    /// when the host doesn't say, which includes every desktop window and headless run.
+    pub screen_points: [u32; 2],
+    /// Where a half-open folding screen creases, in pixels: `[x, y, width, height]`. A game keeps
+    /// what is read or touched out of it. All zero when the screen lies flat, doesn't fold, or
+    /// the host doesn't say.
+    pub fold: [u32; 4],
+    /// The player asked their device for less motion (iOS's Reduce Motion). False when the host
+    /// doesn't say.
+    pub reduce_motion: bool,
+    /// A screen reader (VoiceOver) is reading the game's UI out, one element at a time: a game
+    /// offers what can be read and pressed that way. False when the host doesn't say.
+    pub screen_reader: bool,
     /// How long the host's frames are taking, in milliseconds: the median time from one drawn
     /// frame to the next over the last second or two, refreshed about once a second. 16 or 17
     /// at sixty frames a second, 33 at thirty. A game that can draw itself more cheaply lowers
@@ -645,7 +664,12 @@ mod tests {
             HostState {
                 fullscreen: false,
                 utc_offset_minutes: -300,
+                unix_seconds: 0,
                 safe_area: [0; 4],
+                screen_points: [0; 2],
+                fold: [0; 4],
+                reduce_motion: false,
+                screen_reader: false,
                 frame_ms: 0,
                 frames_late: 0,
                 backgrounded: false,

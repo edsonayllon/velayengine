@@ -239,6 +239,8 @@ impl Build {
         cmd.env("CARGO_TARGET_DIR", &target_dir);
         // A RUSTFLAGS from the caller's shell would change every fingerprint and force a full rebuild.
         cmd.env_remove("RUSTFLAGS");
+        // `Gpu::ray_query` reads it as the renderer is compiled.
+        cmd.env("VELAY_BUILD_RAY_TRACING", if ctx.cfg.ray_tracing { "1" } else { "0" });
         Build { cmd, triple, kind, profile: if ctx.opts.release { "release" } else { "debug" }, target_dir }
     }
 

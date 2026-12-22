@@ -32,7 +32,7 @@ mod util;
 #[cfg(feature = "player")]
 pub mod player;
 
-pub use config::{ExportConfig, Orientation, QuestConfig};
+pub use config::{ExportConfig, Orientation, QuestConfig, StatusBar};
 
 use anyhow::{Result, bail};
 use std::fmt;

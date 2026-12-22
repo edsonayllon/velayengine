@@ -27,6 +27,8 @@ mod input;
 pub mod look;
 #[cfg(target_vendor = "apple")]
 pub mod metal_eye;
+#[cfg(any(target_os = "ios", target_os = "visionos"))]
+mod metal_queue;
 pub mod pace;
 #[cfg(not(target_os = "visionos"))]
 pub mod shell;
@@ -505,24 +507,29 @@ impl Screen {
             .context("no GPU adapter found (on the web this needs a browser with WebGPU)")?;
         // Ray queries where the GPU has them, for worlds that trace their light.
         let (ray_features, experimental) = Gpu::ray_query(&adapter);
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("velay-player"),
-                // Timestamp queries time each pass on the GPU (`perf.stats` frames in dev builds);
-                // free to enable, and left off where the adapter lacks them.
-                // And 2 samples a pixel for edges where the GPU can (`Environment::edge_samples`).
-                required_features: adapter.features()
-                    & (wgpu::Features::TIMESTAMP_QUERY
-                        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-                        | ray_features),
-                experimental_features: experimental,
-                // Whatever the adapter offers: mobile GPUs and the iOS simulator fall short of
-                // the desktop defaults (e.g. 15 inter-stage variables, not 16).
-                required_limits: adapter.limits(),
-                ..Default::default()
-            })
-            .await
-            .context("could not open the GPU device")?;
+        let desc = wgpu::DeviceDescriptor {
+            label: Some("velay-player"),
+            // Timestamp queries time each pass on the GPU (`perf.stats` frames in dev builds);
+            // free to enable, and left off where the adapter lacks them.
+            // And 2 samples a pixel for edges where the GPU can (`Environment::edge_samples`).
+            required_features: adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | ray_features),
+            experimental_features: experimental,
+            // Whatever the adapter offers: mobile GPUs and the iOS simulator fall short of
+            // the desktop defaults (e.g. 15 inter-stage variables, not 16).
+            required_limits: adapter.limits(),
+            ..Default::default()
+        };
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
+        let opened = metal_queue::open(&adapter, &desc);
+        #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
+        let opened = None;
+        let (device, queue) = match opened {
+            Some(d) => d,
+            None => adapter.request_device(&desc).await.context("could not open the GPU device")?,
+        };
         #[cfg(target_arch = "wasm32")]
         web::show_gpu_errors(&device);
         let gpu = Gpu { instance, adapter, device, queue };
@@ -703,6 +710,63 @@ fn init_logging() {
 #[cfg(target_os = "android")]
 pub fn android_main(game: Game, app: AndroidApp) {
     init_logging();
+    #[cfg(feature = "xr")]
+    play_beside(app, move |app, closing| play_android(game, app, closing));
+    #[cfg(not(feature = "xr"))]
+    play_android(game, app);
+}
+
+/// Set once Android is closing the activity; the game's loop reads it (`XrApp::pump`).
+#[cfg(all(target_os = "android", feature = "xr"))]
+type Closing = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// Runs `play` on a thread of its own while this one, `android_main`'s, answers the activity.
+///
+/// Android's main thread waits in `onStart`, `onPause` and the rest until `poll_events` has taken
+/// each one, and after five seconds the system calls the app not responsive. The game takes
+/// longer than that to unpack, start the headset and compile its shaders on a first launch on a
+/// slow headset, so it can't be the one answering.
+#[cfg(all(target_os = "android", feature = "xr"))]
+fn play_beside(app: AndroidApp, play: impl FnOnce(AndroidApp, Closing) + Send + 'static) {
+    use std::sync::atomic::Ordering;
+    use winit::platform::android::activity::{InputStatus, MainEvent, PollEvent};
+    let closing = Closing::default();
+    let game = {
+        let (app, closing) = (app.clone(), closing.clone());
+        // The room a program's main thread has, which the game had when it ran on one.
+        std::thread::Builder::new().name("game".into()).stack_size(8 << 20).spawn(move || {
+            let vm = app.vm_as_ptr();
+            play(app, closing);
+            // The stores and the headset attach this thread to Java, and Android aborts the
+            // process if an attached thread ends as it is.
+            meta::detach_thread(vm);
+        })
+    };
+    let game = match game {
+        Ok(g) => g,
+        Err(e) => return log::error!("could not start the game's thread: {e}"),
+    };
+    while !game.is_finished() && !closing.load(Ordering::Acquire) {
+        app.poll_events(Some(std::time::Duration::from_millis(50)), |event| match event {
+            PollEvent::Main(MainEvent::Destroy) => closing.store(true, Ordering::Release),
+            // Key and touch events reach the game through OpenXR's actions; the activity's own
+            // queue is emptied so the system doesn't wait on it.
+            PollEvent::Main(MainEvent::InputAvailable) => {
+                if let Ok(mut events) = app.input_events_iter() {
+                    while events.next(|_| InputStatus::Unhandled) {}
+                }
+            }
+            _ => {}
+        });
+    }
+    // The game saves on its way out, so it is waited for.
+    if game.join().is_err() {
+        log::error!("the game stopped on a panic");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn play_android(game: Game, app: AndroidApp, #[cfg(feature = "xr")] closing: Closing) {
     let dir = match android::extract_project(&app) {
         Ok(d) => d,
         Err(e) => {
@@ -730,7 +794,7 @@ pub fn android_main(game: Game, app: AndroidApp) {
     velay_sim::enable_audio_output(Some(dir.clone()));
     #[cfg(feature = "xr")]
     {
-        if let Err(e) = xr_main(game, &dir, app) {
+        if let Err(e) = xr_main(game, &dir, app, closing) {
             log::error!("{e:#}");
         }
     }
@@ -745,12 +809,17 @@ pub fn android_main(game: Game, app: AndroidApp) {
 /// Runs the game in an OpenXR session: the sim ticks once per XR frame, the world is drawn per
 /// eye, and controllers drive the same `move_x`/`move_y`/`jump` input as keyboard and touch.
 #[cfg(feature = "xr")]
-pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: AndroidApp) -> Result<()> {
+pub fn xr_main(
+    game: Game,
+    dir: &Path,
+    #[cfg(target_os = "android")] app: AndroidApp,
+    #[cfg(target_os = "android")] closing: Closing,
+) -> Result<()> {
     struct App {
         session: Session,
-        /// The NativeActivity, whose lifecycle events the loop drains each turn (`pump`).
+        /// Whether Android is closing the activity ([`play_beside`]).
         #[cfg(target_os = "android")]
-        android: AndroidApp,
+        closing: Closing,
     }
     impl velay_xr::XrApp for App {
         // One tick per XR frame, at the display's rate: each frame's pointer edges land on
@@ -790,28 +859,14 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         }
         #[cfg(target_os = "android")]
         fn pump(&mut self) -> bool {
-            use winit::platform::android::activity::{InputStatus, MainEvent, PollEvent};
-            let mut open = true;
-            let android = self.android.clone();
-            android.poll_events(Some(std::time::Duration::ZERO), |event| match event {
-                PollEvent::Main(MainEvent::Destroy) => open = false,
-                // Key and touch events reach the game through OpenXR's actions; the activity's
-                // own queue is emptied so the system doesn't wait on it.
-                PollEvent::Main(MainEvent::InputAvailable) => {
-                    if let Ok(mut events) = android.input_events_iter() {
-                        while events.next(|_| InputStatus::Unhandled) {}
-                    }
-                }
-                _ => {}
-            });
-            open
+            !self.closing.load(std::sync::atomic::Ordering::Acquire)
         }
     }
     let bundle = Bundle::load_dir(dir)?;
     let mut app_state = App {
         session: Session::new(game, &bundle)?,
         #[cfg(target_os = "android")]
-        android: app.clone(),
+        closing,
     };
     // The Horizon Store: entitlement check and purchases through the Meta Platform SDK.
     #[cfg(target_os = "android")]
@@ -842,11 +897,60 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
     velay_xr::run(&mut app_state, opts)
 }
 
-/// The tick's input with what the player knows of its build: a `--dev` export is a
-/// development build (`HostState::development`).
+/// The tick's input with what every exported game's player knows, whichever host drives it: a
+/// `--dev` export is a development build (`HostState::development`), and the time by the
+/// device's clock, with its offset from UTC.
 fn stamped(mut input: Input) -> Input {
     input.host.development = cfg!(feature = "dev");
+    let since = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH);
+    input.host.unix_seconds = since.map_or(0, |d| d.as_secs() as i64);
+    if input.host.utc_offset_minutes == 0 {
+        input.host.utc_offset_minutes = utc_offset_minutes(input.host.unix_seconds);
+    }
     input
+}
+
+/// Minutes the device's clock is ahead of UTC at `now` (Unix seconds), daylight saving included.
+/// 0 where there is no C library to ask (Windows, the web). Asked once a minute.
+fn utc_offset_minutes(now: i64) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        // The minute it was asked in, and the answer (never more than a day), in one word.
+        static LAST: AtomicI64 = AtomicI64::new(i64::MIN);
+        const SPAN: i64 = 4096;
+        let minute = now.div_euclid(60);
+        let last = LAST.load(Ordering::Relaxed);
+        if last.div_euclid(SPAN) == minute {
+            return (last.rem_euclid(SPAN) - SPAN / 2) as i32;
+        }
+        let time = now as libc::time_t;
+        // SAFETY: an all-zero `tm` is valid, and `localtime_r` only writes to the one it is given.
+        let offset = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&time, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 / 60 }
+        };
+        LAST.store(minute * SPAN + offset + SPAN / 2, Ordering::Relaxed);
+        offset as i32
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = now;
+        0
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    #[test]
+    fn every_tick_is_told_the_time() {
+        let host = stamped(Input::default()).host;
+        assert!(host.unix_seconds > 1_700_000_000, "{host:?}");
+        assert!(host.utc_offset_minutes.abs() <= 14 * 60, "{host:?}");
+        assert_eq!(stamped(Input::default()).host.utc_offset_minutes, host.utc_offset_minutes, "asked again");
+    }
 }
 
 /// Generates the library entry points a runner crate exports, for game `$game`
@@ -951,6 +1055,56 @@ macro_rules! entry_points {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn velay_embed_key(handle: *mut ::std::ffi::c_void, usage: u32, down: u32) {
             unsafe { $crate::player::embed::key_raw(handle, usage, down != 0) }
+        }
+
+        /// Whether the player asked for less motion, and whether a screen reader is on.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_accessibility(
+            handle: *mut ::std::ffi::c_void,
+            reduce_motion: u32,
+            screen_reader: u32,
+        ) {
+            unsafe { $crate::player::embed::set_accessibility_raw(handle, reduce_motion != 0, screen_reader != 0) }
+        }
+
+        /// The Pencil was double-tapped or squeezed.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_pen_tap(handle: *mut ::std::ffi::c_void) {
+            unsafe { $crate::player::embed::pen_tap_raw(handle) }
+        }
+
+        /// Where a half-open folding screen creases, in pixels; zeros for nowhere.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_fold(
+            handle: *mut ::std::ffi::c_void,
+            x: f32,
+            y: f32,
+            width: f32,
+            height: f32,
+        ) {
+            unsafe { $crate::player::embed::set_fold_raw(handle, x, y, width, height) }
+        }
+
+        /// The view's size in points.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_set_points(handle: *mut ::std::ffi::c_void, width: f32, height: f32) {
+            unsafe { $crate::player::embed::set_points_raw(handle, width, height) }
         }
 
         /// The margins of the screen the device covers (a camera island, the home indicator), in

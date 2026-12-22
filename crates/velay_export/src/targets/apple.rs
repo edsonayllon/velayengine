@@ -102,7 +102,9 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         Target::VisionOs => (Platform::VisionOs, false),
         _ => (Platform::VisionOs, true),
     };
-    let c = &ctx.cfg;
+    let mut own = ctx.cfg.clone();
+    own.icon = own.apple_icon.take().or(own.icon);
+    let c = &own;
     let min_os = if platform == Platform::Ios { &c.min_os.ios } else { &c.min_os.visionos };
     let product = xcode::product_name(&c.display_name);
     let mut spec = xcode::Spec {
@@ -120,6 +122,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         cloud_save: c.cloud_save,
         storekit: None,
         max_fps: c.max_fps,
+        status_bar: c.status_bar,
         mac_catalyst: c.mac_catalyst && platform == Platform::Ios,
         launch_picture: c.launch_image.is_some(),
     };
@@ -148,7 +151,16 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     bundle::stage_project(&ctx.project, &out.join(PROJECT_DIR))?;
     util::write_if_changed(
         &out.join("Host/App.swift"),
-        &xcode::app_swift(platform, &c.sign_in, ctx.opts.dev, c.max_fps, (spec.orientation, spec.tablet_orientation)),
+        &xcode::with_status_bar(
+            xcode::app_swift(
+                platform,
+                &c.sign_in,
+                ctx.opts.dev,
+                c.max_fps,
+                (spec.orientation, spec.tablet_orientation),
+            ),
+            c.status_bar,
+        ),
     )?;
     match xcode::entitlements(&c.sign_in, c.cloud_save) {
         Some(e) => util::write_if_changed(&out.join("Host/App.entitlements"), &e)?,
