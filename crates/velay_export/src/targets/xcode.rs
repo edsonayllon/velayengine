@@ -397,8 +397,8 @@ final class VelayServices {
     private var unfinished: [UInt64: StoreKit.Transaction] = [:]
     /// The App Store has answered something this run, so it can be reached.
     private var reached = false
-    /// Products whose purchase the App Store hasn't answered yet.
-    private var buying: Set<String> = []
+    /// Products whose purchase the App Store hasn't answered yet, and when each was asked for.
+    private var buying: [String: Date] = [:]
     /// The Sign in with Apple request in flight.
     private var appleSignIn: VelayAppleSignIn?
 
@@ -460,10 +460,13 @@ final class VelayServices {
         case "purchase":
             // One sheet at a time for a product: asked again while the first request is still open
             // (a game may give up waiting before the player does), the first one's answer serves both.
-            if let id = r["product"] as? String, buying.insert(id).inserted {
+            // Only for so long: a request the App Store never answers must not end buying for good.
+            if let id = r["product"] as? String, buying[id].map({ Date().timeIntervalSince($0) > 15 }) ?? true {
+                let asked = Date()
+                buying[id] = asked
                 Task {
                     await purchase(id)
-                    buying.remove(id)
+                    if buying[id] == asked { buying[id] = nil }
                 }
             }
         case "sign_in":
