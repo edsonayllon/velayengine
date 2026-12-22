@@ -8,6 +8,7 @@ mod dof;
 mod gpu;
 mod ibl;
 mod ktx2;
+mod lod;
 mod particles;
 mod post;
 mod renderer;

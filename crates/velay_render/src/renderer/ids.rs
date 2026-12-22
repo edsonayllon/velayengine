@@ -11,6 +11,7 @@
 //! so a splat world reads as 0 and doesn't occlude meshes).
 
 use super::{DEPTH_FORMAT, Draw, InstanceData, Renderer, storage_entry, uniform_entry};
+use crate::lod::LodView;
 use crate::{Gpu, View, shadow};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -47,8 +48,8 @@ pub struct IdBuffer {
     /// Per pixel: xyz the world position of the visible surface, w its view depth (metres along
     /// the camera's forward axis). All zero where `ids` is 0.
     pub positions: Vec<[f32; 4]>,
-    /// Per pixel: the index of the visible triangle within its mesh part, counting from 0 for
-    /// each drawn instance. `None` when the GPU has no `primitive_index` support.
+    /// Per pixel: the index of the visible triangle within its mesh part as drawn (at its
+    /// level of detail, see `Environment::lod_pixels`), counting from 0 for each instance. `None` when the GPU has no `primitive_index` support.
     pub primitives: Option<Vec<u32>>,
 }
 
@@ -285,7 +286,10 @@ impl Renderer {
     ) -> Result<IdBuffer> {
         let (width, height) = (width.max(1), height.max(1));
         let _ = gpu.device.poll(wgpu::PollType::Poll);
-        self.gather(gpu, world, None);
+        // The levels of detail `render` draws at this size, or the ids wouldn't line up with it.
+        let env = world.view::<velay_core::Environment>().values().first().cloned().unwrap_or_default();
+        let scene_height = ((height as f32 * env.render_scale.clamp(0.25, 1.0)).round() as u32).max(1);
+        self.gather(gpu, world, None, LodView::new(view, scene_height, env.lod_pixels));
         let aspect = width as f32 / height as f32;
         let view_proj = view.proj_matrix(aspect) * view.view_matrix();
         self.cull(&shadow::frustum_planes(view_proj), None, None, Vec4::ZERO);

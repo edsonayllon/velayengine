@@ -1,3 +1,4 @@
+use crate::lod::LodView;
 use crate::post::{PostFx, PostParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
 use crate::rt::{SceneTlas, TraceParams, TracePass};
@@ -28,7 +29,10 @@ const SOFT_SHADING_PX: f32 = 6.0;
 /// Samples a pixel for smoothing edges, unless the world's `Environment::edge_samples` says
 /// otherwise.
 const DEFAULT_SAMPLES: u32 = 4;
-const MAX_LIGHTS: usize = 16;
+///
+/// An instance's lights are a bit mask carried as a whole number in an `f32`, which is exact only up
+/// to 24 bits: more lights than that need another channel. Matches `MAX_LIGHTS` in scene.wgsl.
+const MAX_LIGHTS: usize = 24;
 /// Figures lit by their own [`FigureLight`] in one frame; more are drawn without it.
 const MAX_FIGURES: usize = 8;
 /// Draw lists: the camera, one per shadow cascade, the mirrored view, the mirror surface, and
@@ -140,6 +144,9 @@ pub struct FrameStats {
     pub missing_meshes: u32,
     /// Instances skipped by frustum culling in the camera pass.
     pub culled: u32,
+    /// Point and spot lights left out because the world has more than a frame can hold (24). The
+    /// ones that matter most to the view are kept: strong, near, and reaching into the picture.
+    pub lights_skipped: u32,
     /// Of `draw_calls`, those through the shader that can leave pixels out (cut-outs, stippled
     /// opacity, world-space UI panels): a tile-based GPU can't skip what is hidden behind them.
     pub cut_draw_calls: u32,
@@ -583,6 +590,8 @@ pub struct Renderer {
     still: Still,
     /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
     still_on: bool,
+    /// Lights the last gathered frame had no room for ([`FrameStats::lights_skipped`]).
+    lights_skipped: u32,
     shadow_array: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     targets: Option<Targets>,
@@ -1051,6 +1060,7 @@ impl Renderer {
             shadow_drawn: [None; CASCADES],
             still: Still::default(),
             still_on: true,
+            lights_skipped: 0,
             shadow_array,
             shadow_sampler,
             targets: None,
@@ -1260,7 +1270,7 @@ impl Renderer {
     /// Returns the scene bounds and how many renderers had no mesh.
     /// `traced`: `None` when this frame traces nothing; `Some(shadows)` when static casters go
     /// into the ray-traced scene, and, if `shadows`, stay out of the shadow maps.
-    fn gather(&mut self, gpu: &Gpu, world: &World, traced: Option<bool>) -> (Vec3, Vec3, u32) {
+    fn gather(&mut self, gpu: &Gpu, world: &World, traced: Option<bool>, lod: LodView) -> (Vec3, Vec3, u32) {
         let Renderer { res, scratch: s, .. } = self;
         s.traced.clear();
         for b in &mut s.buckets {
@@ -1379,7 +1389,7 @@ impl Renderer {
             s.part_sets.clear();
             let from_asset = res.model(model_id).from_asset;
             if !(from_asset && r.material.keeps_asset_materials()) {
-                for pi in 0..res.model(model_id).parts.len() {
+                for pi in 0..res.model(model_id).full_parts {
                     let pm = &res.model(model_id).parts[pi].material;
                     // An explicit texture wins; otherwise the asset's own texture (tinted by the
                     // color). The part keeps its normal map (shape, not stuff) but not its ORM or
@@ -1524,7 +1534,13 @@ impl Renderer {
                 _ => 0.0,
             };
 
-            for (pi, part) in model.parts.iter().enumerate() {
+            // How far a coarser level may stray here before it shows. Full detail for what the
+            // rays hit (they are cast against the full surface, and a level a hair inside it would
+            // shadow itself), for the mirror (drawn again as water, to the same depth) and for a
+            // part being morphed (its error was measured on the face at rest).
+            let unseen = if model.parts.len() == model.full_parts || in_rays || is_mirror { 0.0 } else { lod.unseen(center, radius) / max_scale.max(1e-9) };
+
+            for (pi, part) in model.parts[..model.full_parts].iter().enumerate() {
                 if let Some(sil) = &silhouette {
                     if !part.skinned {
                         let idx = s.instances.len() as u32;
@@ -1576,7 +1592,13 @@ impl Renderer {
                 let set = if use_asset { pm.set } else { s.part_sets[pi] };
                 let normal_scale = if pm.normal == FLAT_NORMAL { 0.0 } else { pm.normal_scale };
                 let cut = cutoff > 0.0 || left_out > 0.0;
-                let key = (model_id, pi as u16, set, cut);
+                let level = if part.morphed && morph_header > 0 {
+                    None
+                } else {
+                    part.levels.iter().rev().find(|(_, error)| *error < unseen)
+                };
+                let drawn = level.map_or(pi as u16, |l| l.0);
+                let key = (model_id, drawn, set, cut);
                 let b = if last_bucket.0 == key {
                     last_bucket.1
                 } else if let Some(&b) = s.bucket_of.get(&key) {
@@ -1584,7 +1606,7 @@ impl Renderer {
                 } else {
                     s.buckets.push(Bucket {
                         model: model_id,
-                        part: pi as u16,
+                        part: drawn,
                         set,
                         skinned: part.skinned,
                         cut,
@@ -1881,7 +1903,12 @@ impl Renderer {
         {
             self.frame_bg = None;
         }
-        let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows));
+        let mut lod = LodView::new(view, height, env.lod_pixels);
+        if let Some(st) = &self.stereo {
+            // Both eyes choose from the point between them, or they would see different surfaces.
+            lod.eye = st.cover.eye;
+        }
+        let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows), lod);
 
         // ----- camera, sun and cascades -----
         let aspect = width as f32 / height as f32;
@@ -1946,7 +1973,13 @@ impl Renderer {
             let transforms = world.view::<Transform>();
             let parents = world.view::<Parent>();
             let lights = world.view::<Light>();
-            let mut n = 0usize;
+            // Every point and spot light with how much it matters to this view.
+            let mut lamps: Vec<(f32, GpuLight)> = Vec::new();
+            let planes = shadow::frustum_planes(view_proj);
+            let (eye, one_view) = match &self.stereo {
+                Some(st) => (st.cover.eye, false),
+                None => (view.eye, true),
+            };
             let mut have_sun = false;
             for (e, l) in lights.iter() {
                 let m = global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache);
@@ -1985,17 +2018,30 @@ impl Renderer {
                             cascades = Some(c);
                         }
                     }
-                    LightKind::Point | LightKind::Spot if n < MAX_LIGHTS => {
-                        frame.lights[n] = GpuLight {
+                    LightKind::Point | LightKind::Spot if l.intensity > 0.0 && l.range > 0.0 => {
+                        // Its strength by how large its reach looks from here. One that reaches
+                        // nothing in the picture comes after all that do, and still gets a place
+                        // when there is one (a mirror may show what it lights). Both eyes rank
+                        // alike, so neither tests its own frustum.
+                        let near = (l.range / eye.distance(pos).max(l.range)).powi(2);
+                        let seen = !one_view || shadow::sphere_in_frustum(&planes, pos, l.range);
+                        let matters = l.intensity * color.max_element() * near * if seen { 1.0 } else { 1e-6 };
+                        let lamp = GpuLight {
                             pos_range: pos.extend(l.range).into(),
                             color_intensity: color.extend(l.intensity).into(),
                             dir_cos: dir.extend(l.spot_angle_deg.to_radians().cos()).into(),
                             kind: [if l.kind == LightKind::Point { 1.0 } else { 2.0 }, 0.0, 0.0, 0.0],
                         };
-                        n += 1;
+                        lamps.push((matters, lamp));
                     }
                     _ => {}
                 }
+            }
+            let skipped = keep_brightest(&mut lamps, MAX_LIGHTS);
+            self.lights_skipped = skipped as u32;
+            let n = lamps.len();
+            for (slot, (_, lamp)) in frame.lights.iter_mut().zip(&lamps) {
+                *slot = *lamp;
             }
             frame.counts[0] = n as u32;
             // Which point and spot lights reach each instance, as bits: a surface is lit only by
@@ -2805,6 +2851,7 @@ impl Renderer {
                 stats.triangles += (model.parts[b.part as usize].index_count / 3) as u64 * d.count as u64;
             }
             stats.culled = s.instances.len() as u32 - stats.instances;
+            stats.lights_skipped = self.lights_skipped;
             // Sky last: it sits at the far plane, so it only shades pixels nothing covered.
             if !passthrough {
                 pass.set_pipeline(&self.pipes.sky);
@@ -3983,6 +4030,20 @@ fn figure_uniform(f: &FigureLight, fwd: Vec3, sun: Option<Vec3>) -> GpuFigure {
         rim_dir: rim.extend(f.rim.max(0.0)).into(),
         rim_color: [f.rim_color[0], f.rim_color[1], f.rim_color[2], 0.0],
     }
+}
+
+/// Keeps the `max` lights that matter most, in the order they were in (so a world with room for
+/// all of them draws exactly as it did), and returns how many were left out.
+fn keep_brightest(lamps: &mut Vec<(f32, GpuLight)>, max: usize) -> usize {
+    let skipped = lamps.len().saturating_sub(max);
+    if skipped > 0 {
+        let mut order: Vec<usize> = (0..lamps.len()).collect();
+        order.sort_by(|&a, &b| lamps[b].0.total_cmp(&lamps[a].0).then(a.cmp(&b)));
+        order.truncate(max);
+        order.sort_unstable();
+        *lamps = order.into_iter().map(|i| lamps[i]).collect();
+    }
+    skipped
 }
 
 #[cfg(test)]

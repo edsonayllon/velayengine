@@ -32,5 +32,10 @@ basisu_c_sys = { version = "0.9.1", optional = true }
 # Decode KTX2 (Basis Universal) textures in glTF: what XR runtimes' controller models use.
 ktx2 = ["dep:basisu_c_sys"]
 
+# Mesh simplification (C++), for a model's levels of detail. Native only: it doesn't compile for the
+# web, where models draw at full detail.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+meshopt = "0.7"
+
 [dev-dependencies]
 serde_json.workspace = true

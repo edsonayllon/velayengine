@@ -77,6 +77,9 @@ pub(crate) struct GpuPart {
     /// Some of this part's vertices have morph deltas (it reads `GpuModel::morph`).
     pub morphed: bool,
     pub material: PartMaterial,
+    /// Its coarser versions, finest first: where each is in [`GpuModel::parts`], and how far it
+    /// strays from this one in the model's units (see `lod`).
+    pub levels: Vec<(u16, f32)>,
 }
 
 /// Where a model's morph target deltas live in the shared morph buffer.
@@ -106,7 +109,11 @@ pub(crate) struct GpuModel {
     pub vertices: wgpu::Buffer,
     pub skin_vertices: Option<wgpu::Buffer>,
     pub indices: wgpu::Buffer,
+    /// The model's parts, then every part's coarser levels: the same vertices and material, fewer
+    /// triangles.
     pub parts: Vec<GpuPart>,
+    /// How many of `parts` are the model itself; the rest are levels.
+    pub full_parts: usize,
     /// Local bounds (rest pose for skinned models).
     pub bounds: (Vec3, Vec3),
     pub skin: Option<SkinInfo>,
@@ -797,7 +804,32 @@ impl Resources {
                     set,
                     subsurface: a.subsurface,
                 },
+                levels: Vec::new(),
             });
+        }
+        // Levels of detail, for models from files: a mesh the game builds may change every frame,
+        // and simplifying it each time would cost more than drawing it.
+        let full_parts = parts.len();
+        if from_asset {
+            let meshes: Vec<&MeshData> = data.parts.iter().map(|p| &p.mesh).collect();
+            for (pi, levels) in crate::lod::levels_of(&meshes).into_iter().enumerate() {
+                for level in levels {
+                    let Ok(at) = u16::try_from(parts.len()) else { break };
+                    let full = &parts[pi];
+                    let part = GpuPart {
+                        first_index: indices.len() as u32,
+                        index_count: level.indices.len() as u32,
+                        base_vertex: full.base_vertex,
+                        skinned: full.skinned,
+                        morphed: full.morphed,
+                        material: full.material.clone(),
+                        levels: Vec::new(),
+                    };
+                    indices.extend_from_slice(&level.indices);
+                    parts.push(part);
+                    parts[pi].levels.push((at, level.error));
+                }
+            }
         }
         if !lo.x.is_finite() {
             lo = Vec3::ZERO;
@@ -840,6 +872,7 @@ impl Resources {
             skin_vertices,
             indices: index_buf,
             parts,
+            full_parts,
             bounds: (lo, hi),
             skin,
             morph,

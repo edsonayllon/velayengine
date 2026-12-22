@@ -3,7 +3,7 @@
 // (Prefixed with common.wgsl at build time.)
 
 const PI: f32 = 3.14159265;
-const MAX_LIGHTS: u32 = 16u;
+const MAX_LIGHTS: u32 = 24u;
 
 struct Light {
     pos_range: vec4f,       // xyz position, w range

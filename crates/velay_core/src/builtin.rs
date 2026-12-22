@@ -903,6 +903,12 @@ pub struct Environment {
     /// scene: for tools that measure what a frame costs while the view moves.
     #[serde(skip_serializing_if = "is_true")]
     pub still_frames: bool,
+    /// How far a distant model's surface may stray from its full shape, in pixels, before it is
+    /// drawn with more triangles. Models from files get coarser levels when they load, and each
+    /// is drawn at the coarsest one whose difference stays under this. 0 always draws every
+    /// triangle; 1 to 2 saves more where triangles are the cost.
+    #[serde(skip_serializing_if = "is_lod_default")]
+    pub lod_pixels: f32,
     /// Passthrough only, on a headset whose cameras the game may read: the real room blurred
     /// away from a point of focus, as a camera's shallow depth of field does (see [`RoomBlur`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1066,10 +1072,17 @@ impl Default for Environment {
             soft_shadows: true,
             edge_samples: 4,
             still_frames: true,
+            lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
             room_blur: None,
         }
     }
+}
+
+/// [`Environment::lod_pixels`] unless a world says otherwise: under a pixel, so it doesn't show.
+const DEFAULT_LOD_PIXELS: f32 = 0.6;
+fn is_lod_default(v: &f32) -> bool {
+    *v == DEFAULT_LOD_PIXELS
 }
 
 fn is_true(v: &bool) -> bool {
