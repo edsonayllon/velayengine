@@ -291,6 +291,11 @@ final class GameView: UIView {
         set {}
     }
 
+    // A three-finger swipe turns the page of a list that is longer than the screen.
+    override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        velayAccessibilityScroll(direction) { x, y in velay_embed_accessibility_scroll(game, x, y) != 0 }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         if !started, window != nil, bounds.width > 0 {
@@ -390,6 +395,8 @@ final class VelayServices {
     private let cloud = NSUbiquitousKeyValueStore.default
     /// Consumables the game hasn't finished: its server checks the receipt and grants them first.
     private var unfinished: [UInt64: StoreKit.Transaction] = [:]
+    /// Products whose purchase the App Store hasn't answered yet.
+    private var buying: Set<String> = []
     /// The Sign in with Apple request in flight.
     private var appleSignIn: VelayAppleSignIn?
 
@@ -441,7 +448,14 @@ final class VelayServices {
             let ids = r["ids"] as? [String] ?? []
             Task { await loadProducts(ids) }
         case "purchase":
-            if let id = r["product"] as? String { Task { await purchase(id) } }
+            // One sheet at a time for a product: asked again while the first request is still open
+            // (a game may give up waiting before the player does), the first one's answer serves both.
+            if let id = r["product"] as? String, buying.insert(id).inserted {
+                Task {
+                    await purchase(id)
+                    buying.remove(id)
+                }
+            }
         case "sign_in":
             switch r["provider"] as? String {
             case "apple":
@@ -462,8 +476,17 @@ final class VelayServices {
             }
         case "restore":
             Task {
-                try? await AppStore.sync()
-                await sendOwned(restored: true)
+                // A sync that didn't happen is not an answer: "nothing to restore" would tell someone
+                // with no network that their purchase is gone.
+                var problem: String?
+                do {
+                    try await AppStore.sync()
+                } catch StoreKitError.userCancelled {
+                    problem = "cancelled"
+                } catch {
+                    problem = "failed"
+                }
+                await sendOwned(restored: true, problem: problem)
             }
         case "cloud":
             if let values = r["values"] as? [String: Any] { pushCloud(values) }
@@ -596,12 +619,14 @@ final class VelayServices {
                         "transaction": String(t.id), "receipt": receipt, "store": "app_store"])
     }
 
-    private func sendOwned(restored: Bool) async {
+    private func sendOwned(restored: Bool, problem: String? = nil) async {
         var owned: [String] = []
         for await e in Transaction.currentEntitlements {
             if case .verified(let t) = e, t.revocationDate == nil { owned.append(t.productID) }
         }
-        results.append(["type": "owned", "owned": owned, "restored": restored])
+        var said: [String: Any] = ["type": "owned", "owned": owned, "restored": restored]
+        if let problem { said["problem"] = problem }
+        results.append(said)
     }
 
     private func pushCloud(_ values: [String: Any]) {
@@ -626,6 +651,23 @@ final class VelayAccessibleElement: UIAccessibilityElement {
     }
 }
 
+/// Turns a page for VoiceOver and tells it the screen changed. Up and down name the way the content
+/// is read on, left and right the way the fingers move, as UIKit has them.
+func velayAccessibilityScroll(_ direction: UIAccessibilityScrollDirection, turn: (Float, Float) -> Bool) -> Bool {
+    let moved: Bool
+    switch direction {
+    case .down: moved = turn(0, 1)
+    case .up: moved = turn(0, -1)
+    case .left: moved = turn(1, 0)
+    case .right: moved = turn(-1, 0)
+    case .next: moved = turn(0, 1) || turn(1, 0)
+    case .previous: moved = turn(0, -1) || turn(-1, 0)
+    @unknown default: moved = false
+    }
+    if moved { UIAccessibility.post(notification: .pageScrolled, argument: nil) }
+    return moved
+}
+
 /// The game's VoiceOver tree (`velay_embed_accessibility`) as accessibility elements of `view`.
 func velayAccessibilityElements(in view: UIView, game: UnsafeMutableRawPointer?, scale: CGFloat) -> [Any] {
     guard let game, let raw = velay_embed_accessibility(game, Float(scale)),
@@ -636,6 +678,7 @@ func velayAccessibilityElements(in view: UIView, game: UnsafeMutableRawPointer?,
         let e = VelayAccessibleElement(accessibilityContainer: view)
         e.accessibilityLabel = item["label"] as? String
         e.accessibilityTraits = (item["role"] as? String) == "button" ? .button : .staticText
+        if item["enabled"] as? Bool == false { e.accessibilityTraits.insert(.notEnabled) }
         e.accessibilityFrameInContainerSpace = CGRect(x: f[0], y: f[1], width: f[2], height: f[3])
         e.center = CGPoint(x: (f[0] + f[2] / 2) * Double(scale), y: (f[1] + f[3] / 2) * Double(scale))
         e.tap = { p in
@@ -832,6 +875,14 @@ final class GameView: UIView {
         set {}
     }
 
+    override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        velayAccessibilityScroll(direction) { x, y in
+            var moved = false
+            VelayGame.shared.with { moved = velay_embed_accessibility_scroll($0, x, y) != 0 }
+            return moved
+        }
+    }
+
     deinit { link?.invalidate() }
 }
 
@@ -1014,6 +1065,7 @@ float velay_embed_frame_rate(void *game);
 void velay_embed_set_safe_area(void *game, float top, float right, float bottom, float left);
 void velay_embed_set_active(void *game, uint32_t active);
 const char *velay_embed_accessibility(void *game, float scale);
+uint32_t velay_embed_accessibility_scroll(void *game, float x, float y);
 int velay_embed_render_eye(void *game, void *texture, const float *eye, float left, float right, float top,
                            float bottom, uint32_t width, uint32_t height, uint32_t pixel_format);
 "#;

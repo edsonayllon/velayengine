@@ -23,6 +23,7 @@
 //! void  velay_embed_set_safe_area(void *h, float top, float right, float bottom, float left);  // pixels
 //! void  velay_embed_set_active(void *h, uint32_t active);  // 0 leaving the foreground, 1 back
 //! const char *velay_embed_accessibility(void *h);  // the VoiceOver tree (JSON)
+//! uint32_t velay_embed_accessibility_scroll(void *h, float x, float y);  // turns a page; 1 if it moved
 //! const char *velay_embed_store_take(void *h);   // store, cloud and haptic requests (JSON)
 //! void  velay_embed_store_result(void *h, const char *json);  // StoreKit / iCloud results
 //! ```
@@ -263,7 +264,29 @@ impl Embedded {
         }
     }
 
-    /// The VoiceOver tree of the screen UI as JSON: `[{entity, label, role, frame}]` in points
+    /// Turns a scrolling page for a screen reader (`velay_ui::page_scroll`). False when nothing on
+    /// screen can move that way.
+    pub fn accessibility_scroll(&mut self, toward: [f32; 2]) -> bool {
+        self.woken();
+        let screen = self.input.screen;
+        let layout = velay_sim::ui_layout(&mut self.session.world, [screen.0, screen.1]);
+        let Some((e, to)) = velay_ui::page_scroll(&self.session.world, &layout, toward) else { return false };
+        // Through ops, as the text size is, so a recording replays it.
+        let op = serde_json::json!({"op": "patch", "entity": e, "component": "UiScroll", "value": {"offset": to}});
+        match serde_json::from_value::<velay_core::Op>(op).map(|op| self.session.host_ops(&[op])) {
+            Ok(Ok(_)) => true,
+            Ok(Err(err)) => {
+                log::warn!("couldn't turn the page: {err:#}");
+                false
+            }
+            Err(err) => {
+                log::warn!("couldn't build the page turn's op: {err}");
+                false
+            }
+        }
+    }
+
+    /// The VoiceOver tree of the screen UI as JSON: `[{entity, label, role, frame, enabled}]` in points
     /// (pixels divided by `scale`).
     pub fn accessibility(&mut self, scale: f32) -> *const c_char {
         let screen = self.input.screen;
@@ -272,7 +295,7 @@ impl Embedded {
         let tree: Vec<serde_json::Value> = velay_ui::accessibility(&self.session.world, &layout)
             .into_iter()
             .map(|a| {
-                serde_json::json!({"entity": a.entity, "label": a.label, "role": a.role,
+                serde_json::json!({"entity": a.entity, "label": a.label, "role": a.role, "enabled": a.enabled,
                 "frame": [a.frame[0] / s, a.frame[1] / s, a.frame[2] / s, a.frame[3] / s]})
             })
             .collect();
@@ -555,6 +578,18 @@ pub unsafe fn frame_rate_raw(h: *mut c_void) -> f32 {
 pub unsafe fn set_text_scale_raw(h: *mut c_void, scale: f32) {
     // SAFETY: caller guarantee; null is ignored.
     unsafe { with(h, |e| e.set_text_scale(scale)) }
+}
+
+/// C entry: [`Embedded::accessibility_scroll`]. 1 when a page turned.
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn accessibility_scroll_raw(h: *mut c_void, x: f32, y: f32) -> u32 {
+    // SAFETY: caller guarantee; null is ignored.
+    match unsafe { h.cast::<Embedded>().as_mut() } {
+        Some(e) => e.accessibility_scroll([x, y]) as u32,
+        None => 0,
+    }
 }
 
 /// C entry: [`Embedded::accessibility`]. The string stays valid until the next call.

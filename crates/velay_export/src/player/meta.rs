@@ -452,7 +452,9 @@ impl MetaStore {
                 .collect()
         };
         log::info!("Meta purchases from {source}: {} owned", owned.len());
-        Some(StoreResult::Owned { owned, restored, cached })
+        // The device's record without the purchase is no proof there was none to restore.
+        let problem = (restored && cached).then(|| "failed".to_string());
+        Some(StoreResult::Owned { owned, restored, cached, problem })
     }
 
     fn now(&self) -> f64 {

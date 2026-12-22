@@ -992,6 +992,21 @@ macro_rules! entry_points {
             unsafe { $crate::player::embed::accessibility_raw(handle, scale) }
         }
 
+        /// Turns a scrolling page for a screen reader, toward content further right (`x` 1) or
+        /// down (`y` 1); 1 when one moved.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_accessibility_scroll(
+            handle: *mut ::std::ffi::c_void,
+            x: f32,
+            y: f32,
+        ) -> u32 {
+            unsafe { $crate::player::embed::accessibility_scroll_raw(handle, x, y) }
+        }
+
         /// Advances the game without drawing the window (the immersive space draws the eyes).
         ///
         /// # Safety

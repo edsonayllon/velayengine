@@ -48,6 +48,11 @@ pub enum StoreResult {
         restored: bool,
         #[serde(default)]
         cached: bool,
+        /// Why a restore didn't reach the store: `cancelled` (the player backed out of signing
+        /// in) or `failed`. With nothing owned, `Store.status` then reads `"cancelled restore"`
+        /// or `"failed restore"` and not `"restored 0"`, which says there was nothing to find.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        problem: Option<String>,
     },
     /// The store's verdict on whether this player may run the app (Quest requires the check).
     /// `limited`: no verdict for now (no answer in time, a network error, an SDK that didn't
@@ -314,7 +319,7 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                                "receipt": receipt, "store": store}),
                     ));
                 }
-                StoreResult::Owned { owned: o, restored, cached } => {
+                StoreResult::Owned { owned: o, restored, cached, problem } => {
                     if !cached {
                         owned = o;
                         listed = true;
@@ -322,8 +327,12 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                         owned = o;
                     }
                     if restored {
-                        status = format!("restored {}", owned.len());
-                        events.push(("restored".into(), Some(e), json!({"owned": owned})));
+                        let problem = problem.filter(|_| owned.is_empty());
+                        status = match &problem {
+                            Some(why) => format!("{why} restore"),
+                            None => format!("restored {}", owned.len()),
+                        };
+                        events.push(("restored".into(), Some(e), json!({"owned": owned, "problem": problem})));
                     }
                 }
                 StoreResult::Entitlement { entitled, limited, reason } => {
@@ -615,6 +624,14 @@ mod tests {
         let (_, events) = pump(&mut w, &mut host, &mut st);
         assert_eq!(events[0].0, "restored");
         assert_eq!(w.get::<CloudSave>(e).unwrap().values["level"], 9);
+        // A restore that never reached the store says so, unless the device knows of the purchase.
+        host.push_json(r#"{"type":"owned","owned":["unlock"],"restored":true,"problem":"failed"}"#);
+        pump(&mut w, &mut host, &mut st);
+        assert_eq!(w.get::<Store>(e).unwrap().status, "restored 1");
+        host.push_json(r#"{"type":"owned","owned":[],"restored":true,"problem":"failed"}"#);
+        let (_, events) = pump(&mut w, &mut host, &mut st);
+        assert_eq!(w.get::<Store>(e).unwrap().status, "failed restore");
+        assert_eq!(events[0].2["problem"], "failed");
         // Nothing new: nothing pushed, no ops.
         let (ops, _) = pump(&mut w, &mut host, &mut st);
         assert!(ops.is_empty());

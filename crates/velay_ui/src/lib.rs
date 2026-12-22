@@ -1137,10 +1137,13 @@ pub struct AccessibleElement {
     pub role: &'static str,
     /// Where it is on screen, in pixels `[x, y, w, h]`; activating it taps the centre.
     pub frame: [f32; 4],
+    /// False for a button that can't be pressed now: it is read out as dimmed, so a listener knows
+    /// it is there.
+    pub enabled: bool,
 }
 
 /// The screen's accessibility tree, in reading order (top to bottom, then left to right): every
-/// drawn, enabled button (by its `label`, else the text inside it) and every text that isn't part of one.
+/// drawn button (by its `label`, else the text inside it) and every text that isn't part of one.
 pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
     let buttons = world.view::<UiButton>();
     let texts = world.view::<UiText>();
@@ -1149,9 +1152,6 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
     for el in layout.elements.iter().filter(|el| shown(el)) {
         let e = el.entity;
         if let Some(b) = buttons.get(e) {
-            if !b.enabled {
-                continue;
-            }
             // The button's words: its label, its own text, else the first text inside it, else its
             // action.
             let inner = layout
@@ -1164,7 +1164,11 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
                 .or_else(|| texts.get(e).filter(|t| !t.text.is_empty()).map(|t| t.text.clone()))
                 .or(inner)
                 .unwrap_or_else(|| b.action.clone());
-            out.push(AccessibleElement { entity: e, label, role: "button", frame: el.rect });
+            // A disabled button with no words of any kind has nothing to tell.
+            if !b.enabled && label.is_empty() {
+                continue;
+            }
+            out.push(AccessibleElement { entity: e, label, role: "button", frame: el.rect, enabled: b.enabled });
         } else if let Some(t) = texts.get(e)
             && !t.text.is_empty()
             && layout.up(e, |a| a != e && buttons.contains(a)).is_none()
@@ -1174,6 +1178,7 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
                 label: t.text.replace('\n', " "),
                 role: "text",
                 frame: el.text_rect.unwrap_or(el.rect),
+                enabled: true,
             });
         }
     }
@@ -1182,6 +1187,27 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
         (row(a.frame), a.frame[0] as i64, a.entity).cmp(&(row(b.frame), b.frame[0] as i64, b.entity))
     });
     out
+}
+
+/// Where a screen reader's request to scroll by a page leads: the viewport it moves and that
+/// viewport's new `UiScroll::offset`. `toward` is `[1, 0]` for content further right, `[0, 1]` for
+/// content further down, and the opposites. The topmost drawn viewport that can still move that
+/// way answers; `None` when none can. A little of the page before stays in view.
+pub fn page_scroll(world: &World, layout: &Layout, toward: [f32; 2]) -> Option<(EntityId, [f32; 2])> {
+    let scrolls = world.view::<velay_core::UiScroll>();
+    layout.elements.iter().rev().filter(|el| el.drawn()).find_map(|el| {
+        let s = scrolls.get(el.entity)?;
+        let limit = scroll_limit(el, layout.unit);
+        let mut to = s.offset;
+        for (axis, on) in [(0, s.horizontal), (1, s.vertical)] {
+            if on {
+                let page = el.rect[2 + axis] / layout.unit * 0.85;
+                to[axis] = (s.offset[axis] + toward[axis] * page).clamp(0.0, limit[axis]);
+            }
+        }
+        let moved = (to[0] - s.offset[0]).abs().max((to[1] - s.offset[1]).abs());
+        (moved > 0.5).then_some((el.entity, to))
+    })
 }
 
 /// The furthest a scroll viewport's offset can go on each axis, in UI units.
@@ -1796,6 +1822,38 @@ mod tests {
         let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
         let said: Vec<String> = accessibility(&w, &l).into_iter().map(|a| a.label).collect();
         assert_eq!(said, ["Item 4, locked", "Item 5", "Play"]);
+    }
+
+    #[test]
+    fn a_disabled_button_is_read_out_as_dimmed() {
+        let w = world(serde_json::json!([
+            {"op": "spawn", "name": "on", "components": {"UiPanel": {"anchor": "top", "size": [60, 60]}, "UiButton": {"action": "a", "label": "Open"}}},
+            {"op": "spawn", "name": "off", "components": {"UiPanel": {"anchor": "center", "size": [60, 60]}, "UiButton": {"action": "b", "label": "Not yet", "enabled": false}}},
+            {"op": "spawn", "name": "blank", "components": {"UiPanel": {"anchor": "bottom", "size": [60, 60]}, "UiButton": {"enabled": false}}}
+        ]));
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let said: Vec<_> = accessibility(&w, &l).into_iter().map(|a| (a.label, a.enabled)).collect();
+        assert_eq!(said, [("Open".to_string(), true), ("Not yet".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_screen_reader_turns_a_scrolling_page() {
+        let at = |offset: f32| {
+            let w = world(serde_json::json!([
+                {"op": "spawn", "name": "list", "components": {
+                    "UiPanel": {"anchor": "top_left", "size": [200, 100]}, "UiScroll": {"offset": [0, offset]}}},
+                {"op": "spawn", "name": "rows", "components": {
+                    "UiPanel": {"anchor": "top_left", "size": [200, 250]}, "Parent": {"entity": "list"}}}
+            ]));
+            let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+            move |toward| page_scroll(&w, &l, toward).map(|(_, to)| to[1])
+        };
+        assert_eq!(at(0.0)([0.0, 1.0]), Some(85.0));
+        assert_eq!(at(85.0)([0.0, 1.0]), Some(150.0), "the last page stops at the end");
+        assert_eq!(at(150.0)([0.0, 1.0]), None, "and there is none after it");
+        assert_eq!(at(150.0)([0.0, -1.0]), Some(65.0));
+        assert_eq!(at(0.0)([0.0, -1.0]), None);
+        assert_eq!(at(0.0)([1.0, 0.0]), None, "it doesn't scroll sideways");
     }
 
     #[test]
