@@ -19,6 +19,7 @@ use velay_core::{Net, NetReply, NetRequest, Op, World};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
+mod preferences;
 mod save;
 #[cfg(target_arch = "wasm32")]
 mod web;

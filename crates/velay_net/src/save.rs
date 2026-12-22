@@ -15,6 +15,9 @@ pub struct SaveFile {
     /// with [`SaveFile::for_game`]).
     data_root: Option<PathBuf>,
     seen: Option<BTreeMap<String, Value>>,
+    /// The preferences [`LocalSave::preferences`] are kept in: the app's own, or a named set
+    /// ([`SaveFile::with_preferences`]).
+    preferences: Option<String>,
     /// A fixed install id instead of a random one (playtests: the same script, the same world).
     fixed_id: Option<String>,
 }
@@ -28,13 +31,19 @@ impl SaveFile {
         if let Some(dir) = path.as_deref().and_then(Path::parent) {
             velay_assets::set_user_root(dir.join("user"));
         }
-        SaveFile { path, data_root: None, seen: None, fixed_id: None }
+        SaveFile { path, data_root: None, seen: None, preferences: None, fixed_id: None }
     }
 
     /// A fresh install every time, kept in memory, with this install id: what a deterministic
     /// playtest of a game with a `LocalSave` runs on.
     pub fn ephemeral(install_id: &str) -> SaveFile {
-        SaveFile { path: None, data_root: None, seen: None, fixed_id: Some(install_id.into()) }
+        SaveFile { path: None, data_root: None, seen: None, preferences: None, fixed_id: Some(install_id.into()) }
+    }
+
+    /// Keeps [`LocalSave::preferences`] in the set named `suite` instead of the app's own (tests).
+    pub fn with_preferences(mut self, suite: &str) -> SaveFile {
+        self.preferences = Some(suite.into());
+        self
     }
 
     /// The save for game `name` in the platform's per-user data folder:
@@ -86,6 +95,10 @@ impl SaveFile {
                     }
                 }
             }
+            let kept = self.preferences_of(&save);
+            if !kept.is_empty() {
+                values.extend(crate::preferences::read(self.preferences.as_deref(), kept));
+            }
             let install_id = match (values.get(INSTALL_KEY).and_then(Value::as_str), &self.fixed_id) {
                 (_, Some(fixed)) => fixed.clone(),
                 (Some(id), None) if !id.is_empty() => id.to_string(),
@@ -100,7 +113,7 @@ impl SaveFile {
             }];
             // A save kept in files of its own has nothing else to change for a long while: a new
             // install id goes to the save file on the next write rather than waiting for one.
-            if !had_id && !files_of(&save).is_empty() {
+            if !had_id && !(files_of(&save).is_empty() && kept.is_empty()) {
                 values.remove(INSTALL_KEY);
             }
             self.seen = Some(values);
@@ -127,8 +140,15 @@ impl SaveFile {
                     }
                 }
             }
+            let kept = self.preferences_of(&save);
+            for name in kept.iter().filter(|name| seen.get(*name) != save.values.get(*name)) {
+                crate::preferences::write(self.preferences.as_deref(), name, save.values.get(name));
+            }
             let rest = |m: &BTreeMap<String, Value>| -> BTreeMap<String, Value> {
-                m.iter().filter(|(k, _)| !files.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+                m.iter()
+                    .filter(|(k, _)| !files.contains(k) && !kept.contains(k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
             };
             let mine = rest(&save.values);
             if rest(&seen) != mine
@@ -140,6 +160,13 @@ impl SaveFile {
             self.seen = Some(save.values);
         }
         Vec::new()
+    }
+
+    /// The keys kept in the platform's preferences: none where there are no preferences, nor for
+    /// a save in memory only (a playtest must not read or change the player's).
+    fn preferences_of<'a>(&self, save: &'a LocalSave) -> &'a [String] {
+        let on = cfg!(target_vendor = "apple") && (self.path.is_some() || self.preferences.is_some());
+        if on { &save.preferences } else { &[] }
     }
 
     /// Moves the save into `folder` of the platform's data folder (`for_game` saves only).
@@ -404,6 +431,64 @@ mod tests {
         w.insert(e, s);
         f.pump(&mut w);
         assert_eq!(read("progress.json.bak").as_deref(), Some(progress));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Keys an earlier native build kept in its preferences: read and written there, not in the
+    /// save file, and a removed key is a removed preference.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn keeps_named_keys_in_the_platforms_preferences() {
+        let suite = format!("velay.test.preferences.{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("velay_save_prefs_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let bytes = json!({"$data": "AQID"});
+        for (key, value) in [
+            ("soundOn", json!(false)),
+            ("ink", json!("forest")),
+            ("palettes", json!({"slate": "dawn"})),
+            ("owned", json!(["a", "b"])),
+            ("count", json!(3)),
+            ("volume", json!(0.25)),
+            ("blob", bytes.clone()),
+            ("private", json!("not asked for")),
+        ] {
+            crate::preferences::write(Some(&suite), key, Some(&value));
+        }
+        let named: Vec<String> =
+            ["soundOn", "ink", "palettes", "owned", "count", "volume", "blob", "missing"].map(String::from).into();
+        let open = |w: &mut World| {
+            let e = w.spawn();
+            w.insert(e, LocalSave { preferences: named.clone(), ..Default::default() });
+            let mut f = SaveFile::at(Some(dir.join("save.json"))).with_preferences(&suite);
+            f.pump(w);
+            (e, f)
+        };
+        let mut w = World::new();
+        let (e, mut f) = open(&mut w);
+        let mut s = w.get::<LocalSave>(e).unwrap();
+        assert_eq!(s.values["soundOn"], json!(false), "a switch is a boolean, not a number");
+        assert_eq!(s.values["ink"], "forest");
+        assert_eq!(s.values["palettes"], json!({"slate": "dawn"}));
+        assert_eq!(s.values["owned"], json!(["a", "b"]));
+        assert_eq!((s.values["count"].clone(), s.values["volume"].clone()), (json!(3), json!(0.25)));
+        assert_eq!(s.values["blob"], bytes);
+        assert!(!s.values.contains_key("missing") && !s.values.contains_key("private"));
+
+        s.values.insert("soundOn".into(), json!(true));
+        s.values.remove("ink");
+        s.values.insert("score".into(), json!(9));
+        w.insert(e, s);
+        f.pump(&mut w);
+        let disk = std::fs::read_to_string(dir.join("save.json")).unwrap();
+        assert!(disk.contains("score") && !disk.contains("soundOn"), "{disk}");
+        let mut again = World::new();
+        let (e, _) = open(&mut again);
+        let s = again.get::<LocalSave>(e).unwrap();
+        assert_eq!(s.values["soundOn"], json!(true));
+        assert!(!s.values.contains_key("ink"), "a removed key is a removed preference");
+        assert_eq!(s.values["score"], 9);
+        crate::preferences::forget(&suite);
         std::fs::remove_dir_all(dir).ok();
     }
 
