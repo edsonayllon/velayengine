@@ -826,3 +826,93 @@ fn a_trackpads_pan_scrolls_a_viewport_as_the_wheel_does() {
     tick(&mut w, &mut s, vec![pan], &[]);
     assert_eq!(offset(&w), [0.0, 120.0]);
 }
+
+/// A finger on the level grid at these heights, a tick each; the last lets go.
+fn swipe(w: &mut World, s: &mut Schedule, ys: &[f32]) -> Vec<Event> {
+    let mut ev = Vec::new();
+    for (i, y) in ys.iter().enumerate() {
+        let phase = match i {
+            0 => PointerPhase::Down,
+            _ if i + 1 == ys.len() => PointerPhase::Up,
+            _ => PointerPhase::Held,
+        };
+        ev.extend(tick(w, s, vec![Pointer::at(0, PointerKind::Touch, phase, [80.0, *y])], &[]));
+    }
+    ev
+}
+
+/// A flicked list glides on after the finger, slowing evenly to a stop; one let go at rest stays.
+#[test]
+fn a_flick_leaves_a_list_gliding_to_a_stop() {
+    let (mut w, mut s) = new_world();
+    level_grid(&mut w);
+    swipe(&mut w, &mut s, &[500.0, 480.0, 460.0, 440.0, 420.0, 420.0]);
+    let mut last = offset(&w)[1];
+    assert!((last - 80.0).abs() < 1e-3, "the finger's own way: {last}");
+    let (mut step, mut ticks) = (f32::MAX, 0);
+    loop {
+        tick(&mut w, &mut s, vec![], &[]);
+        let o = offset(&w)[1];
+        if o == last {
+            break;
+        }
+        assert!(o > last && o - last < step, "each step onward and shorter: {} after {step}", o - last);
+        (step, last, ticks) = (o - last, o, ticks + 1);
+    }
+    assert!(last > 300.0 && (60..300).contains(&ticks), "glided to {last} in {ticks} ticks");
+
+    // The finger rests before it lifts: nothing glides.
+    swipe(&mut w, &mut s, &[500.0, 460.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0]);
+    let o = offset(&w)[1];
+    tick(&mut w, &mut s, vec![], &[]);
+    assert_eq!(offset(&w)[1], o);
+}
+
+/// A touch on a gliding list stops it and presses nothing; the next touch presses.
+#[test]
+fn a_touch_catches_a_gliding_list() {
+    let (mut w, mut s) = new_world();
+    level_grid(&mut w);
+    swipe(&mut w, &mut s, &[500.0, 470.0, 440.0, 410.0, 380.0]);
+    for _ in 0..10 {
+        tick(&mut w, &mut s, vec![], &[]);
+    }
+    let ev = tap_at(&mut w, &mut s, [80.0, 320.0]);
+    let o = offset(&w)[1];
+    assert!(!kinds(&ev).contains(&"ui_click") && !kinds(&ev).contains(&"tap"), "caught, not pressed");
+    for _ in 0..5 {
+        tick(&mut w, &mut s, vec![], &[]);
+    }
+    assert_eq!(offset(&w)[1], o, "and it stays");
+    // On the middle of a tile, wherever the list stopped.
+    let y = 40.0 + 10.0 + 30.0 + ((o + 200.0) / 68.0).ceil() * 68.0 - o;
+    assert!(kinds(&tap_at(&mut w, &mut s, [80.0, y])).contains(&"ui_click"));
+}
+
+/// Pulled or flicked past an end, a list stretches less than the finger moves and comes back to
+/// the end exactly.
+#[test]
+fn a_list_stretches_past_its_ends_and_springs_back() {
+    let (mut w, mut s) = new_world();
+    level_grid(&mut w);
+    let pull = |phase, y| vec![Pointer::at(0, PointerKind::Touch, phase, [80.0, y])];
+    tick(&mut w, &mut s, pull(PointerPhase::Down, 200.0), &[]);
+    for i in 1..=20 {
+        tick(&mut w, &mut s, pull(PointerPhase::Held, 200.0 + i as f32 * 10.0), &[]);
+    }
+    let o = offset(&w)[1];
+    assert!((-110.0..-60.0).contains(&o), "200 px pulled it {o}");
+    // A cancelled touch lets go of it too.
+    for _ in 0..90 {
+        tick(&mut w, &mut s, vec![], &[]);
+        assert!(offset(&w)[1] <= 0.0, "no overshoot");
+    }
+    assert_eq!(offset(&w)[1], 0.0);
+    swipe(&mut w, &mut s, &[200.0, 260.0, 320.0, 380.0, 440.0]);
+    let mut least = 0.0f32;
+    for _ in 0..120 {
+        tick(&mut w, &mut s, vec![], &[]);
+        least = least.min(offset(&w)[1]);
+    }
+    assert!(least < -60.0 && offset(&w)[1] == 0.0, "flung to {least}, back to {}", offset(&w)[1]);
+}

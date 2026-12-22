@@ -45,6 +45,19 @@ const DRAG_SLOP: f32 = 8.0;
 /// pulling a trigger rocks the controller, and at a metre a pixel slop is a few millimetres. A
 /// controller's tap slop as tuned on a Quest 3.
 pub const XR_PRESS_SLOP_DEG: f32 = 1.5;
+// How a list moves under a finger and after it, as lists on iOS do. Speeds are UI units a second.
+/// How fast a flicked list slows: iOS's normal rate keeps 0.998 of its speed each millisecond.
+const GLIDE_SLOWS: f32 = 2.002;
+/// Let go slower than this, a list stays where it is; it stops gliding at a third of it.
+const GLIDE_FROM: f32 = 36.0;
+const GLIDE_MOST: f32 = 9000.0;
+/// The speed let go at is the finger's over this last while (seconds): one that rests before it
+/// lifts leaves the list still.
+const FLICK_S: f64 = 0.08;
+/// Past its end a list gives this share of the finger's way at first, and less the further.
+const STRETCH: f32 = 0.55;
+/// The spring that brings it back (radians a second, no overshoot).
+const RETURN: f32 = 11.0;
 const NAV: [(&str, [f32; 2]); 4] =
     [("ui_up", [0.0, -1.0]), ("ui_down", [0.0, 1.0]), ("ui_left", [-1.0, 0.0]), ("ui_right", [1.0, 0.0])];
 /// How far one `ui_left` or `ui_right` moves a focused slider, as a share of its track.
@@ -103,6 +116,8 @@ struct Press {
     /// The scroll viewport the press started in, if any.
     scroll: Option<EntityId>,
     dragged: bool,
+    /// Where a finger that may flick a list has been this last while, and when.
+    trail: Vec<(f64, [f32; 2])>,
     /// The slider this press moves, if it began on one.
     slider: Option<EntityId>,
     /// An XR aim ray's direction when it pressed; `None` for other pointers. While the ray stays
@@ -112,12 +127,29 @@ struct Press {
     past_slop: bool,
 }
 
+impl Press {
+    /// How fast it moves the content, in pixels a second.
+    fn speed(&self) -> [f32; 2] {
+        let (Some(a), Some(b)) = (self.trail.first(), self.trail.last()) else { return [0.0; 2] };
+        let s = (b.0 - a.0) as f32;
+        if s <= 0.0 { [0.0; 2] } else { [(a.1[0] - b.1[0]) / s, (a.1[1] - b.1[1]) / s] }
+    }
+}
+
+/// A list still moving after the finger let it go.
+struct Glide {
+    space: Option<EntityId>,
+    /// UI units a second.
+    speed: [f32; 2],
+}
+
 /// Pointer state carried between ticks, and what each pointer is over this tick. A resource: it
 /// doesn't affect `World::hash()` and isn't saved. Game code reads [`Pointers::over`].
 #[derive(Default)]
 pub struct Pointers {
     presses: BTreeMap<u32, Press>,
     prev_held: BTreeSet<String>,
+    glides: BTreeMap<EntityId, Glide>,
     /// What each active pointer is over this tick, by pointer id.
     pub over: BTreeMap<u32, PointerTarget>,
     fonts: Option<Fonts>,
@@ -344,7 +376,92 @@ fn scroll_by(world: &mut World, layout: &Layout, e: EntityId, delta: [f32; 2]) {
     }
 }
 
-/// System: pointers, buttons, focus and scrolling for this tick.
+/// Moves a viewport under a finger by `delta` UI units. Past its end it stretches: the further,
+/// the less it gives. One whose content fits doesn't.
+fn drag_by(world: &mut World, layout: &Layout, e: EntityId, delta: [f32; 2]) {
+    let Some(el) = layout.get(e) else { return };
+    let max = velay_ui::scroll_limit(el, layout.unit);
+    let room = [el.rect[2] / layout.unit, el.rect[3] / layout.unit];
+    let mut scrolls = world.view_mut::<UiScroll>();
+    let Some(s) = scrolls.get_mut(e) else { return };
+    let mut o = s.offset;
+    for (k, on) in [(0, s.horizontal), (1, s.vertical)] {
+        if on {
+            o[k] = stretched(o[k], delta[k], max[k], room[k].max(1.0));
+        }
+    }
+    if o != s.offset {
+        s.offset = o;
+    }
+}
+
+/// Where a list at `at` goes when the finger moves it by `by`: its offset runs from 0 to `max`,
+/// and it is `room` long on the screen.
+fn stretched(at: f32, by: f32, max: f32, room: f32) -> f32 {
+    if max <= 0.0 {
+        return 0.0;
+    }
+    let mut at = at;
+    let mut by = by;
+    let over = at - at.clamp(0.0, max);
+    if over != 0.0 {
+        let give = STRETCH * (1.0 - (over.abs() / room).min(0.95)).powi(2);
+        // Still past the end after this, or back at it with some of the way left.
+        if (over + by * give) * over > 0.0 {
+            return at + by * give;
+        }
+        at = at.clamp(0.0, max);
+        by += over / give;
+    }
+    let to = at + by;
+    let end = to.clamp(0.0, max);
+    end + (to - end) * STRETCH
+}
+
+/// One tick of a list gliding along an axis: where it is and how fast it goes `dt` seconds on.
+fn glided(at: f32, speed: f32, max: f32, dt: f32) -> (f32, f32) {
+    let end = at.clamp(0.0, max);
+    let over = at - end;
+    if over == 0.0 {
+        if speed.abs() < GLIDE_FROM / 3.0 {
+            return (at, 0.0);
+        }
+        let kept = (-GLIDE_SLOWS * dt).exp();
+        let to = at + speed * (1.0 - kept) / GLIDE_SLOWS;
+        return if max <= 0.0 { (0.0, 0.0) } else { (to, speed * kept) };
+    }
+    // Past the end: a critically damped spring back to it.
+    let push = speed + RETURN * over;
+    let fade = (-RETURN * dt).exp();
+    let to = (over + push * dt) * fade;
+    // Back at the end, or as near as shows: it stops there.
+    if to * over <= 0.0 || (to.abs() < 0.3 && speed.abs() < GLIDE_FROM) {
+        return (end, 0.0);
+    }
+    (end + to, (speed - RETURN * push * dt) * fade)
+}
+
+/// Moves a gliding viewport on by a tick. False once it is still.
+fn glide_on(world: &mut World, layout: &Layout, e: EntityId, g: &mut Glide, dt: f32) -> bool {
+    let Some(el) = layout.get(e) else { return false };
+    let max = velay_ui::scroll_limit(el, layout.unit);
+    let mut scrolls = world.view_mut::<UiScroll>();
+    let Some(s) = scrolls.get_mut(e) else { return false };
+    let mut o = s.offset;
+    for (k, on) in [(0, s.horizontal), (1, s.vertical)] {
+        if on {
+            (o[k], g.speed[k]) = glided(o[k], g.speed[k], max[k], dt);
+        } else {
+            g.speed[k] = 0.0;
+        }
+    }
+    let moved = o != s.offset;
+    if moved {
+        s.offset = o;
+    }
+    moved || g.speed != [0.0; 2]
+}
+
 /// Sets slider `s` from a pointer at `at` (layout pixels) along its track, and emits
 /// `ui_slide` when the value changes.
 fn slide(
@@ -370,6 +487,7 @@ fn slide_to(world: &mut World, s: EntityId, value: f32, events: &mut Vec<(&'stat
     }
 }
 
+/// System: pointers, buttons, focus and scrolling for this tick.
 pub fn ui_pointers(world: &mut World) {
     let input = world.resource::<Input>().cloned().unwrap_or_default();
     let prev_held = std::mem::take(&mut world.resource_or_default::<Pointers>().prev_held);
@@ -379,7 +497,11 @@ pub fn ui_pointers(world: &mut World) {
     let has_ui = !world.view::<UiButton>().is_empty()
         || !world.view::<UiScroll>().is_empty()
         || !world.view::<velay_core::UiSlider>().is_empty();
-    let has_presses = !world.resource_or_default::<Pointers>().presses.is_empty();
+    let has_presses = {
+        let st = world.resource_or_default::<Pointers>();
+        !st.presses.is_empty() || !st.glides.is_empty()
+    };
+    let (now, dt) = world.resource::<velay_core::Time>().map_or((0.0, 0.0), |t| (t.elapsed, t.dt));
     let stale = world.view::<UiButton>().values().iter().any(|b| b.hovered || b.pressed);
     let request = world.resource_mut::<FocusRequest>().and_then(|r| r.0.take());
     // A dialog that came up over the focused button takes focus without waiting for input.
@@ -409,7 +531,10 @@ pub fn ui_pointers(world: &mut World) {
     let mut hovered: BTreeSet<EntityId> = BTreeSet::new();
     let mut presses = std::mem::take(&mut world.resource_or_default::<Pointers>().presses);
     let mut events: Vec<(&'static str, Option<EntityId>, Value)> = Vec::new();
-    let mut scrolls: Vec<(Option<EntityId>, EntityId, [f32; 2])> = Vec::new();
+    let mut glides = std::mem::take(&mut world.resource_or_default::<Pointers>().glides);
+    // By the wheel, a stick or a finger (`true`: a list stretches past its ends under one).
+    let mut scrolls: Vec<(Option<EntityId>, EntityId, [f32; 2], bool)> = Vec::new();
+    let mut let_go: Vec<(EntityId, Glide)> = Vec::new();
     let mut layouts: BTreeMap<Option<EntityId>, Layout> = BTreeMap::new();
     layouts.insert(None, layout);
     let mut active = BTreeSet::new();
@@ -417,6 +542,7 @@ pub fn ui_pointers(world: &mut World) {
     pointers.sort_by_key(|p| p.id);
     for p in &pointers {
         active.insert(p.id);
+        let finger = matches!(p.kind, PointerKind::Touch | PointerKind::Pen);
         let (mut target, mut space, mut at) = locate(world, &mut layouts, p, screen);
         // An XR ray within its slop of the press is where it pressed: a flinch can't slide the
         // press off a small button, and its release clicks what was pressed. Past the slop it
@@ -449,7 +575,8 @@ pub fn ui_pointers(world: &mut World) {
             // A wheel's pixels are the screen's; an aim ray's stick scrolls in UI units, so a list
             // moves as fast on a panel drawn at 2 pixels a unit as on one drawn at 1.
             let unit = if p.kind == PointerKind::XrAim { 1.0 } else { layouts[&space].unit };
-            scrolls.push((space, s, [scrolled[0] / unit, scrolled[1] / unit]));
+            glides.remove(&s);
+            scrolls.push((space, s, [scrolled[0] / unit, scrolled[1] / unit], false));
         }
         match p.phase {
             PointerPhase::Hover => {}
@@ -471,6 +598,8 @@ pub fn ui_pointers(world: &mut World) {
                 if let Some(s) = slider {
                     slide(world, &layouts[&space], s, at, &mut events);
                 }
+                // A touch on a list that is moving catches it, and presses nothing in it.
+                let caught = scroll.is_some_and(|s| glides.remove(&s).is_some());
                 let ray = p.ray.filter(|_| p.kind == PointerKind::XrAim).map(|r| Vec3::from(r.dir).normalize_or_zero());
                 presses.insert(
                     p.id,
@@ -480,7 +609,8 @@ pub fn ui_pointers(world: &mut World) {
                         start: at,
                         last: at,
                         scroll,
-                        dragged: false,
+                        dragged: caught,
+                        trail: vec![(now, at)],
                         slider,
                         ray,
                         past_slop: false,
@@ -504,16 +634,36 @@ pub fn ui_pointers(world: &mut World) {
                         // Content follows the finger: dragging up scrolls further down.
                         let unit = layouts[&space].unit;
                         let d = [(press.last[0] - at[0]) / unit, (press.last[1] - at[1]) / unit];
-                        scrolls.push((space, s, d));
+                        scrolls.push((space, s, d, finger));
                     }
                     press.last = at;
+                    press.trail.push((now, at));
+                    press.trail.retain(|(t, _)| now - t <= FLICK_S + 1e-6);
                 }
             }
             PointerPhase::Up => {
                 events.push(("pointer_up", target.as_ref().map(PointerTarget::key), base(&target)));
                 // An XR ray that moved past its slop still clicks the button it pressed if it's
                 // let go over it, as a mouse does, unless the press scrolled a list.
-                if let Some(press) = presses.remove(&p.id)
+                let mut press = presses.remove(&p.id);
+                if let Some(press) = &mut press
+                    && let Some(s) = press.scroll.filter(|_| finger && press.space == space)
+                {
+                    let unit = layouts[&space].unit;
+                    // A flick can be over before a tick has seen the finger move.
+                    let moved = ((at[0] - press.start[0]).powi(2) + (at[1] - press.start[1]).powi(2)).sqrt();
+                    press.dragged |= moved > DRAG_SLOP;
+                    if press.dragged {
+                        let d = [(press.last[0] - at[0]) / unit, (press.last[1] - at[1]) / unit];
+                        scrolls.push((space, s, d, true));
+                        press.trail.push((now, at));
+                        press.trail.retain(|(t, _)| now - t <= FLICK_S + 1e-6);
+                        let speed = press.speed().map(|v| (v / unit).clamp(-GLIDE_MOST, GLIDE_MOST));
+                        let speed = speed.map(|v| if v.abs() < GLIDE_FROM { 0.0 } else { v });
+                        let_go.push((s, Glide { space, speed }));
+                    }
+                }
+                if let Some(press) = press
                     && (!press.dragged || press.ray.is_some() && press.scroll.is_none())
                     && let (Some(a), Some(b)) = (&press.target, &target)
                     && a.key() == b.key()
@@ -539,7 +689,13 @@ pub fn ui_pointers(world: &mut World) {
             over.insert(p.id, t);
         }
     }
-    // A pointer that vanished without an `up` (a cancelled touch) ends its press silently.
+    // A pointer that vanished without an `up` (a cancelled touch) ends its press silently. A list
+    // it had pulled past its end goes back.
+    for (_, press) in presses.iter().filter(|(id, p)| !active.contains(id) && p.dragged) {
+        if let Some(s) = press.scroll {
+            let_go.push((s, Glide { space: press.space, speed: [0.0; 2] }));
+        }
+    }
     presses.retain(|id, _| active.contains(id));
     let pressed: BTreeSet<EntityId> = presses
         .values()
@@ -549,8 +705,29 @@ pub fn ui_pointers(world: &mut World) {
         })
         .collect();
 
-    for (space, s, d) in scrolls {
-        scroll_by(world, &layouts[&space], s, d);
+    glides.retain(|&s, g| {
+        if let Some(panel) = g.space
+            && !layouts.contains_key(&g.space)
+        {
+            if !world.has::<velay_core::UiWorld>(panel) {
+                return false;
+            }
+            layouts.insert(g.space, panel_layout(world, panel));
+        }
+        glide_on(world, &layouts[&g.space], s, g, dt)
+    });
+    for (space, s, d, finger) in scrolls {
+        if finger {
+            drag_by(world, &layouts[&space], s, d);
+        } else {
+            scroll_by(world, &layouts[&space], s, d);
+        }
+    }
+    // Not while another finger still holds it.
+    for (s, g) in let_go {
+        if !presses.values().any(|p| p.scroll == Some(s)) {
+            glides.insert(s, g);
+        }
     }
     let layout = layouts.remove(&None).unwrap_or_default();
 
@@ -571,6 +748,10 @@ pub fn ui_pointers(world: &mut World) {
         focused = next_focus(world, &layout, None, [0.0, 1.0], scope);
     }
     let steered = focused != before;
+    if steered || nav.is_some() {
+        // Focus brings what it lands on into view: the list goes where that takes it.
+        glides.clear();
+    }
     if steered {
         set_focus(world, &layout, focused, &mut events);
     }
@@ -615,6 +796,7 @@ pub fn ui_pointers(world: &mut World) {
     let checked = scope_key(world);
     let st = world.resource_or_default::<Pointers>();
     st.presses = presses;
+    st.glides = glides;
     st.over = over;
     st.prev_held = input.held.clone();
     st.scope_checked = checked;

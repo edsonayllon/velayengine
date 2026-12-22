@@ -2284,7 +2284,9 @@ component!(UiKeep, "UiKeep");
 
 /// Makes a `UiPanel` a scrolling viewport: its UI children are shifted by `offset` and clipped
 /// to the panel. Dragging inside it, the wheel, or moving focus to a child out of view scrolls
-/// it; the sim keeps `offset` within the children's extent.
+/// it; the sim keeps `offset` within the children's extent. Under a finger it moves as a list on
+/// a phone does: a flick leaves it gliding to a stop, a touch catches it, and past its ends it
+/// stretches (`offset` a little below 0 or over the extent) and springs back.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UiScroll {
