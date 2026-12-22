@@ -221,6 +221,7 @@ final class GameView: UIView {
         }
         services = VelayServices()
         sendTextScale()
+        watchTraits()
         sendSafeArea()
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
         addGestureRecognizer(hover)
@@ -312,11 +313,24 @@ final class GameView: UIView {
         sendSafeArea()
     }
 
+    /// The text size, and the scale of another display (at the same size in points, the size in
+    /// pixels is new all the same).
+    private func watchTraits() {
+        guard #available(iOS 17.0, *) else { return }
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitDisplayScale.self]) { (view: GameView, _) in
+            view.sendTextScale()
+            view.setNeedsLayout()
+        }
+    }
+
+    // The same, before iOS 17. (Deprecated there, so it is marked so: a project that asks for 17
+    // then builds without a warning.)
+    @available(iOS, deprecated: 17.0)
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
-        if previous?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory { sendTextScale() }
-        // Another display, at the same size in points: the size in pixels is new all the same.
-        if previous?.displayScale != traitCollection.displayScale { setNeedsLayout() }
+        if #available(iOS 17.0, *) { return }
+        sendTextScale()
+        setNeedsLayout()
     }
 
     /// Pencil hover (iPad) and trackpad hover, as hovering pointers.
