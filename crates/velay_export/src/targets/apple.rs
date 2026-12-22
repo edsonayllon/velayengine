@@ -121,6 +121,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         storekit: None,
         max_fps: c.max_fps,
         mac_catalyst: c.mac_catalyst && platform == Platform::Ios,
+        launch_picture: c.launch_image.is_some(),
     };
     // The project's StoreKit configuration, by its file name beside the host sources.
     let storekit = match &c.storekit {
@@ -179,6 +180,25 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
             bundle::write_opaque_icon(&ctx.project, c, size, &assets.join(rel))?;
         } else {
             image::RgbaImage::new(size, size).save(assets.join(rel))?;
+        }
+    }
+    if platform == Platform::Ios {
+        // The launch screen's ground is the icon's own, at its corner: the icon opens into it.
+        let [r, g, b, _] = bundle::icon(&ctx.project, c, 64)?.get_pixel(0, 0).0;
+        util::write_if_changed(&assets.join("LaunchGround.colorset/Contents.json"), &xcode::launch_ground([r, g, b]))?;
+        let set = assets.join("LaunchPicture.imageset");
+        match &c.launch_image {
+            Some(rel) => {
+                let from = ctx.project.join(rel);
+                let bytes = std::fs::read(&from)
+                    .with_context(|| format!("reading export.launch_image ({})", from.display()))?;
+                util::write_if_changed(&set.join("Contents.json"), xcode::LAUNCH_PICTURE)?;
+                let to = set.join("launch.png");
+                if std::fs::read(&to).ok().as_deref() != Some(bytes.as_slice()) {
+                    util::write(&to, bytes)?;
+                }
+            }
+            None => util::remove(&set)?,
         }
     }
     if spec.mac_catalyst {

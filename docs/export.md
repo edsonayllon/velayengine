@@ -63,6 +63,7 @@ renders N frames offscreen and exits 0 (no window).
 | `display_name` | project `name` | title, home screen |
 | `version`, `build` | `0.1.0`, `1` | marketing version, build number / versionCode |
 | `icon` | generated | square PNG, 1024² recommended; opaque |
+| `launch_image` | none | transparent PNG (3 pixels to a point) in the middle of the iOS launch screen, kept up until the game has drawn itself; its ground is the icon's corner colour |
 | `orientation` | `landscape` | `landscape`, `portrait`, `any` (iOS, Android) |
 | `tablet_orientation` | `orientation` | iPad: the same choices, where a tablet allows more than a phone (an upright game with a wide layout for a tablet on its side). A folding phone's inner display takes them too: with `any` the game fills it either way up, while the outer display and every other phone keep to `orientation`. Opening or shutting the phone resizes the running game (`Input::screen`, `HostState::safe_area`, whose left and right margins matter there) |
 | `team_id` | none | Apple developer Team ID: signs `ios` and `visionos` device builds |

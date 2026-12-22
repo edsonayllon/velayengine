@@ -54,6 +54,8 @@ pub struct Spec<'a> {
     pub max_fps: u32,
     /// The project builds a Mac app too (`export.mac_catalyst`).
     pub mac_catalyst: bool,
+    /// The launch screen has a picture (`export.launch_image`) on its ground.
+    pub launch_picture: bool,
 }
 
 /// `Velay Demo!` → `VelayDemo` (Xcode products become Swift module names).
@@ -178,6 +180,42 @@ final class GameViewController: UIViewController {
     #endif
 }
 
+/// What the window shows until the game has drawn itself: the launch screen's own ground and
+/// picture (so the one gives way to the other unseen), and a wheel turning once the wait is long
+/// enough to notice. A game's first launch makes its shaders before its first picture, seconds of
+/// it on a new device. The wheel turns all the same: the system animates it, not this app's
+/// thread, which is the one at work.
+final class LaunchCover: UIView {
+    let wheel = UIActivityIndicatorView(style: .medium)
+    private let picture = UIImageView(image: UIImage(named: "LaunchPicture"))
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(named: "LaunchGround") ?? .black
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        isUserInteractionEnabled = false
+        wheel.color = .white
+        wheel.alpha = 0
+        addSubview(picture)
+        addSubview(wheel)
+        wheel.startAnimating()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        picture.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let below = picture.image == nil ? 0 : picture.bounds.height / 2 + 48
+        wheel.center = CGPoint(x: bounds.midX, y: bounds.midY + below)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        UIView.animate(withDuration: 0.3, delay: 0.4) { self.wheel.alpha = 0.8 }
+    }
+}
+
 /// Hosts the game: creates it when the view reaches a window, ticks it from a display link,
 /// forwards size changes and touches.
 final class GameView: UIView {
@@ -186,6 +224,16 @@ final class GameView: UIView {
     private var game: UnsafeMutableRawPointer?
     private var link: CADisplayLink?
     private var started = false
+    /// Over the game until it has drawn itself.
+    private var cover: LaunchCover?
+    /// Frames shown with the cover up: of it alone, then of the game coming quickly under it.
+    private var covered = 0
+    private var drawn = 0
+    /// When the game came into view (the clock touches are timed by). A touch or a key from
+    /// before that wasn't meant for anything in it: the system holds those made while the game is
+    /// starting and hands them all over once it runs.
+    private var inView = TimeInterval.infinity
+    private var ignored = Set<UInt64>()
     private var services: VelayServices?
 
     override init(frame: CGRect) {
@@ -208,8 +256,19 @@ final class GameView: UIView {
         start()
     }
 
+    /// Puts the cover up. The game is made once it is on the screen (`tick`), since making it
+    /// keeps this thread for as long as it takes.
     private func start() {
         started = true
+        let cover = LaunchCover(frame: bounds)
+        addSubview(cover)
+        self.cover = cover
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    private func makeGame() {
         contentScaleFactor = scale
         let (w, h) = pixelSize
         let dir = (Bundle.main.resourcePath ?? ".") + "/project"
@@ -217,6 +276,8 @@ final class GameView: UIView {
         game = velay_embed_create(dir, layerPtr, w, h)
         if game == nil {
             NSLog("Velay: the game failed to start; see the log above")
+            link?.invalidate()
+            link = nil
             return
         }
         services = VelayServices()
@@ -228,9 +289,6 @@ final class GameView: UIView {
         #if targetEnvironment(macCatalyst)
         listenToMac()
         #endif
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.add(to: .main, forMode: .common)
-        self.link = link
         // The frame rate: the game is told the most this device can show now, and the link is
         // set to what the game then asks for (`applyFrameRate`). That changes with Low Power
         // Mode and with heat, so both are watched. (They may be posted on any thread.)
@@ -290,7 +348,7 @@ final class GameView: UIView {
     /// The app left the foreground or came back: the game is told first (it saves on its last
     /// tick), then the display link that ticks and draws it is stopped or started.
     func setActive(_ active: Bool) {
-        guard game != nil, active != playing else { return }
+        guard active != playing else { return }
         playing = active
         // What iCloud has said since the last frame is the game's before its last tick, so what
         // that tick sends back is both joined, never this device's alone.
@@ -423,6 +481,7 @@ final class GameView: UIView {
     }
 
     private func gesture(_ kind: UInt32, _ g: UIGestureRecognizer, _ dx: CGFloat, _ dy: CGFloat) {
+        guard cover == nil else { return }
         let p = g.location(in: self)
         velay_embed_scroll(game, kind, Float(p.x * scale), Float(p.y * scale), Float(dx), Float(dy))
         applyFrameRate()
@@ -456,7 +515,7 @@ final class GameView: UIView {
         if down, presses.contains(where: { $0.key.map(command) ?? false }) { releaseKeys() }
         // A release is the game's only if the press was.
         let ours = presses.filter { p in
-            p.key.map { down ? !command($0) : held.contains(UInt32($0.keyCode.rawValue)) } ?? false
+            p.key.map { down ? !command($0) && p.timestamp >= inView : held.contains(UInt32($0.keyCode.rawValue)) } ?? false
         }
         for p in ours {
             let k = UInt32(p.key!.keyCode.rawValue)
@@ -490,7 +549,7 @@ final class GameView: UIView {
     }
 
     override var accessibilityElements: [Any]? {
-        get { velayAccessibilityElements(in: self, game: game, scale: scale) }
+        get { cover.map { [$0.wheel] } ?? velayAccessibilityElements(in: self, game: game, scale: scale) }
         set {}
     }
 
@@ -515,15 +574,47 @@ final class GameView: UIView {
     }
 
     @objc private func tick() {
+        if game == nil {
+            covered += 1
+            if covered == 3 {
+                covered = 0
+                makeGame()
+            }
+            return
+        }
+        let from = CACurrentMediaTime()
         velay_embed_frame(game)
+        if inView == .infinity { uncover(after: CACurrentMediaTime() - from) }
         applyFrameRate()
         services?.pump(game)
+    }
+
+    /// Takes the cover away once frames come quickly: the first ones make what they draw with. (On
+    /// a device where none is quick, after thirty.)
+    private func uncover(after took: TimeInterval) {
+        drawn += 1
+        covered = took < 0.05 ? covered + 1 : 0
+        guard covered >= 3 || drawn >= 30 else { return }
+        let fade = 0.3
+        inView = CACurrentMediaTime() + fade
+        UIView.animate(withDuration: fade, animations: { self.cover?.alpha = 0 }) { _ in
+            self.cover?.removeFromSuperview()
+            self.cover = nil
+        }
     }
 
     private func send(_ touches: Set<UITouch>, _ phase: UInt32) {
         for t in touches {
             let p = t.location(in: self)
             let id = UInt64(UInt(bitPattern: ObjectIdentifier(t).hashValue))
+            if phase == 0 {
+                ignored.remove(id)
+                if t.timestamp < inView { ignored.insert(id) }
+            }
+            if ignored.contains(id) {
+                if phase >= 2 { ignored.remove(id) }
+                continue
+            }
             velay_embed_touch(game, phase, id, Float(p.x * scale), Float(p.y * scale))
         }
         // A touch wakes a game at rest: the link goes back to the full rate now, not on its
@@ -1373,9 +1464,15 @@ pub fn info_plist(s: &Spec) -> String {
     };
     // Without this key an iPhone holds every display link to 60 frames a second.
     let fast = if s.max_fps > 60 { "\t<key>CADisableMinimumFrameDurationOnPhone</key>\n\t<true/>\n" } else { "" };
+    let mut launch = "\t\t<key>UIColorName</key>\n\t\t<string>LaunchGround</string>\n".to_string();
+    if s.launch_picture {
+        // Centred on the whole screen, as the host's own cover has it.
+        launch.push_str("\t\t<key>UIImageName</key>\n\t\t<string>LaunchPicture</string>\n");
+        launch.push_str("\t\t<key>UIImageRespectsSafeAreaInsets</key>\n\t\t<false/>\n");
+    }
     let platform_keys = match s.platform {
         Platform::Ios => format!(
-            "{stays}{fast}\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>{full}</key>\n\t<true/>\n\
+            "{stays}{fast}\t<key>UILaunchScreen</key>\n\t<dict>\n{launch}\t</dict>\n\t<key>{full}</key>\n\t<true/>\n\
              \t<key>UIStatusBarHidden</key>\n\t<true/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
              \t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n{orient}\t</array>\n\
              \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient_tablet}\t</array>\n"
@@ -1629,6 +1726,25 @@ pub fn asset_catalog(p: Platform) -> Vec<(&'static str, &'static str)> {
         ],
     }
 }
+
+/// `LaunchGround.colorset/Contents.json`: what the launch screen and the host's cover are filled
+/// with, an sRGB colour.
+pub fn launch_ground([r, g, b]: [u8; 3]) -> String {
+    format!(
+        r#"{{
+  "colors" : [ {{ "color" : {{ "color-space" : "srgb", "components" : {{ "alpha" : "1.000", "blue" : "0x{b:02X}", "green" : "0x{g:02X}", "red" : "0x{r:02X}" }} }}, "idiom" : "universal" }} ],
+  "info" : {{ "author" : "xcode", "version" : 1 }}
+}}
+"#
+    )
+}
+
+/// `LaunchPicture.imageset/Contents.json`: `export.launch_image`, three of its pixels to a point.
+pub const LAUNCH_PICTURE: &str = r#"{
+  "images" : [ { "filename" : "launch.png", "idiom" : "universal", "scale" : "3x" } ],
+  "info" : { "author" : "xcode", "version" : 1 }
+}
+"#;
 
 /// The Mac app's icon sizes: the file for each number of pixels.
 pub const MAC_ICONS: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
@@ -2096,6 +2212,7 @@ mod tests {
             storekit: None,
             max_fps: 60,
             mac_catalyst: false,
+            launch_picture: false,
         };
         let p = pbxproj(&spec);
         assert_eq!(p.matches('{').count(), p.matches('}').count());
@@ -2175,6 +2292,12 @@ mod tests {
         );
         assert!(info_plist(&spec).contains("UIInterfaceOrientationLandscapeLeft"));
         // Upright on a phone, any way round on an iPad.
+        // The launch screen has the game's ground, and its picture if there is one.
+        let plain = info_plist(&spec);
+        assert!(plain.contains("<string>LaunchGround</string>") && !plain.contains("LaunchPicture"));
+        let pictured = info_plist(&Spec { launch_picture: true, ..spec.clone() });
+        assert!(pictured.contains("<key>UIImageName</key>\n\t\t<string>LaunchPicture</string>"));
+        assert!(launch_ground([10, 70, 80]).contains(r#""blue" : "0x50", "green" : "0x46", "red" : "0x0A""#));
         let tall = info_plist(&Spec {
             orientation: Orientation::Portrait,
             tablet_orientation: Orientation::Any,

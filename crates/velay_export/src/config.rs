@@ -86,6 +86,11 @@ pub struct ExportConfig {
     pub build: u32,
     /// Square PNG (1024×1024 is best), relative to the project. A generated icon is used if unset.
     pub icon: Option<String>,
+    /// PNG shown in the middle of the launch screen on iPhone and iPad (and in a Mac Catalyst
+    /// window) until the game has drawn itself, relative to the project: transparent, three of
+    /// its pixels to a point (480 is a good width). The ground behind it is the icon's colour at
+    /// its corner. Without it the ground is plain; a wheel turns below if the wait is long.
+    pub launch_image: Option<String>,
     /// Allowed orientation on phones and tablets.
     pub orientation: Orientation,
     /// Allowed orientation on iPad, where it differs from `orientation`: a game that stands
@@ -207,6 +212,7 @@ impl Default for ExportConfig {
             version: "0.1.0".into(),
             build: 1,
             icon: None,
+            launch_image: None,
             orientation: Orientation::default(),
             tablet_orientation: None,
             team_id: None,
