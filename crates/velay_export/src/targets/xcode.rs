@@ -126,11 +126,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// The game is its one window: closing it quits, or the game would play on unseen.
     func sceneDidDisconnect(_ scene: UIScene) {
         (window?.rootViewController?.view as? GameView)?.setActive(false)
-        let app = (NSClassFromString("NSApplication") as? NSObject.Type)?.value(forKey: "sharedApplication") as? NSObject
-        app?.perform(NSSelectorFromString("terminate:"), with: nil)
+        velayMacApp?.perform(NSSelectorFromString("terminate:"), with: nil)
     }
-    #endif
-
+    #else
     // Leaving the foreground (the app switcher, a call, the lock button) and coming back: the
     // game is told, stops being ticked and drawn while away, and picks up where it was.
     func sceneWillResignActive(_ scene: UIScene) {
@@ -140,7 +138,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidBecomeActive(_ scene: UIScene) {
         (window?.rootViewController?.view as? GameView)?.setActive(true)
     }
+    #endif
 }
+
+#if targetEnvironment(macCatalyst)
+/// AppKit's own application object, for what UIKit doesn't say on a Mac.
+var velayMacApp: NSObject? {
+    (NSClassFromString("NSApplication") as? NSObject.Type)?.value(forKey: "sharedApplication") as? NSObject
+}
+#endif
 
 final class GameViewController: UIViewController {
     override func loadView() { view = GameView(frame: .zero) }
@@ -245,12 +251,19 @@ final class GameView: UIView {
     /// at 60. Waiting for serious meant waiting until the phone was hot in the hand and iOS was
     /// already slowing it; from fair, the phone cools back to nominal and the fast rate returns.
     private func sendMaxFps() {
-        var fps = min(velayMaxFps, window?.screen.maximumFramesPerSecond ?? 60)
+        #if targetEnvironment(macCatalyst)
+        let windows = velayMacApp?.value(forKey: "windows") as? [NSObject]
+        let screen = windows?.compactMap { $0.value(forKey: "screen") as? NSObject }.first
+        let shows = screen?.value(forKey: "maximumFramesPerSecond") as? Int
+        #else
+        let shows = window?.screen.maximumFramesPerSecond
+        #endif
+        var fps = min(velayMaxFps, max(shows ?? 60, 1))
         let device = ProcessInfo.processInfo
         if device.isLowPowerModeEnabled || device.thermalState != .nominal {
-            fps = 60
+            fps = min(fps, 60)
         }
-        velay_embed_set_max_fps(game, Float(max(fps, 60)))
+        velay_embed_set_max_fps(game, Float(fps))
         // 0 nominal, 1 fair, 2 serious, 3 critical: a dev build logs it with its frames.
         velay_embed_set_thermal(game, UInt32(device.thermalState.rawValue))
     }
@@ -295,6 +308,8 @@ final class GameView: UIView {
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
         if previous?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory { sendTextScale() }
+        // Another display, at the same size in points: the size in pixels is new all the same.
+        if previous?.displayScale != traitCollection.displayScale { setNeedsLayout() }
     }
 
     /// Pencil hover (iPad) and trackpad hover, as hovering pointers.
@@ -323,6 +338,38 @@ final class GameView: UIView {
         pinch.allowedTouchTypes = []
         addGestureRecognizer(pinch)
         becomeFirstResponder()
+        let center = NotificationCenter.default
+        for (name, action) in [("NSApplicationDidChangeOcclusionStateNotification", #selector(seenChanged)),
+                               ("NSApplicationDidResignActiveNotification", #selector(releaseKeys)),
+                               ("NSWindowDidChangeScreenNotification", #selector(screenChanged))] {
+            center.addObserver(self, selector: action, name: Notification.Name(name), object: nil)
+        }
+        // A window that opens out of sight (behind a full-screen app) stays so without a word: once
+        // it has had time to come up, it is asked.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.seenChanged() }
+    }
+
+    /// The game plays while any of its window can be seen, beside other apps too, and rests (its
+    /// save written) when none can: minimised, hidden, covered, on another desktop, or quitting.
+    /// AppKit's word is taken because the scene's isn't enough on a Mac: quitting calls neither the
+    /// scene nor `applicationWillTerminate`, and a window brought back may never be called active.
+    @objc private func seenChanged() {
+        // `NSApplication.OcclusionState.visible`.
+        let state = velayMacApp?.value(forKey: "occlusionState") as? UInt ?? 2
+        setActive(state & 2 != 0)
+    }
+
+    /// The window went to another display, which may have a scale and a frame rate of its own.
+    @objc private func screenChanged() { setNeedsLayout() }
+
+    /// The keys the game has been told are down.
+    private var held = Set<UInt32>()
+
+    /// Lets go of every key. Their own releases never come once another app has the keyboard, and
+    /// may not while Command is held.
+    @objc private func releaseKeys() {
+        for k in held { velay_embed_key(game, k, 0) }
+        held = []
     }
 
     private func gesture(_ kind: UInt32, _ g: UIGestureRecognizer, _ dx: CGFloat, _ dy: CGFloat) {
@@ -353,8 +400,16 @@ final class GameView: UIView {
 
     /// Sends the keys the game hears on and returns the rest. With Command held a key is the menu's.
     private func keys(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
-        let ours = presses.filter { $0.key != nil && !(down && $0.key!.modifierFlags.contains(.command)) }
-        for p in ours { velay_embed_key(game, UInt32(p.key!.keyCode.rawValue), down ? 1 : 0) }
+        let command = { (k: UIKey) in
+            k.modifierFlags.contains(.command) || k.keyCode == .keyboardLeftGUI || k.keyCode == .keyboardRightGUI
+        }
+        if down, presses.contains(where: { $0.key.map(command) ?? false }) { releaseKeys() }
+        let ours = presses.filter { $0.key != nil && !(down && command($0.key!)) }
+        for p in ours {
+            let k = UInt32(p.key!.keyCode.rawValue)
+            if down { held.insert(k) } else { held.remove(k) }
+            velay_embed_key(game, k, down ? 1 : 0)
+        }
         if !ours.isEmpty { applyFrameRate() }
         return presses.subtracting(ours)
     }
@@ -1164,12 +1219,16 @@ pub fn entitlements(sign_in: &[String], cloud_save: bool) -> Option<String> {
 
 /// `Mac.entitlements`: the app's own, and the sandbox the Mac App Store asks for. A dev build may
 /// also be called on, for its engine server.
-pub fn mac_entitlements(sign_in: &[String], cloud_save: bool, dev: bool) -> String {
+/// A game that sells something may call out: Apple doesn't say whether StoreKit needs that in the
+/// sandbox, and if it does, nothing could be bought without it.
+pub fn mac_entitlements(sign_in: &[String], cloud_save: bool, sells: bool, dev: bool) -> String {
     let own = entitlements(sign_in, cloud_save).unwrap_or_else(|| {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n".into()
     });
     let server = if dev { "\t<key>com.apple.security.network.server</key>\n\t<true/>\n" } else { "" };
-    own.replace("</dict>", &format!("\t<key>com.apple.security.app-sandbox</key>\n\t<true/>\n{server}</dict>"))
+    let client = if sells { "\t<key>com.apple.security.network.client</key>\n\t<true/>\n" } else { "" };
+    let sandbox = "\t<key>com.apple.security.app-sandbox</key>\n\t<true/>\n";
+    own.replace("</dict>", &format!("{sandbox}{client}{server}</dict>"))
 }
 
 /// The C declarations Swift imports.
@@ -1231,11 +1290,18 @@ pub fn info_plist(s: &Spec) -> String {
     let (orient, orient_tablet) =
         (orientations(if unfolds { Orientation::Any } else { s.orientation }), orientations(s.tablet_orientation));
     let full = if unfolds { "UIRequiresFullScreen~ipad" } else { "UIRequiresFullScreen" };
+    // Xcode says yes to both for a Mac app, and macOS would then end the game at log out without a
+    // word, before it could save.
+    let stays = if s.mac_catalyst {
+        "\t<key>NSSupportsAutomaticTermination</key>\n\t<false/>\n\t<key>NSSupportsSuddenTermination</key>\n\t<false/>\n"
+    } else {
+        ""
+    };
     // Without this key an iPhone holds every display link to 60 frames a second.
     let fast = if s.max_fps > 60 { "\t<key>CADisableMinimumFrameDurationOnPhone</key>\n\t<true/>\n" } else { "" };
     let platform_keys = match s.platform {
         Platform::Ios => format!(
-            "{fast}\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>{full}</key>\n\t<true/>\n\
+            "{stays}{fast}\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>{full}</key>\n\t<true/>\n\
              \t<key>UIStatusBarHidden</key>\n\t<true/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
              \t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n{orient}\t</array>\n\
              \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient_tablet}\t</array>\n"
@@ -2003,9 +2069,18 @@ mod tests {
         );
         assert!(mac.contains("CODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"));
         assert!(mac.contains("\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = Host/Mac.entitlements;"));
-        let m = mac_entitlements(&[], true, false);
+        let m = mac_entitlements(&[], true, false, false);
         assert!(m.contains("app-sandbox") && m.contains("ubiquity-kvstore") && !m.contains("network.server"));
-        assert!(mac_entitlements(&[], false, true).contains("network.server"));
+        assert!(!m.contains("network."), "a game that sells nothing calls nobody");
+        assert!(mac_entitlements(&[], false, false, true).contains("network.server"));
+        let sells = mac_entitlements(&[], false, true, false);
+        assert!(sells.contains("network.client") && !sells.contains("network.server"));
+        // Quitting always reaches the game, which has a save to write.
+        let info = info_plist(&Spec { mac_catalyst: true, ..spec.clone() });
+        for key in ["NSSupportsSuddenTermination", "NSSupportsAutomaticTermination"] {
+            assert!(info.contains(&format!("<key>{key}</key>\n\t<false/>")), "{info}");
+            assert!(!info_plist(&spec).contains(key));
+        }
         let icons: serde_json::Value = serde_json::from_str(&icon_set_with_mac()).unwrap();
         for i in icons["images"].as_array().unwrap().iter().skip(1) {
             let px: u32 = i["filename"].as_str().unwrap()[4..].trim_end_matches(".png").parse().unwrap();

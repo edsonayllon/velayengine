@@ -235,10 +235,11 @@ impl Embedded {
     }
 
     /// The most frames a second the device can show now, as the host knows it: the screen's
-    /// rate up to what the game asks for (`export.max_fps`), or 60 while the device is in Low
-    /// Power Mode or hot. Above 60 the game is ticked and drawn that often while the device
+    /// rate up to what the game asks for (`export.max_fps`), and no more than 60 while the device
+    /// is in Low Power Mode or hot. The game reads it as `HostState::max_fps`. Above 60 the game is ticked and drawn that often while the device
     /// holds it ([`Pacer`]).
     pub fn set_max_fps(&mut self, hz: f32) {
+        self.input.host.max_fps = if hz.is_finite() { hz.round().clamp(0.0, 1000.0) as u16 } else { 0 };
         let now = self.clock.elapsed().as_secs_f64();
         let changed = self.pacer.set_cap(hz, now);
         self.apply_rate(changed);

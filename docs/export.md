@@ -155,7 +155,8 @@ key is set the scheme has no Mac destination, and Xcode Cloud offers no "Archive
   do: the larger sizes are in `Assets.car`.)
 - A click arrives as a touch, a wheel, two fingers sliding and a pinch as the desktop window's
   (`Pointer::scroll`, `pan`, `pinch`), and the keyboard as its keys. The title bar is over the
-  picture and in `HostState::safe_area`. Closing the window quits.
+  picture and in `HostState::safe_area`. Closing the window quits. The game plays while its window can
+  be seen and rests, its save written, when it can't (minimised, hidden, covered, quitting).
 
 ### visionOS
 Prerequisites: Xcode with the visionOS SDK and simulator runtime;

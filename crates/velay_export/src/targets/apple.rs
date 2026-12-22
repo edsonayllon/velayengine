@@ -154,8 +154,13 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         None => util::remove(&out.join("Host/App.entitlements"))?,
     }
     if spec.mac_catalyst {
-        let mac = xcode::mac_entitlements(&c.sign_in, c.cloud_save, ctx.opts.dev);
+        let mac = xcode::mac_entitlements(&c.sign_in, c.cloud_save, storekit.is_some(), ctx.opts.dev);
         util::write_if_changed(&out.join("Host/Mac.entitlements"), &mac)?;
+    } else {
+        util::remove(&out.join("Host/Mac.entitlements"))?;
+        for size in xcode::MAC_ICONS {
+            util::remove(&out.join(format!("Host/Assets.xcassets/AppIcon.appiconset/mac-{size}.png")))?;
+        }
     }
     util::write_if_changed(&out.join("Host/Velay-Bridging-Header.h"), xcode::BRIDGING_HEADER)?;
     util::write_if_changed(&out.join("Host/PrivacyInfo.xcprivacy"), xcode::PRIVACY_MANIFEST)?;

@@ -144,6 +144,7 @@ pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
         unfocused: false,
         // The play window runs the game being made.
         development: true,
+        max_fps: 0,
     }
 }
 

@@ -187,6 +187,11 @@ pub struct HostState {
     /// may be lenient where a store build must be strict, e.g. only note that a sideloaded copy
     /// the store doesn't know isn't entitled. False in a store build and in headless runs.
     pub development: bool,
+    /// The most frames a second the display can show now, as far as the host asks for them: 120 on
+    /// a fast screen, 60 on most, 30 on some monitors. A game that lowers its detail when frames
+    /// take long (`frame_ms`) allows for it: 33 ms on a 30 Hz display is on time. 0 when the host
+    /// doesn't say.
+    pub max_fps: u16,
 }
 
 impl HostState {
@@ -645,7 +650,8 @@ mod tests {
                 frames_late: 0,
                 backgrounded: false,
                 unfocused: false,
-                development: false
+                development: false,
+                max_fps: 0
             }
         );
         assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);

@@ -241,6 +241,10 @@ pub fn export(project: &Path, target: Target, opts: ExportOptions) -> Result<Exp
     if opts.catalyst && !(target == Target::Ios && cfg.mac_catalyst) {
         bail!("--catalyst goes with the ios target, in a project whose velay.json sets export.mac_catalyst");
     }
+    if opts.catalyst && opts.smoke {
+        // It would run under the shipped app's own id, on the player's own save and iCloud.
+        bail!("--smoke can't run a Catalyst build: open the .app it makes, or try ios-sim --smoke");
+    }
     let out_root = opts.out.clone().unwrap_or_else(|| project.join("dist"));
     let out_root = if out_root.is_absolute() { out_root } else { std::env::current_dir()?.join(out_root) };
     let out = out_root.join(target.name());
