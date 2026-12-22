@@ -758,6 +758,12 @@ pub fn xr_main(game: Game, dir: &Path, #[cfg(target_os = "android")] app: Androi
         fn update(&mut self, input: Input) {
             self.session.step(input);
         }
+        fn away(&mut self, away: bool) {
+            if away {
+                self.session.flush_cloud();
+            }
+            velay_sim::pause_audio(&mut self.session.world, away);
+        }
         fn refresh_rate(&mut self, hz: f32) {
             self.session.set_tick_hz(hz);
         }

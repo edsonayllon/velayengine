@@ -283,10 +283,17 @@ final class GameView: UIView {
         velay_embed_set_text_scale(game, Float(s))
     }
 
+    /// The game has not been told it is away.
+    private var playing = true
+
     /// The app left the foreground or came back: the game is told first (it saves on its last
     /// tick), then the display link that ticks and draws it is stopped or started.
     func setActive(_ active: Bool) {
-        guard game != nil else { return }
+        guard game != nil, active != playing else { return }
+        playing = active
+        // What iCloud has said since the last frame is the game's before its last tick, so what
+        // that tick sends back is both joined, never this device's alone.
+        if !active { services?.pump(game) }
         velay_embed_set_active(game, active ? 1 : 0)
         // What the last tick asked of the host, a finished level for iCloud above all, goes now.
         if !active { services?.pump(game) }
@@ -925,6 +932,7 @@ final class VelayGame: @unchecked Sendable {
     static let shared = VelayGame()
     let lock = NSLock()
     var handle: UnsafeMutableRawPointer?
+    weak var view: GameView?
 
     func with(_ body: (UnsafeMutableRawPointer?) -> Void) {
         lock.lock()
@@ -935,8 +943,12 @@ final class VelayGame: @unchecked Sendable {
 
 @main
 struct VelayApp: App {
+    /// Of all the app's scenes together: the immersive space keeps the game going with its window shut.
+    @Environment(\.scenePhase) private var phase
+
     var body: some Scene {
         WindowGroup { GameWindow() }
+            .onChange(of: phase) { _, now in VelayGame.shared.view?.setActive(now != .background) }
         ImmersiveSpace(id: "game") {
             CompositorLayer(configuration: VelayLayerConfiguration()) { layerRenderer in
                 let thread = Thread { VelayImmersive(layerRenderer: layerRenderer).run() }
@@ -1019,6 +1031,7 @@ final class GameView: UIView {
             VelayGame.shared.handle = velay_embed_create(dir, layerPtr, w, h)
             VelayGame.shared.lock.unlock()
             services = VelayServices()
+            VelayGame.shared.view = self
             sendTextScale()
             let link = CADisplayLink(target: self, selector: #selector(tick))
             link.add(to: .main, forMode: .common)
@@ -1028,6 +1041,21 @@ final class GameView: UIView {
         contentScaleFactor = scale
         let (w, h) = pixelSize
         VelayGame.shared.with { velay_embed_resize($0, w, h) }
+    }
+
+    private var playing = true
+
+    /// The app went to the background or came back: the game saves on its last tick and falls
+    /// silent, then the link that ticks it stops. What iCloud has said goes in before that tick.
+    func setActive(_ active: Bool) {
+        guard active != playing else { return }
+        playing = active
+        VelayGame.shared.with { game in
+            if !active { services?.pump(game) }
+            velay_embed_set_active(game, active ? 1 : 0)
+            if !active { services?.pump(game) }
+        }
+        link?.isPaused = !active
     }
 
     @objc private func tick() {

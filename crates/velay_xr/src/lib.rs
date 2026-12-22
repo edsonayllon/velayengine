@@ -40,6 +40,10 @@ pub trait XrApp {
     /// The display's refresh rate (Hz), when the session starts and whenever it changes:
     /// frames, and so ticks, come this often. Does nothing by default.
     fn refresh_rate(&mut self, _hz: f32) {}
+    /// The headset came off or the app is leaving, after the last tick (`true`), or the player is
+    /// back (`false`). No tick runs in between, so what plays by itself, sound above all, is
+    /// stopped here. Does nothing by default.
+    fn away(&mut self, _away: bool) {}
     /// What the game asked of its host on the tick `update` just ran (`HostRequest`). The XR
     /// loop answers `rumble` on the controllers (its `hand`, or both). None by default.
     fn host_requests(&mut self) -> Vec<velay_core::HostRequest> {

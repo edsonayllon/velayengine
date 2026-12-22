@@ -606,12 +606,14 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
                         xr::SessionState::READY => {
                             session.begin(VIEW_TYPE).map_err(xr_err("begin"))?;
                             running = true;
+                            app.away(false);
                         }
                         xr::SessionState::STOPPING => {
                             // The headset is off or the app is going away: one last tick to
                             // save in (`HostState::backgrounded`), then no more until it's back.
                             if running {
                                 app.update(crate::controls::leaving(&last_input));
+                                app.away(true);
                             }
                             session.end().map_err(xr_err("end"))?;
                             running = false;
