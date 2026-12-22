@@ -8,7 +8,7 @@
 //! with different features), anything a hot build links to (`.velay/hot/libs`), and anything
 //! written in the last day (a build in progress, and everything a fresh build made). What goes: older builds of each library,
 //! with the build-script output and fingerprints that went with them, and incremental caches
-//! nobody has used for a week.
+//! nobody has used for two days.
 //!
 //! Cargo lays a profile's folder out in one of two ways, and both are tidied. Up to 1.99 every
 //! library is a file in `deps/` named `lib<crate>-<hash>.*`, beside `build/<crate>-<hash>/`
@@ -33,8 +33,9 @@ const FRESH: Duration = Duration::from_secs(600);
 /// script and that script's output. Counting alone took some of those from a build folder made
 /// minutes before; ones a day old that are also past the newest few are the leftovers.
 const SETTLED: Duration = Duration::from_secs(24 * 3600);
-/// Incremental caches unused this long are dropped.
-const STALE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Incremental caches unused this long are dropped. They only make the next compile of a crate
+/// faster, and a week of them reached 43 GB.
+const STALE: Duration = Duration::from_secs(2 * 24 * 3600);
 
 /// Finished game libraries kept in a project's hot folder: the one in use, and the ones before
 /// it (going back to code as it was, or opening the project with another build of the engine,
@@ -253,7 +254,7 @@ fn split_hash(file: &str) -> Option<(&str, &str)> {
     Some((name.strip_prefix("lib").unwrap_or(name), hash))
 }
 
-/// Drops incremental caches nobody has used for a week.
+/// Drops incremental caches nobody has used for two days ([`STALE`]).
 fn prune_incremental(dir: &Path, dry: bool) -> Report {
     let mut report = Report::default();
     let now = SystemTime::now();
@@ -437,5 +438,23 @@ mod tests {
         assert!(left("incr") && left("libs"));
         assert_eq!(r.files, 4, "two builds of a library and a record each");
         std::fs::remove_dir_all(hot).ok();
+    }
+
+    #[test]
+    fn incremental_caches_go_after_two_days() {
+        let dir = std::env::temp_dir().join(format!("velay_tidy_incremental_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, hours) in [("game-old", 49), ("game-recent", 47)] {
+            let cache = dir.join(name);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("query-cache.bin"), vec![0u8; 100]).unwrap();
+            aged(&cache, SystemTime::now() - Duration::from_secs(hours * 3600));
+        }
+        let dry = prune_incremental(&dir, true);
+        assert!(dir.join("game-old").exists(), "a dry run only counts");
+        assert_eq!(dry, Report { files: 1, bytes: 100 });
+        assert_eq!(prune_incremental(&dir, false), dry);
+        assert!(!dir.join("game-old").exists() && dir.join("game-recent").exists());
+        std::fs::remove_dir_all(dir).ok();
     }
 }
