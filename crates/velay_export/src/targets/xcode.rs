@@ -1386,7 +1386,7 @@ pub fn scheme(s: &Spec) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <Scheme
-   LastUpgradeVersion = "1500"
+   LastUpgradeVersion = "{XCODE}"
    version = "1.7">
    <BuildAction
       parallelizeBuildables = "YES"
@@ -1523,6 +1523,10 @@ pub fn icon_pngs(p: Platform) -> Vec<(&'static str, u32, bool)> {
     }
 }
 
+/// The Xcode whose recommended settings the project has (27.3): an older number makes Xcode offer to
+/// update them, and taking the offer rewrites files a repository keeps as they are generated.
+const XCODE: &str = "2730";
+
 /// `project.pbxproj`: one app target (Swift sources, asset catalog, `project/` folder
 /// reference) linking `lib/libvelay_game.a`.
 pub fn pbxproj(s: &Spec) -> String {
@@ -1592,12 +1596,40 @@ pub fn pbxproj(s: &Spec) -> String {
             r#"				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				DEBUG_INFORMATION_FORMAT = "{dif}";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = {test};
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
 				ONLY_ACTIVE_ARCH = {oaa};
 				SDKROOT = {sdk};
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;{whole}
 				{platform_settings}"#,
+            whole = if debug { "" } else { "\n\t\t\t\tSWIFT_COMPILATION_MODE = wholemodule;" },
             dif = if debug { "dwarf" } else { "dwarf-with-dsym" },
             test = if debug { "YES" } else { "NO" },
             oaa = if debug { "YES" } else { "NO" },
@@ -1702,7 +1734,7 @@ pub fn pbxproj(s: &Spec) -> String {
 			attributes = {{
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 1500;
-				LastUpgradeCheck = 1500;
+				LastUpgradeCheck = {XCODE};
 			}};
 			buildConfigurationList = VE0000000000000000000801 /* Build configuration list for PBXProject "{product}" */;
 			compatibilityVersion = "Xcode 14.0";
@@ -1957,6 +1989,9 @@ mod tests {
         assert!(link.contains("VELAY_LIB = $(PROJECT_DIR)/lib/libvelay_game.a\n"));
         assert!(link.contains("VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/lib/simulator/libvelay_game.a\n"));
         assert!(link.contains("VELAY_LIB[sdk=macosx*] = $(PROJECT_DIR)/lib/catalyst/libvelay_game.a\n"));
+        // Xcode has nothing to offer to update.
+        assert!(p.contains("LastUpgradeCheck = 2730;") && scheme(&spec).contains("LastUpgradeVersion = \"2730\""));
+        assert_eq!(p.matches("SWIFT_COMPILATION_MODE = wholemodule;").count(), 1, "release only");
         // The Mac app is asked for: until then the project is as it was, with it the target runs on
         // a Mac under the same bundle id, in the sandbox, and with the iPhone's entitlements its own.
         assert!(!p.contains("CATALYST") && !p.contains("Mac.entitlements"));
