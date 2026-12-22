@@ -51,6 +51,9 @@ const GLIDE_SLOWS: f32 = 2.002;
 /// Let go slower than this, a list stays where it is; it stops gliding at a third of it.
 const GLIDE_FROM: f32 = 36.0;
 const GLIDE_MOST: f32 = 9000.0;
+/// The same for an XR ray: pulling off a trigger or a surface moves a hand a little, and that isn't
+/// a flick.
+const XR_GLIDE_FROM: f32 = 150.0;
 /// The speed let go at is the finger's over this last while (seconds): one that rests before it
 /// lifts leaves the list still.
 const FLICK_S: f64 = 0.08;
@@ -141,6 +144,8 @@ struct Glide {
     space: Option<EntityId>,
     /// UI units a second.
     speed: [f32; 2],
+    /// The offset it left the list at. Found elsewhere, the game has scrolled it, and it is over.
+    at: [f32; 2],
 }
 
 /// Pointer state carried between ticks, and what each pointer is over this tick. A resource: it
@@ -446,7 +451,7 @@ fn glide_on(world: &mut World, layout: &Layout, e: EntityId, g: &mut Glide, dt: 
     let Some(el) = layout.get(e) else { return false };
     let max = velay_ui::scroll_limit(el, layout.unit);
     let mut scrolls = world.view_mut::<UiScroll>();
-    let Some(s) = scrolls.get_mut(e) else { return false };
+    let Some(s) = scrolls.get_mut(e).filter(|s| s.offset == g.at) else { return false };
     let mut o = s.offset;
     for (k, on) in [(0, s.horizontal), (1, s.vertical)] {
         if on {
@@ -458,6 +463,7 @@ fn glide_on(world: &mut World, layout: &Layout, e: EntityId, g: &mut Glide, dt: 
     let moved = o != s.offset;
     if moved {
         s.offset = o;
+        g.at = o;
     }
     moved || g.speed != [0.0; 2]
 }
@@ -542,7 +548,8 @@ pub fn ui_pointers(world: &mut World) {
     pointers.sort_by_key(|p| p.id);
     for p in &pointers {
         active.insert(p.id);
-        let finger = matches!(p.kind, PointerKind::Touch | PointerKind::Pen);
+        // An XR ray (a beam's trigger, a poking hand) throws a list as a finger does; a mouse doesn't.
+        let finger = p.kind != PointerKind::Mouse;
         let (mut target, mut space, mut at) = locate(world, &mut layouts, p, screen);
         // An XR ray within its slop of the press is where it pressed: a flinch can't slide the
         // press off a small button, and its release clicks what was pressed. Past the slop it
@@ -647,20 +654,30 @@ pub fn ui_pointers(world: &mut World) {
                 // let go over it, as a mouse does, unless the press scrolled a list.
                 let mut press = presses.remove(&p.id);
                 if let Some(press) = &mut press
-                    && let Some(s) = press.scroll.filter(|_| finger && press.space == space)
+                    && let Some(s) = press.scroll.filter(|_| finger && press.slider.is_none())
                 {
-                    let unit = layouts[&space].unit;
+                    if let Some(panel) = press.space
+                        && !layouts.contains_key(&press.space)
+                    {
+                        layouts.insert(press.space, panel_layout(world, panel));
+                    }
+                    let unit = layouts[&press.space].unit;
+                    // Let go off the panel (an XR ray that swung away), `at` is in another space.
+                    let here = press.space == space;
                     // A flick can be over before a tick has seen the finger move.
                     let moved = ((at[0] - press.start[0]).powi(2) + (at[1] - press.start[1]).powi(2)).sqrt();
-                    press.dragged |= moved > DRAG_SLOP;
+                    press.dragged |= here && moved > DRAG_SLOP;
                     if press.dragged {
-                        let d = [(press.last[0] - at[0]) / unit, (press.last[1] - at[1]) / unit];
-                        scrolls.push((space, s, d, true));
-                        press.trail.push((now, at));
+                        if here {
+                            let d = [(press.last[0] - at[0]) / unit, (press.last[1] - at[1]) / unit];
+                            scrolls.push((space, s, d, true));
+                            press.trail.push((now, at));
+                        }
                         press.trail.retain(|(t, _)| now - t <= FLICK_S + 1e-6);
+                        let least = if p.kind == PointerKind::XrAim { XR_GLIDE_FROM } else { GLIDE_FROM };
                         let speed = press.speed().map(|v| (v / unit).clamp(-GLIDE_MOST, GLIDE_MOST));
-                        let speed = speed.map(|v| if v.abs() < GLIDE_FROM { 0.0 } else { v });
-                        let_go.push((s, Glide { space, speed }));
+                        let speed = speed.map(|v| if v.abs() < least { 0.0 } else { v });
+                        let_go.push((s, Glide { space: press.space, speed, at: [0.0; 2] }));
                     }
                 }
                 if let Some(press) = press
@@ -693,7 +710,7 @@ pub fn ui_pointers(world: &mut World) {
     // it had pulled past its end goes back.
     for (_, press) in presses.iter().filter(|(id, p)| !active.contains(id) && p.dragged) {
         if let Some(s) = press.scroll {
-            let_go.push((s, Glide { space: press.space, speed: [0.0; 2] }));
+            let_go.push((s, Glide { space: press.space, speed: [0.0; 2], at: [0.0; 2] }));
         }
     }
     presses.retain(|id, _| active.contains(id));
@@ -724,8 +741,11 @@ pub fn ui_pointers(world: &mut World) {
         }
     }
     // Not while another finger still holds it.
-    for (s, g) in let_go {
-        if !presses.values().any(|p| p.scroll == Some(s)) {
+    for (s, mut g) in let_go {
+        if !presses.values().any(|p| p.scroll == Some(s))
+            && let Some(scroll) = world.get::<UiScroll>(s)
+        {
+            g.at = scroll.offset;
             glides.insert(s, g);
         }
     }

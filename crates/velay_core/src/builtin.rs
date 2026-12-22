@@ -2284,8 +2284,8 @@ component!(UiKeep, "UiKeep");
 
 /// Makes a `UiPanel` a scrolling viewport: its UI children are shifted by `offset` and clipped
 /// to the panel. Dragging inside it, the wheel, or moving focus to a child out of view scrolls
-/// it; the sim keeps `offset` within the children's extent. Under a finger it moves as a list on
-/// a phone does: a flick leaves it gliding to a stop, a touch catches it, and past its ends it
+/// it; the sim keeps `offset` within the children's extent. Under a finger, a
+/// pen or an XR ray it moves as a list on a phone does: a flick leaves it gliding to a stop, a touch catches it, and past its ends it
 /// stretches (`offset` a little below 0 or over the extent) and springs back.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -2538,6 +2538,9 @@ component!(Auth, "Auth");
 /// Small save data synced across the player's devices (iCloud key-value storage on Apple). The
 /// host writes remote changes in and pushes local ones out; without a cloud it simply stays in
 /// the save. Keep it small (iCloud allows 1 MB in total).
+///
+/// Bytes, which JSON has no value for, are `{"$data": "<base64>"}`: what another build of the
+/// game stored as `Data` arrives that way, and such a value is stored as `Data`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct CloudSave {
@@ -2575,6 +2578,13 @@ pub struct LocalSave {
     /// it: what a game reads when the file itself is missing or broken. The host never writes it.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub backups: std::collections::BTreeMap<String, String>,
+    /// Keys kept in the platform's own preferences (Apple's `UserDefaults`), under the same
+    /// names, instead of in the save file: the settings an earlier, native build of the game
+    /// kept there, read and written in place. Removing the key removes the preference. Bytes are
+    /// as in [`CloudSave`]. On a platform without preferences they stay in the save file. Set
+    /// before the load.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preferences: Vec<String>,
 }
 component!(LocalSave, "LocalSave");
 
@@ -2691,14 +2701,20 @@ pub struct UiSettings {
     /// Multiplies every `UiText.font_size` (1 = the designed size; iOS's largest accessibility
     /// size is about 3.1).
     pub text_scale: f32,
-    /// Buttons tap the device's haptics when pressed (where there are any).
+    /// Buttons tap the device's haptics when pressed (where there are any). A game's own
+    /// `haptic {style, intensity}` events are its own to hold back.
     pub haptics: bool,
+    /// How many UI units tall the screen is. At the default, 720, screen UI is as large a part
+    /// of any screen, which on a tall phone makes it too large; a game that keeps its UI one
+    /// size to the eye sets this from [`crate::HostState::screen_points`]. World panels
+    /// ([`UiWorld`]) and [`Camera::frame`] stay at 720.
+    pub ui_height: f32,
 }
 component!(UiSettings, "UiSettings");
 
 impl Default for UiSettings {
     fn default() -> Self {
-        UiSettings { text_scale: 1.0, haptics: true }
+        UiSettings { text_scale: 1.0, haptics: true, ui_height: 720.0 }
     }
 }
 

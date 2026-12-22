@@ -916,3 +916,65 @@ fn a_list_stretches_past_its_ends_and_springs_back() {
     }
     assert!(least < -60.0 && offset(&w)[1] == 0.0, "flung to {least}, back to {}", offset(&w)[1]);
 }
+
+#[test]
+fn scrolling_a_gliding_list_some_other_way_ends_the_glide() {
+    let (mut w, mut s) = new_world();
+    level_grid(&mut w);
+    swipe(&mut w, &mut s, &[500.0, 480.0, 460.0, 440.0, 420.0, 400.0]);
+    let grid = id(&w, "grid");
+    w.insert(grid, UiScroll { offset: [0.0, 50.0], ..Default::default() });
+    for _ in 0..10 {
+        tick(&mut w, &mut s, vec![], &[]);
+    }
+    assert_eq!(offset(&w)[1], 50.0);
+}
+
+/// A panel in the world with a long list, scrolled by an XR ray turning `step` radians a tick for
+/// eight ticks and then let go (`leave`: by swinging off the panel first). The offset at release and
+/// two seconds on.
+fn throw_with_a_ray(step: f32, leave: bool) -> (f32, f32) {
+    let (mut w, mut s) = new_world();
+    spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 0, 5]}, "Camera": {"fov_y_deg": 50}}));
+    let panel =
+        spawn(&mut w, "menu", json!({"Transform": {}, "UiWorld": {"size": [1.0, 1.0], "pixels_per_metre": 1000}}));
+    let list = spawn(
+        &mut w,
+        "list",
+        json!({"UiPanel": {"anchor": "center", "size": [4000, 700], "color": [0, 0, 0, 0.5]}, "UiScroll": {}, "Parent": {"entity": panel}}),
+    );
+    spawn(
+        &mut w,
+        "long",
+        json!({"UiPanel": {"anchor": "top_left", "size": [400, 9000], "color": [1, 1, 1, 1]}, "Parent": {"entity": list}}),
+    );
+    let mut aim = |phase, angle: f32| {
+        let ray = PointerRay { origin: [0.0, 0.0, 2.0], dir: [0.0, angle.sin(), -angle.cos()] };
+        let p = Pointer { id: 11, kind: PointerKind::XrAim, phase, ray: Some(ray), ..Default::default() };
+        tick(&mut w, &mut s, vec![p], &[]);
+        w.get::<UiScroll>(list).unwrap().offset[1]
+    };
+    aim(PointerPhase::Down, -0.1);
+    for i in 1..=8 {
+        aim(PointerPhase::Held, -0.1 + step * i as f32);
+    }
+    let end = if leave { 1.0 } else { -0.1 + step * 8.0 };
+    let released = aim(PointerPhase::Up, end);
+    for _ in 0..120 {
+        tick(&mut w, &mut s, vec![], &[]);
+    }
+    (released, w.get::<UiScroll>(list).unwrap().offset[1])
+}
+
+#[test]
+fn an_xr_ray_throws_a_list_but_a_slow_release_leaves_it() {
+    let (released, later) = throw_with_a_ray(0.02, false);
+    assert!(later > released + 200.0, "glides on from {released}: {later}");
+    // Past the ray's slop, but at a drift.
+    let (released, later) = throw_with_a_ray(0.0008, false);
+    assert_eq!(later, released, "a hand easing off isn't a flick");
+    // Pulled past the top and let go off the panel: it comes back all the same.
+    let (released, later) = throw_with_a_ray(-0.02, true);
+    assert!(released < 0.0, "stretched: {released}");
+    assert_eq!(later, 0.0);
+}
