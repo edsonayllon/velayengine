@@ -91,3 +91,45 @@ fn teleport_is_not_a_sprint() {
     s.run_ticks(&mut w, 5);
     assert_eq!(clip(&w, e), "idle");
 }
+
+/// Speeding up from a stroll to a sprint and back is one continuous motion: no tick moves the
+/// body much more than running itself does, and in between it plays some of both gaits.
+#[test]
+fn speeding_up_blends_walk_into_run() {
+    let (mut w, mut s) = new_world();
+    let hero = spawn(&mut w, "hero", json!({"Transform": {}, "Animator": {"clip": "idle"}}));
+    let mut travel = |w: &mut World, v: f32| {
+        let mut t = w.get::<Transform>(hero).unwrap();
+        t.translation.x += v / 60.0;
+        w.insert(hero, t);
+        s.run_ticks(w, 1);
+        (w.get::<Animator>(hero).unwrap(), w.get::<velay_core::Pose>(hero).unwrap())
+    };
+    let jump = |a: &velay_core::Pose, b: &velay_core::Pose| {
+        a.joints.iter().flatten().zip(b.joints.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    };
+    for _ in 0..90 {
+        travel(&mut w, 1.25);
+    }
+    let mut last = travel(&mut w, 1.25).1;
+    let (mut ramp, mut mixed) = (0.0f32, 0);
+    for i in 0..240 {
+        let v = 1.25 + 2.25 * (1.0 - ((i as f32 - 120.0) / 120.0).abs());
+        let (a, pose) = travel(&mut w, v);
+        assert!(a.blend_to.is_none(), "gaits swap in step, with no cross-fade: {a:?}");
+        mixed += (a.mix.is_some() && a.mix_weight > 0.05) as i32;
+        ramp = ramp.max(jump(&last, &pose));
+        last = pose;
+    }
+    for _ in 0..60 {
+        last = travel(&mut w, 3.2).1;
+    }
+    let mut running = 0.0f32;
+    for _ in 0..60 {
+        let pose = travel(&mut w, 3.2).1;
+        running = running.max(jump(&last, &pose));
+        last = pose;
+    }
+    assert!(mixed > 100, "most of the ramp is a blend: {mixed} ticks");
+    assert!(ramp < running * 1.25, "a jump of {ramp} on the way, {running} at a steady run");
+}

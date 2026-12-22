@@ -74,7 +74,7 @@ const TELEPORT: f32 = 30.0;
 #[derive(Default)]
 struct LocomotionState(BTreeMap<EntityId, (Vec3, f32)>);
 
-/// Plays idle, walk or run on every entity with an `Animator`, from how fast it actually moves
+/// Plays idle, walk, run or a blend of walk and run on every entity with an `Animator`, from how fast it actually moves
 /// over the ground: a `CharacterController`, `Waypoints`, a scripted mover, physics, anything.
 /// Playback is scaled so feet don't slide. Entities whose agent set a non-locomotion clip (a
 /// gesture) are left alone, and so are entities with `Locomotion {enabled: false}`.
@@ -134,17 +134,27 @@ pub fn locomotion(world: &mut World) {
             }
             let (walk, run) = (cfg.walk_speed.max(0.01), cfg.run_speed.max(0.02));
             let airborne = st.is_some_and(|s| !s.grounded);
-            let (clip, rate) = if airborne || speed < IDLE_BELOW {
-                ("idle", 1.0)
-            } else if speed < (walk + run) * 0.5 {
-                ("walk", (speed / walk).clamp(0.5, 1.6))
-            } else {
-                ("run", (speed / run).clamp(0.6, 1.8))
-            };
-            if current != clip {
-                a.blend_to = Some(clip.to_string());
+            if airborne || speed < IDLE_BELOW {
+                if current != "idle" {
+                    a.blend_to = Some("idle".into());
+                }
+                a.speed = 1.0;
+                if a.clip == "idle" {
+                    (a.mix, a.mix_weight) = (None, 0.0);
+                }
+                continue;
             }
-            a.speed = rate;
+            // Between a walk and a run it plays some of each, by how fast it goes, so speeding up
+            // is one motion instead of a switch. Outside them the nearer clip plays faster or
+            // slower.
+            let part_run = ((speed - walk) / (run - walk).max(0.01)).clamp(0.0, 1.0);
+            let running = current == "run" || (current == "idle" && part_run > 0.5);
+            if current == "idle" {
+                a.blend_to = Some(if running { "run" } else { "walk" }.into());
+            }
+            a.mix_weight = if running { 1.0 - part_run } else { part_run };
+            a.mix = (a.mix_weight > 0.0).then(|| if running { "walk" } else { "run" }.into());
+            a.speed = (speed / speed.clamp(walk, run.max(walk))).clamp(0.5, 1.8);
         }
         state.0 = seen;
     }

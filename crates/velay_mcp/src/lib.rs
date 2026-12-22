@@ -44,7 +44,7 @@ the subject goes soft and its lights spread into discs (bokeh), the subject and 
 particles back there become discs too, so a few small bright additive ones far behind the subject give bokeh where there are no lamps}, \
 Environment {sky_zenith, sky_horizon, ground, ambient_intensity, fog_color, fog_density, \
 exposure, painterly 0..1, bloom, bloom_radius 0..1, bloom_threshold, vignette, ambient_color (else ambient is the sky), \
-ambient_sky_mix, sky_band (a third sky colour), sky_band_height}, Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \
+ambient_sky_mix, sky_band (a third sky colour), sky_band_height, lod_pixels (how far distant models may simplify, default 0.6 of a pixel; 0 = never)}, Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \
 gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/flat mesh: a mirror or still water). ParticleEmitter {max, lifetime, intensity 0..1 (animate this one), burst, shape:point|disc|ring, radius, inner_radius, velocity:cone|radial, direction, spread_deg, speed:[min,max], lift:[min,max], gravity, drag, wind, size:[start,end], color, color_end, soft, lit, blend:alpha|additive} (soft particles: dust, smoke, spray, sparks; they keep no state, so the cloud moves with its emitter). Screen UI, drawn over the frame (units are 1/720 of screen height, +y down, sRGB \
 colours; a UI child of a panel via Parent sits inside it): UiText {text, font:serif|sans|inter|inter-light|inter-medium|path.ttf, font_size, \
 color, align, anchor:top_left|top|..|center|..|bottom_right, offset, max_width (wraps), opacity (fade), \
@@ -63,7 +63,7 @@ and mouse_right, mouse_middle; the left button and touches are Input.pointers. G
 Collider {shape:auto|box|sphere|capsule|cylinder|mesh_from_renderer, sensor}, Velocity, \
 PhysicsSettings, Trigger (emits enter/exit events), CharacterController (WASD/move_x,move_y + jump), \
 FollowCamera {target, distance, height}, Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \
-AudioSource, AudioListener, Animator {clip, blend_to, blend_time}, Expression {weights:{smile|wonder|sorrow|blink|speak_a|speak_o|look_down: 0..1}, talking} (forged faces; written to MorphWeights, blend shape weights the renderer applies); sim_step returns the events they emit. Assets: forge_* tools model \
+AudioSource, AudioListener, Animator {clip, blend_to, blend_time, mix, mix_weight} (walk and run blend by ground speed on their own), HeadLook {target or point, weight, max_yaw_deg} (turns a character's head and neck to look at something; LookAt turns the whole entity), Expression {weights:{smile|wonder|sorrow|blink|speak_a|speak_o|look_down: 0..1}, talking} (forged faces; written to MorphWeights, blend shape weights the renderer applies); sim_step returns the events they emit. Assets: forge_* tools model \
 meshes, textures, characters and animations into assets/forge/*.glb; forge_model and forge_humanoid return a lookdev \
 sheet (turntable views, silhouette, channel strips) and exact measures, and forge_preview shows any .glb the same way. \
 Fine surface form goes in sdf `detail` nodes and material `layers`/`preset`s (baked into maps); reusable parts are forge_def / \

@@ -30,7 +30,7 @@ pub mod store;
 pub mod texture;
 mod tools;
 
-pub use animator::{Animator, Expression, add_systems, setup, setup_with_assets};
+pub use animator::{Animator, Expression, HeadLook, add_systems, setup, setup_with_assets};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;

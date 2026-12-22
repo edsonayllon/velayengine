@@ -7,19 +7,24 @@
 //! sampled on the skeleton from the entity's own mesh asset (or `rig`), so any forged
 //! character works without configuration.
 //!
+//! Gaits: `mix` blends a second travel clip into the one playing (a jog is part walk, part run).
+//! Both are read at the same point of their stride, so the legs never cancel out. The standard
+//! game's locomotion sets it from ground speed. Heads: [`HeadLook`] turns the neck and head toward
+//! something, over whatever clip is playing.
+//!
 //! Faces: when the rig has blend shapes, the same system eases the entity's [`Expression`]
 //! (`{"Expression": {"weights": {"smile": 0.7}}}`), adds blinks and speech, and writes
 //! [`MorphWeights`] for the renderer, the way it writes [`Pose`] for skinning.
 
 use crate::clip::{Clip, LocalPose};
 use crate::glb::read_glb;
-use glam::Mat4;
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use velay_core::mesh::Skeleton;
-use velay_core::{Component, MeshRenderer, MeshSource, MorphWeights, Pose, Schedule, Time, World};
+use velay_core::{Component, EntityId, MeshRenderer, MeshSource, MorphWeights, Pose, Schedule, Time, World};
 
 fn one() -> f32 {
     1.0
@@ -29,6 +34,9 @@ fn quarter() -> f32 {
 }
 fn yes() -> bool {
     true
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 
 /// Plays animation clips on a skinned character.
@@ -56,6 +64,15 @@ pub struct Animator {
     /// then to the standard forge humanoid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rig: Option<String>,
+    /// A second looping travel clip blended into the one playing at the same point of its stride,
+    /// e.g. `clip` "walk" with `mix` "run" at `mix_weight` 0.4 for a jog. It applies to clips
+    /// with a ground speed (walk, run); an idle being faded from or to plays as it is. Past half,
+    /// the two swap, so `clip` always names the one that shows most.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mix: Option<String>,
+    /// How much of `mix` shows, 0..1.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mix_weight: f32,
     /// Pause without losing the pose.
     #[serde(default = "yes")]
     pub playing: bool,
@@ -77,6 +94,8 @@ impl Default for Animator {
             blend_elapsed: 0.0,
             blend_clip_time: 0.0,
             rig: None,
+            mix: None,
+            mix_weight: 0.0,
             playing: true,
             finished: false,
             error: None,
@@ -121,6 +140,123 @@ impl Default for Expression {
 
 impl Component for Expression {
     const NAME: &'static str = "Expression";
+}
+
+/// Turns a character's neck and head toward something, over whatever clip is playing. The body
+/// stays as it is (to turn the whole entity use `LookAt`). Set it with ops, e.g.
+/// `{"HeadLook": {"target": "mira"}}`; clear `target` (or set `weight` 0) and the head eases back.
+///
+/// The head turns only as far as a neck does. Something too far behind isn't followed at all:
+/// the head returns to the clip's own pose rather than straining at its limit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct HeadLook {
+    /// Name of the entity to look at. Empty: nothing, unless `point` is set.
+    pub target: String,
+    /// A world point to look at instead of an entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<[f32; 3]>,
+    /// Point offset from the target's origin, in metres. Unset, an animated character is looked at
+    /// in the face and anything else at its origin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f32; 3]>,
+    /// How much of the turn is made, 0..1.
+    pub weight: f32,
+    /// Furthest the head turns to either side of the chest, in degrees.
+    pub max_yaw_deg: f32,
+    /// Furthest it tips up or down, in degrees.
+    pub max_pitch_deg: f32,
+    /// Seconds to get most of the way to a new target (0 snaps).
+    pub ease_time: f32,
+    /// The turn added to the clip now, `[yaw, pitch]` in degrees (written by the animation system).
+    #[serde(skip_serializing_if = "is_still")]
+    pub turned: [f32; 2],
+    /// Why it isn't looking, if something is wrong (no such entity, no head bone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_still(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
+}
+
+impl Default for HeadLook {
+    fn default() -> Self {
+        HeadLook {
+            target: String::new(),
+            point: None,
+            offset: None,
+            weight: 1.0,
+            max_yaw_deg: 70.0,
+            max_pitch_deg: 35.0,
+            ease_time: 0.35,
+            turned: [0.0; 2],
+            error: None,
+        }
+    }
+}
+
+impl Component for HeadLook {
+    const NAME: &'static str = "HeadLook";
+}
+
+/// How far past `max_yaw_deg` a target may go before the head gives up on it, in degrees.
+const GIVE_UP_DEG: f32 = 35.0;
+/// The neck's share of the turn; the head makes the rest.
+const NECK_SHARE: f32 = 0.4;
+/// Eye height above the head bone's joint as a share of the head joint's height above the ground,
+/// so a look meets the eyes and not the base of the skull (0.075 m on a 1.78 m figure).
+const EYES_ABOVE_HEAD: f32 = 0.047;
+
+/// Yaw (left positive, about +Y) and pitch (up positive) of a direction, from -Z forward.
+fn yaw_pitch(d: Vec3) -> (f32, f32) {
+    ((-d.x).atan2(-d.z), d.y.atan2(d.x.hypot(d.z)))
+}
+
+/// Turns the neck and head of `pose` toward `target` (a point in the figure's own space; `None`
+/// eases back to the clip) and writes the eased turn to `look.turned`.
+fn turn_head(look: &mut HeadLook, target: Option<Vec3>, skel: &Skeleton, pose: &mut LocalPose, dt: f32) {
+    let find = |n: &str| skel.bones.iter().position(|b| b.name == n);
+    let (Some(neck), Some(head)) = (find("neck"), find("head")) else {
+        look.error = Some("this rig has no neck and head bones".into());
+        return;
+    };
+    let rotation = |m: &Mat4| m.to_scale_rotation_translation().1;
+    let model = pose.model_matrices(skel);
+    let chest = skel.bones[neck].parent.map(|p| rotation(&model[p as usize])).unwrap_or(Quat::IDENTITY);
+    // Where the clip has the head pointing, in the chest's space: the turn is added to it, so a
+    // nod or a sway in the clip still shows.
+    let (yaw0, pitch0) = yaw_pitch(chest.inverse() * rotation(&model[head]) * Vec3::NEG_Z);
+    let mut want = Vec3::ZERO;
+    if let Some(t) = target {
+        let at = model[head].w_axis.truncate();
+        let to = chest.inverse() * (t - at - Vec3::Y * at.y * EYES_ABOVE_HEAD);
+        let (yaw, pitch) = yaw_pitch(to);
+        let (my, mp) =
+            (look.max_yaw_deg.clamp(0.0, 120.0).to_radians(), look.max_pitch_deg.clamp(0.0, 80.0).to_radians());
+        if to.length_squared() > 1e-6 && yaw.abs() <= my + GIVE_UP_DEG.to_radians() {
+            want =
+                Vec3::new(yaw.clamp(-my, my) - yaw0, pitch.clamp(-mp, mp) - pitch0, 0.0) * look.weight.clamp(0.0, 1.0);
+        }
+    }
+    let a = if look.ease_time <= 1e-3 { 1.0 } else { 1.0 - (-3.0 * dt / look.ease_time).exp() };
+    let from = Vec3::new(look.turned[0].to_radians(), look.turned[1].to_radians(), 0.0);
+    let mut now = from + (want - from) * a;
+    if want == Vec3::ZERO && now.abs().max_element() < 1e-3 {
+        now = Vec3::ZERO;
+    }
+    look.turned = [now.x.to_degrees(), now.y.to_degrees()];
+    if now == Vec3::ZERO {
+        return;
+    }
+    let aim = |yaw: f32, pitch: f32| Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let turn = aim(yaw0 + now.x, pitch0 + now.y) * aim(yaw0, pitch0).inverse();
+    let part = Quat::IDENTITY.slerp(turn, NECK_SHARE);
+    // The neck hangs off the chest, so its share applies directly; the head's is brought into the
+    // turned neck's space. Together they make exactly `turn`.
+    let n = part * pose.rotations[neck];
+    pose.rotations[neck] = n.normalize();
+    pose.rotations[head] = (n.inverse() * (turn * part.inverse()) * n * pose.rotations[head]).normalize();
 }
 
 /// One tick of the face: ease the base toward the expression, then layer the automatic blink
@@ -258,6 +394,7 @@ pub fn setup(world: &mut World) {
 pub fn setup_with_assets(world: &mut World, asset_root: Option<PathBuf>) {
     world.register::<Animator>();
     world.register::<Expression>();
+    world.register::<HeadLook>();
     world.register::<MorphWeights>();
     if world.resource::<AnimationLibrary>().is_none() || asset_root.is_some() {
         world.insert_resource(AnimationLibrary::new(asset_root));
@@ -278,6 +415,41 @@ fn sample(rig: &RigData, name: &str, t: f32) -> Result<(LocalPose, bool), String
     Ok((c.sample(&rig.skeleton, t), done))
 }
 
+/// A travel clip and the one mixed into it, when both loop and cover ground.
+fn gaits<'a>(rig: &'a RigData, name: &str, mix: Option<&str>) -> Option<(&'a Clip, &'a Clip)> {
+    let travels = |c: &&Clip| c.looping && c.speed > 0.0 && c.duration > 0.0;
+    let (a, b) = (rig.clip(name).filter(travels)?, rig.clip(mix?).filter(travels)?);
+    (a.name != b.name).then_some((a, b))
+}
+
+/// How much clip time (of `a`) passes per second at playback speed 1 when `b` shows by `w`: the
+/// two share one stride, whose length and period lie between theirs, and it is played at the
+/// rate that covers the ground at the blended speed.
+fn mixed_rate(a: &Clip, b: &Clip, w: f32) -> f32 {
+    let mix = |x: f32, y: f32| x + (y - x) * w;
+    let stride = mix(a.speed * a.duration, b.speed * b.duration);
+    mix(a.speed, b.speed) / stride * a.duration
+}
+
+/// The world-space point a [`HeadLook`] is aimed at, or why there is none.
+fn look_point(
+    look: &HeadLook,
+    world: &World,
+    global: impl Fn(EntityId) -> Option<Mat4>,
+    faces: &BTreeMap<EntityId, Vec3>,
+) -> Result<Option<Vec3>, String> {
+    if look.target.is_empty() {
+        return Ok(look.point.map(Vec3::from_array));
+    }
+    let e = world.find(&look.target).ok_or_else(|| format!("no entity {:?} to look at", look.target))?;
+    let m = global(e).ok_or_else(|| format!("{:?} has no Transform to look at", look.target))?;
+    Ok(Some(match (look.offset, faces.get(&e)) {
+        (Some(o), _) => m.w_axis.truncate() + Vec3::from_array(o),
+        (None, Some(f)) => m.transform_point3(*f),
+        (None, None) => m.w_axis.truncate(),
+    }))
+}
+
 /// Advances every [`Animator`] by one tick and writes its entity's [`Pose`].
 pub fn animate(world: &mut World) {
     if !world.is_registered(Animator::NAME) {
@@ -290,39 +462,53 @@ pub fn animate(world: &mut World) {
     if !world.is_registered(Expression::NAME) {
         world.register::<Expression>();
     }
+    if !world.is_registered(HeadLook::NAME) {
+        world.register::<HeadLook>();
+    }
     let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0);
     let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
     let mut lib = world.take_resource::<AnimationLibrary>().unwrap_or_default();
     // Look for changed files about once a second, not every tick.
     let recheck = tick.is_multiple_of(60);
+    let looks = look_points(world, &mut lib, recheck);
     {
         let mut anims = world.view_mut::<Animator>();
+        let mut heads = world.view_mut::<HeadLook>();
         let meshes = world.view::<MeshRenderer>();
         let mut poses = world.view_mut::<Pose>();
         let exprs = world.view::<Expression>();
         let mut morphs = world.view_mut::<MorphWeights>();
         for (e, a) in anims.iter_mut() {
-            let path = a.rig.clone().or_else(|| match meshes.get(e).map(|m| &m.mesh) {
-                Some(MeshSource::Asset { asset }) if asset.ends_with(".glb") => Some(asset.clone()),
-                _ => None,
-            });
-            let rig = match &path {
-                Some(p) => match lib.rig(p, recheck) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        a.error = Some(err);
-                        continue;
-                    }
-                },
-                None => standard_rig(),
+            let rig = match rig_of(a, meshes.get(e), &mut lib, recheck) {
+                Ok(r) => r,
+                Err(err) => {
+                    a.error = Some(err);
+                    continue;
+                }
             };
+            swap_gaits(&rig, a);
+            let w = a.mix_weight.clamp(0.0, 1.0);
+            let rate = |name: &str| gaits(&rig, name, a.mix.as_deref()).map_or(1.0, |(x, y)| mixed_rate(x, y, w));
             if a.playing {
-                a.time += dt * a.speed;
-                if a.blend_to.is_some() {
+                let clip_rate = rate(&a.clip);
+                let next_rate = a.blend_to.as_deref().map(rate);
+                a.time += dt * a.speed * clip_rate;
+                if let Some(r) = next_rate {
                     a.blend_elapsed += dt;
-                    a.blend_clip_time += dt * a.speed;
+                    a.blend_clip_time += dt * a.speed * r;
                 }
             }
+            let mix = a.mix.clone();
+            let sample = |rig: &RigData, name: &str, t: f32| -> Result<(LocalPose, bool), String> {
+                let (pose, done) = sample(rig, name, t)?;
+                Ok(match gaits(rig, name, mix.as_deref()) {
+                    // The same point of the stride in both.
+                    Some((x, y)) if w > 0.0 => {
+                        (pose.blend(&y.sample(&rig.skeleton, t / x.duration * y.duration), w), done)
+                    }
+                    _ => (pose, done),
+                })
+            };
             let (mut pose, done) = match sample(&rig, &a.clip, a.time) {
                 Ok(x) => x,
                 Err(err) => {
@@ -352,6 +538,18 @@ pub fn animate(world: &mut World) {
                     }
                 }
             }
+            if let Some(look) = heads.get_mut(e) {
+                look.error = None;
+                let target = match looks.get(&e) {
+                    Some(Ok(p)) => *p,
+                    Some(Err(err)) => {
+                        look.error = Some(err.clone());
+                        None
+                    }
+                    None => None,
+                };
+                turn_head(look, target, &rig.skeleton, &mut pose, dt);
+            }
             let joints: Vec<[f32; 16]> = pose.skin_matrices(&rig.skeleton).iter().map(Mat4::to_cols_array).collect();
             poses.insert(e, Pose { joints });
             if !rig.morph_targets.is_empty() {
@@ -362,6 +560,94 @@ pub fn animate(world: &mut World) {
         }
     }
     world.insert_resource(lib);
+}
+
+/// The rig an [`Animator`] plays on: its own `rig`, its entity's `.glb`, or the standard one.
+fn rig_of(
+    a: &Animator,
+    mesh: Option<&MeshRenderer>,
+    lib: &mut AnimationLibrary,
+    recheck: bool,
+) -> Result<Arc<RigData>, String> {
+    let path = a.rig.as_deref().or(match mesh.map(|m| &m.mesh) {
+        Some(MeshSource::Asset { asset }) if asset.ends_with(".glb") => Some(asset.as_str()),
+        _ => None,
+    });
+    match path {
+        Some(p) => lib.rig(p, recheck),
+        None => Ok(standard_rig()),
+    }
+}
+
+/// Keeps `clip` (or the clip being faded to) naming the gait that shows most: past half, it and
+/// `mix` change places at the same point of the stride, which leaves the pose exactly as it was.
+/// On a rig whose clips can't be mixed (no authored speeds) it cross-fades instead.
+fn swap_gaits(rig: &RigData, a: &mut Animator) {
+    if a.mix_weight <= 0.5 {
+        return;
+    }
+    let Some(mix) = a.mix.clone() else { return };
+    let to = a.blend_to.clone();
+    let (into_next, name) = match &to {
+        Some(n) if gaits(rig, n, Some(&mix)).is_some() => (true, n.clone()),
+        _ => (false, a.clip.clone()),
+    };
+    match gaits(rig, &name, Some(&mix)) {
+        Some((x, y)) => {
+            let k = y.duration / x.duration;
+            if into_next {
+                a.blend_to = Some(mix);
+                a.blend_clip_time *= k;
+            } else {
+                a.clip = mix;
+                a.time *= k;
+            }
+            a.mix = Some(name);
+            a.mix_weight = 1.0 - a.mix_weight.min(1.0);
+        }
+        None if to.is_none() && a.clip != mix && rig.clip(&mix).is_some() => {
+            a.blend_to = Some(mix);
+            a.mix = None;
+            a.mix_weight = 0.0;
+        }
+        None => {}
+    }
+}
+
+/// Where every [`HeadLook`] is aimed, in its own figure's space, before anything is posed.
+fn look_points(
+    world: &World,
+    lib: &mut AnimationLibrary,
+    recheck: bool,
+) -> BTreeMap<EntityId, Result<Option<Vec3>, String>> {
+    let heads = world.view::<HeadLook>();
+    if heads.is_empty() {
+        return BTreeMap::new();
+    }
+    let globals = velay_core::global_transforms(world);
+    let anims = world.view::<Animator>();
+    let meshes = world.view::<MeshRenderer>();
+    // The eyes of each animated character somebody looks at, in its own space.
+    let mut faces = BTreeMap::new();
+    for look in heads.values().iter().filter(|l| l.offset.is_none() && !l.target.is_empty()) {
+        if let Some(e) = world.find(&look.target)
+            && let Some(a) = anims.get(e)
+            && let Ok(rig) = rig_of(a, meshes.get(e), lib, recheck)
+            && let Some(h) = rig.skeleton.bones.iter().position(|b| b.name == "head")
+        {
+            let at = LocalPose::rest(&rig.skeleton).model_matrices(&rig.skeleton)[h].w_axis.truncate();
+            faces.insert(e, at + Vec3::Y * at.y * EYES_ABOVE_HEAD);
+        }
+    }
+    heads
+        .iter()
+        .map(|(e, look)| {
+            let own = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+            let p = look_point(look, world, |t| globals.get(&t).copied(), &faces)
+                .map(|p| p.map(|p| own.inverse().transform_point3(p)));
+            (e, p)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -408,6 +694,132 @@ mod tests {
         w.insert(e, bad);
         s.step(&mut w);
         assert!(w.get::<Animator>(e).unwrap().error.unwrap().contains("walk"));
+    }
+
+    fn spawn(w: &mut World, ops: serde_json::Value) {
+        let ops: Vec<Op> = serde_json::from_value(ops).unwrap();
+        velay_core::ops::apply_batch(w, &ops).unwrap();
+    }
+
+    /// The furthest any joint's matrix moves between two poses.
+    fn jump(a: &Pose, b: &Pose) -> f32 {
+        a.joints.iter().flatten().zip(b.joints.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn mixed_gaits_share_a_stride_and_swap_without_a_jump() {
+        let rig = standard_rig();
+        let (walk, run) = (rig.clip("walk").unwrap(), rig.clip("run").unwrap());
+        // A blend covers ground at the blended speed: one stride per period.
+        for w in [0.0, 0.3, 0.5, 1.0] {
+            let stride = walk.speed * walk.duration * (1.0 - w) + run.speed * run.duration * w;
+            let period = walk.duration / mixed_rate(walk, run, w);
+            let v = walk.speed * (1.0 - w) + run.speed * w;
+            assert!((stride / period - v).abs() < 1e-3, "at {w}: {} m/s, not {v}", stride / period);
+        }
+        // Sweeping the weight across the half: the clips change places, the pose doesn't notice.
+        let (mut w, mut s) = world();
+        spawn(
+            &mut w,
+            serde_json::json!([{"op": "spawn", "name": "hero", "components":
+            {"Animator": {"clip": "walk", "mix": "run", "mix_weight": 0.0}}}]),
+        );
+        let e = w.find("hero").unwrap();
+        s.run_ticks(&mut w, 20);
+        let (mut last, mut worst_near, mut worst_at_swap) = (w.get::<Pose>(e).unwrap(), 0.0f32, 0.0f32);
+        let mut part = 0.0f32;
+        while part < 1.0 {
+            part = (part + 0.01).min(1.0);
+            let mut a = w.get::<Animator>(e).unwrap();
+            let was = a.clip.clone();
+            a.mix_weight = if a.clip == "walk" { part } else { 1.0 - part };
+            w.insert(e, a);
+            s.step(&mut w);
+            let (now, pose) = (w.get::<Animator>(e).unwrap(), w.get::<Pose>(e).unwrap());
+            let d = jump(&last, &pose);
+            if now.clip != was {
+                worst_at_swap = d
+            } else {
+                worst_near = worst_near.max(d)
+            }
+            last = pose;
+        }
+        assert_eq!(w.get::<Animator>(e).unwrap().clip, "run");
+        assert!(worst_at_swap > 0.0 && worst_at_swap <= worst_near * 1.05, "{worst_at_swap} vs {worst_near}");
+    }
+
+    /// Where the hero's head points, in degrees off the direction from its eyes to `at`.
+    fn off_target(w: &World, e: EntityId, at: Vec3) -> f32 {
+        let rig = standard_rig();
+        let i = crate::humanoid::bone("head");
+        let bind = Mat4::from_cols_array(&rig.skeleton.bones[i].inverse_bind).inverse();
+        let m = Mat4::from_cols_array(&w.get::<Pose>(e).unwrap().joints[i]) * bind;
+        let own = w.get::<velay_core::Transform>(e).unwrap().matrix();
+        let head = m.w_axis.truncate();
+        let eyes = own.transform_point3(head + Vec3::Y * head.y * EYES_ABOVE_HEAD);
+        let fwd = own.transform_vector3(m.transform_vector3(Vec3::NEG_Z)).normalize();
+        fwd.angle_between(at - eyes).to_degrees()
+    }
+
+    #[test]
+    fn head_look_faces_its_target_within_a_necks_reach() {
+        let (mut w, mut s) = world();
+        w.register::<velay_core::Transform>();
+        // The figure itself is turned and scaled, so a target handled in the wrong space shows.
+        spawn(
+            &mut w,
+            serde_json::json!([
+                {"op": "spawn", "name": "hero", "components": {"Transform": {"translation": [2, 0, 1],
+                    "rotation": [0, 90, 0], "scale": [1.2, 1.2, 1.2]},
+                    "Animator": {"clip": "walk"}, "HeadLook": {"target": "lamp"}}},
+                {"op": "spawn", "name": "lamp", "components": {"Transform": {"translation": [-2, 2.6, -1.5]}}}
+            ]),
+        );
+        let e = w.find("hero").unwrap();
+        s.run_ticks(&mut w, 120);
+        assert!(w.get::<HeadLook>(e).unwrap().error.is_none());
+        let lamp = Vec3::new(-2.0, 2.6, -1.5);
+        assert!(off_target(&w, e, lamp) < 3.0, "looks {} degrees off", off_target(&w, e, lamp));
+
+        // Straight behind it: it gives up and eases back to the clip, to the bit.
+        let l = w.find("lamp").unwrap();
+        w.insert(l, velay_core::Transform::from_xyz(8.0, 2.0, 1.0));
+        s.run_ticks(&mut w, 180);
+        assert_eq!(w.get::<HeadLook>(e).unwrap().turned, [0.0; 2]);
+
+        // At the edge of its reach it stops at the limit.
+        let mut look = w.get::<HeadLook>(e).unwrap();
+        look.max_yaw_deg = 20.0;
+        w.insert(e, look);
+        w.insert(l, velay_core::Transform::from_xyz(-1.0, 2.1, -1.5));
+        s.run_ticks(&mut w, 180);
+        assert!(w.get::<HeadLook>(e).unwrap().turned[0].abs() < 32.0);
+        assert!(off_target(&w, e, Vec3::new(-1.0, 2.1, -1.5)) > 10.0);
+
+        // A missing target is reported.
+        let mut look = w.get::<HeadLook>(e).unwrap();
+        look.target = "nobody".into();
+        w.insert(e, look);
+        s.step(&mut w);
+        assert!(w.get::<HeadLook>(e).unwrap().error.unwrap().contains("nobody"));
+    }
+
+    #[test]
+    fn two_characters_meet_each_others_eyes() {
+        let (mut w, mut s) = world();
+        w.register::<velay_core::Transform>();
+        spawn(
+            &mut w,
+            serde_json::json!([
+                {"op": "spawn", "name": "hero", "components": {"Transform": {}, "Animator": {}, "HeadLook": {"target": "mira"}}},
+                {"op": "spawn", "name": "mira", "components": {"Transform": {"translation": [0.8, 0, -1.5], "scale": [0.8, 0.8, 0.8]}, "Animator": {}}}
+            ]),
+        );
+        s.run_ticks(&mut w, 120);
+        let e = w.find("hero").unwrap();
+        // Mira's eyes: 0.8 of the standard figure's, not her feet at y 0.
+        let eyes = Vec3::new(0.8, 0.8 * 1.605 * (1.0 + EYES_ABOVE_HEAD), -1.5);
+        assert!(off_target(&w, e, eyes) < 3.0, "{} degrees off", off_target(&w, e, eyes));
     }
 
     #[test]
