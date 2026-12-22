@@ -584,6 +584,8 @@ fn export(args: &Args) -> Result<()> {
         generate_only: args.has("generate-only"),
         lib_only: args.has("lib-only"),
         simulator: args.has("simulator"),
+        simulator_only: args.has("simulator-only"),
+        xcode_in: args.flag("xcode-in").map(PathBuf::from),
         catalyst: args.has("catalyst"),
         smoke: args.has("smoke"),
         jobs: args.flag("jobs").and_then(|j| j.parse().ok()),

@@ -29,6 +29,9 @@ pub enum Platform {
 /// Inputs to the project templates.
 #[derive(Clone)]
 pub struct Spec<'a> {
+    /// The folder of `Host/`, `lib/` and `project/` from the project's own: `""` beside it, else
+    /// ending in `/`.
+    pub dir: &'a str,
     pub platform: Platform,
     /// Xcode product / module name: letters and digits only.
     pub product: String,
@@ -1681,7 +1684,7 @@ pub const CATALYST_LIB: &str = "lib/catalyst/libvelay_game.a";
 ///
 /// A device and a simulator need different builds of the library, so its path depends on the SDK
 /// (a variable, because a second `OTHER_LDFLAGS` for the simulator would add to the first).
-pub fn link_xcconfig(flags: &[String]) -> String {
+pub fn link_xcconfig(dir: &str, flags: &[String]) -> String {
     let mut line = String::from("OTHER_LDFLAGS = $(inherited) \"$(VELAY_LIB)\"");
     for f in flags {
         line.push(' ');
@@ -1689,10 +1692,51 @@ pub fn link_xcconfig(flags: &[String]) -> String {
     }
     format!(
         "// Written by `velay export` with the game's library. Not for hand edits.\n\
-         VELAY_LIB = $(PROJECT_DIR)/{DEVICE_LIB}\n\
-         VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/{SIMULATOR_LIB}\n\
-         VELAY_LIB[sdk=xrsimulator*] = $(PROJECT_DIR)/{SIMULATOR_LIB}\n\
-         VELAY_LIB[sdk=macosx*] = $(PROJECT_DIR)/{CATALYST_LIB}\n{line}\n"
+         VELAY_LIB = $(PROJECT_DIR)/{dir}{DEVICE_LIB}\n\
+         VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/{dir}{SIMULATOR_LIB}\n\
+         VELAY_LIB[sdk=xrsimulator*] = $(PROJECT_DIR)/{dir}{SIMULATOR_LIB}\n\
+         VELAY_LIB[sdk=macosx*] = $(PROJECT_DIR)/{dir}{CATALYST_LIB}\n{line}\n"
+    )
+}
+
+/// The build phase before the others: Xcode's Run finds the game's library for the platform it
+/// builds for, or makes it. Without it, a project exported for devices and run on a simulator
+/// ended in the linker's "No such file or directory". A library older than the host beside it is
+/// made again, as the two are written for each other.
+const LIBRARY_PHASE: &str = r#"if [ "$VELAY_LIB" -nt "$PROJECT_DIR/@DIR@Host/App.swift" ]; then exit 0; fi
+if [ -f "$PROJECT_DIR/@DIR@lib/build.sh" ]; then exec /bin/sh "$PROJECT_DIR/@DIR@lib/build.sh"; fi
+if [ -f "$VELAY_LIB" ]; then exit 0; fi
+echo "error: the game's library for $PLATFORM_NAME isn't built. Run: velay export ios --release --lib-only (add --simulator for the simulator), with the same --out as this project."
+exit 1
+"#;
+
+/// `lib/build.sh`: the export that makes this project's library, for [`LIBRARY_PHASE`] to run.
+/// It names this machine's paths, so it goes with the library, which no repository keeps.
+/// `command` is the export's own words, each an argument.
+pub fn library_build(command: &[String]) -> String {
+    let words: Vec<String> = command.iter().map(|w| format!("'{}'", w.replace('\'', r"'\''"))).collect();
+    let words = words.join(" ");
+    format!(
+        r#"# Written by `velay export`: Xcode runs it when the game's library is missing or older than the
+# project. Not for hand edits.
+set -- {words}
+if [ ! -x "$1" ]; then
+  echo "error: the game's library needs building and velay is no longer at $1: run velay export again."
+  exit 1
+fi
+case "$PLATFORM_NAME" in
+  *simulator) set -- "$@" --simulator-only ;;
+  macosx) set -- "$@" --catalyst ;;
+esac
+echo "Building the game's library for $PLATFORM_NAME; the first time takes a few minutes."
+# None of Xcode's settings (SDKROOT and the like break Rust's own build tools), and no hang.
+env -i HOME="$HOME" USER="$USER" TMPDIR="${{TMPDIR:-/tmp}}" DEVELOPER_DIR="$DEVELOPER_DIR" \
+  PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' 1800 "$@" </dev/null || {{
+  echo "error: building the game's library failed; the reason is in this build's log, above."
+  exit 1
+}}
+"#
     )
 }
 
@@ -1761,7 +1805,8 @@ pub fn scheme(s: &Spec) -> String {
         .storekit
         .map(|name| {
             format!(
-                "\n      <StoreKitConfigurationFileReference\n         identifier = \"../../Host/{name}\">\n      </StoreKitConfigurationFileReference>"
+                "\n      <StoreKitConfigurationFileReference\n         identifier = \"../../{}Host/{name}\">\n      </StoreKitConfigurationFileReference>",
+                s.dir
             )
         })
         .unwrap_or_default();
@@ -1964,16 +2009,17 @@ pub fn pbxproj(s: &Spec) -> String {
 				CURRENT_PROJECT_VERSION = {build};
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = Host/Info.plist;
+				INFOPLIST_FILE = "{dir}Host/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = {version};
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle}";
 				PRODUCT_NAME = {product};
 				SDKROOT = {sdk};
 				{platform_settings}
-				SWIFT_OBJC_BRIDGING_HEADER = "Host/Velay-Bridging-Header.h";
+				SWIFT_OBJC_BRIDGING_HEADER = "{dir}Host/Velay-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "{opt}";
 				SWIFT_VERSION = 5.0;"#,
+            dir = s.dir,
             build = s.build,
             version = s.version,
             bundle = s.bundle_id,
@@ -1983,12 +2029,15 @@ pub fn pbxproj(s: &Spec) -> String {
             entitlements = [
                 (
                     entitlements(&s.sign_in, s.cloud_save).is_some(),
-                    "\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"
+                    format!("\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = \"{}Host/App.entitlements\";", s.dir)
                 ),
-                (s.mac_catalyst, "\n\t\t\t\t\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = Host/Mac.entitlements;"),
+                (
+                    s.mac_catalyst,
+                    format!("\n\t\t\t\t\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = \"{}Host/Mac.entitlements\";", s.dir)
+                ),
             ]
             .iter()
-            .filter_map(|(on, line)| on.then_some(*line))
+            .filter_map(|(on, line)| on.then_some(line.as_str()))
             .collect::<String>(),
         )
     };
@@ -2018,7 +2067,7 @@ pub fn pbxproj(s: &Spec) -> String {
 				DEBUG_INFORMATION_FORMAT = "{dif}";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = {test};
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
 				GCC_WARN_ABOUT_RETURN_TYPE = YES;
@@ -2037,6 +2086,8 @@ pub fn pbxproj(s: &Spec) -> String {
         )
     };
     let product = &s.product;
+    // A string in a project file: quotes and line ends escaped.
+    let library_script = LIBRARY_PHASE.replace("@DIR@", s.dir).replace('"', "\\\"").replace('\n', "\\n");
     format!(
         r#"// !$*UTF8*$!
 {{
@@ -2057,11 +2108,11 @@ pub fn pbxproj(s: &Spec) -> String {
 		VE0000000000000000000201 /* App.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; }};
 		VE0000000000000000000202 /* Velay-Bridging-Header.h */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Velay-Bridging-Header.h"; sourceTree = "<group>"; }};
 		VE0000000000000000000203 /* Assets.xcassets */ = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; }};
-		VE0000000000000000000204 /* project */ = {{isa = PBXFileReference; lastKnownFileType = folder; path = project; sourceTree = "<group>"; }};
+		VE0000000000000000000204 /* project */ = {{isa = PBXFileReference; lastKnownFileType = folder; name = project; path = "{dir}project"; sourceTree = "<group>"; }};
 		VE0000000000000000000205 /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
-		VE0000000000000000000206 /* libvelay_game.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; path = lib/libvelay_game.a; sourceTree = "<group>"; }};
+		VE0000000000000000000206 /* libvelay_game.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; name = libvelay_game.a; path = "{dir}lib/libvelay_game.a"; sourceTree = "<group>"; }};
 		VE0000000000000000000207 /* {product}.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = {product}.app; sourceTree = BUILT_PRODUCTS_DIR; }};
-		VE0000000000000000000208 /* Link.xcconfig */ = {{isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Link.xcconfig; path = lib/Link.xcconfig; sourceTree = "<group>"; }};
+		VE0000000000000000000208 /* Link.xcconfig */ = {{isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Link.xcconfig; path = "{dir}lib/Link.xcconfig"; sourceTree = "<group>"; }};
 		VE0000000000000000000209 /* PrivacyInfo.xcprivacy */ = {{isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; }};{storekit_ref}
 /* End PBXFileReference section */
 
@@ -2096,7 +2147,8 @@ pub fn pbxproj(s: &Spec) -> String {
 				VE0000000000000000000205 /* Info.plist */,
 				VE0000000000000000000209 /* PrivacyInfo.xcprivacy */,{storekit_child}
 			);
-			path = Host;
+			name = Host;
+			path = "{dir}Host";
 			sourceTree = "<group>";
 		}};
 		VE0000000000000000000403 /* Products */ = {{
@@ -2114,6 +2166,7 @@ pub fn pbxproj(s: &Spec) -> String {
 			isa = PBXNativeTarget;
 			buildConfigurationList = VE0000000000000000000802 /* Build configuration list for PBXNativeTarget "{product}" */;
 			buildPhases = (
+				VE0000000000000000000603 /* Game library */,
 				VE0000000000000000000601 /* Sources */,
 				VE0000000000000000000301 /* Frameworks */,
 				VE0000000000000000000602 /* Resources */,
@@ -2167,6 +2220,24 @@ pub fn pbxproj(s: &Spec) -> String {
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		VE0000000000000000000603 /* Game library */ = {{
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Game library";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "{library_script}";
+		}};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		VE0000000000000000000601 /* Sources */ = {{
@@ -2236,6 +2307,7 @@ pub fn pbxproj(s: &Spec) -> String {
 	rootObject = VE0000000000000000000701 /* Project object */;
 }}
 "#,
+        dir = s.dir,
         storekit_ref = s
             .storekit
             .map(|name| format!(
@@ -2376,6 +2448,7 @@ print("same")
     #[test]
     fn pbxproj_is_balanced() {
         let spec = Spec {
+            dir: "",
             platform: Platform::Ios,
             product: "Demo".into(),
             display_name: "Demo",
@@ -2407,12 +2480,19 @@ print("same")
         assert!(p.contains("IPHONEOS_DEPLOYMENT_TARGET = 15.0"));
         assert!(!p.contains("CODE_SIGN_ENTITLEMENTS"), "no sign-in, no entitlements to provision");
         let signed = Spec { sign_in: vec!["apple".into(), "game_center".into()], ..spec.clone() };
-        assert!(pbxproj(&signed).contains("CODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"));
+        assert!(pbxproj(&signed).contains("CODE_SIGN_ENTITLEMENTS = \"Host/App.entitlements\";"));
         let e = entitlements(&signed.sign_in, false).unwrap();
         // iCloud saves are an entitlement of their own, with or without sign-in.
         let cloud = Spec { cloud_save: true, ..spec.clone() };
-        assert!(pbxproj(&cloud).contains("CODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"));
+        assert!(pbxproj(&cloud).contains("CODE_SIGN_ENTITLEMENTS = \"Host/App.entitlements\";"));
         assert!(entitlements(&[], true).unwrap().contains("com.apple.developer.ubiquity-kvstore-identifier"));
+        // Its first phase finds the game's library, or makes it.
+        assert!(p.find("/* Game library */,").unwrap() < p.find("/* Sources */,").unwrap());
+        assert!(p.contains("ENABLE_USER_SCRIPT_SANDBOXING = NO;") && p.contains(r#"[ \"$VELAY_LIB\" -nt"#));
+        assert_eq!(LIBRARY_PHASE.matches('\\').count(), 0, "only quotes and line ends are escaped");
+        let script = library_build(&["/a b/velay".into(), "export".into(), "it's".into()]);
+        assert!(script.contains(r"set -- '/a b/velay' 'export' 'it'\''s'"), "{script}");
+        assert!(script.contains("--simulator-only") && script.contains("env -i"));
         // The project never names the linker flags (they are in lib/Link.xcconfig), and takes
         // its versions into Info.plist from its own build settings: building the library or
         // stamping a version in CI changes no file a repository tracks.
@@ -2421,8 +2501,8 @@ print("same")
             info_plist(&spec).contains("$(MARKETING_VERSION)")
                 && info_plist(&spec).contains("$(CURRENT_PROJECT_VERSION)")
         );
-        assert!(link_xcconfig(&["-framework".into(), "Metal".into()]).contains("$(VELAY_LIB)\" -framework Metal"));
-        let link = link_xcconfig(&[]);
+        assert!(link_xcconfig("", &["-framework".into(), "Metal".into()]).contains("$(VELAY_LIB)\" -framework Metal"));
+        let link = link_xcconfig("", &[]);
         assert!(link.contains("VELAY_LIB = $(PROJECT_DIR)/lib/libvelay_game.a\n"));
         assert!(link.contains("VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/lib/simulator/libvelay_game.a\n"));
         assert!(link.contains("VELAY_LIB[sdk=macosx*] = $(PROJECT_DIR)/lib/catalyst/libvelay_game.a\n"));
@@ -2438,8 +2518,8 @@ print("same")
             mac.contains("SUPPORTS_MACCATALYST = YES;")
                 && mac.contains("DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;")
         );
-        assert!(mac.contains("CODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"));
-        assert!(mac.contains("\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = Host/Mac.entitlements;"));
+        assert!(mac.contains("CODE_SIGN_ENTITLEMENTS = \"Host/App.entitlements\";"));
+        assert!(mac.contains("\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = \"Host/Mac.entitlements\";"));
         let m = mac_entitlements(&[], true, false);
         assert!(m.contains("app-sandbox") && m.contains("ubiquity-kvstore") && m.contains("network.client"));
         assert!(!m.contains("network.server"), "only a dev build is called on");
@@ -2460,6 +2540,25 @@ print("same")
         let (with, without) = (pbxproj(&shop), scheme(&spec));
         assert!(with.contains("Shop.storekit") && with.matches('{').count() == with.matches('}').count());
         assert!(scheme(&shop).contains("identifier = \"../../Host/Shop.storekit\"") && !without.contains("StoreKit"));
+        // At the top of a repository, it names every file where the export left it.
+        let top = Spec { dir: "game/ios/", cloud_save: true, ..shop.clone() };
+        let t = pbxproj(&top);
+        for path in [
+            "path = \"game/ios/Host\";",
+            "path = \"game/ios/project\";",
+            "path = \"game/ios/lib/Link.xcconfig\";",
+            "path = \"game/ios/lib/libvelay_game.a\";",
+            "INFOPLIST_FILE = \"game/ios/Host/Info.plist\";",
+            "CODE_SIGN_ENTITLEMENTS = \"game/ios/Host/App.entitlements\";",
+            "SWIFT_OBJC_BRIDGING_HEADER = \"game/ios/Host/Velay-Bridging-Header.h\";",
+            "$PROJECT_DIR/game/ios/lib/build.sh",
+            "$PROJECT_DIR/game/ios/Host/App.swift",
+        ] {
+            assert!(t.contains(path), "{path}");
+        }
+        assert!(!t.contains("@DIR@") && !p.contains("@DIR@"));
+        assert!(scheme(&top).contains("identifier = \"../../game/ios/Host/Shop.storekit\""));
+        assert!(link_xcconfig("game/ios/", &[]).contains("$(PROJECT_DIR)/game/ios/lib/simulator/libvelay_game.a\n"));
         assert!(p.contains("PrivacyInfo.xcprivacy in Resources") && PRIVACY_MANIFEST.contains("NSPrivacyTracking"));
         assert!(e.contains("com.apple.developer.applesignin") && e.contains("com.apple.developer.game-center"));
         assert!(

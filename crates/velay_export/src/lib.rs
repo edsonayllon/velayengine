@@ -164,6 +164,13 @@ pub struct ExportOptions {
     /// `ios` and `visionos`: build the library for the simulator as well as for devices, so the
     /// one Xcode project runs on both.
     pub simulator: bool,
+    /// `ios` and `visionos`, with `lib_only`: build the simulator's library and not the device's
+    /// (what the Xcode project asks for when it is run on a simulator without one).
+    pub simulator_only: bool,
+    /// `ios` and `visionos`: the folder the `.xcodeproj` goes in, when not beside its sources (a
+    /// repository's top folder, where people and CI services look for it). The export's own folder
+    /// has to be inside it, so the project names its files by relative paths.
+    pub xcode_in: Option<PathBuf>,
     /// `ios`, with `export.mac_catalyst`: build for the Mac (Catalyst) in place of the device. The
     /// library goes to its own place beside the device's, so one project holds both.
     pub catalyst: bool,
@@ -289,7 +296,11 @@ icon, orientation, game, steam_app_id); --app-id, --name, --version and --build 
 for theirs. Output goes to <project>/dist/<target>/.
 
 --simulator (ios, visionos) builds the library for the simulator too, so the one Xcode project
-runs on a device and on a simulator.
+runs on a device and on a simulator. Without it, Xcode builds the missing library when you press Run
+(--simulator-only, with --lib-only, is what it asks for).
+
+--xcode-in DIR (ios, visionos) puts the .xcodeproj in DIR, a folder above --out, such as the top of
+a repository. Its sources stay in --out.
 
 --catalyst (ios, with export.mac_catalyst) builds the same Xcode project's Mac app.
 

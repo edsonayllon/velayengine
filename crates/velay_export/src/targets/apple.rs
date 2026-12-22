@@ -107,7 +107,9 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     let c = &own;
     let min_os = if platform == Platform::Ios { &c.min_os.ios } else { &c.min_os.visionos };
     let product = xcode::product_name(&c.display_name);
+    let from = source_dir(ctx)?;
     let mut spec = xcode::Spec {
+        dir: &from,
         platform,
         product: product.clone(),
         display_name: &c.display_name,
@@ -142,7 +144,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     };
     spec.storekit = storekit.as_ref().map(|(name, _)| name.as_str());
     let out = &ctx.out;
-    let proj = out.join(format!("{product}.xcodeproj"));
+    let proj = ctx.opts.xcode_in.as_ref().unwrap_or(out).join(format!("{product}.xcodeproj"));
     // The project is written in place, each file only when it differs, so exporting again
     // changes nothing that hasn't changed and the project can be kept in a repository (with
     // `lib/`, `project/` and `build/` ignored: the game's library, its staged files and
@@ -242,7 +244,11 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     // flags every build needs, so the project opens and reads cleanly.
     let link = out.join("lib/Link.xcconfig");
     if !link.exists() {
-        util::write(&link, xcode::link_xcconfig(&default_link_flags()))?;
+        util::write(&link, xcode::link_xcconfig(&from, &default_link_flags()))?;
+    }
+    // How Xcode makes a library that is missing when Run is pressed.
+    if !sim {
+        util::write_if_changed(&out.join("lib/build.sh"), &xcode::library_build(&library_command(ctx)?))?;
     }
     if ctx.opts.generate_only {
         return Ok(ExportReport { target: ctx.target, artifact: proj, notes });
@@ -270,13 +276,15 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         util::write(&out.join(to), std::fs::read(&lib)?)?;
         Ok(flags)
     };
-    let flags = library(ctx, ctx.target)?;
+    let for_simulator = if platform == Platform::Ios { Target::IosSim } else { Target::VisionOsSim };
+    let only_simulator = ctx.opts.simulator_only && ctx.opts.lib_only;
+    let flags = library(ctx, if only_simulator { for_simulator } else { ctx.target })?;
     // The same project run from Xcode on a simulator links a library of its own.
-    if ctx.opts.simulator && !sim {
+    if ctx.opts.simulator && !sim && !only_simulator {
         let ctx = &Ctx { opts: crate::ExportOptions { catalyst: false, ..ctx.opts.clone() }, ..ctx.clone() };
-        library(ctx, if platform == Platform::Ios { Target::IosSim } else { Target::VisionOsSim })?;
+        library(ctx, for_simulator)?;
     }
-    util::write_if_changed(&link, &xcode::link_xcconfig(&merge_link_flags(&flags)))?;
+    util::write_if_changed(&link, &xcode::link_xcconfig(&from, &merge_link_flags(&flags)))?;
     if ctx.opts.lib_only {
         // The library and the game's files are in place; whoever archives the project (Xcode,
         // or a CI service running its own `xcodebuild`) takes it from here.
@@ -320,6 +328,44 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         simulator_smoke(ctx, platform, &app)?;
     }
     Ok(ExportReport { target: ctx.target, artifact: app, notes })
+}
+
+/// Where the project's sources are, from the folder its `.xcodeproj` is in: `""` beside them, else
+/// `"game/ios/"` (`--xcode-in`).
+fn source_dir(ctx: &Ctx) -> Result<String> {
+    let Some(dir) = &ctx.opts.xcode_in else { return Ok(String::new()) };
+    std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    std::fs::create_dir_all(&ctx.out).with_context(|| format!("making {}", ctx.out.display()))?;
+    let (top, out) = (dir.canonicalize()?, ctx.out.canonicalize()?);
+    let below = out.strip_prefix(&top).ok().with_context(|| {
+        format!("--xcode-in {} has to be a folder above the export's, {}", dir.display(), ctx.out.display())
+    })?;
+    let parts: Vec<_> = below.components().map(|c| c.as_os_str().to_string_lossy() + "/").collect();
+    Ok(parts.concat())
+}
+
+/// This export again, its library only: what `lib/build.sh` runs. Optimized unless this one was
+/// asked for otherwise; writing the project alone says nothing of it, and a game built without is
+/// too slow to play.
+fn library_command(ctx: &Ctx) -> Result<Vec<String>> {
+    let text = |p: &Path| p.display().to_string();
+    let o = &ctx.opts;
+    let root = ctx.out.parent().context("the export's folder has no parent")?;
+    let mut words =
+        vec![text(&std::env::current_exe()?), "export".into(), ctx.target.name().into(), "--lib-only".into()];
+    if o.release || o.generate_only {
+        words.push("--release".into());
+    }
+    if o.dev {
+        words.push("--dev".into());
+    }
+    words.extend(["--project".into(), text(&ctx.project), "--out".into(), text(root)]);
+    if let Some(dir) = &o.xcode_in {
+        words.extend(["--xcode-in".into(), text(&dir.canonicalize()?)]);
+    }
+    words.extend(["--app-id".into(), ctx.cfg.app_id.clone(), "--name".into(), ctx.cfg.display_name.clone()]);
+    words.extend(["--version".into(), ctx.cfg.version.clone(), "--build".into(), ctx.cfg.build.to_string()]);
+    Ok(words)
 }
 
 /// Frameworks the player needs on iOS/visionOS (rustc's own list is merged in when known).

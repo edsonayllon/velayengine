@@ -122,12 +122,14 @@ a 640×360 capture takes about a second.
 Prerequisites: Xcode with the iOS SDK, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
 Output: `dist/ios*/<Product>.xcodeproj` with `Host/App.swift` (UIKit app, scene delegate, a
 `CAMetalLayer` view driven by `CADisplayLink`), `lib/libvelay_game.a` (for the simulator
-`lib/simulator/libvelay_game.a`; `velay export ios --simulator` builds both, so Xcode's Run works on
-either), `project/` (folder
+`lib/simulator/libvelay_game.a`; `velay export ios --simulator` builds both), `project/` (folder
 reference), and the built `.app` under `build/`. For a device: set `export.team_id` to your
 Apple developer Team ID and the build is signed for it (Xcode must be signed in to that
 account), then `xcrun devicectl device install app --device <name> <the .app>`. Without a
 team id, open the project in Xcode, choose a team under Signing & Capabilities, run.
+Run works on a device or a simulator even when its library is missing: the project's first build phase
+makes it with `lib/build.sh` (minutes the first time, and the reason in the build log if it fails).
+It doesn't watch the game's code, so after changing that, export again (`--lib-only`).
 
 **Keeping the project in a repository, for a CI service that archives it** (Xcode Cloud).
 `velay export ios --generate-only --out .` writes `ios/<Product>.xcodeproj` and `ios/Host/` into
@@ -137,7 +139,9 @@ written the same every time (each file only when it differs), names no linker fl
 `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` build settings, and has one shared scheme. So a
 CI step runs `velay export ios --release --lib-only --out .` to build the library, stamps the
 version into the project file, and lets the service archive the scheme; `git diff --exit-code ios`
-after the export catches an engine that has moved on from the committed project. A `--dev` export
+after the export catches an engine that has moved on from the committed project. `--xcode-in <the
+repository's top folder>` puts only the `.xcodeproj` there, where people and Xcode Cloud look for it
+(Xcode Cloud's `ci_scripts/` goes beside it); its sources stay in `ios/`. A `--dev` export
 differs (its host keeps the screen awake), so keep those in `dist/`. The host includes a privacy
 manifest (`Host/PrivacyInfo.xcprivacy`: no tracking, nothing collected, and the two reasons the
 Rust standard library needs). **App Store screenshots must not show any
