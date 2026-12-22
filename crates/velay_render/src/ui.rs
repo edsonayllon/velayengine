@@ -1547,13 +1547,12 @@ impl UiPass {
     /// and the glyph atlas's epoch. Two frames with the same key lay out the same.
     fn ui_key(&mut self, world: &World, panel: Option<EntityId>, layer: Layer, fw: f32, fh: f32) -> u64 {
         use std::hash::{Hash, Hasher};
-        use velay_core::{Parent, UiPin, UiScroll, UiSettings, UiStack, UiWorld};
+        use velay_core::{Parent, UiPin, UiScroll, UiSettings, UiStack};
         let mut h = rustc_hash::FxHasher::default();
         (panel, layer, fw.to_bits(), fh.to_bits(), self.atlas_epoch).hash(&mut h);
         world.view::<UiSettings>().stamp().hash(&mut h);
-        if let Some(root) = panel {
-            world.view::<UiWorld>().stamp_of(root).hash(&mut h);
-        }
+        // Of a panel's own `UiWorld` a layout takes only its size in pixels, which is `fw` and `fh`:
+        // a face shaded anew each frame as it turns (`UiWorld::tint`) isn't laid out again.
         // A layout is made from its own elements only (a world-space panel's, or the screen's):
         // what changes in another panel (a digit on one face of a cube, a clock ticking beside
         // it) leaves it as it was.

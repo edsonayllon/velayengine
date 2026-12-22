@@ -292,7 +292,8 @@ fn builtin_json() -> Value {
     last_code: whether the game code was last 'built' or 'reused' from a kept build (last_build_ms is then the load). open: ms from the engine \
     starting to the studio's first frame (window_ms) and to the first frame of the game with its code running (live_ms). \
     frames: for a running dev build (session 'device'), its last ~600 frames as drawn on the device: fps, interval_ms (frame to frame, \
-    what the player sees), cpu_ms, gpu_ms and gpu_stages (each {p50, p95, max}); gpu_timing false means the GPU can't time passes.",
+    what the player sees), cpu_ms, gpu_ms and gpu_stages (each {p50, p95, max}); budget: a frame's ms at the display's fastest rate and the share of frames whose cpu or gpu work ran over it \
+    (read it while something moves: a resting device slows its clocks); gpu_timing false means the GPU can't time passes.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {

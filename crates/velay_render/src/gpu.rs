@@ -59,9 +59,15 @@ impl Gpu {
     /// `experimental_features`. Both are empty where the adapter has no ray queries. wgpu still
     /// marks them experimental, so they are asked for by name; `VELAY_RAY_TRACING=0` leaves them
     /// off (to see or test the fallback on a machine that has them).
+    ///
+    /// On a phone or a headset they are off unless the build asks (`export.ray_tracing`, which
+    /// sets `VELAY_BUILD_RAY_TRACING`): once a device has them on, its driver keeps memory for
+    /// them whether or not a ray is ever cast, over 100 MB on an iPhone 17 Pro.
     pub fn ray_query(adapter: &wgpu::Adapter) -> (wgpu::Features, wgpu::ExperimentalFeatures) {
+        let mobile = cfg!(any(target_os = "ios", target_os = "visionos", target_os = "android"));
+        let asked = !mobile || option_env!("VELAY_BUILD_RAY_TRACING") == Some("1");
         let has = adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && std::env::var("VELAY_RAY_TRACING").map_or(true, |v| v != "0");
+            && std::env::var("VELAY_RAY_TRACING").map_or(asked, |v| v != "0");
         if has {
             // SAFETY: the only experimental feature used is ray queries, through wgpu's validated
             // API; this accepts that the API itself may still have bugs.

@@ -211,7 +211,7 @@ impl FrameLog {
         self.ring.len()
     }
 
-    /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, tick_ms, gpu_ms, gpu_stages, gpu_timing,
+    /// `{frames, total, window_s, fps, interval_ms, late, cpu_ms, tick_ms, gpu_ms, gpu_stages, budget, gpu_timing,
     /// thermal, pace, slow_ticks, slow_frames}`
     /// over the frames kept; each `*_ms` is `{p50, p95, max}`, and `late` counts the frames that
     /// took over half as long again as the usual one.
@@ -254,6 +254,24 @@ impl FrameLog {
                 row
             })
             .collect();
+        // A frame's time at the fastest rate the display runs at, and the share of the timed
+        // frames whose CPU or GPU work took longer than that: 0 holds the rate. Read it while
+        // something moves: a device at rest lowers its clocks, and every frame then takes longer.
+        let budget = self.ring.back().and_then(|f| f.pace).filter(|p| p.cap > 0.0).map(|p| {
+            let ms = 1000.0 / p.cap;
+            let over = |v: Vec<f32>| {
+                if v.is_empty() {
+                    Value::Null
+                } else {
+                    round3(v.iter().filter(|&&t| t > ms).count() as f64 / v.len() as f64).into()
+                }
+            };
+            json!({
+                "ms": round3(ms as f64),
+                "cpu_over": over(self.ring.iter().map(|f| f.tick_ms + f.cpu_ms).collect()),
+                "gpu_over": over(timed.iter().map(|g| g.frame_ms).collect()),
+            })
+        });
         json!({
             "frames": self.ring.len(),
             "total": self.total,
@@ -265,6 +283,7 @@ impl FrameLog {
             "tick_ms": pct(self.ring.iter().map(|f| f.tick_ms).collect()),
             "gpu_ms": pct(timed.iter().map(|g| g.frame_ms).collect()),
             "gpu_stages": stages,
+            "budget": budget,
             "gpu_timing": self.gpu_timing,
             // The device's own word on its heat at the last frame, and the most it said over the
             // frames kept; null where the host doesn't say.
@@ -348,6 +367,24 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_says_how_many_frames_took_longer_than_the_display_gives() {
+        let mut log = FrameLog::default();
+        let pace = Some(FramePace { hz: 60.0, cap: 120.0, falls: 0 });
+        for i in 0..100 {
+            let gpu = timed(if i < 25 { 9.0 } else { 5.0 }, 4.0);
+            log.push(FrameSample { cpu_ms: 2.0, tick_ms: 1.0, gpu, pace, ..Default::default() }, true);
+        }
+        let b = &log.summary()["budget"];
+        assert_eq!(
+            (b["ms"].as_f64(), b["cpu_over"].as_f64(), b["gpu_over"].as_f64()),
+            (Some(8.333), Some(0.0), Some(0.25))
+        );
+        log.clear();
+        log.push(FrameSample::default(), true);
+        assert_eq!(log.summary()["budget"], Value::Null, "a host that has no pace");
+    }
+
+    #[test]
     fn slow_ticks_say_which_systems_took_the_time_and_outlast_the_window() {
         let mut log = FrameLog::default();
         let slow = |ms: f32| Some((ms, vec![("carve".to_string(), ms - 1.0), ("pick".to_string(), 0.5)]));
@@ -365,7 +402,10 @@ mod tests {
         }
         assert_eq!(log.summary()["slow_ticks"].as_array().unwrap().len(), 1);
         for i in 0..SLOW_TICKS + 5 {
-            log.push(FrameSample { interval_ms: Some(8.3), slow_tick: slow(5.0 + i as f32), ..Default::default() }, true);
+            log.push(
+                FrameSample { interval_ms: Some(8.3), slow_tick: slow(5.0 + i as f32), ..Default::default() },
+                true,
+            );
         }
         let s = log.summary();
         let ticks = s["slow_ticks"].as_array().unwrap();
@@ -374,7 +414,17 @@ mod tests {
         // A frame over two periods long is kept with its CPU's parts.
         let pace = Some(FramePace { hz: 120.0, cap: 120.0, falls: 0 });
         log.push(FrameSample { interval_ms: Some(8.3), pace, ..Default::default() }, true);
-        log.push(FrameSample { interval_ms: Some(30.0), cpu_ms: 3.0, panel_ms: 2.0, dev_ms: 20.0, pace, ..Default::default() }, true);
+        log.push(
+            FrameSample {
+                interval_ms: Some(30.0),
+                cpu_ms: 3.0,
+                panel_ms: 2.0,
+                dev_ms: 20.0,
+                pace,
+                ..Default::default()
+            },
+            true,
+        );
         let s = log.summary();
         let late = s["slow_frames"].as_array().unwrap();
         assert_eq!(late.len(), 2, "the 40 ms frame above and this one: {s}");

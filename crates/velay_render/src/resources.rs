@@ -221,6 +221,8 @@ pub(crate) struct Resources {
     prims: FxHashMap<PrimKey, u32>,
     assets: FxHashMap<String, Slot>,
     texture_files: FxHashMap<String, Slot>,
+    /// When each file texture nothing names was first found so (`free_unnamed`).
+    unnamed_since: FxHashMap<String, Instant>,
     /// Asset keys in the order their errors happened, so the list reads oldest to newest.
     error_order: Vec<(bool, String)>,
     pub texture_layout: wgpu::BindGroupLayout,
@@ -370,6 +372,7 @@ impl Resources {
             prims: FxHashMap::default(),
             assets: FxHashMap::default(),
             texture_files: FxHashMap::default(),
+            unnamed_since: FxHashMap::default(),
             error_order: Vec::new(),
             texture_layout,
             material_layout,
@@ -600,6 +603,36 @@ impl Resources {
     /// Pixel size of a texture [`Resources::sprite_texture_for`] has loaded.
     pub fn sprite_texture_size(&self, key: &str) -> Option<(u32, u32)> {
         self.texture_size(&sprite_key(key))
+    }
+
+    /// Lets go of file textures nothing in the world has named for `keep`: `named` says whether
+    /// a slot's key still is. One named again is read from its file again.
+    pub fn free_unnamed(&mut self, keep: Duration, named: impl Fn(&str) -> bool) {
+        let now = Instant::now();
+        let mut gone = Vec::new();
+        for (key, slot) in &self.texture_files {
+            if slot.id.is_none() || named(key) {
+                self.unnamed_since.remove(key);
+            } else if now.duration_since(*self.unnamed_since.entry(key.clone()).or_insert(now)) >= keep {
+                gone.push(key.clone());
+            }
+        }
+        for key in gone {
+            self.unnamed_since.remove(&key);
+            if let Some(id) = self.texture_files.remove(&key).and_then(|s| s.id) {
+                self.free_texture(id);
+            }
+        }
+    }
+
+    /// How many textures read from files are held.
+    pub fn file_textures(&self) -> usize {
+        self.texture_files.values().filter(|s| s.id.is_some()).count()
+    }
+
+    /// The slot a `Sprite`'s copy of the file at `key` is kept under.
+    pub fn sprite_slot(key: &str) -> String {
+        sprite_key(key)
     }
 
     /// The texture kept under `slot` for the file at project path `key`, loading or reloading

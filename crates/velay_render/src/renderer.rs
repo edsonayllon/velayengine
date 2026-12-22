@@ -10,6 +10,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
+use std::sync::OnceLock;
 use velay_core::mesh::MeshData;
 use velay_core::{
     EntityId, Environment, FigureLight, Light, LightKind, LightProbes, MeshGeometry, MeshRenderer, MeshSource,
@@ -188,6 +189,10 @@ pub struct FrameStats {
     /// sprites, and the screen UI was the same to the quad. A host can show such a frame very
     /// rarely (the player's still rate).
     pub unchanged: bool,
+    /// As `unchanged`, but for the screen UI, which may have changed: a clock's next second, a
+    /// label. A host tells a UI that ticks now and then from one that is animating by how often
+    /// this holds and `unchanged` doesn't.
+    pub scene_unchanged: bool,
     /// Meshes in the ray-traced scene this frame (0 when nothing is traced: the world doesn't
     /// ask for it, or the device has no ray queries).
     pub traced_instances: u32,
@@ -347,6 +352,86 @@ struct LampMaps {
     drawn: Vec<Option<u64>>,
 }
 
+/// The sun's shadow maps, a layer a cascade, each `size` texels across: the layers to draw into
+/// and all of them to read.
+fn shadow_maps(device: &wgpu::Device, size: u32) -> (Vec<wgpu::TextureView>, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow cascades"),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: CASCADES as u32 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let layers = (0..CASCADES as u32)
+        .map(|i| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("shadow cascade"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: i,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let array = tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("shadow cascades"),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (layers, array)
+}
+
+/// The effects a world has asked for so far. An effect's shaders are compiled and its images
+/// made when a world first asks for it, and kept from then on, so turning one on and off
+/// doesn't remake them. At a phone's 1206 x 2622 the images alone come to some 60 MB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Wants {
+    /// The depth is read after the scene is drawn. When it isn't, a tile GPU keeps it in its own
+    /// memory.
+    depth: bool,
+    ssao: bool,
+    shafts: bool,
+    dof: bool,
+    /// The world holds an emitter, seen yet or not, or has ground mist, which is laid in the same
+    /// pass.
+    particles: bool,
+    bloom: bool,
+    painterly: bool,
+}
+
+impl Wants {
+    fn of(world: &World, env: &Environment, view: &View, samples: u32) -> Wants {
+        let (ssao, dof) = (env.ssao > 0.0, !view.depth_of_field.is_off());
+        let shafts = env.light_shafts > 0.0;
+        let particles = env.mist.is_some() || !world.view::<velay_core::ParticleEmitter>().is_empty();
+        Wants {
+            // One sample a pixel: a calm frame lays the scene's depth back (`Still`).
+            depth: ssao || dof || shafts || particles || samples == 1,
+            ssao,
+            shafts,
+            dof,
+            particles,
+            bloom: env.bloom > 0.0,
+            painterly: env.painterly > 0.0,
+        }
+    }
+
+    fn and(self, o: Wants) -> Wants {
+        Wants {
+            depth: self.depth || o.depth,
+            ssao: self.ssao || o.ssao,
+            shafts: self.shafts || o.shafts,
+            dof: self.dof || o.dof,
+            particles: self.particles || o.particles,
+            bloom: self.bloom || o.bloom,
+            painterly: self.painterly || o.painterly,
+        }
+    }
+}
+
 impl LampMaps {
     /// Room for `faces` maps; with none, a single texel to bind.
     fn new(device: &wgpu::Device, faces: usize) -> LampMaps {
@@ -381,6 +466,8 @@ impl LampMaps {
 struct Targets {
     size: (u32, u32),
     samples: u32,
+    /// The effects these were made for.
+    wants: Wants,
     /// As [`MirrorTargets::hdr_msaa`].
     hdr_msaa: Option<wgpu::TextureView>,
     hdr_resolve: wgpu::TextureView,
@@ -591,11 +678,104 @@ impl LeanKey {
 /// The pipelines that draw into the scene's colour and depth targets other than the meshes'
 /// own ([`LeanKey`]), built for one number of samples a pixel (`Environment::edge_samples`): a
 /// set per count in use.
+///
+/// Each is built when first drawn with: a pipeline's shaders are compiled there and then, which
+/// a phone's first launch spends a good part of its time on.
 struct ScenePipelines {
-    sky: wgpu::RenderPipeline,
-    water: wgpu::RenderPipeline,
+    samples: u32,
+    sky: OnceLock<wgpu::RenderPipeline>,
+    water: OnceLock<wgpu::RenderPipeline>,
+    catcher: OnceLock<wgpu::RenderPipeline>,
+}
+
+impl ScenePipelines {
+    fn new(samples: u32) -> ScenePipelines {
+        ScenePipelines { samples, sky: OnceLock::new(), water: OnceLock::new(), catcher: OnceLock::new() }
+    }
+
+    fn sky(&self, device: &wgpu::Device, kit: &PipelineKit) -> &wgpu::RenderPipeline {
+        self.sky.get_or_init(|| sky_pipeline(device, kit, self.samples))
+    }
+
+    fn water(&self, device: &wgpu::Device, kit: &PipelineKit) -> &wgpu::RenderPipeline {
+        self.water.get_or_init(|| water_pipeline(device, kit, self.samples))
+    }
+
     /// Shadow catchers: multiplies the frame down where the sun's shadow falls.
-    catcher: wgpu::RenderPipeline,
+    fn catcher(&self, device: &wgpu::Device, kit: &PipelineKit) -> &wgpu::RenderPipeline {
+        self.catcher.get_or_init(|| catcher_pipeline(device, kit, self.samples, HDR_FORMAT))
+    }
+}
+
+/// What the depth-only pipelines draw: into a shadow map (`Cast`, pushed back a little against
+/// acne) or the camera's own view for the trace pass (`Seen`, as the scene draws it).
+#[derive(Clone, Copy)]
+enum DepthOnly {
+    Cast,
+    CastSkinned,
+    Seen,
+    SeenSkinned,
+    /// Shadow catchers, whose colliders come in either winding, as the catcher pipeline draws them.
+    SeenCatcher,
+}
+
+/// The depth-only pipelines, each built when first drawn with, as [`ScenePipelines`].
+struct DepthPipelines {
+    shader: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    built: [OnceLock<wgpu::RenderPipeline>; 5],
+}
+
+impl DepthPipelines {
+    fn get(&self, device: &wgpu::Device, which: DepthOnly) -> &wgpu::RenderPipeline {
+        use DepthOnly::*;
+        self.built[which as usize].get_or_init(|| {
+            let vertex = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+            };
+            let skin = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SkinVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
+            };
+            let skinned = matches!(which, CastSkinned | SeenSkinned);
+            let caster = matches!(which, Cast | CastSkinned);
+            let entry = if skinned { "vs_shadow_skinned" } else { "vs_shadow" };
+            let buffers = [Some(vertex), Some(skin)];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some(entry),
+                    buffers: if skinned { &buffers } else { &buffers[..1] },
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    // Shadow maps and shadow catchers keep both faces.
+                    cull_mode: matches!(which, Seen | SeenSkinned).then_some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: if caster {
+                        wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
+                    } else {
+                        Default::default()
+                    },
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
 }
 
 /// What a set of [`ScenePipelines`] is built from.
@@ -640,6 +820,9 @@ pub struct Renderer {
     /// How long a frame may spend drawing world-space panels again (ms of CPU), the rest waiting
     /// for the next frame; `None` draws every changed panel at once ([`Renderer::set_panel_budget`]).
     panel_budget_ms: Option<f32>,
+    /// How long a texture nothing names is kept, and when that was last looked at.
+    texture_keep: Option<std::time::Duration>,
+    textures_swept: Option<web_time::Instant>,
     /// The panels a frame's budget left for later: the next frame looks at them first, so one
     /// redrawn every frame (a digit written stroke by stroke) can't keep the others waiting.
     panels_waiting: Vec<EntityId>,
@@ -652,8 +835,7 @@ pub struct Renderer {
     samples: u32,
     /// Whether this device can draw the scene's formats with 2 samples (1 and 4 always work).
     two_samples: bool,
-    shadow_pipeline: wgpu::RenderPipeline,
-    shadow_skinned_pipeline: wgpu::RenderPipeline,
+    depth_pipes: DepthPipelines,
     post: PostFx,
     frame_buf: wgpu::Buffer,
     cascade_buf: wgpu::Buffer,
@@ -672,6 +854,8 @@ pub struct Renderer {
     /// What each shadow map layer was last drawn from ([`shadow_print`]): a layer whose casters
     /// and fit are the same this frame is kept as it is, not drawn again.
     shadow_drawn: [Option<u64>; CASCADES],
+    /// The shadow maps are full size: a sun has cast (`shadow_maps`).
+    shadows_made: bool,
     /// The shadow maps of point and spot lights, made when the first one casts.
     lamp_maps: LampMaps,
     /// The baked light in use (`LightProbes`).
@@ -696,19 +880,14 @@ pub struct Renderer {
     /// The fields veined stone is drawn from, and how they are read.
     vein_noise: wgpu::TextureView,
     vein_sampler: wgpu::Sampler,
-    ssao: crate::ssao::Ssao,
-    shafts: crate::shafts::Shafts,
-    dof: crate::dof::Dof,
-    particles: crate::particles::Particles,
+    ssao: Option<crate::ssao::Ssao>,
+    shafts: Option<crate::shafts::Shafts>,
+    dof: Option<crate::dof::Dof>,
+    particles: Option<crate::particles::Particles>,
     /// The ray-traced scene, on devices with ray queries.
     rt: Option<SceneTlas>,
     /// Traces a frame's light (with `rt`).
     trace: Option<TracePass>,
-    /// Depth-only drawing of the camera's view for the trace pass.
-    prepass_pipeline: wgpu::RenderPipeline,
-    prepass_skinned_pipeline: wgpu::RenderPipeline,
-    /// Shadow catchers into the trace pass's depth, so they read the traced light.
-    prepass_catcher_pipeline: wgpu::RenderPipeline,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
     ids: Option<ids::IdPass>,
     /// Timestamps around every pass (off on devices without timestamp queries).
@@ -1019,16 +1198,6 @@ impl Renderer {
         let frame_pl = pipeline_layout(&[Some(&frame_layout)], "frame only");
         let shadow_pl = pipeline_layout(&[Some(&shadow_layout)], "shadow");
 
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
-        };
-        let skin_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<SkinVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
-        };
         let kit = PipelineKit {
             scene_shader,
             head: format!("{enable}{common}\n"),
@@ -1038,7 +1207,7 @@ impl Renderer {
             water_pl,
             frame_pl,
         };
-        let pipes = scene_pipelines(device, &kit, DEFAULT_SAMPLES);
+        let pipes = ScenePipelines::new(DEFAULT_SAMPLES);
         // 1 and 4 samples work everywhere; 2 only where the device says so for both formats.
         let two_samples = device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
             && [HDR_FORMAT, DEPTH_FORMAT]
@@ -1048,48 +1217,6 @@ impl Renderer {
             "renderer: 2 samples a pixel {}",
             if two_samples { "available" } else { "not available (falls back to 4)" }
         );
-        // Depth only. `caster`: into a shadow map (pushed back a little against acne);
-        // otherwise the camera's own view for the trace pass (as the scene draws it). `cull`:
-        // the faces left out (shadow maps and shadow catchers keep both).
-        let depth_only =
-            |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], caster: bool, cull: Option<wgpu::Face>| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&shadow_pl),
-                    vertex: wgpu::VertexState {
-                        module: &shadow_shader,
-                        entry_point: Some(entry),
-                        buffers,
-                        compilation_options: Default::default(),
-                    },
-                    primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::Less),
-                        stencil: Default::default(),
-                        bias: if caster {
-                            wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
-                        } else {
-                            Default::default()
-                        },
-                    }),
-                    multisample: Default::default(),
-                    fragment: None,
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        let back = Some(wgpu::Face::Back);
-        let shadow_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], true, None);
-        let prepass_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false, back);
-        // Colliders come in either winding, as the catcher pipeline draws them.
-        let prepass_catcher_pipeline = depth_only("vs_shadow", &[Some(vertex_layout.clone())], false, None);
-        let prepass_skinned_pipeline =
-            depth_only("vs_shadow_skinned", &[Some(vertex_layout.clone()), Some(skin_layout.clone())], false, back);
-        let shadow_skinned_pipeline =
-            depth_only("vs_shadow_skinned", &[Some(vertex_layout), Some(skin_layout)], true, None);
-
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1110,32 +1237,8 @@ impl Renderer {
         // lamp shadow map.
         let cascade_buf = uniform("cascades", CASCADE_STRIDE * (CASCADES + 1 + LAMP_FACES) as u64);
 
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow cascades"),
-            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: CASCADES as u32 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_layers = (0..CASCADES as u32)
-            .map(|i| {
-                shadow_tex.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("shadow cascade"),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: i,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                })
-            })
-            .collect();
-        let shadow_array = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("shadow cascades"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        // Full size once a sun casts (`render`); until then a texel each, to bind.
+        let (shadow_layers, shadow_array) = shadow_maps(device, 1);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1162,14 +1265,15 @@ impl Renderer {
             direct: false,
             panel_ms: 0.0,
             panel_budget_ms: None,
+            texture_keep: None,
+            textures_swept: None,
             panels_waiting: Vec::new(),
             panel_mips_ms: 0.0,
             slowest_panel: None,
             kit,
             samples: DEFAULT_SAMPLES,
             two_samples,
-            shadow_pipeline,
-            shadow_skinned_pipeline,
+            depth_pipes: DepthPipelines { shader: shadow_shader, layout: shadow_pl, built: Default::default() },
             post: PostFx::new(device),
             frame_buf,
             cascade_buf,
@@ -1185,6 +1289,7 @@ impl Renderer {
             shadow_bg: None,
             shadow_layers,
             shadow_drawn: [None; CASCADES],
+            shadows_made: false,
             lamp_maps: LampMaps::new(device, 0),
             probes: crate::probes::ProbeMaps::new(device, &gpu.queue),
             still: Still::default(),
@@ -1202,15 +1307,12 @@ impl Renderer {
             debug: DebugView::Lit,
             debug_scale: 1.0,
             env_cube: crate::ibl::EnvCube::new(device),
-            ssao: crate::ssao::Ssao::new(device, HDR_FORMAT, true),
-            shafts: crate::shafts::Shafts::new(device, HDR_FORMAT, true),
-            dof: crate::dof::Dof::new(device, HDR_FORMAT, DEFAULT_SAMPLES, crate::dof::default_taps()),
-            particles: crate::particles::Particles::new(device, HDR_FORMAT, true),
+            ssao: None,
+            shafts: None,
+            dof: None,
+            particles: None,
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
             trace: ray_tracing.then(|| TracePass::new(device)),
-            prepass_pipeline,
-            prepass_skinned_pipeline,
-            prepass_catcher_pipeline,
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
         }
@@ -1322,27 +1424,25 @@ impl Renderer {
 
     /// Draws the scene with `wanted` samples a pixel from now on (`Environment::edge_samples`):
     /// 4, 2 or 1, the nearest of them this device can do. The targets follow at their next use.
-    fn set_samples(&mut self, device: &wgpu::Device, wanted: u32) {
+    fn set_samples(&mut self, wanted: u32) {
         let samples = self.samples_for(wanted);
         if samples == self.samples {
             return;
         }
         let pipes = match self.other_pipes.remove(&samples) {
             Some(p) => p,
-            None => scene_pipelines(device, &self.kit, samples),
+            None => ScenePipelines::new(samples),
         };
         let old = std::mem::replace(&mut self.pipes, pipes);
         self.other_pipes.insert(self.samples, old);
-        self.splats.set_samples(device, HDR_FORMAT, DEPTH_FORMAT, samples);
+        self.splats.set_samples(samples);
         // Contact shadows and particles read the scene's depth, which is another kind of
         // texture with one sample than with several.
         if (samples > 1) != (self.samples > 1) {
-            self.ssao = crate::ssao::Ssao::new(device, HDR_FORMAT, samples > 1);
-            self.shafts = crate::shafts::Shafts::new(device, HDR_FORMAT, samples > 1);
-            self.particles = crate::particles::Particles::new(device, HDR_FORMAT, samples > 1);
+            (self.ssao, self.shafts, self.particles) = (None, None, None);
         }
         // Depth of field weighs every sample of a pixel's depth, so it is built for their number.
-        self.dof = crate::dof::Dof::new(device, HDR_FORMAT, samples, self.dof.taps());
+        self.dof = None;
         self.samples = samples;
     }
 
@@ -1367,6 +1467,37 @@ impl Renderer {
         self.panel_budget_ms = ms;
     }
 
+    /// Lets go of a picture read from a file once nothing in the world has named it for `keep`
+    /// (a page left, a skin changed), and reads it again when something does. Off by default:
+    /// reading one back takes some milliseconds, which a headset's frame doesn't have. A phone,
+    /// where the system closes the apps that hold the most memory first, turns it on.
+    pub fn set_texture_keep(&mut self, keep: Option<std::time::Duration>) {
+        self.texture_keep = keep;
+    }
+
+    /// How many textures read from files are held.
+    pub fn file_textures(&self) -> usize {
+        self.res.file_textures()
+    }
+
+    /// See [`Renderer::set_texture_keep`]. Looked at four times over the time a texture is kept.
+    fn free_unnamed_textures(&mut self, world: &World) {
+        let Some(keep) = self.texture_keep else { return };
+        if self.textures_swept.is_some_and(|t| t.elapsed() < keep / 4) {
+            return;
+        }
+        self.textures_swept = Some(web_time::Instant::now());
+        let mut named: rustc_hash::FxHashSet<String> = Default::default();
+        for (_, im) in world.view::<velay_core::UiImage>().iter() {
+            named.insert(im.texture.clone());
+            named.insert(im.mask.clone());
+        }
+        named.extend(world.view::<velay_core::UiPanel>().iter().map(|(_, p)| p.texture.clone()));
+        named.extend(world.view::<MeshRenderer>().iter().filter_map(|(_, m)| m.material.texture.clone()));
+        named.extend(world.view::<velay_core::Sprite>().iter().map(|(_, s)| Resources::sprite_slot(&s.texture)));
+        self.res.free_unnamed(keep, |key| named.contains(key));
+    }
+
     /// Whether the last frame was drawn straight into its target, tone mapped as it was shaded,
     /// with no HDR image or full-screen pass after the scene (see `render`).
     pub fn drew_direct(&self) -> bool {
@@ -1386,15 +1517,16 @@ impl Renderer {
             sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
             view_formats: &[],
         });
         self.direct_msaa = Some(((w, h), samples, format, tex.create_view(&Default::default())));
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32, wants: Wants) {
         let samples = self.samples;
-        if self.targets.as_ref().is_some_and(|t| t.size == (w, h) && t.samples == samples) {
+        let wants = self.targets.as_ref().map_or(wants, |t| wants.and(t.wants));
+        if self.targets.as_ref().is_some_and(|t| t.size == (w, h) && t.samples == samples && t.wants == wants) {
             return;
         }
         let tex = |label, format, samples, usage| {
@@ -1412,6 +1544,9 @@ impl Renderer {
                 .create_view(&Default::default())
         };
         let ra = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        // Resolved within its pass and never read back, so a tile GPU (a phone's, a headset's)
+        // needs no memory for it: at 4 samples, 32 bytes for every pixel of the screen.
+        let tile = ra | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
         // Copied out of and back into for a still frame (`Still`).
         let hdr_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hdr"),
@@ -1427,15 +1562,30 @@ impl Renderer {
             view_formats: &[],
         });
         let hdr_resolve = hdr_texture.create_view(&Default::default());
-        self.post.resize(device, &hdr_resolve, w, h);
-        // Sampleable for SSAO; it is only stored when SSAO is on.
-        let depth = tex("depth", DEPTH_FORMAT, samples, ra | wgpu::TextureUsages::TEXTURE_BINDING);
-        self.ssao.resize(device, &depth, w, h);
-        self.shafts.resize(w, h);
-        self.particles.resize(device, &depth);
-        self.dof.resize(device, &hdr_resolve, &depth, w, h);
-        let hdr_msaa = (samples > 1).then(|| tex("hdr msaa", HDR_FORMAT, samples, ra));
-        self.targets = Some(Targets { size: (w, h), samples, hdr_msaa, hdr_resolve, hdr_texture, depth });
+        self.post.resize(device, &hdr_resolve, w, h, wants.bloom, wants.painterly);
+        let read = ra | wgpu::TextureUsages::TEXTURE_BINDING;
+        let depth = tex("depth", DEPTH_FORMAT, samples, if wants.depth { read } else { tile });
+        if wants.ssao {
+            let ssao = self.ssao.get_or_insert_with(|| crate::ssao::Ssao::new(device, HDR_FORMAT, samples > 1));
+            ssao.resize(device, &depth, w, h);
+        }
+        if wants.shafts {
+            let shafts = self.shafts.get_or_insert_with(|| crate::shafts::Shafts::new(device, HDR_FORMAT, samples > 1));
+            shafts.resize(w, h);
+        }
+        if wants.particles {
+            let particles =
+                self.particles.get_or_insert_with(|| crate::particles::Particles::new(device, HDR_FORMAT, samples > 1));
+            particles.resize(device, &depth);
+        }
+        if wants.dof {
+            let dof = self
+                .dof
+                .get_or_insert_with(|| crate::dof::Dof::new(device, HDR_FORMAT, samples, crate::dof::default_taps()));
+            dof.resize(device, &hdr_resolve, &depth, w, h);
+        }
+        let hdr_msaa = (samples > 1).then(|| tex("hdr msaa", HDR_FORMAT, samples, tile));
+        self.targets = Some(Targets { size: (w, h), samples, wants, hdr_msaa, hdr_resolve, hdr_texture, depth });
         // New targets hold nothing: the depth a kept frame's particles read is gone with them.
         self.still.forget();
     }
@@ -2095,14 +2245,15 @@ impl Renderer {
         let scale = if self.debug == DebugView::Lit { env.render_scale.clamp(0.25, 1.0) } else { 1.0 };
         let width = ((out_width as f32 * scale).round() as u32).max(1);
         let height = ((out_height as f32 * scale).round() as u32).max(1);
-        self.set_samples(device, env.edge_samples);
-        self.ensure_targets(device, width, height);
+        self.free_unnamed_textures(world);
+        self.set_samples(env.edge_samples);
+        self.ensure_targets(device, width, height, Wants::of(world, &env, view, self.samples));
         // A lens that asks for discs of another number of samples has its passes built again.
         if !view.depth_of_field.is_off()
-            && self.dof.set_taps(device, view.depth_of_field.samples)
-            && let Some(t) = &self.targets
+            && let (Some(dof), Some(t)) = (&mut self.dof, &self.targets)
+            && dof.set_taps(device, view.depth_of_field.samples)
         {
-            self.dof.resize(device, &t.hdr_resolve, &t.depth, t.size.0, t.size.1);
+            dof.resize(device, &t.hdr_resolve, &t.depth, t.size.0, t.size.1);
         }
         // Non-blocking: lets finished staging chunks come back for reuse.
         let _ = device.poll(wgpu::PollType::Poll);
@@ -2244,7 +2395,11 @@ impl Renderer {
                     // (a stage's own sun, switched off while another stage is shown).
                     LightKind::Directional if !have_sun && l.intensity > 0.0 => {
                         have_sun = true;
-                        let shadows = l.cast_shadows && scene_lo.x.is_finite();
+                        // With nothing to cast there is nothing to look up (light shafts are cut out by the
+                        // maps, so they need them all the same).
+                        let casters =
+                            (tracing && rt.shadows) || env.light_shafts > 0.0 || self.scratch.casts.contains(&true);
+                        let shadows = l.cast_shadows && casters && scene_lo.x.is_finite();
                         frame.sun_dir = dir.extend(1.0).into();
                         frame.sun_color = (color * l.intensity).extend(if shadows { 1.0 } else { 0.0 }).into();
                         frame.sky_params[1] = l.disc.max(0.0);
@@ -2289,6 +2444,13 @@ impl Renderer {
                     }
                     _ => {}
                 }
+            }
+            // The first sun to cast has its maps made (64 MB, which a world with none never holds).
+            if cascades.is_some() && !self.shadows_made {
+                (self.shadow_layers, self.shadow_array) = shadow_maps(device, SHADOW_SIZE);
+                self.shadows_made = true;
+                self.shadow_drawn = [None; CASCADES];
+                self.frame_bg = None;
             }
             let skipped = keep_brightest(&mut lamps, MAX_LIGHTS);
             self.lights_skipped = skipped as u32;
@@ -2423,34 +2585,36 @@ impl Renderer {
                 Some(c) => Vec3::from_array(c),
                 None => (Vec3::from_array(env.sky_zenith) + Vec3::from_array(env.sky_horizon)) * 0.5,
             };
-            self.particles.prepare(
-                &gpu.queue,
-                &crate::particles::ParticleFrame {
-                    view_proj,
-                    eye: view.eye,
-                    right: view.rotation * Vec3::X,
-                    up: view.rotation * Vec3::Y,
-                    // A negative near marks an orthographic view, whose depth is linear.
-                    near: if view.is_ortho() { -view.near } else { view.near },
-                    far: view.far,
-                    sun_dir: Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]),
-                    sun_color: Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]),
-                    ambient: amb * env.ambient_intensity,
-                    fog_color: Vec3::from_array(env.fog_color),
-                    fog_density: env.fog_density,
-                    mist: [env.fog_base, env.fog_falloff.max(0.0)],
-                    // The lens spreads a particle behind its subject into a disc, as it does the
-                    // scene: `blur` is the disc's width as a share of the picture's height, and
-                    // the picture is `2 / proj[1][1]` metres tall a metre in front of the camera.
-                    lens: if dof_on {
-                        let blur = view.depth_of_field.blur.min(velay_core::MAX_BLUR);
-                        [view.depth_of_field.sharp_to(), blur * 2.0 / view.proj_matrix(aspect).y_axis.y]
-                    } else {
-                        [0.0; 2]
+            self.particles.as_mut().map_or(0, |particles| {
+                particles.prepare(
+                    &gpu.queue,
+                    &crate::particles::ParticleFrame {
+                        view_proj,
+                        eye: view.eye,
+                        right: view.rotation * Vec3::X,
+                        up: view.rotation * Vec3::Y,
+                        // A negative near marks an orthographic view, whose depth is linear.
+                        near: if view.is_ortho() { -view.near } else { view.near },
+                        far: view.far,
+                        sun_dir: Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]),
+                        sun_color: Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]),
+                        ambient: amb * env.ambient_intensity,
+                        fog_color: Vec3::from_array(env.fog_color),
+                        fog_density: env.fog_density,
+                        mist: [env.fog_base, env.fog_falloff.max(0.0)],
+                        // The lens spreads a particle behind its subject into a disc, as it does the
+                        // scene: `blur` is the disc's width as a share of the picture's height, and
+                        // the picture is `2 / proj[1][1]` metres tall a metre in front of the camera.
+                        lens: if dof_on {
+                            let blur = view.depth_of_field.blur.min(velay_core::MAX_BLUR);
+                            [view.depth_of_field.sharp_to(), blur * 2.0 / view.proj_matrix(aspect).y_axis.y]
+                        } else {
+                            [0.0; 2]
+                        },
                     },
-                },
-                &emitters,
-            )
+                    &emitters,
+                )
+            })
         } else {
             0
         };
@@ -2533,7 +2697,7 @@ impl Renderer {
         if let Some((_, size)) = &mirror_frame {
             self.ensure_mirror_targets(device, size.0, size.1, mirror_samples);
             if mirror_samples != self.samples && !self.other_pipes.contains_key(&mirror_samples) {
-                let pipes = scene_pipelines(device, &self.kit, mirror_samples);
+                let pipes = ScenePipelines::new(mirror_samples);
                 self.other_pipes.insert(mirror_samples, pipes);
             }
         }
@@ -2866,7 +3030,9 @@ impl Renderer {
             for d in &s.pass_draws[c + 1] {
                 let b = &s.buckets[d.bucket as usize];
                 if skinned_bound != Some(b.skinned) {
-                    pass.set_pipeline(if b.skinned { &self.shadow_skinned_pipeline } else { &self.shadow_pipeline });
+                    pass.set_pipeline(
+                        self.depth_pipes.get(device, if b.skinned { DepthOnly::CastSkinned } else { DepthOnly::Cast }),
+                    );
                     skinned_bound = Some(b.skinned);
                 }
                 draw_bucket(&mut pass, res.model(b.model), b, pass_base[c + 1] + d.first, d.count);
@@ -2900,7 +3066,9 @@ impl Renderer {
             for d in &s.pass_draws[list] {
                 let b = &s.buckets[d.bucket as usize];
                 if skinned_bound != Some(b.skinned) {
-                    pass.set_pipeline(if b.skinned { &self.shadow_skinned_pipeline } else { &self.shadow_pipeline });
+                    pass.set_pipeline(
+                        self.depth_pipes.get(device, if b.skinned { DepthOnly::CastSkinned } else { DepthOnly::Cast }),
+                    );
                     skinned_bound = Some(b.skinned);
                 }
                 draw_bucket(&mut pass, res.model(b.model), b, pass_base[list] + d.first, d.count);
@@ -2939,9 +3107,9 @@ impl Renderer {
                     }
                     if skinned_bound != Some(b.skinned) {
                         pass.set_pipeline(if b.skinned {
-                            &self.prepass_skinned_pipeline
+                            self.depth_pipes.get(device, DepthOnly::SeenSkinned)
                         } else {
-                            &self.prepass_pipeline
+                            self.depth_pipes.get(device, DepthOnly::Seen)
                         });
                         skinned_bound = Some(b.skinned);
                     }
@@ -2953,7 +3121,7 @@ impl Renderer {
                 // reads the catcher's light (none should stand behind one: a catcher is the
                 // ground or the backdrop).
                 if !s.catcher_parts.is_empty() {
-                    pass.set_pipeline(&self.prepass_catcher_pipeline);
+                    pass.set_pipeline(self.depth_pipes.get(device, DepthOnly::SeenCatcher));
                     for (k, &(model, part, _)) in s.catcher_parts.iter().enumerate() {
                         let model = res.model(model);
                         let part = &model.parts[part as usize];
@@ -3049,7 +3217,7 @@ impl Renderer {
                     stats.mirror_draw_calls += 1;
                 }
             }
-            pass.set_pipeline(&mirror_pipes.sky);
+            pass.set_pipeline(mirror_pipes.sky(device, &self.kit));
             pass.draw(0..3, 0..1);
         }
 
@@ -3090,7 +3258,7 @@ impl Renderer {
             });
             if let Some(mt) = &self.mirror_targets {
                 pass.set_bind_group(0, frame_bg, &[]);
-                pass.set_pipeline(&self.pipes.water);
+                pass.set_pipeline(self.pipes.water(device, &self.kit));
                 pass.set_bind_group(1, &mt.bind_group, &[]);
                 for (k, &(model, part, _)) in s.mirror_parts.iter().enumerate() {
                     let model = res.model(model);
@@ -3187,7 +3355,7 @@ impl Renderer {
             stats.lights_skipped = self.lights_skipped;
             // Sky last: it sits at the far plane, so it only shades pixels nothing covered.
             if !passthrough {
-                pass.set_pipeline(&self.pipes.sky);
+                pass.set_pipeline(self.pipes.sky(device, &self.kit));
                 pass.draw(0..3, 0..1);
             }
             // The scene under its water, kept for the frames after whose only change is the
@@ -3224,7 +3392,7 @@ impl Renderer {
             if mirror_frame.is_some()
                 && let Some(mt) = &self.mirror_targets
             {
-                pass.set_pipeline(&self.pipes.water);
+                pass.set_pipeline(self.pipes.water(device, &self.kit));
                 pass.set_bind_group(1, &mt.bind_group, &[]);
                 for (k, &(model, part, _)) in s.mirror_parts.iter().enumerate() {
                     let model = res.model(model);
@@ -3248,7 +3416,7 @@ impl Renderer {
                 pass.set_pipeline(if direct {
                     &self.direct_catchers[&(self.samples, format)]
                 } else {
-                    &self.pipes.catcher
+                    self.pipes.catcher(device, &self.kit)
                 });
                 // The splat draw bound its own group 0.
                 pass.set_bind_group(0, frame_bg, &[]);
@@ -3292,9 +3460,12 @@ impl Renderer {
         }
 
         // ----- contact shadows between assets -----
-        if ssao_on && !reuse {
+        if ssao_on
+            && !reuse
+            && let Some(ssao) = &self.ssao
+        {
             let proj = view.proj_matrix(aspect);
-            self.ssao.run(
+            ssao.run(
                 &gpu.queue,
                 &mut enc,
                 &targets.hdr_resolve,
@@ -3313,12 +3484,12 @@ impl Renderer {
         // ----- the sun in the air -----
         if shafts_on
             && !reuse
-            && let Some(c) = &cascades
+            && let (Some(c), Some(shafts)) = (&cascades, &mut self.shafts)
         {
             let [fx, fy, fz, _] = frame.camera_fwd;
             // No farther than the shadow maps say anything about.
             let end = frame.cascade_splits[c.count - 1].min(120.0);
-            self.shafts.run(
+            shafts.run(
                 device,
                 &gpu.queue,
                 &mut enc,
@@ -3340,9 +3511,12 @@ impl Renderer {
         }
 
         // ----- the background out of focus, before the particles (each spread by its own blur) -----
-        if dof_on && !reuse {
+        if dof_on
+            && !reuse
+            && let Some(dof) = &self.dof
+        {
             let lens = crate::dof::DofParams { near: view.near, far: view.far, lens: view.depth_of_field };
-            self.dof.run(&gpu.queue, &mut enc, &targets.hdr_resolve, &lens, &self.timer);
+            dof.run(&gpu.queue, &mut enc, &targets.hdr_resolve, &lens, &self.timer);
         }
 
         // ----- the second frame in a row from the same inputs: keep the scene -----
@@ -3424,9 +3598,11 @@ impl Renderer {
         }
 
         // ----- particles over the lit frame, before it is exposed and bloomed -----
-        if particle_count > 0 || mist.is_some() {
+        if (particle_count > 0 || mist.is_some())
+            && let Some(particles) = &self.particles
+        {
             let mist = self.mist.as_ref().filter(|_| mist.is_some());
-            self.particles.draw(&mut enc, &targets.hdr_resolve, mist, &self.timer);
+            particles.draw(&mut enc, &targets.hdr_resolve, mist, &self.timer);
         }
 
         // ----- bloom, tone map, painterly -> target -----
@@ -3530,7 +3706,8 @@ impl Renderer {
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.slowest_panel = self.slowest_panel.take();
-        stats.unchanged = same_scene && !mist_moves && particle_count == 0 && sprites == 0 && ui_same;
+        stats.scene_unchanged = same_scene && !mist_moves && particle_count == 0 && sprites == 0;
+        stats.unchanged = stats.scene_unchanged && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
@@ -3970,35 +4147,32 @@ fn readback(gpu: &Gpu, tex: &wgpu::Texture, width: u32, height: u32) -> Result<i
     Ok(image::RgbaImage::from_raw(width, height, pixels).expect("pixel buffer size"))
 }
 
-/// Builds the sky, water and shadow-catcher pipelines for targets with `samples` samples a pixel.
-fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> ScenePipelines {
+/// The water's pipeline for targets with `samples` samples a pixel.
+fn water_pipeline(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> wgpu::RenderPipeline {
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
     };
     let msaa = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
-    let depth = |write: bool, compare| {
-        Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(write),
-            depth_compare: Some(compare),
-            stencil: Default::default(),
-            bias: Default::default(),
-        })
-    };
-
-    let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let depth_stencil = Some(wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: Default::default(),
+        bias: Default::default(),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("water"),
         layout: Some(&kit.water_pl),
         vertex: wgpu::VertexState {
             module: &kit.scene_shader,
             entry_point: Some("vs_main"),
-            buffers: &[Some(vertex_layout.clone())],
+            buffers: &[Some(vertex_layout)],
             compilation_options: Default::default(),
         },
         primitive: Default::default(),
-        depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
+        depth_stencil,
         multisample: msaa,
         fragment: Some(wgpu::FragmentState {
             module: &kit.scene_shader,
@@ -4012,9 +4186,20 @@ fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> Sc
         }),
         multiview_mask: None,
         cache: None,
+    })
+}
+
+/// The sky's pipeline for targets with `samples` samples a pixel.
+fn sky_pipeline(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> wgpu::RenderPipeline {
+    let msaa = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
+    let depth_stencil = Some(wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: Default::default(),
+        bias: Default::default(),
     });
-    let catcher_pipeline = catcher_pipeline(device, kit, samples, HDR_FORMAT);
-    let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("sky"),
         layout: Some(&kit.frame_pl),
         vertex: wgpu::VertexState {
@@ -4024,7 +4209,7 @@ fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> Sc
             compilation_options: Default::default(),
         },
         primitive: Default::default(),
-        depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
+        depth_stencil,
         multisample: msaa,
         fragment: Some(wgpu::FragmentState {
             module: &kit.scene_shader,
@@ -4034,8 +4219,7 @@ fn scene_pipelines(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> Sc
         }),
         multiview_mask: None,
         cache: None,
-    });
-    ScenePipelines { sky: sky_pipeline, water: water_pipeline, catcher: catcher_pipeline }
+    })
 }
 
 /// A silhouette's two pipelines for `samples` a pixel into `format`: its depth alone (the

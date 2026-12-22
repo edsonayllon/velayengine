@@ -228,8 +228,17 @@ impl PostFx {
     }
 
     /// (Re)creates the work textures for a new frame size, reading the scene from `hdr`.
-    pub fn resize(&mut self, device: &wgpu::Device, hdr: &wgpu::TextureView, w: u32, h: u32) {
-        let (bw, bh) = ((w / 2).max(1), (h / 2).max(1));
+    /// `has_bloom`, `has_paint`: the images those need are made; without, small ones to bind.
+    pub fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        hdr: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        has_bloom: bool,
+        has_paint: bool,
+    ) {
+        let (bw, bh) = if has_bloom { ((w / 2).max(1), (h / 2).max(1)) } else { (1, 1) };
         let levels = (32 - bw.min(bh).max(1).leading_zeros()).saturating_sub(3).clamp(1, MAX_BLOOM_LEVELS);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let bloom = device.create_texture(&wgpu::TextureDescriptor {
@@ -251,12 +260,13 @@ impl PostFx {
                 })
             })
             .collect();
-        let (pw, ph) = paint_size(w, h);
+        let ph = paint_size(w, h).1;
+        let (tw, th) = if has_paint { paint_size(w, h) } else { (1, 1) };
         let full = |label| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,

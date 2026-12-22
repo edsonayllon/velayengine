@@ -1078,6 +1078,14 @@ fn a_change_in_one_panel_leaves_the_others_laid_out() {
         (1, 1),
         "only the panel that changed (the screen has no UI)"
     );
+    // Shaded anew as it turns (`UiWorld::tint`), a panel keeps its layout and its picture.
+    let left = w.resolve(&velay_core::EntityRef::Name("left".into())).unwrap();
+    let before = r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    let p = w.get::<velay_core::UiWorld>(left).unwrap();
+    w.insert(left, velay_core::UiWorld { tint: [1.0, 1.0, 1.0, 0.4], ..p });
+    let shaded = r.capture(&gpu, &w, &view, 200, 120).unwrap();
+    assert_eq!((r.stats.panels_redrawn, r.stats.ui_layouts), (0, 0), "a tint draws nothing again");
+    assert!(shaded != before, "and shows");
     // A panel that gains an element is laid out again.
     let right = w.resolve(&velay_core::EntityRef::Name("right".into())).unwrap();
     let c = w.spawn();

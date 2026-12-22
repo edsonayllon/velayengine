@@ -224,11 +224,6 @@ impl Dof {
         true
     }
 
-    /// The samples its discs are drawn with.
-    pub fn taps(&self) -> usize {
-        self.taps
-    }
-
     /// (Re)creates the half-resolution work textures for a `w`×`h` frame whose lit image is
     /// `hdr` and whose depth is `depth`.
     pub fn resize(

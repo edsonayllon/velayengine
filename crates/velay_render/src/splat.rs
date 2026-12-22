@@ -330,7 +330,9 @@ pub(crate) struct Splats {
     assets: FxHashMap<String, Asset>,
     clouds: FxHashMap<EntityId, Cloud>,
     layout: wgpu::BindGroupLayout,
-    pub pipeline: wgpu::RenderPipeline,
+    /// Built with the first cloud drawn, for the targets it is drawn into (`into`).
+    pipeline: Option<wgpu::RenderPipeline>,
+    into: (wgpu::TextureFormat, wgpu::TextureFormat, u32),
     pl: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     depth: Vec<(f32, u32)>,
@@ -382,15 +384,10 @@ impl Splats {
         })
     }
 
-    /// Rebuilds the pipeline for scene targets with `msaa` samples a pixel.
-    pub fn set_samples(
-        &mut self,
-        device: &wgpu::Device,
-        hdr: wgpu::TextureFormat,
-        depth: wgpu::TextureFormat,
-        msaa: u32,
-    ) {
-        self.pipeline = Self::pipeline(device, &self.pl, &self.shader, hdr, depth, msaa);
+    /// Draws into scene targets with `msaa` samples a pixel from now on.
+    pub fn set_samples(&mut self, msaa: u32) {
+        self.into.2 = msaa;
+        self.pipeline = None;
     }
 
     pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat, depth: wgpu::TextureFormat, msaa: u32) -> Splats {
@@ -429,12 +426,12 @@ impl Splats {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = Self::pipeline(device, &pl, &shader, hdr, depth, msaa);
         Splats {
             assets: FxHashMap::default(),
             clouds: FxHashMap::default(),
             layout,
-            pipeline,
+            pipeline: None,
+            into: (hdr, depth, msaa),
             pl,
             shader,
             depth: Vec::new(),
@@ -517,6 +514,10 @@ impl Splats {
         height: u32,
     ) -> u32 {
         self.draws.clear();
+        if !clouds.is_empty() && self.pipeline.is_none() {
+            let (hdr, depth, msaa) = self.into;
+            self.pipeline = Some(Self::pipeline(device, &self.pl, &self.shader, hdr, depth, msaa));
+        }
         for c in self.clouds.values_mut() {
             c.seen = false;
         }
@@ -619,10 +620,8 @@ impl Splats {
 
     /// Draws the prepared clouds (inside the main pass, after opaque geometry and the sky).
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.draws.is_empty() {
-            return;
-        }
-        pass.set_pipeline(&self.pipeline);
+        let Some(pipeline) = self.pipeline.as_ref().filter(|_| !self.draws.is_empty()) else { return };
+        pass.set_pipeline(pipeline);
         for d in &self.draws {
             let c = &self.clouds[&d.entity];
             if c.count == 0 {
