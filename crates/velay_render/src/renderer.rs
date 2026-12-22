@@ -227,8 +227,11 @@ pub struct FrameStats {
     /// CPU time spent in [`Renderer::render`] (gather, cull, upload, encode), in milliseconds.
     pub cpu_ms: f32,
     /// Scene pipelines made this frame: the first frame a combination of shader variant,
-    /// samples and target is drawn builds it, inside the frame (a few ms each on a phone).
+    /// samples and target is drawn builds it, inside the frame, with the rest of its family (a
+    /// few ms on a phone; far longer the first time the device ever compiles them).
     pub pipelines_built: u32,
+    /// CPU time the frame waited for them, in milliseconds.
+    pub pipelines_ms: f32,
     /// GPU time of a frame, first pass start to last pass end, in milliseconds (the stages are in
     /// [`Renderer::gpu_times`]). After a capture it is that capture's frame; in a window it is
     /// the newest frame whose timestamps have come back, a frame or two behind. `None` when the
@@ -514,7 +517,7 @@ pub enum DebugView {
 /// Which variant of the scene shader draws a bucket, and into what: the shader is built with
 /// only the parts a frame and a material use (see the marks in scene.wgsl), because a part that
 /// is there and never run still costs time on every pixel. A pipeline is made the first time
-/// its combination is drawn.
+/// its combination is drawn, with the rest of its family (`Renderer::build_lean`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LeanKey {
     /// Samples a pixel of the targets drawn into.
@@ -549,6 +552,22 @@ impl LeanKey {
     const PROBES: u8 = 64;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 111, out: None };
+
+    /// The shader this is made from: samples, skinning and the target don't change its text.
+    fn shader(self) -> LeanKey {
+        LeanKey { samples: 0, skinned: false, out: None, ..self }
+    }
+
+    /// This and the others a frame like this one's can come to need, as what is in view changes:
+    /// surfaces with and without cut-outs and maps. A debug view is a tool's, drawn once: alone.
+    fn family(self) -> Vec<LeanKey> {
+        if self.frame & Self::DEBUG != 0 {
+            return vec![self];
+        }
+        [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(cut, maps)| LeanKey { cut, maps, ..self })
+            .to_vec()
+    }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
     fn parts(self) -> [(&'static str, bool); 9] {
@@ -824,6 +843,18 @@ fn vein_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView,
 
 impl Renderer {
     pub fn new(gpu: &Gpu) -> Renderer {
+        Self::with_scene_shader(gpu, include_str!("shaders/scene.wgsl"))
+    }
+
+    /// A renderer whose scene shader no device has compiled before, for timing a game's first
+    /// launch (`examples/cold_start.rs`): `salt` moves a digit of pi too small to see.
+    #[doc(hidden)]
+    pub fn new_uncompiled(gpu: &Gpu, salt: u32) -> Renderer {
+        let source = include_str!("shaders/scene.wgsl").replace("3.14159265", &format!("3.14{:04}", salt % 10_000));
+        Self::with_scene_shader(gpu, Box::leak(source.into_boxed_str()))
+    }
+
+    fn with_scene_shader(gpu: &Gpu, scene_source: &'static str) -> Renderer {
         let device = &gpu.device;
         let common = include_str!("shaders/common.wgsl");
         // With ray queries the scene shader traces (rt.wgsl, which needs the extension enabled
@@ -834,7 +865,6 @@ impl Renderer {
         } else {
             ("", include_str!("shaders/rt_off.wgsl"))
         };
-        let scene_source = include_str!("shaders/scene.wgsl");
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
             source: wgpu::ShaderSource::Wgsl(
@@ -1242,6 +1272,46 @@ impl Renderer {
             2 if self.two_samples => 2,
             _ => 4,
         }
+    }
+
+    /// Makes the mesh pipelines in `unmade`, and with each the rest of its family
+    /// ([`LeanKey::family`]), so a surface of another kind coming into view later finds its own
+    /// ready. Returns how many were made. The first time a device ever sees them each takes the
+    /// better part of a second to compile (a few milliseconds from then on: Metal keeps what it
+    /// compiled between launches), so the shaders are compiled side by side.
+    fn build_lean(&mut self, device: &wgpu::Device, unmade: Vec<LeanKey>) -> u32 {
+        // By the shader they are made from, which is what takes the time.
+        let mut work: Vec<(LeanKey, Vec<LeanKey>)> = Vec::new();
+        for key in unmade.into_iter().flat_map(LeanKey::family) {
+            if self.lean.contains_key(&key) {
+                continue;
+            }
+            match work.iter_mut().find(|(shader, _)| *shader == key.shader()) {
+                Some((_, keys)) if keys.contains(&key) => {}
+                Some((_, keys)) => keys.push(key),
+                None => work.push((key.shader(), vec![key])),
+            }
+        }
+        let (kit, shaders) = (&self.kit, &self.lean_shaders);
+        let make = |(shader, keys): (LeanKey, Vec<LeanKey>)| {
+            let module = shaders.get(&shader).cloned().unwrap_or_else(|| lean_shader(device, kit, shader));
+            let pipes: Vec<_> = keys.into_iter().map(|k| (k, lean_pipeline(device, kit, &module, k))).collect();
+            (shader, module, pipes)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let made: Vec<_> = work.into_iter().map(make).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let made: Vec<_> = std::thread::scope(|s| {
+            let threads: Vec<_> = work.into_iter().map(|w| s.spawn(|| make(w))).collect();
+            threads.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        let mut built = 0;
+        for (shader, module, pipes) in made {
+            self.lean_shaders.insert(shader, module);
+            built += pipes.len() as u32;
+            self.lean.extend(pipes);
+        }
+        built
     }
 
     /// Draws the scene with `wanted` samples a pixel from now on (`Environment::edge_samples`):
@@ -2484,7 +2554,7 @@ impl Renderer {
         self.direct = direct;
         let out = direct.then_some(format);
         // The shader variant each bucket is drawn with, made now if this is its first frame.
-        let mut built = 0u32;
+        let mut unmade: Vec<LeanKey> = Vec::new();
         let features = (if direct { LeanKey::DIRECT } else { 0 })
             | (if self.debug != DebugView::Lit { LeanKey::DEBUG } else { 0 })
             | (if frame.counts[0] > 0 { LeanKey::LIGHTS } else { 0 })
@@ -2497,28 +2567,14 @@ impl Renderer {
                 let b = &self.scratch.buckets[d.bucket as usize];
                 let frame = if out.is_some() { features } else { features & !LeanKey::DIRECT };
                 let key = LeanKey { samples, skinned: b.skinned, cut: b.cut || d.clipped, maps: b.maps, frame, out };
-                if !self.lean.contains_key(&key) {
-                    let shader_key = LeanKey { samples: 0, skinned: false, out: None, ..key };
-                    let kit = &self.kit;
-                    let module = self.lean_shaders.entry(shader_key).or_insert_with(|| {
-                        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("scene (variant)"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                format!(
-                                    "{}{}\n{}",
-                                    kit.head,
-                                    scene_variant(kit.scene_source, shader_key),
-                                    kit.rt_source
-                                )
-                                .into(),
-                            ),
-                        })
-                    });
-                    self.lean.insert(key, lean_pipeline(device, kit, module, key));
-                    built += 1;
+                if !self.lean.contains_key(&key) && !unmade.contains(&key) {
+                    unmade.push(key);
                 }
             }
         }
+        let making = web_time::Instant::now();
+        let built = self.build_lean(device, unmade);
+        let pipelines_ms = if built > 0 { making.elapsed().as_secs_f32() * 1000.0 } else { 0.0 };
         if direct && !self.scratch.catcher_parts.is_empty() {
             let kit = &self.kit;
             let samples = self.samples;
@@ -2748,6 +2804,7 @@ impl Renderer {
 
         let mut stats = FrameStats {
             pipelines_built: built,
+            pipelines_ms,
             still: reuse,
             calm: water_only,
             settled,
@@ -4028,6 +4085,16 @@ fn catcher_pipeline(
         }),
         multiview_mask: None,
         cache: None,
+    })
+}
+
+/// The scene shader's variant for `key` (a [`LeanKey::shader`]).
+fn lean_shader(device: &wgpu::Device, kit: &PipelineKit, key: LeanKey) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene (variant)"),
+        source: wgpu::ShaderSource::Wgsl(
+            format!("{}{}\n{}", kit.head, scene_variant(kit.scene_source, key), kit.rt_source).into(),
+        ),
     })
 }
 
