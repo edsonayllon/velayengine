@@ -953,17 +953,19 @@ impl Resources {
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            // In the one format it is drawn and sampled in: stored as sRGB and seen through views of
+            // this one, Metal's API validation stops the game in the iOS simulator (Xcode's Run
+            // turns it on, and wgpu doesn't ask for `MTLTextureUsagePixelFormatView`).
+            format: PanelTarget::UI_FORMAT,
             // COPY_DST: a change to part of the UI is drawn on its own and copied in.
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[PanelTarget::UI_FORMAT],
+            view_formats: &[],
         });
         // Sampled without sRGB decoding: the panel shader filters encoded values and decodes the
         // result (scene.wgsl `panel_sample`).
-        let view = tex
-            .create_view(&wgpu::TextureViewDescriptor { format: Some(PanelTarget::UI_FORMAT), ..Default::default() });
+        let view = tex.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui panel"),
             layout: &self.texture_layout,
@@ -975,7 +977,6 @@ impl Resources {
         let level_views: Vec<wgpu::TextureView> = (0..levels)
             .map(|l| {
                 tex.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(PanelTarget::UI_FORMAT),
                     base_mip_level: l,
                     mip_level_count: Some(1),
                     ..Default::default()
