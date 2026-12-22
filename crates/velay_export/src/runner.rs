@@ -217,7 +217,7 @@ impl Build {
 
     /// Same, on a rustup toolchain (e.g. `nightly`) with extra `-Z` flags before the subcommand args.
     pub fn with_toolchain(ctx: &Ctx, dir: &Path, kind: Kind, toolchain: Option<&str>, zflags: &[&str]) -> Build {
-        let triple = ctx.target.triple().to_string();
+        let triple = if ctx.opts.catalyst { "aarch64-apple-ios-macabi" } else { ctx.target.triple() }.to_string();
         let mut cmd = Command::new(cargo_program());
         if let Some(t) = toolchain {
             cmd.arg(format!("+{t}"));
@@ -297,7 +297,10 @@ mod tests {
         std::fs::write(dir.join("crates/velay_core/Cargo.toml"), "").unwrap();
         let root = dir.display().to_string();
         // Without a game crate: only the engine's own patch, its path absolute.
-        assert_eq!(engine_patch(&dir, MANIFEST, false), format!("[patch.crates-io]\nkira = {{ path = \"{root}/vendor/kira\" }}\n\n"));
+        assert_eq!(
+            engine_patch(&dir, MANIFEST, false),
+            format!("[patch.crates-io]\nkira = {{ path = \"{root}/vendor/kira\" }}\n\n")
+        );
         // With one: the engine's crates too, in the same table.
         let both = engine_patch(&dir, MANIFEST, true);
         assert_eq!(both.matches("[patch.crates-io]").count(), 1);

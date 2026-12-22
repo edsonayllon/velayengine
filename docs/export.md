@@ -68,6 +68,7 @@ renders N frames offscreen and exits 0 (no window).
 | `team_id` | none | Apple developer Team ID: signs `ios` and `visionos` device builds |
 | `cloud_save` | `false` | Apple: the iCloud key-value entitlement, so `CloudSave` syncs between the player's devices |
 | `storekit` | none | Apple: a `.storekit` file in the project, set on the Xcode scheme so purchases can be tried without App Store Connect |
+| `mac_catalyst` | `false` | Apple: the `ios` Xcode project also makes a Mac app for the Mac App Store (Mac Catalyst), see below |
 | `max_fps` | `60` | iOS: `120` draws at 120 frames a second on a 120 Hz screen (ProMotion) and ticks the game that often there, so `Time::dt` is 1/120 on those devices and 1/60 on the rest: the game's code must take its steps from `Time`, never a constant. The rate is held only while the device holds it. When frames start to come late (a warm phone slows its GPU by up to half) the game is ticked and shown at a steady 60, and 120 is tried again after 30 seconds, then 60, then 120, up to ten minutes (a try that fails is about two seconds of uneven frames). Low Power Mode and a hot device are held at 60 without trying. The fast rate is for what moves under the player's hand: two seconds after the last touch the game is shown at 60 while anything moves by itself (a view turning, an animation), and lower once only water or particles move (24 on a 120 Hz screen, 30 on 60) or nothing does (10); a touch brings the fast rate back at once, and no try at 120 is made while untouched. A dev build's `perf.stats` shows where it stands (`pace`), and launching with `VELAY_PIN_FPS=1` holds 120 for measuring |
 | `game` | stock game | game crate to build in |
 | `steam_app_id` | none (480 in scripts) | Steam |
@@ -137,6 +138,24 @@ differs (its host keeps the screen awake), so keep those in `dist/`. The host in
 manifest (`Host/PrivacyInfo.xcprivacy`: no tracking, nothing collected, and the two reasons the
 Rust standard library needs). **App Store screenshots must not show any
 purchase UI** (store screens, prices, buy buttons); hide it with a screenshot-only switch.
+
+**The Mac App Store, from the same project** (`"mac_catalyst": true`). `velay export macos` makes a
+bare `.app` with no store and no iCloud; this makes the iOS target run on a Mac as well (Mac
+Catalyst), with the same bundle id, so StoreKit and the iCloud save are the iPhone app's and a
+purchase opens the game on both. `rustup target add aarch64-apple-ios-macabi`, then
+`velay export ios --catalyst [--release]` builds `build/<config>-maccatalyst/<Product>.app`, and
+`--lib-only --catalyst` only its library (`lib/catalyst/`), for a CI service that archives. Until the
+key is set the scheme has no Mac destination, and Xcode Cloud offers no "Archive - macOS".
+- Apple silicon only, macOS 12 up (iOS 15's equal), which is what the store asks of an app without
+  Intel code.
+- `Host/Mac.entitlements` is the app's entitlements and the sandbox. A `--dev` build also may listen
+  on the network, for its engine server.
+- The icon gets the Mac's own sizes, on a rounded plate; from the iPhone's picture alone the Mac app
+  has only an iPad's square icon. (`AppIcon.icns` stops at 256 pixels either way, as Apple's own apps'
+  do: the larger sizes are in `Assets.car`.)
+- A click arrives as a touch, a wheel, two fingers sliding and a pinch as the desktop window's
+  (`Pointer::scroll`, `pan`, `pinch`), and the keyboard as its keys. The title bar is over the
+  picture and in `HostState::safe_area`. Closing the window quits.
 
 ### visionOS
 Prerequisites: Xcode with the visionOS SDK and simulator runtime;

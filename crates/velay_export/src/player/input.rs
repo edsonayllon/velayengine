@@ -365,6 +365,81 @@ pub fn key_name(code: winit::keyboard::KeyCode) -> Option<&'static str> {
     })
 }
 
+/// A key by its USB HID usage number (UIKit's `UIKey.keyCode`), as the player key and the name it
+/// has in [`key_from_winit`] and [`key_name`], so a host view's keyboard is the desktop window's.
+#[cfg(not(target_os = "visionos"))]
+pub fn key_from_hid(usage: u32) -> Option<(Option<Key>, Option<&'static str>)> {
+    use winit::keyboard::KeyCode as K;
+    const LETTERS: [K; 26] = [
+        K::KeyA,
+        K::KeyB,
+        K::KeyC,
+        K::KeyD,
+        K::KeyE,
+        K::KeyF,
+        K::KeyG,
+        K::KeyH,
+        K::KeyI,
+        K::KeyJ,
+        K::KeyK,
+        K::KeyL,
+        K::KeyM,
+        K::KeyN,
+        K::KeyO,
+        K::KeyP,
+        K::KeyQ,
+        K::KeyR,
+        K::KeyS,
+        K::KeyT,
+        K::KeyU,
+        K::KeyV,
+        K::KeyW,
+        K::KeyX,
+        K::KeyY,
+        K::KeyZ,
+    ];
+    const DIGITS: [K; 10] =
+        [K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9, K::Digit0];
+    const PAD: [K; 10] = [
+        K::Numpad1,
+        K::Numpad2,
+        K::Numpad3,
+        K::Numpad4,
+        K::Numpad5,
+        K::Numpad6,
+        K::Numpad7,
+        K::Numpad8,
+        K::Numpad9,
+        K::Numpad0,
+    ];
+    let code = match usage {
+        4..=29 => LETTERS[usage as usize - 4],
+        30..=39 => DIGITS[usage as usize - 30],
+        40 => K::Enter,
+        41 => K::Escape,
+        42 => K::Backspace,
+        43 => K::Tab,
+        44 => K::Space,
+        45 => K::Minus,
+        46 => K::Equal,
+        76 => K::Delete,
+        79 => K::ArrowRight,
+        80 => K::ArrowLeft,
+        81 => K::ArrowDown,
+        82 => K::ArrowUp,
+        86 => K::NumpadSubtract,
+        87 => K::NumpadAdd,
+        88 => K::NumpadEnter,
+        89..=98 => PAD[usage as usize - 89],
+        224 | 228 => K::ControlLeft,
+        225 | 229 => K::ShiftLeft,
+        226 | 230 => K::AltLeft,
+        227 | 231 => K::SuperLeft,
+        _ => return None,
+    };
+    Some((key_from_winit(code), key_name(code)))
+}
+
 /// Maps a winit key code to a player key.
 #[cfg(not(target_os = "visionos"))]
 pub fn key_from_winit(code: winit::keyboard::KeyCode) -> Option<Key> {
@@ -419,6 +494,19 @@ mod tests {
         assert!(s.next_tick().held("mouse_right"));
         assert!(!s.next_tick().held("mouse_right"));
         assert_eq!(mouse_action(MouseButton::Middle), Some("mouse_middle"));
+    }
+
+    #[cfg(not(target_os = "visionos"))]
+    #[test]
+    fn a_host_views_keyboard_is_the_desktops() {
+        assert_eq!(key_from_hid(4), Some((Some(Key::Left), Some("key_a"))));
+        assert_eq!(key_from_hid(29), Some((None, Some("key_z"))));
+        assert_eq!(key_from_hid(39), Some((None, Some("key_0"))));
+        assert_eq!(key_from_hid(40), Some((Some(Key::Confirm), Some("key_enter"))));
+        assert_eq!(key_from_hid(79), Some((Some(Key::Right), Some("key_right"))));
+        assert_eq!(key_from_hid(82), Some((Some(Key::Up), Some("key_up"))));
+        assert_eq!(key_from_hid(98), Some((None, Some("key_kp_0"))));
+        assert_eq!(key_from_hid(0), None);
     }
 
     #[test]

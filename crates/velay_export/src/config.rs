@@ -105,6 +105,9 @@ pub struct ExportConfig {
     /// game sells, so purchases can be tried in the simulator and on a device from Xcode without
     /// an App Store Connect record. It is copied beside the Xcode project and set on its scheme.
     pub storekit: Option<String>,
+    /// The `ios` Xcode project also builds a Mac app (Mac Catalyst): the same target, bundle id,
+    /// purchases and iCloud save, in a window, for the Mac App Store. Apple silicon only.
+    pub mac_catalyst: bool,
     /// The most frames a second the game is drawn at on a phone or tablet: 60, or 120 to use a
     /// 120 Hz screen where the device has one. Above 60 the game is also ticked that often on
     /// such a device (`Time::dt` is the display's frame, not 1/60), so its own code has to take
@@ -209,6 +212,7 @@ impl Default for ExportConfig {
             team_id: None,
             cloud_save: false,
             storekit: None,
+            mac_catalyst: false,
             max_fps: 60,
             game: None,
             steam_app_id: None,

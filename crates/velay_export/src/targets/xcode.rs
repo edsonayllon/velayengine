@@ -52,6 +52,8 @@ pub struct Spec<'a> {
     pub storekit: Option<&'a str>,
     /// The most frames a second the game asks the screen for (`export.max_fps`).
     pub max_fps: u32,
+    /// The project builds a Mac app too (`export.mac_catalyst`).
+    pub mac_catalyst: bool,
 }
 
 /// `Velay Demo!` → `VelayDemo` (Xcode products become Swift module names).
@@ -94,6 +96,15 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         try? AVAudioSession.sharedInstance().setCategory(.ambient)
         return true
     }
+
+    #if targetEnvironment(macCatalyst)
+    /// The menus a game has no use for: nothing in it is text to edit or format.
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .main else { return }
+        for menu in [UIMenu.Identifier.edit, .format, .toolbar, .help] { builder.remove(menu: menu) }
+    }
+    #endif
 }
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
@@ -106,7 +117,19 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.rootViewController = GameViewController()
         window.makeKeyAndVisible()
         self.window = window
+        #if targetEnvironment(macCatalyst)
+        windowScene.sizeRestrictions?.minimumSize = CGSize(width: 480, height: 600)
+        #endif
     }
+
+    #if targetEnvironment(macCatalyst)
+    /// The game is its one window: closing it quits, or the game would play on unseen.
+    func sceneDidDisconnect(_ scene: UIScene) {
+        (window?.rootViewController?.view as? GameView)?.setActive(false)
+        let app = (NSClassFromString("NSApplication") as? NSObject.Type)?.value(forKey: "sharedApplication") as? NSObject
+        app?.perform(NSSelectorFromString("terminate:"), with: nil)
+    }
+    #endif
 
     // Leaving the foreground (the app switcher, a call, the lock button) and coming back: the
     // game is told, stops being ticked and drawn while away, and picks up where it was.
@@ -195,6 +218,9 @@ final class GameView: UIView {
         sendSafeArea()
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
         addGestureRecognizer(hover)
+        #if targetEnvironment(macCatalyst)
+        listenToMac()
+        #endif
         let link = CADisplayLink(target: self, selector: #selector(tick))
         link.add(to: .main, forMode: .common)
         self.link = link
@@ -279,6 +305,75 @@ final class GameView: UIView {
         let phase: Int32 = (g.state == .ended || g.state == .cancelled) ? -1 : 0
         velay_embed_hover(game, kind, phase, Float(p.x * scale), Float(p.y * scale))
     }
+
+    #if targetEnvironment(macCatalyst)
+    // A Mac's wheel, trackpad and keyboard. (A click arrives as a touch.)
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    private func listenToMac() {
+        for (mask, action) in [(UIScrollTypeMask.discrete, #selector(wheeled(_:))), (.continuous, #selector(slid(_:)))] {
+            let pan = UIPanGestureRecognizer(target: self, action: action)
+            pan.allowedScrollTypesMask = mask
+            // Scrolling only: a drag with the button down is the game's own.
+            pan.allowedTouchTypes = []
+            addGestureRecognizer(pan)
+        }
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+        pinch.allowedTouchTypes = []
+        addGestureRecognizer(pinch)
+        becomeFirstResponder()
+    }
+
+    private func gesture(_ kind: UInt32, _ g: UIGestureRecognizer, _ dx: CGFloat, _ dy: CGFloat) {
+        let p = g.location(in: self)
+        velay_embed_scroll(game, kind, Float(p.x * scale), Float(p.y * scale), Float(dx), Float(dy))
+        applyFrameRate()
+    }
+
+    /// One notch of a wheel is 40, as in the engine's desktop window, however fast it turns.
+    @objc private func wheeled(_ g: UIPanGestureRecognizer) {
+        let by = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        let notch = { (v: CGFloat) -> CGFloat in v == 0 ? 0 : (v > 0 ? -40 : 40) }
+        if by != .zero { gesture(0, g, notch(by.x), notch(by.y)) }
+    }
+
+    @objc private func slid(_ g: UIPanGestureRecognizer) {
+        let by = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        if by != .zero { gesture(1, g, -by.x * scale, -by.y * scale) }
+    }
+
+    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
+        let by = g.scale - 1
+        g.scale = 1
+        if by != 0 { gesture(2, g, by, 0) }
+    }
+
+    /// Sends the keys the game hears on and returns the rest. With Command held a key is the menu's.
+    private func keys(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
+        let ours = presses.filter { $0.key != nil && !(down && $0.key!.modifierFlags.contains(.command)) }
+        for p in ours { velay_embed_key(game, UInt32(p.key!.keyCode.rawValue), down ? 1 : 0) }
+        if !ours.isEmpty { applyFrameRate() }
+        return presses.subtracting(ours)
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = keys(presses, down: true)
+        if !rest.isEmpty { super.pressesBegan(rest, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = keys(presses, down: false)
+        if !rest.isEmpty { super.pressesEnded(rest, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = keys(presses, down: false)
+        if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
+    }
+    #endif
 
     // VoiceOver reads the game's buttons and text, and activating one taps it.
     override var isAccessibilityElement: Bool {
@@ -1067,6 +1162,16 @@ pub fn entitlements(sign_in: &[String], cloud_save: bool) -> Option<String> {
     })
 }
 
+/// `Mac.entitlements`: the app's own, and the sandbox the Mac App Store asks for. A dev build may
+/// also be called on, for its engine server.
+pub fn mac_entitlements(sign_in: &[String], cloud_save: bool, dev: bool) -> String {
+    let own = entitlements(sign_in, cloud_save).unwrap_or_else(|| {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n".into()
+    });
+    let server = if dev { "\t<key>com.apple.security.network.server</key>\n\t<true/>\n" } else { "" };
+    own.replace("</dict>", &format!("\t<key>com.apple.security.app-sandbox</key>\n\t<true/>\n{server}</dict>"))
+}
+
 /// The C declarations Swift imports.
 pub const BRIDGING_HEADER: &str = r#"// Generated by `velay export`: the Velay player's C entry points (see velay_export::player::embed).
 #include <stdint.h>
@@ -1080,6 +1185,8 @@ const char *velay_embed_store_take(void *game);
 void velay_embed_store_result(void *game, const char *json);
 void velay_embed_tick(void *game);
 void velay_embed_hover(void *game, uint32_t kind, int32_t phase, float x, float y);
+void velay_embed_scroll(void *game, uint32_t kind, float x, float y, float dx, float dy);
+void velay_embed_key(void *game, uint32_t usage, uint32_t down);
 void velay_embed_set_text_scale(void *game, float scale);
 void velay_embed_set_max_fps(void *game, float hz);
 void velay_embed_set_thermal(void *game, uint32_t state);
@@ -1192,6 +1299,8 @@ pub fn info_plist(s: &Spec) -> String {
 pub const DEVICE_LIB: &str = "lib/libvelay_game.a";
 /// The game's library for the simulator, beside it (`ios-sim`, or `ios --simulator`).
 pub const SIMULATOR_LIB: &str = "lib/simulator/libvelay_game.a";
+/// The game's library for the Mac app (`ios --catalyst`).
+pub const CATALYST_LIB: &str = "lib/catalyst/libvelay_game.a";
 
 /// `lib/Link.xcconfig`: what the game's library needs linked, kept out of the project file so
 /// the project is the same whether or not the library has been built yet (it can then be
@@ -1209,7 +1318,8 @@ pub fn link_xcconfig(flags: &[String]) -> String {
         "// Written by `velay export` with the game's library. Not for hand edits.\n\
          VELAY_LIB = $(PROJECT_DIR)/{DEVICE_LIB}\n\
          VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/{SIMULATOR_LIB}\n\
-         VELAY_LIB[sdk=xrsimulator*] = $(PROJECT_DIR)/{SIMULATOR_LIB}\n{line}\n"
+         VELAY_LIB[sdk=xrsimulator*] = $(PROJECT_DIR)/{SIMULATOR_LIB}\n\
+         VELAY_LIB[sdk=macosx*] = $(PROJECT_DIR)/{CATALYST_LIB}\n{line}\n"
     )
 }
 
@@ -1380,6 +1490,27 @@ pub fn asset_catalog(p: Platform) -> Vec<(&'static str, &'static str)> {
     }
 }
 
+/// The Mac app's icon sizes: the file for each number of pixels.
+pub const MAC_ICONS: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
+
+/// `AppIcon.appiconset/Contents.json` with the Mac's sizes beside the iPhone's one picture: Xcode
+/// files that alone as an iPad's icon, a square with no plate.
+pub fn icon_set_with_mac() -> String {
+    let mac: String = [16u32, 32, 128, 256, 512]
+        .iter()
+        .flat_map(|s| [(s, 1), (s, 2)])
+        .map(|(s, k)| {
+            format!(
+                ",\n    {{ \"filename\" : \"mac-{}.png\", \"idiom\" : \"mac\", \"scale\" : \"{k}x\", \"size\" : \"{s}x{s}\" }}",
+                s * k
+            )
+        })
+        .collect();
+    format!(
+        "{{\n  \"images\" : [\n    {{ \"filename\" : \"icon-1024.png\", \"idiom\" : \"universal\", \"platform\" : \"ios\", \"size\" : \"1024x1024\" }}{mac}\n  ],\n  \"info\" : {{ \"author\" : \"xcode\", \"version\" : 1 }}\n}}\n"
+    )
+}
+
 /// Where the icon PNGs go inside `Assets.xcassets`, with their size, and whether the layer is
 /// the opaque icon (`true`) or a transparent front layer.
 pub fn icon_pngs(p: Platform) -> Vec<(&'static str, u32, bool)> {
@@ -1396,6 +1527,16 @@ pub fn icon_pngs(p: Platform) -> Vec<(&'static str, u32, bool)> {
 /// reference) linking `lib/libvelay_game.a`.
 pub fn pbxproj(s: &Spec) -> String {
     let (sdk, platform_settings) = match s.platform {
+        // The Mac app is the same target's (Catalyst): the same bundle id, so a purchase and a save
+        // are one across devices, drawn at the Mac's own size (family 6), for Apple silicon (which
+        // the store takes alone from macOS 12, iOS 15's equal).
+        Platform::Ios if s.mac_catalyst => (
+            "iphoneos",
+            format!(
+                "IPHONEOS_DEPLOYMENT_TARGET = {min};\n\t\t\t\tTARGETED_DEVICE_FAMILY = \"1,2,6\";\n\t\t\t\tSUPPORTED_PLATFORMS = \"iphoneos iphonesimulator\";\n\t\t\t\tSUPPORTS_MACCATALYST = YES;\n\t\t\t\tSUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;\n\t\t\t\tDERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;\n\t\t\t\t\"EXCLUDED_ARCHS[sdk=macosx*]\" = x86_64;",
+                min = s.min_os
+            ),
+        ),
         Platform::Ios => (
             "iphoneos",
             format!(
@@ -1434,11 +1575,16 @@ pub fn pbxproj(s: &Spec) -> String {
             product = s.product,
             opt = if debug { "-Onone" } else { "-O" },
             team = s.team_id.map(|t| format!("\n\t\t\t\tDEVELOPMENT_TEAM = {t};")).unwrap_or_default(),
-            entitlements = if entitlements(&s.sign_in, s.cloud_save).is_some() {
-                "\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"
-            } else {
-                ""
-            },
+            entitlements = [
+                (
+                    entitlements(&s.sign_in, s.cloud_save).is_some(),
+                    "\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"
+                ),
+                (s.mac_catalyst, "\n\t\t\t\t\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = Host/Mac.entitlements;"),
+            ]
+            .iter()
+            .filter_map(|(on, line)| on.then_some(*line))
+            .collect::<String>(),
         )
     };
     let project_settings = |debug: bool| {
@@ -1732,14 +1878,25 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("Bridge.h"), BRIDGING_HEADER).unwrap();
-        let out = std::process::Command::new("xcrun")
-            .args(["--sdk", "iphonesimulator", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
-            .args(["-target", "arm64-apple-ios15.0-simulator", "-import-objc-header"])
-            .arg(dir.join("Bridge.h"))
-            .arg(dir.join("App.swift"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // The Mac app (Catalyst) finds UIKit in the macOS SDK's iOSSupport.
+        let mac = std::process::Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output().unwrap();
+        let support = format!("{}/System/iOSSupport", String::from_utf8_lossy(&mac.stdout).trim());
+        let frameworks = format!("{support}/System/Library/Frameworks");
+        let modules = format!("{support}/usr/lib/swift");
+        for (sdk, target, more) in [
+            ("iphonesimulator", "arm64-apple-ios15.0-simulator", vec![]),
+            ("macosx", "arm64-apple-ios15.0-macabi", vec!["-Fsystem", &frameworks, "-I", &modules]),
+        ] {
+            let out = std::process::Command::new("xcrun")
+                .args(["--sdk", sdk, "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5"])
+                .args(["-target", target, "-import-objc-header"])
+                .arg(dir.join("Bridge.h"))
+                .args(more)
+                .arg(dir.join("App.swift"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{target}: {}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 
     #[test]
@@ -1766,6 +1923,7 @@ mod tests {
             cloud_save: false,
             storekit: None,
             max_fps: 60,
+            mac_catalyst: false,
         };
         let p = pbxproj(&spec);
         assert_eq!(p.matches('{').count(), p.matches('}').count());
@@ -1798,6 +1956,26 @@ mod tests {
         let link = link_xcconfig(&[]);
         assert!(link.contains("VELAY_LIB = $(PROJECT_DIR)/lib/libvelay_game.a\n"));
         assert!(link.contains("VELAY_LIB[sdk=iphonesimulator*] = $(PROJECT_DIR)/lib/simulator/libvelay_game.a\n"));
+        assert!(link.contains("VELAY_LIB[sdk=macosx*] = $(PROJECT_DIR)/lib/catalyst/libvelay_game.a\n"));
+        // The Mac app is asked for: until then the project is as it was, with it the target runs on
+        // a Mac under the same bundle id, in the sandbox, and with the iPhone's entitlements its own.
+        assert!(!p.contains("CATALYST") && !p.contains("Mac.entitlements"));
+        let mac = pbxproj(&Spec { mac_catalyst: true, cloud_save: true, ..spec.clone() });
+        assert_eq!(mac.matches('{').count(), mac.matches('}').count());
+        assert!(
+            mac.contains("SUPPORTS_MACCATALYST = YES;")
+                && mac.contains("DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;")
+        );
+        assert!(mac.contains("CODE_SIGN_ENTITLEMENTS = Host/App.entitlements;"));
+        assert!(mac.contains("\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = Host/Mac.entitlements;"));
+        let m = mac_entitlements(&[], true, false);
+        assert!(m.contains("app-sandbox") && m.contains("ubiquity-kvstore") && !m.contains("network.server"));
+        assert!(mac_entitlements(&[], false, true).contains("network.server"));
+        let icons: serde_json::Value = serde_json::from_str(&icon_set_with_mac()).unwrap();
+        for i in icons["images"].as_array().unwrap().iter().skip(1) {
+            let px: u32 = i["filename"].as_str().unwrap()[4..].trim_end_matches(".png").parse().unwrap();
+            assert!(MAC_ICONS.contains(&px), "{i}");
+        }
         // A StoreKit file is listed in the project and set on the scheme's Run action.
         let shop = Spec { storekit: Some("Shop.storekit"), ..spec.clone() };
         let (with, without) = (pbxproj(&shop), scheme(&spec));

@@ -164,6 +164,9 @@ pub struct ExportOptions {
     /// `ios` and `visionos`: build the library for the simulator as well as for devices, so the
     /// one Xcode project runs on both.
     pub simulator: bool,
+    /// `ios`, with `export.mac_catalyst`: build for the Mac (Catalyst) in place of the device. The
+    /// library goes to its own place beside the device's, so one project holds both.
+    pub catalyst: bool,
     /// After building, launch the result briefly to check it starts (where the host can run it).
     pub smoke: bool,
     /// Cargo `-j` jobs (other builds may share the machine).
@@ -235,6 +238,9 @@ pub fn export(project: &Path, target: Target, opts: ExportOptions) -> Result<Exp
     if let Some(v) = opts.build {
         cfg.build = v;
     }
+    if opts.catalyst && !(target == Target::Ios && cfg.mac_catalyst) {
+        bail!("--catalyst goes with the ios target, in a project whose velay.json sets export.mac_catalyst");
+    }
     let out_root = opts.out.clone().unwrap_or_else(|| project.join("dist"));
     let out_root = if out_root.is_absolute() { out_root } else { std::env::current_dir()?.join(out_root) };
     let out = out_root.join(target.name());
@@ -257,7 +263,7 @@ pub fn export(project: &Path, target: Target, opts: ExportOptions) -> Result<Exp
 
 /// One-line help for every target, for the CLI.
 pub const HELP: &str = "\
-velay export <target> [--release] [--dev] [--out DIR] [--generate-only] [--lib-only] [--simulator] [--smoke]
+velay export <target> [--release] [--dev] [--out DIR] [--generate-only] [--lib-only] [--simulator] [--catalyst] [--smoke]
                       [--app-id ID] [--name NAME] [--version X.Y.Z] [--build N]
 
 TARGETS
@@ -280,6 +286,8 @@ for theirs. Output goes to <project>/dist/<target>/.
 
 --simulator (ios, visionos) builds the library for the simulator too, so the one Xcode project
 runs on a device and on a simulator.
+
+--catalyst (ios, with export.mac_catalyst) builds the same Xcode project's Mac app.
 
 --dev embeds the engine server in the game (port 7878, or VELAY_DEV_ADDR), so agents query,
 capture, inspect and tune the running game on the device with `session: \"device\"`.

@@ -85,6 +85,30 @@ pub fn write_opaque_icon(root: &Path, cfg: &ExportConfig, size: u32, path: &Path
     img.save(path).with_context(|| format!("writing icon {}", path.display()))
 }
 
+/// Writes the icon as a Mac shows one: the picture on a rounded plate that takes 824 of 1024
+/// points, clear around it (Apple's Mac icon grid). An iPhone rounds a square icon itself; an
+/// older macOS draws the file as it is.
+pub fn write_mac_icon(root: &Path, cfg: &ExportConfig, size: u32, path: &Path) -> Result<()> {
+    let s = size as f32;
+    let (margin, radius) = (s * 100.0 / 1024.0, s * 185.4 / 1024.0);
+    let plate = icon(root, cfg, ((s - margin * 2.0).round() as u32).max(1))?;
+    let half = s * 0.5 - margin;
+    let img = RgbaImage::from_fn(size, size, |x, y| {
+        let (px, py) = (x as f32 + 0.5 - s * 0.5, y as f32 + 0.5 - s * 0.5);
+        // How far the pixel's middle is outside the plate's edge, for one pixel of smoothing.
+        let (qx, qy) = (px.abs() - half + radius, py.abs() - half + radius);
+        let out = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+        let at = |v: f32| ((v + half) as u32).min(plate.width() - 1);
+        let mut c = *plate.get_pixel(at(px.max(-half)), at(py.max(-half)));
+        c[3] = (c[3] as f32 * (0.5 - out).clamp(0.0, 1.0)).round() as u8;
+        c
+    });
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    img.save(path).with_context(|| format!("writing icon {}", path.display()))
+}
+
 /// A procedural icon: warm sky gradient, sun, and a green hill. Opaque (stores reject alpha).
 pub fn default_icon(size: u32) -> RgbaImage {
     let s = size as f32;
@@ -140,6 +164,21 @@ mod tests {
         let img = image::open(&path).unwrap();
         assert_eq!(img.color(), image::ColorType::Rgb8, "the App Store turns away an icon with an alpha channel");
         assert_eq!((img.width(), img.height()), (64, 64));
+    }
+
+    #[test]
+    fn a_mac_icon_stands_on_a_rounded_plate() {
+        let tmp = tempfile::tempdir().unwrap();
+        for size in [16, 1024] {
+            let path = tmp.path().join(format!("{size}.png"));
+            write_mac_icon(tmp.path(), &ExportConfig::default(), size, &path).unwrap();
+            let img = image::open(&path).unwrap().to_rgba8();
+            assert_eq!((img.width(), img.height()), (size, size));
+            assert_eq!((img.get_pixel(0, 0)[3], img.get_pixel(size / 2, size / 2)[3]), (0, 255));
+        }
+        let big = image::open(tmp.path().join("1024.png")).unwrap().to_rgba8();
+        assert_eq!((big.get_pixel(98, 512)[3], big.get_pixel(102, 512)[3]), (0, 255), "the plate's side");
+        assert_eq!(big.get_pixel(105, 105)[3], 0, "its corner is round");
     }
 
     #[test]

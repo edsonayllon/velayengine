@@ -120,6 +120,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         cloud_save: c.cloud_save,
         storekit: None,
         max_fps: c.max_fps,
+        mac_catalyst: c.mac_catalyst && platform == Platform::Ios,
     };
     // The project's StoreKit configuration, by its file name beside the host sources.
     let storekit = match &c.storekit {
@@ -152,6 +153,10 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         Some(e) => util::write_if_changed(&out.join("Host/App.entitlements"), &e)?,
         None => util::remove(&out.join("Host/App.entitlements"))?,
     }
+    if spec.mac_catalyst {
+        let mac = xcode::mac_entitlements(&c.sign_in, c.cloud_save, ctx.opts.dev);
+        util::write_if_changed(&out.join("Host/Mac.entitlements"), &mac)?;
+    }
     util::write_if_changed(&out.join("Host/Velay-Bridging-Header.h"), xcode::BRIDGING_HEADER)?;
     util::write_if_changed(&out.join("Host/PrivacyInfo.xcprivacy"), xcode::PRIVACY_MANIFEST)?;
     if let Some((name, bytes)) = &storekit {
@@ -169,6 +174,13 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
             bundle::write_opaque_icon(&ctx.project, c, size, &assets.join(rel))?;
         } else {
             image::RgbaImage::new(size, size).save(assets.join(rel))?;
+        }
+    }
+    if spec.mac_catalyst {
+        let set = assets.join("AppIcon.appiconset");
+        util::write_if_changed(&set.join("Contents.json"), &xcode::icon_set_with_mac())?;
+        for size in xcode::MAC_ICONS {
+            bundle::write_mac_icon(&ctx.project, c, size, &set.join(format!("mac-{size}.png")))?;
         }
     }
     // A device build is signed here when the project names its team; otherwise it is left
@@ -201,7 +213,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
 
     // The Rust side: player + game as a static library.
     let dir = runner::generate(ctx, &[])?;
-    let library = |target: Target| -> Result<Vec<String>> {
+    let library = |ctx: &Ctx, target: Target| -> Result<Vec<String>> {
         let ctx = &Ctx { target, ..ctx.clone() };
         let mut build = if platform == Platform::VisionOs {
             // visionOS is a tier-3 Rust target: no prebuilt std, so build it with nightly.
@@ -213,14 +225,19 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         build.cmd.env(env, min_os);
         let (lib, flags) = build.run_staticlib(target)?;
         let simulator = matches!(target, Target::IosSim | Target::VisionOsSim);
-        let to = if simulator { xcode::SIMULATOR_LIB } else { xcode::DEVICE_LIB };
+        let to = match (simulator, ctx.opts.catalyst) {
+            (true, _) => xcode::SIMULATOR_LIB,
+            (_, true) => xcode::CATALYST_LIB,
+            _ => xcode::DEVICE_LIB,
+        };
         util::write(&out.join(to), std::fs::read(&lib)?)?;
         Ok(flags)
     };
-    let flags = library(ctx.target)?;
+    let flags = library(ctx, ctx.target)?;
     // The same project run from Xcode on a simulator links a library of its own.
     if ctx.opts.simulator && !sim {
-        library(if platform == Platform::Ios { Target::IosSim } else { Target::VisionOsSim })?;
+        let ctx = &Ctx { opts: crate::ExportOptions { catalyst: false, ..ctx.opts.clone() }, ..ctx.clone() };
+        library(ctx, if platform == Platform::Ios { Target::IosSim } else { Target::VisionOsSim })?;
     }
     util::write_if_changed(&link, &xcode::link_xcconfig(&merge_link_flags(&flags)))?;
     if ctx.opts.lib_only {
@@ -240,8 +257,17 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
     xcodebuild
         .arg("-project")
         .arg(&proj)
-        .args(["-target", &product, "-configuration", config, "-sdk", sdk, "-arch", "arm64"])
+        .args(["-configuration", config])
         .arg(format!("SYMROOT={}", out.join("build").display()));
+    if ctx.opts.catalyst {
+        // Only a scheme's destination names the Mac variant of an iOS target.
+        xcodebuild
+            .args(["-scheme", &product, "-destination", "generic/platform=macOS,variant=Mac Catalyst"])
+            .arg("-derivedDataPath")
+            .arg(out.join("build/DerivedData"));
+    } else {
+        xcodebuild.args(["-target", &product, "-sdk", sdk, "-arch", "arm64"]);
+    }
     if signed {
         // Lets Xcode make or refresh the development profile for this bundle id and the
         // devices registered with the team, as its own Run button does.
@@ -250,6 +276,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         xcodebuild.arg("CODE_SIGNING_ALLOWED=NO");
     }
     util::run(xcodebuild.arg("build").current_dir(out), mins(20))?;
+    let sdk = if ctx.opts.catalyst { "maccatalyst" } else { sdk };
     let app = out.join("build").join(format!("{config}-{sdk}")).join(format!("{product}.app"));
     anyhow::ensure!(app.exists(), "xcodebuild finished but {} is missing", app.display());
     if ctx.opts.smoke && sim {

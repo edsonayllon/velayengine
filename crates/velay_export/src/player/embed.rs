@@ -16,6 +16,8 @@
 //!                              float left, float right, float top, float bottom,
 //!                              uint32_t w, uint32_t h, uint32_t mtl_pixel_format);
 //! void  velay_embed_hover(void *h, uint32_t kind, int32_t phase, float x, float y); // Pencil/trackpad
+//! void  velay_embed_scroll(void *h, uint32_t kind, float x, float y, float dx, float dy);  // 0 wheel, 1 trackpad, 2 pinch (dx)
+//! void  velay_embed_key(void *h, uint32_t usage, uint32_t down);  // a keyboard key, by USB HID usage
 //! void  velay_embed_set_text_scale(void *h, float scale);  // Dynamic Type
 //! void  velay_embed_set_max_fps(void *h, float hz);  // the most the device can show now
 //! void  velay_embed_set_thermal(void *h, uint32_t state);  // 0 nominal .. 3 critical
@@ -176,6 +178,31 @@ impl Embedded {
         }
     }
 
+    /// A mouse or trackpad gesture at `x`,`y` pixels: `kind` 0 a wheel and 1 two fingers sliding,
+    /// both by `dx`,`dy` pixels (as [`InputState::wheel`]); 2 a pinch, `dx` its change of scale.
+    pub fn scroll(&mut self, kind: u32, at: [f32; 2], by: [f32; 2]) {
+        // The pointer that hovers there (`hover`), so one mouse is one pointer.
+        let (id, mouse) = (1_000_000, velay_core::PointerKind::Mouse);
+        self.woken();
+        match kind {
+            0 => self.input.pointers.scrolled(id, mouse, at, by),
+            1 => self.input.pointers.panned(id, mouse, at, by),
+            _ => self.input.pointers.pinched(id, mouse, at, by[0]),
+        }
+    }
+
+    /// A keyboard key went down or up, by its USB HID usage number.
+    #[cfg_attr(target_os = "visionos", allow(unused_variables))]
+    pub fn key(&mut self, usage: u32, down: bool) {
+        self.woken();
+        #[cfg(not(target_os = "visionos"))]
+        if let Some((key, name)) = super::input::key_from_hid(usage) {
+            for k in key.into_iter().chain(name.map(super::input::Key::Named)) {
+                self.input.key(k, down);
+            }
+        }
+    }
+
     /// The app left the foreground or came back (`HostState::backgrounded`). Leaving, the game
     /// gets one last tick that says so, and its save is written at once: nothing promises it
     /// will run again. Coming back, its clock starts afresh, so the time away isn't played
@@ -193,6 +220,8 @@ impl Embedded {
             let changed = self.pacer.resumed(now);
             self.apply_rate(changed);
         } else {
+            // Keys let go while away are never heard of.
+            self.input.release_keys();
             let input = self.input.next_tick();
             self.session.step(input);
             self.session.flush_save();
@@ -521,6 +550,24 @@ pub unsafe fn touch_raw(h: *mut c_void, phase: u32, id: u64, x: f32, y: f32) {
 pub unsafe fn hover_raw(h: *mut c_void, kind: u32, phase: i32, x: f32, y: f32) {
     // SAFETY: caller guarantee; null is ignored.
     unsafe { with(h, |e| e.hover(kind, phase, x, y)) }
+}
+
+/// C entry: [`Embedded::scroll`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn scroll_raw(h: *mut c_void, kind: u32, at: [f32; 2], by: [f32; 2]) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.scroll(kind, at, by)) }
+}
+
+/// C entry: [`Embedded::key`].
+///
+/// # Safety
+/// `h` is null or a live handle.
+pub unsafe fn key_raw(h: *mut c_void, usage: u32, down: bool) {
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.key(usage, down)) }
 }
 
 /// C entry: [`Embedded::set_active`].

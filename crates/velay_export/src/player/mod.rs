@@ -907,6 +907,34 @@ macro_rules! entry_points {
             unsafe { $crate::player::embed::hover_raw(handle, kind, phase, x, y) }
         }
 
+        /// A mouse or trackpad gesture at a place in pixels: `kind` 0 wheel, 1 two fingers
+        /// sliding, 2 pinch (`dx` is the change of scale).
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_scroll(
+            handle: *mut ::std::ffi::c_void,
+            kind: u32,
+            x: f32,
+            y: f32,
+            dx: f32,
+            dy: f32,
+        ) {
+            unsafe { $crate::player::embed::scroll_raw(handle, kind, [x, y], [dx, dy]) }
+        }
+
+        /// A keyboard key, by its USB HID usage number: `down` 1 pressed, 0 let go.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_key(handle: *mut ::std::ffi::c_void, usage: u32, down: u32) {
+            unsafe { $crate::player::embed::key_raw(handle, usage, down != 0) }
+        }
+
         /// The margins of the screen the device covers (a camera island, the home indicator), in
         /// pixels from the top, right, bottom and left edges.
         ///
