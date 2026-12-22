@@ -839,6 +839,9 @@ pub struct Environment {
     /// over the screen at half its size. 0.2 to 0.4 is a hazy morning.
     #[serde(skip_serializing_if = "is_zero")]
     pub light_shafts: f32,
+    /// Mist lying on the ground in drifting banks ([`Mist`]). None (default): no mist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mist: Option<Mist>,
     /// The wind that moves what has a [`Sway`].
     #[serde(skip_serializing_if = "Wind::is_default")]
     pub wind: Wind,
@@ -964,6 +967,56 @@ pub struct RoomBlur {
 impl Default for RoomBlur {
     fn default() -> Self {
         RoomBlur { focus: [0.0; 3], radius: 0.3 }
+    }
+}
+
+/// Mist on the ground ([`Environment::mist`]), as forms over grass and water on a clear, still
+/// night: a shallow layer in the low ground, in banks with clear air between them, thin looking
+/// down through it and thick looking across. It takes the sun's colour where the sun reaches it
+/// (most of all looking toward a low sun) and the sky's in the shade. What stands taller rises
+/// out of it. It comes on top of `fog_density`, the haze of the whole air.
+///
+/// It is drawn over the finished scene, the lens included, at a quarter of the frame's size, so
+/// it costs little and drifts over a still view without the view being drawn again
+/// (`still_frames`). Mirrors don't show it, and neither do orthographic views, VR and
+/// `passthrough`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Mist {
+    /// How much a metre of it hides, where it is thickest: 0.05 a veil, 0.3 a bank that swallows
+    /// what stands in it.
+    pub density: f32,
+    /// The height (world y, metres) it lies on: the low ground's, or the water's. Lower than
+    /// this it is at its thickest.
+    pub base: f32,
+    /// How deep it lies, in metres: about knee to head height, 0.5 to 2.
+    pub depth: f32,
+    /// How broken it is: 0 an even sheet, 1 (default) separate banks with clear ground between.
+    pub patches: f32,
+    /// How broad a bank is, in metres.
+    pub breadth: f32,
+    /// Where it drifts to and how fast, along x and z, in metres a second. A still morning's air
+    /// moves 0.1 to 0.5. The banks change shape as they go; at `[0, 0]` nothing moves.
+    pub drift: [f32; 2],
+    /// What it multiplies the light it scatters by. White (default) is mist.
+    pub color: [f32; 3],
+    /// Keeps it off a subject: the middle (x and z) of a round, how far out the mist begins, and
+    /// how far out it is full, in metres.
+    pub clear: [f32; 4],
+}
+
+impl Default for Mist {
+    fn default() -> Self {
+        Mist {
+            density: 0.12,
+            base: 0.0,
+            depth: 1.0,
+            patches: 1.0,
+            breadth: 12.0,
+            drift: [0.25, 0.1],
+            color: [1.0; 3],
+            clear: [0.0; 4],
+        }
     }
 }
 
@@ -1251,6 +1304,7 @@ impl Default for Environment {
             fog_falloff: 0.0,
             fog_base: 0.0,
             light_shafts: 0.0,
+            mist: None,
             wind: Wind::default(),
             exposure: 1.0,
             painterly: 0.0,

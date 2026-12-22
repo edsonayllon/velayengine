@@ -200,3 +200,52 @@ fn a_shake_turns_the_view_it_is_on() {
     assert!((shaken.eye - calm.eye - Vec3::X * 0.1).length() < 1e-5);
     assert!((shaken.rotation.angle_between(calm.rotation).to_degrees() - 5.0).abs() < 1e-2);
 }
+
+/// Ground mist hides the foot of what stands in it and leaves its top, keeps out of its clear
+/// round, moves with its drift, and takes the sky's light.
+#[test]
+fn mist_lies_low_and_drifts() {
+    let Some(gpu) = gpu() else { return };
+    let mut w = world(json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": {
+            "sky_zenith": [0.5, 0.5, 0.5], "sky_horizon": [0.5, 0.5, 0.5], "ambient_intensity": 1.0}}},
+    ]));
+    let ops: Vec<Op> = serde_json::from_value(json!([
+        thing("floor", [0.0, 0.0, 0.0], json!({"shape": "plane", "size": [200, 200]}), [0.02, 0.02, 0.02], json!({})),
+        thing("wall", [0.0, 5.0, -30.0], json!({"shape": "cube", "size": [80, 10, 1]}), [0.02, 0.02, 0.02], json!({})),
+    ]))
+    .unwrap();
+    apply_batch(&mut w, &ops).unwrap();
+    let mut r = Renderer::new(&gpu);
+    let view = View::look_at(Vec3::new(0.0, 3.0, 12.0), Vec3::new(0.0, 3.0, -30.0), 40.0);
+    let bare = r.capture(&gpu, &w, &view, W, H).unwrap();
+    let mist = velay_core::Mist { density: 0.2, depth: 1.0, patches: 0.0, ..Default::default() };
+    change(&mut w, |e| e.mist = Some(mist.clone()));
+    let even = r.capture(&gpu, &w, &view, W, H).unwrap();
+    let (foot, top) = (218..228, 60..100);
+    assert!(
+        mean(&even, 0..W, foot.clone()) > mean(&bare, 0..W, foot.clone()) + 40.0,
+        "the wall's foot stands in mist: {} over {}",
+        mean(&even, 0..W, foot.clone()),
+        mean(&bare, 0..W, foot.clone())
+    );
+    assert!((mean(&even, 0..W, top.clone()) - mean(&bare, 0..W, top)).abs() < 1.5, "its top doesn't");
+
+    // Clear all the way to the wall and past it: as if there were none.
+    change(&mut w, |e| e.mist = Some(velay_core::Mist { clear: [0.0, 0.0, 180.0, 190.0], ..mist.clone() }));
+    let clear = r.capture(&gpu, &w, &view, W, H).unwrap();
+    assert!((mean(&clear, 0..W, foot.clone()) - mean(&bare, 0..W, foot)).abs() < 1.5, "the round is clear");
+
+    // In banks, it is another picture some seconds on; with no drift, the same one.
+    let mut later = |drift: [f32; 2]| {
+        change(&mut w, |e| e.mist = Some(velay_core::Mist { patches: 1.0, drift, ..mist.clone() }));
+        let mut at = |t: f64| {
+            w.insert_resource(velay_core::Time { tick: (t * 60.0) as u64, dt: 1.0 / 60.0, elapsed: t });
+            r.capture(&gpu, &w, &view, W, H).unwrap()
+        };
+        let (a, b) = (at(1.0), at(9.0));
+        a.pixels().zip(b.pixels()).map(|(a, b)| (luma(&a.0) - luma(&b.0)).abs()).fold(0.0, f32::max)
+    };
+    assert!(later([1.0, 0.0]) > 10.0, "banks drift");
+    assert_eq!(later([0.0, 0.0]), 0.0, "still air holds them");
+}

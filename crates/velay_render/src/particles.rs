@@ -272,10 +272,17 @@ impl Particles {
         total
     }
 
-    /// Draws the emitters readied by [`Particles::prepare`] over `hdr`.
-    pub fn draw(&self, enc: &mut wgpu::CommandEncoder, hdr: &wgpu::TextureView, timer: &GpuTimer) {
-        let Some(bg) = &self.bind_group else { return };
-        if self.draws.is_empty() {
+    /// Draws the frame's ground mist, if it has any, and then the emitters readied by
+    /// [`Particles::prepare`] over `hdr`.
+    pub fn draw(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        hdr: &wgpu::TextureView,
+        mist: Option<&crate::mist::MistPass>,
+        timer: &GpuTimer,
+    ) {
+        let bg = self.bind_group.as_ref().filter(|_| !self.draws.is_empty());
+        if bg.is_none() && mist.is_none() {
             return;
         }
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -291,6 +298,10 @@ impl Particles {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(m) = mist {
+            m.lay(&mut pass);
+        }
+        let Some(bg) = bg else { return };
         pass.set_pipeline(&self.pipeline);
         for &(slot, count) in &self.draws {
             pass.set_bind_group(0, bg, &[(slot as u64 * STRIDE) as u32]);

@@ -8,7 +8,7 @@ use crate::ui::UiPass;
 use crate::{Gpu, View};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 use velay_core::mesh::MeshData;
 use velay_core::{
@@ -458,6 +458,9 @@ impl Still {
     }
 }
 
+/// How far off ground mist is walked to, in metres.
+const MIST_REACH: f32 = 160.0;
+
 /// Appends a value's bytes to a still frame's key.
 fn put<T: bytemuck::NoUninit>(key: &mut Vec<u8>, v: &T) {
     key.extend_from_slice(bytemuck::bytes_of(v));
@@ -675,6 +678,8 @@ pub struct Renderer {
     probes: crate::probes::ProbeMaps,
     /// The lit scene of a still view, kept for the frames that would draw it again.
     still: Still,
+    /// Ground mist, made with the first frame that has any.
+    mist: Option<crate::mist::MistPass>,
     /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
     still_on: bool,
     /// Lights the last gathered frame had no room for ([`FrameStats::lights_skipped`]).
@@ -1183,6 +1188,7 @@ impl Renderer {
             lamp_maps: LampMaps::new(device, 0),
             probes: crate::probes::ProbeMaps::new(device, &gpu.queue),
             still: Still::default(),
+            mist: None,
             still_on: true,
             lights_skipped: 0,
             shadow_array,
@@ -2684,6 +2690,17 @@ impl Renderer {
             && !passthrough
             && cascades.is_some()
             && frame.rt[0] == 0.0;
+        // Drawn over the lit image and its depth, so not where a frame has none of its own.
+        let mist = env.mist.as_ref().filter(|m| {
+            m.density > 0.0
+                && m.depth > 0.0
+                && self.debug == DebugView::Lit
+                && !view.is_ortho()
+                && !passthrough
+                && !direct
+                && self.stereo.is_none()
+        });
+        let mist_moves = mist.is_some_and(|m| m.drift != [0.0; 2]);
         // Compared (to say whether the frame is settled) whenever the inputs say everything; the
         // scene kept and reused only where it can be copied back (not drawn straight to the
         // target, nor over a backdrop).
@@ -2701,7 +2718,7 @@ impl Renderer {
             for v in [width, height, self.samples, mirror_samples, features as u32, particle_count.min(1)] {
                 put(k, &v);
             }
-            for v in [dof_on, ssao_on, shafts_on, tracing] {
+            for v in [dof_on, ssao_on, shafts_on, tracing, mist.is_some()] {
                 put(k, &(v as u8));
             }
             put(k, &self.probes.epoch);
@@ -3125,7 +3142,7 @@ impl Renderer {
                     // storing MSAA depth isn't free).
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if ssao_on || shafts_on || dof_on || particle_count > 0 || keep_calm {
+                        store: if ssao_on || shafts_on || dof_on || particle_count > 0 || mist.is_some() || keep_calm {
                             wgpu::StoreOp::Store
                         } else {
                             wgpu::StoreOp::Discard
@@ -3353,9 +3370,63 @@ impl Renderer {
             self.still.kept = true;
         }
 
+        // ----- mist on the ground, over the kept scene, so it drifts while the scene rests -----
+        if let Some(m) = mist {
+            let multisampled = targets.samples > 1;
+            let pass = match self.mist.take().filter(|p| p.multisampled() == multisampled) {
+                Some(p) => p,
+                None => crate::mist::MistPass::new(device, HDR_FORMAT, multisampled),
+            };
+            let pass = self.mist.insert(pass);
+            let tint = Vec3::from_array(m.color);
+            let sky = match env.ambient_color {
+                Some(c) => Vec3::from_array(c),
+                None => (Vec3::from_array(env.sky_zenith) + Vec3::from_array(env.sky_horizon)) * 0.5,
+            };
+            let sun = Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]);
+            let [fx, fy, fz, _] = frame.camera_fwd;
+            let secs = world.resource::<Time>().map(|t| t.elapsed as f32).unwrap_or(0.0);
+            let breadth = m.breadth.max(0.1);
+            // The banks are other banks by the time one has drifted about its own breadth.
+            let change = Vec2::from_array(m.drift).length() * secs / (breadth * 3.0);
+            pass.run(
+                device,
+                &gpu.queue,
+                &mut enc,
+                &crate::mist::MistInputs {
+                    size: targets.size,
+                    depth: &targets.depth,
+                    shadows: (&self.shadow_array, &self.shadow_sampler),
+                    noise: (&self.vein_noise, &self.vein_sampler),
+                },
+                &crate::mist::MistUniform {
+                    inv_view_proj: frame.inv_view_proj,
+                    cascade_vp: frame.cascade_vp,
+                    cascade_splits: frame.cascade_splits,
+                    eye: view.eye.extend(cascades.as_ref().map_or(0.0, |c| c.count as f32)).into(),
+                    forward: [fx, fy, fz, view.far.min(MIST_REACH)],
+                    sun_dir: frame.sun_dir,
+                    sun_color: (sun * tint).extend(0.0).into(),
+                    ambient: (sky * env.ambient_intensity * tint).extend(0.0).into(),
+                    layer: [m.base, m.depth, m.density, m.patches.clamp(0.0, 1.0)],
+                    field: [m.drift[0] * secs, m.drift[1] * secs, breadth, change],
+                    clear: [m.clear[0], m.clear[1], m.clear[2], m.clear[3].max(m.clear[2] + 1e-3)],
+                    lens: if dof_on {
+                        let blur = view.depth_of_field.blur.min(velay_core::MAX_BLUR);
+                        [view.depth_of_field.sharp_to(), blur, 0.0, 0.0]
+                    } else {
+                        [1e6, 0.0, 0.0, 0.0]
+                    },
+                    planes: [view.near, view.far, 0.0, 0.0],
+                },
+                &self.timer,
+            );
+        }
+
         // ----- particles over the lit frame, before it is exposed and bloomed -----
-        if particle_count > 0 {
-            self.particles.draw(&mut enc, &targets.hdr_resolve, &self.timer);
+        if particle_count > 0 || mist.is_some() {
+            let mist = self.mist.as_ref().filter(|_| mist.is_some());
+            self.particles.draw(&mut enc, &targets.hdr_resolve, mist, &self.timer);
         }
 
         // ----- bloom, tone map, painterly -> target -----
@@ -3459,7 +3530,7 @@ impl Renderer {
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.slowest_panel = self.slowest_panel.take();
-        stats.unchanged = same_scene && particle_count == 0 && sprites == 0 && ui_same;
+        stats.unchanged = same_scene && !mist_moves && particle_count == 0 && sprites == 0 && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
         stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);

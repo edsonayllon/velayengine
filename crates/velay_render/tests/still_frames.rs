@@ -312,3 +312,33 @@ fn a_view_is_still_until_the_wind_blows() {
     }
     assert!(r.stats.still, "{:?}", r.stats);
 }
+
+/// Mist drifts over a view at rest without the view being drawn again: the scene is copied back,
+/// and the frame is the same to the pixel as one drawn whole. It is never `unchanged` while it
+/// drifts.
+#[test]
+fn mist_drifts_over_a_kept_scene() {
+    let Some(gpu) = gpu() else { return };
+    let mut w = garden();
+    patch(&mut w, json!({"op": "despawn", "entity": "motes"}));
+    patch(
+        &mut w,
+        json!({"op": "patch", "entity": "env", "component": "Environment",
+        "value": {"mist": {"density": 0.3, "depth": 1.0, "breadth": 5.0, "drift": [1.0, 0.0]}}}),
+    );
+    let (screen, view) = (Screen::new(&gpu), camera());
+    let mut kept = Renderer::new(&gpu);
+    let mut frames = Vec::new();
+    for k in 0..5 {
+        at_time(&mut w, k as f64 * 2.0);
+        screen.frame(&mut kept, &gpu, &w, &view);
+        assert_eq!(kept.stats.still, k >= 2, "frame {k}");
+        assert!(!kept.stats.unchanged, "frame {k}: the mist moved");
+        frames.push(screen.read(&gpu));
+    }
+    assert!(frames[3] != frames[4], "the mist drifts");
+    let mut whole = Renderer::new(&gpu);
+    screen.frame(&mut whole, &gpu, &w, &view);
+    assert!(!whole.stats.still);
+    assert!(screen.read(&gpu) == frames[4], "a frame over the kept scene is the frame drawn whole");
+}

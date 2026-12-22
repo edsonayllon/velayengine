@@ -9,6 +9,7 @@ mod gpu;
 mod ibl;
 mod ktx2;
 mod lod;
+mod mist;
 mod particles;
 mod post;
 mod probes;
