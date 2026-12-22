@@ -49,8 +49,9 @@ pub enum StoreResult {
         #[serde(default)]
         cached: bool,
         /// Why a restore didn't reach the store: `cancelled` (the player backed out of signing
-        /// in) or `failed`. With nothing owned, `Store.status` then reads `"cancelled restore"`
-        /// or `"failed restore"` and not `"restored 0"`, which says there was nothing to find.
+        /// in) or `failed`. `Store.status` then reads `"cancelled restore"` or `"failed restore"`
+        /// and not `"restored 0"`, which says there was nothing to find. Whatever the device knows
+        /// is owned stays in `owned`, so a game with one product need say nothing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         problem: Option<String>,
     },
@@ -327,7 +328,6 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
                         owned = o;
                     }
                     if restored {
-                        let problem = problem.filter(|_| owned.is_empty());
                         status = match &problem {
                             Some(why) => format!("{why} restore"),
                             None => format!("restored {}", owned.len()),
@@ -624,14 +624,16 @@ mod tests {
         let (_, events) = pump(&mut w, &mut host, &mut st);
         assert_eq!(events[0].0, "restored");
         assert_eq!(w.get::<CloudSave>(e).unwrap().values["level"], 9);
-        // A restore that never reached the store says so, unless the device knows of the purchase.
+        // A restore that never reached the store says so, and takes nothing away.
         host.push_json(r#"{"type":"owned","owned":["unlock"],"restored":true,"problem":"failed"}"#);
         pump(&mut w, &mut host, &mut st);
-        assert_eq!(w.get::<Store>(e).unwrap().status, "restored 1");
-        host.push_json(r#"{"type":"owned","owned":[],"restored":true,"problem":"failed"}"#);
+        assert_eq!(w.get::<Store>(e).unwrap().status, "failed restore");
+        assert!(w.get::<Store>(e).unwrap().owns("unlock"));
+        host.push_json(r#"{"type":"owned","owned":[],"restored":true,"cached":true,"problem":"failed"}"#);
         let (_, events) = pump(&mut w, &mut host, &mut st);
         assert_eq!(w.get::<Store>(e).unwrap().status, "failed restore");
         assert_eq!(events[0].2["problem"], "failed");
+        assert!(w.get::<Store>(e).unwrap().owns("unlock"), "the store's list stands");
         // Nothing new: nothing pushed, no ops.
         let (ops, _) = pump(&mut w, &mut host, &mut st);
         assert!(ops.is_empty());

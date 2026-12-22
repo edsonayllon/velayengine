@@ -395,6 +395,8 @@ final class VelayServices {
     private let cloud = NSUbiquitousKeyValueStore.default
     /// Consumables the game hasn't finished: its server checks the receipt and grants them first.
     private var unfinished: [UInt64: StoreKit.Transaction] = [:]
+    /// The App Store has answered something this run, so it can be reached.
+    private var reached = false
     /// Products whose purchase the App Store hasn't answered yet.
     private var buying: Set<String> = []
     /// The Sign in with Apple request in flight.
@@ -406,14 +408,22 @@ final class VelayServices {
         // Purchases that finish outside the app (Ask to Buy, another device) arrive here.
         updates = Task { [weak self] in
             for await update in Transaction.updates {
-                if case .verified(let t) = update { await self?.settle(t, receipt: update.jwsRepresentation) }
-                await self?.sendOwned(restored: false)
+                if case .verified(let t) = update {
+                    if t.revocationDate == nil {
+                        await self?.settle(t, receipt: update.jwsRepresentation)
+                    } else {
+                        // Taken back (a refund, Family Sharing turned off): no purchase to report.
+                        await t.finish()
+                    }
+                }
+                // The store itself has just spoken, so what is owned now is its answer.
+                await self?.sendOwned(restored: false, heard: true)
             }
         }
         // Consumables paid for in an earlier run but never granted: the game gets them again.
         Task { [weak self] in
             for await u in Transaction.unfinished {
-                if case .verified(let t) = u { await self?.settle(t, receipt: u.jwsRepresentation) }
+                if case .verified(let t) = u, t.revocationDate == nil { await self?.settle(t, receipt: u.jwsRepresentation) }
             }
         }
         NotificationCenter.default.addObserver(
@@ -481,6 +491,7 @@ final class VelayServices {
                 var problem: String?
                 do {
                     try await AppStore.sync()
+                    reached = true
                 } catch StoreKitError.userCancelled {
                     problem = "cancelled"
                 } catch {
@@ -512,6 +523,10 @@ final class VelayServices {
             results.append(["type": "products", "products": list.map {
                 ["id": $0.id, "title": $0.displayName, "price": $0.displayPrice, "kind": kind($0)]
             }])
+            if !list.isEmpty, !reached {
+                reached = true
+                await sendOwned(restored: false)
+            }
         } catch {
             NSLog("Velay: loading products failed: \(error)")
         }
@@ -619,12 +634,16 @@ final class VelayServices {
                         "transaction": String(t.id), "receipt": receipt, "store": "app_store"])
     }
 
-    private func sendOwned(restored: Bool, problem: String? = nil) async {
+    /// What the player owns, as the device knows it. An empty list is the store's word only once the
+    /// store has been heard from: on a new phone with no network it means nothing is known yet, and
+    /// a buyer's game must not close over it. Until then it goes as the device's own record (`cached`).
+    private func sendOwned(restored: Bool, problem: String? = nil, heard: Bool = false) async {
         var owned: [String] = []
         for await e in Transaction.currentEntitlements {
             if case .verified(let t) = e, t.revocationDate == nil { owned.append(t.productID) }
         }
         var said: [String: Any] = ["type": "owned", "owned": owned, "restored": restored]
+        if problem != nil || (owned.isEmpty && !reached && !heard) { said["cached"] = true }
         if let problem { said["problem"] = problem }
         results.append(said)
     }

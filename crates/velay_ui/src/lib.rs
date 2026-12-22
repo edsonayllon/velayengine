@@ -1159,16 +1159,19 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
                 .iter()
                 .filter(|c| c.entity != e && layout.up(c.entity, |a| a == e).is_some())
                 .find_map(|c| texts.get(c.entity).filter(|t| !t.text.is_empty()).map(|t| t.text.clone()));
-            let label = Some(b.label.clone())
+            let words = Some(b.label.clone())
                 .filter(|l| !l.is_empty())
                 .or_else(|| texts.get(e).filter(|t| !t.text.is_empty()).map(|t| t.text.clone()))
-                .or(inner)
-                .unwrap_or_else(|| b.action.clone());
-            // A disabled button with no words of any kind has nothing to tell.
-            if !b.enabled && label.is_empty() {
+                .or(inner);
+            // One that can't be pressed is told only in words: its action is a name for the code.
+            if !b.enabled && words.is_none() {
                 continue;
             }
-            out.push(AccessibleElement { entity: e, label, role: "button", frame: el.rect, enabled: b.enabled });
+            // The part that is on screen: a tap at the middle of a row cut off by its page's edge
+            // could land past the page, on something else.
+            let frame = el.clip.and_then(|c| intersect(c, el.rect)).unwrap_or(el.rect);
+            let label = words.unwrap_or_else(|| b.action.clone());
+            out.push(AccessibleElement { entity: e, label, role: "button", frame, enabled: b.enabled });
         } else if let Some(t) = texts.get(e)
             && !t.text.is_empty()
             && layout.up(e, |a| a != e && buttons.contains(a)).is_none()
@@ -1198,14 +1201,16 @@ pub fn page_scroll(world: &World, layout: &Layout, toward: [f32; 2]) -> Option<(
     layout.elements.iter().rev().filter(|el| el.drawn()).find_map(|el| {
         let s = scrolls.get(el.entity)?;
         let limit = scroll_limit(el, layout.unit);
-        let mut to = s.offset;
+        // From where the page is drawn: an offset set past the end shows as the end.
+        let from = [s.offset[0].clamp(0.0, limit[0]), s.offset[1].clamp(0.0, limit[1])];
+        let mut to = from;
         for (axis, on) in [(0, s.horizontal), (1, s.vertical)] {
             if on {
                 let page = el.rect[2 + axis] / layout.unit * 0.85;
-                to[axis] = (s.offset[axis] + toward[axis] * page).clamp(0.0, limit[axis]);
+                to[axis] = (from[axis] + toward[axis] * page).clamp(0.0, limit[axis]);
             }
         }
-        let moved = (to[0] - s.offset[0]).abs().max((to[1] - s.offset[1]).abs());
+        let moved = (to[0] - from[0]).abs().max((to[1] - from[1]).abs());
         (moved > 0.5).then_some((el.entity, to))
     })
 }
@@ -1829,11 +1834,24 @@ mod tests {
         let w = world(serde_json::json!([
             {"op": "spawn", "name": "on", "components": {"UiPanel": {"anchor": "top", "size": [60, 60]}, "UiButton": {"action": "a", "label": "Open"}}},
             {"op": "spawn", "name": "off", "components": {"UiPanel": {"anchor": "center", "size": [60, 60]}, "UiButton": {"action": "b", "label": "Not yet", "enabled": false}}},
-            {"op": "spawn", "name": "blank", "components": {"UiPanel": {"anchor": "bottom", "size": [60, 60]}, "UiButton": {"enabled": false}}}
+            {"op": "spawn", "name": "blank", "components": {"UiPanel": {"anchor": "bottom", "size": [60, 60]}, "UiButton": {"action": "code:3", "enabled": false}}}
         ]));
         let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
         let said: Vec<_> = accessibility(&w, &l).into_iter().map(|a| (a.label, a.enabled)).collect();
         assert_eq!(said, [("Open".to_string(), true), ("Not yet".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_row_cut_off_by_its_page_is_tapped_where_it_shows() {
+        let w = world(serde_json::json!([
+            {"op": "spawn", "name": "list", "components": {"UiPanel": {"anchor": "top_left", "size": [200, 100]}, "UiScroll": {}}},
+            {"op": "spawn", "name": "row", "components": {
+                "UiPanel": {"anchor": "top_left", "offset": [0, 80], "size": [200, 60]}, "Parent": {"entity": "list"},
+                "UiButton": {"action": "a", "label": "Row"}}}
+        ]));
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let f = accessibility(&w, &l)[0].frame;
+        assert_eq!([f[1], f[3]], [80.0, 20.0]);
     }
 
     #[test]
@@ -1853,6 +1871,8 @@ mod tests {
         assert_eq!(at(150.0)([0.0, 1.0]), None, "and there is none after it");
         assert_eq!(at(150.0)([0.0, -1.0]), Some(65.0));
         assert_eq!(at(0.0)([0.0, -1.0]), None);
+        assert_eq!(at(900.0)([0.0, 1.0]), None, "an offset past the end is the end");
+        assert_eq!(at(900.0)([0.0, -1.0]), Some(65.0));
         assert_eq!(at(0.0)([1.0, 0.0]), None, "it doesn't scroll sideways");
     }
 
