@@ -403,6 +403,13 @@ pub struct Studio {
     pub history_open: bool,
     rows: Vec<Row>,
     rows_head: (u64, usize),
+    /// When the rows were read, so "Today" and "Yesterday" don't go stale in an open panel.
+    rows_at: Instant,
+    /// How far down the history is scrolled and how far it goes, in points.
+    history_scroll: f32,
+    history_most: f32,
+    /// The window is compact, so an open history covers the game.
+    compact: bool,
     seen_head: u64,
     glow: BTreeMap<EntityId, Instant>,
     variant_images: BTreeMap<u64, Vec<Option<PathBuf>>>,
@@ -474,6 +481,10 @@ impl Studio {
             history_open: false,
             rows: Vec::new(),
             rows_head: (u64::MAX, usize::MAX),
+            rows_at: Instant::now(),
+            history_scroll: 0.0,
+            history_most: 0.0,
+            compact: false,
             seen_head,
             glow: BTreeMap::new(),
             variant_images: BTreeMap::new(),
@@ -1798,8 +1809,13 @@ impl Studio {
         // The history rows when they changed.
         if self.history_open {
             let n = self.engine.trunk().steps.len();
-            if self.rows_head != (head, n) {
+            if self.rows_head != (head, n) || self.rows_at.elapsed().as_secs() >= 60 {
+                // A new step arrives at the top, so the top is shown.
+                if self.rows_head.1 != n {
+                    self.history_scroll = 0.0;
+                }
                 self.rows_head = (head, n);
+                self.rows_at = Instant::now();
                 self.rows = self.history_rows();
             }
         }
@@ -1899,7 +1915,8 @@ impl Studio {
     }
 
     fn history_rows(&self) -> Vec<Row> {
-        let r = self.engine.call("history.list", json!({"limit": 100})).unwrap_or(Value::Null);
+        let r = self.engine.call("history.list", json!({"limit": HISTORY_STEPS})).unwrap_or(Value::Null);
+        let (at, now) = (r["at"].as_u64(), chrono::Local::now());
         r["steps"]
             .as_array()
             .into_iter()
@@ -1907,10 +1924,14 @@ impl Studio {
             .map(|s| {
                 let id = s["id"].as_u64().unwrap_or(0);
                 let thumb = self.root.join(format!(".velay/thumbs/{id}.png"));
+                let (request, summary) =
+                    step_words(s["request"].as_str().unwrap_or(""), s["summary"].as_str().unwrap_or(""));
                 Row {
                     id,
-                    request: s["request"].as_str().unwrap_or("").into(),
-                    summary: s["summary"].as_str().unwrap_or("").into(),
+                    request,
+                    summary,
+                    when: s["at"].as_str().map(|t| when(t, now)).unwrap_or_default(),
+                    here: at == Some(id),
                     thumb: thumb.exists().then_some(thumb),
                     cost: s["cost"].as_str().map(String::from),
                 }
@@ -2033,6 +2054,7 @@ impl Studio {
             note,
             greeting: !has_game && self.last_request.is_none() && self.agent.is_none(),
             history: self.history_open.then(|| self.rows.clone()),
+            history_scroll: self.history_scroll,
             question: self.open_question(),
             pointing: self.pointing.as_ref().map(|p| p.1.clone()),
             banner: self.demo.as_ref().map(|d| d.title.clone()),
@@ -2071,7 +2093,11 @@ impl Studio {
             view.shift[0] += overlay::PANEL_W / pw.max(1.0);
         }
         let st = self.overlay_state();
-        (self.actions, self.text_at) = overlay::build_with_text(&mut world, &st, pw, ph);
+        let built = overlay::build_all(&mut world, &st, pw, ph);
+        (self.actions, self.text_at) = (built.actions, built.text_at);
+        self.history_most = built.scroll_most;
+        self.history_scroll = self.history_scroll.clamp(0.0, self.history_most);
+        self.compact = crate::look::compact(pw);
         if let Some(at) = &self.text_at {
             self.input.top = at.top;
         }
@@ -2181,8 +2207,23 @@ impl Studio {
                 }
             }
             Action::Goto(id) => {
-                if let Err(e) = self.engine.call("history.goto", json!({"step": id})) {
-                    self.subtitle = Some((one_line(&format!("{e:#}")), Instant::now()));
+                let said = match self.engine.call("history.goto", json!({"step": id})) {
+                    // Only the world goes back. When the code has changed since, say so, or a step
+                    // that looks no different is a mystery.
+                    Ok(r) if r["code_matches"] == json!(false) => Some(if r["applied"] == json!(0) {
+                        "Only the game's code changed since that step, and I can't take code back from here.".into()
+                    } else {
+                        "The world is as it was at that step. The game's code stays as it is now.".into()
+                    }),
+                    Ok(_) => None,
+                    Err(e) => Some(one_line(&format!("{e:#}"))),
+                };
+                if let Some(s) = said {
+                    self.subtitle = Some((s, Instant::now()));
+                }
+                // Over a compact window the history hides the game: step aside to show it.
+                if self.compact {
+                    self.history_open = false;
                 }
             }
             Action::ToggleHistory => self.toggle_history(),
@@ -2229,6 +2270,23 @@ impl Studio {
     pub fn toggle_history(&mut self) {
         self.history_open = !self.history_open;
         self.rows_head = (u64::MAX, usize::MAX);
+        self.history_scroll = 0.0;
+    }
+
+    /// The wheel or the trackpad at pixel `at`, moved `by` pixels: scrolls the history when it's
+    /// open and under the pointer. Returns whether it did.
+    pub fn scroll_history(&mut self, at: (f32, f32), by: f32) -> bool {
+        let over = self.history_open
+            && self.play.is_none()
+            && !self.mind_open
+            && self.timelapse.is_none()
+            && (self.compact || at.0 / self.scale < overlay::PANEL_W);
+        let to = (self.history_scroll + by / self.scale).clamp(0.0, self.history_most);
+        let moved = over && to != self.history_scroll;
+        if moved {
+            self.history_scroll = to;
+        }
+        moved
     }
 
     pub fn toggle_mode(&mut self) {
@@ -2446,6 +2504,36 @@ pub fn match_answer(text: &str, q: &overlay::Question) -> Option<usize> {
         _ => None,
     };
     pos.filter(|i| *i < labels.len())
+}
+
+/// How many steps the history shows.
+const HISTORY_STEPS: usize = 1000;
+
+/// A step's title and what's under it. A step nobody asked for is titled by what it did. A summary
+/// that was cut short when it was kept ends at its last whole sentence, if it has one.
+fn step_words(request: &str, summary: &str) -> (String, String) {
+    let summary = match summary.strip_suffix('…').and_then(|s| Some(&s[..=s.rfind(". ")?])) {
+        Some(whole) => whole,
+        None => summary,
+    };
+    match request {
+        "" | "on its own" => (summary.into(), String::new()),
+        _ => (request.into(), summary.into()),
+    }
+}
+
+/// When a step was made (`at`, RFC 3339), as a person says it on the day of `now`.
+fn when<Z: chrono::TimeZone>(at: &str, now: chrono::DateTime<Z>) -> String {
+    use chrono::Datelike;
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else { return String::new() };
+    let at = at.with_timezone(&now.timezone()).naive_local();
+    let (day, today) = (at.date(), now.naive_local().date());
+    match (today - day).num_days() {
+        ..=0 => at.format("Today %-I:%M %p").to_string(),
+        1 => at.format("Yesterday %-I:%M %p").to_string(),
+        _ if day.year() == today.year() => at.format("%b %-d").to_string(),
+        _ => at.format("%b %-d, %Y").to_string(),
+    }
 }
 
 fn one_line(s: &str) -> String {
@@ -2740,6 +2828,8 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 let (by, fingers) = crate::window::wheel(delta);
                 self.studio.play_scroll(self.cursor, by, fingers, 0.0);
+                // The steps move under a still pointer, so what it's on is worked out again.
+                self.moved |= self.studio.scroll_history(self.cursor, by[1]);
             }
             WindowEvent::PinchGesture { delta, .. } => {
                 self.studio.play_scroll(self.cursor, [0.0; 2], true, delta as f32);
@@ -2792,6 +2882,10 @@ pub struct Capture {
     pub sphere: Sphere,
     pub mode: Mode,
     pub history: bool,
+    /// How far down the history is scrolled, in points.
+    pub scroll: f32,
+    /// Where the pointer rests, in points: what's under it is lit.
+    pub pointer: Option<(f32, f32)>,
     pub say: Option<String>,
     pub typed: Option<String>,
     /// A question to show, as `question|choice|choice`.
@@ -2879,6 +2973,12 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
         }
         // The caret is caught as it shows, not between blinks.
         studio.caret_at = Instant::now();
+        studio.history_scroll = c.scroll;
+        if let Some((x, y)) = c.pointer {
+            let (world, _) = studio.frame_world(c.width, c.height);
+            studio.hover(&world, Some((x * c.scale, y * c.scale)), c.width, c.height);
+            studio.touch.ease(studio.hot.as_slice(), 1.0);
+        }
         let img = studio.capture_frame(&gpu, c.width, c.height)?;
         img.save(&c.out).with_context(|| format!("writing {}", c.out.display()))?;
         println!("wrote {}", c.out.display());
@@ -2992,6 +3092,21 @@ mod tests {
         // Allowed before: no second question, here or in a new world.
         assert_eq!(choose_agent(&Velay, true, false, Some(Own)), Start::Use(Own));
         assert!(matches!(choose_agent(&Velay, true, false, None), Start::Ask { .. }));
+    }
+
+    #[test]
+    fn a_step_says_when_it_was_and_what_it_was_in_the_persons_words() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-03-02T01:00:00-05:00").unwrap();
+        // Days are the person's own, not UTC's.
+        assert_eq!(when("2026-03-02T05:30:00Z", now), "Today 12:30 AM");
+        assert_eq!(when("2026-03-02T04:30:00Z", now), "Yesterday 11:30 PM");
+        assert_eq!(when("2026-02-11T18:00:00Z", now), "Feb 11");
+        assert_eq!(when("2025-02-11T18:00:00Z", now), "Feb 11, 2025");
+        assert_eq!(when("", now), "");
+        let words = |r: &str, s: &str| step_words(r, s);
+        assert_eq!(words("a tower", "It's up. It has a do…"), ("a tower".into(), "It's up.".into()));
+        assert_eq!(words("a tower", "It's up and it has a do…").1, "It's up and it has a do…");
+        assert_eq!(words("on its own", "Tidied up."), ("Tidied up.".into(), String::new()));
     }
 
     #[test]

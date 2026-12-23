@@ -143,12 +143,15 @@ fn steps_rewind_and_replay_exactly() {
     let list = e.call("history.list", json!({"since": 2})).unwrap();
     assert_eq!(list["steps"].as_array().unwrap().len(), 2);
     assert_eq!(list["next"], 4);
+    let at = |e: &Engine| e.call("history.list", json!({})).unwrap()["at"].as_u64();
+    assert_eq!(at(&e), Some(3), "the newest");
     assert_eq!(list["steps"][0]["cost"], "3 credits");
 
     // Back to step 1 for real: the same hash as when it was recorded.
     let r = e.call("history.goto", json!({"step": 1})).unwrap();
     assert_eq!(r["hash_matches"], true, "{r}");
     assert_eq!(hash(&e), h1);
+    assert_eq!((at(&e), &r["code_matches"]), (Some(1), &json!(true)));
     // Forward again to step 3 (the goto itself is in the log, so this rewinds through it).
     let r = e.call("history.goto", json!({"step": 3})).unwrap();
     assert_eq!(r["hash_matches"], true, "{r}");
@@ -162,11 +165,20 @@ fn steps_rewind_and_replay_exactly() {
     let r = e.call("history.goto", json!({"step": 2})).unwrap();
     assert_eq!(r["hash_matches"], true, "{r}");
     assert_eq!(hash(&e), h2);
+    drop(e);
+    let e = open(&dir);
+    assert_eq!(at(&e), Some(2), "where it stands outlasts a restart");
     let r = e.call("history.goto", json!({"step": 2})).unwrap();
     assert_eq!(r["applied"], 0);
 
     assert!(format!("{:#}", e.call("history.goto", json!({"step": 9})).unwrap_err()).contains("no step 9"));
     assert!(e.call("history.step", json!({})).is_err(), "a step needs a summary");
+
+    // Work after going back doesn't move it; closing it as a step does.
+    apply(&e, json!([{"op": "spawn", "name": "well"}]));
+    assert_eq!(at(&e), Some(2));
+    e.call("history.step", json!({"summary": "dug a well"})).unwrap();
+    assert_eq!(at(&e), Some(4));
 }
 
 #[test]

@@ -395,6 +395,11 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                     .unwrap_or_default(),
                 mode,
                 history: args.has("history"),
+                scroll: args.flag("scroll").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                pointer: args
+                    .flag("pointer")
+                    .and_then(|p| p.split_once(','))
+                    .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))),
                 say: args.flag("say").map(String::from),
                 typed: args.flag("typed").map(String::from),
                 ask: args.flag("ask").map(String::from),

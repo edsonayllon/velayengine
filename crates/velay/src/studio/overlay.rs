@@ -32,7 +32,7 @@ use crate::look::{
 };
 use std::ops::Range;
 use std::path::PathBuf;
-use velay_core::{EntityId, UiAlign, UiAnchor, UiImage, UiPanel, UiText, World};
+use velay_core::{EntityId, UiAlign, UiAnchor, UiImage, UiPanel, UiScroll, UiText, World};
 use velay_server::ui::Sphere;
 
 /// Voice (the sphere; speech and dictation) or chat (a text bar).
@@ -43,13 +43,25 @@ pub enum Mode {
 }
 
 /// One step in the history panel.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub id: u64,
     pub request: String,
     pub summary: String,
     pub thumb: Option<PathBuf>,
     pub cost: Option<String>,
+    /// When it was made, as a person says it ("Today 3:56 PM").
+    pub when: String,
+    /// The world stands at this step.
+    pub here: bool,
+}
+
+impl Row {
+    /// The quiet line: when, and what it cost.
+    fn meta(&self) -> String {
+        let parts = [Some(self.when.as_str()), self.cost.as_deref()];
+        parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
 }
 
 /// An open question, as the overlay shows it.
@@ -110,6 +122,8 @@ pub struct State {
     pub greeting: bool,
     /// The history panel's steps, when it's open.
     pub history: Option<Vec<Row>>,
+    /// How far down the steps are scrolled, in points (kept within them when drawn).
+    pub history_scroll: f32,
     pub question: Option<Question>,
     /// What the person is pointing at.
     pub pointing: Option<String>,
@@ -198,6 +212,8 @@ struct B<'a> {
     touch: &'a Touch<Action>,
     /// Where the bar's text went, once it's drawn.
     text_at: Option<TextAt>,
+    /// How far the history's steps can scroll, once they're drawn.
+    scroll_most: f32,
 }
 
 impl B<'_> {
@@ -1104,9 +1120,18 @@ fn mind_sheet(b: &mut B, mind: Mind, [uw, uh]: [f32; 2]) {
     b.button(Some(card), [pad, y + 16.0, inner, BUTTON_L], "Done", true, 152, Action::ToggleMind);
 }
 
-/// The history panel: steps on the left, newest at the bottom next to the input, which docks
-/// under them at `dock_top`. `width` is [`PANEL_W`], or the whole of a compact window.
-fn history_panel(b: &mut B, rows: &[Row], width: f32, dock_top: f32) {
+/// A step's picture in the history, 16:9.
+const STEP_PICTURE: [f32; 2] = [112.0, 63.0];
+/// A step's height in the history, and the gap to the next.
+const STEP_H: f32 = 80.0;
+const STEP_GAP: f32 = 4.0;
+/// Where the steps start, under the panel's title.
+const STEPS_TOP: f32 = 68.0;
+
+/// The history panel: newest at the top, going back in time as it scrolls, with the input docked
+/// under the steps at `dock_top`. `width` is [`PANEL_W`], or the whole of a compact window.
+/// `scroll` is how far down the steps are scrolled, in points.
+fn history_panel(b: &mut B, rows: &[Row], scroll: f32, width: f32, dock_top: f32) {
     let p = b.panel(
         None,
         // Solid: the game is drawn beside the panel, not under it.
@@ -1121,81 +1146,188 @@ fn history_panel(b: &mut B, rows: &[Row], width: f32, dock_top: f32) {
     title.offset = [24.0, 18.0];
     title.z = 81;
     b.text(Some(p), title);
-    // The way out is always there; the timelapse only once there is something to play.
+    // The way out is always there; the timelapse only once there is a change to see in it.
     let close_w = button_w("Close", BUTTON_S, 72.0);
     b.button(Some(p), [width - 16.0 - close_w, 20.0, close_w, BUTTON_S], "Close", false, 81, Action::ToggleHistory);
-    if !rows.is_empty() {
+    if rows.len() > 1 {
         let tw = button_w("Timelapse", BUTTON_S, 0.0);
         let rect = [width - 16.0 - close_w - 8.0 - tw, 20.0, tw, BUTTON_S];
         b.button(Some(p), rect, "Timelapse", false, 81, Action::Timelapse);
     }
-    let (row_h, top) = (78.0_f32, 72.0);
-    let bottom = dock_top - 12.0;
-    let fit_rows = ((bottom - top) / row_h).floor().max(0.0) as usize;
-    let shown: Vec<&Row> = rows.iter().rev().take(fit_rows).collect();
-    if shown.is_empty() {
-        let mut t = label("Nothing yet. Ask for something.", TEXT, BODY, T.text2(), UiAlign::Left, UiAnchor::TopLeft);
-        t.offset = [24.0, top + 4.0];
+    if rows.is_empty() {
+        let text = "Ask for something, and it becomes the first step here.";
+        let mut t = label(text, TEXT, BODY, T.text2(), UiAlign::Left, UiAnchor::TopLeft);
+        t.offset = [24.0, STEPS_TOP + 8.0];
+        t.max_width = (width - 48.0).min(420.0);
+        t.line_height = 1.4;
         t.z = 81;
         b.text(Some(p), t);
+        return;
     }
-    for (i, row) in shown.iter().enumerate() {
-        let a = Action::Goto(row.id);
-        let lit = b.lit(a);
-        let y = bottom - (i as f32 + 1.0) * row_h + 8.0 + b.sink(a);
-        let r = b.panel(
+
+    let row_w = width - 32.0;
+    let pictured = rows.iter().any(|r| r.thumb.is_some());
+    let text_x = if pictured { 8.0 + STEP_PICTURE[0] + 12.0 } else { 16.0 };
+    // The step the world is at is open: its words in full, under its picture.
+    let here = rows.iter().position(|r| r.here);
+    let open = here.map(|i| OpenStep::of(&rows[i], row_w, text_x));
+    let open_h = open.as_ref().map_or(STEP_H, |o| o.height);
+
+    let view_h = (dock_top - 12.0 - STEPS_TOP).max(0.0);
+    let content = rows.len() as f32 * (STEP_H + STEP_GAP) - STEP_GAP + open_h - STEP_H;
+    let most = (content - view_h).max(0.0);
+    b.scroll_most = most;
+    let scroll = scroll.clamp(0.0, most);
+    // Wide enough to hold the rows' rims whole. It only clips: the rows are placed scrolled.
+    let view = b.panel(
+        Some(p),
+        UiPanel {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, STEPS_TOP],
+            size: [width - 1.0, view_h],
+            color: [0.0; 4],
+            z: 81,
+            ..Default::default()
+        },
+    );
+    b.world.insert(view, UiScroll::default());
+    for (i, row) in rows.iter().rev().enumerate() {
+        let index = rows.len() - 1 - i;
+        // The open step, when it's above this one, pushes it down.
+        let pushed = if here.is_some_and(|h| h > index) { open_h - STEP_H } else { 0.0 };
+        let y = i as f32 * (STEP_H + STEP_GAP) + pushed - scroll;
+        let h = if row.here { open_h } else { STEP_H };
+        if y + h <= 0.0 || y >= view_h {
+            continue;
+        }
+        let ahead = here.is_some_and(|h| index > h);
+        step(b, view, row, [16.0, y, row_w, h], text_x, open.as_ref().filter(|_| row.here), ahead);
+    }
+    if most > 0.0 {
+        if scroll > 0.0 {
+            // The steps go under the title from here.
+            let rect = UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [0.0, STEPS_TOP - 1.0],
+                size: [width - 1.0, 1.0],
+                color: T.rim,
+                z: 84,
+                ..Default::default()
+            };
+            b.panel(Some(p), rect);
+        }
+        // Where in the steps this is, in the margin beside them.
+        let bar_h = (view_h * view_h / content).max(24.0).min(view_h);
+        b.panel(
             Some(p),
             UiPanel {
                 anchor: UiAnchor::TopLeft,
-                offset: [12.0, y],
-                size: [width - 24.0, row_h - 8.0],
-                color: mix(T.card, T.card_hover, lit),
-                corner_radius: R_CARD,
-                border_width: 1.0,
-                border_color: look::rim(&T, lit),
-                z: 81,
+                offset: [width - 10.0, STEPS_TOP + (view_h - bar_h) * scroll / most],
+                size: [4.0, bar_h],
+                color: alpha(T.ink, 0.24),
+                corner_radius: 2.0,
+                z: 84,
                 ..Default::default()
             },
         );
-        b.act(r, a);
-        let text_x = if let Some(th) = &row.thumb {
-            b.image(
-                Some(r),
-                UiImage {
-                    texture: th.display().to_string(),
-                    anchor: UiAnchor::Left,
-                    offset: [8.0, 0.0],
-                    size: [96.0, 54.0],
-                    corner_radius: R_PICTURE,
-                    z: 82,
-                    ..Default::default()
-                },
-            );
-            116.0
-        } else {
-            16.0
-        };
-        let room = width - 24.0 - text_x - 12.0;
-        let mut req = label(&fit(&row.request, TEXT, BODY, room), TEXT, BODY, T.ink, UiAlign::Left, UiAnchor::TopLeft);
-        req.offset = [text_x, 13.0];
-        req.z = 82;
-        b.text(Some(r), req);
-        // What it cost keeps its own place at the row's right end, so a long summary never
-        // cuts it off.
-        let mut room = room;
-        if let Some(c) = &row.cost {
-            let mut cost = label(c, TEXT, SMALL, T.text2(), UiAlign::Right, UiAnchor::TopRight);
-            cost.offset = [-12.0, 38.0];
-            cost.z = 82;
-            room -= measure(&cost)[0] + 12.0;
-            b.text(Some(r), cost);
-        }
-        let mut sum =
-            label(&fit(&row.summary, TEXT, SMALL, room), TEXT, SMALL, T.text2(), UiAlign::Left, UiAnchor::TopLeft);
-        sum.offset = [text_x, 38.0];
-        sum.z = 82;
-        b.text(Some(r), sum);
     }
+}
+
+/// The open step's words, laid out: the step the world is at.
+struct OpenStep {
+    title: UiText,
+    summary: Option<UiText>,
+    /// When it was and what it cost, and how far down it goes.
+    foot: UiText,
+    height: f32,
+}
+
+impl OpenStep {
+    fn of(row: &Row, row_w: f32, text_x: f32) -> OpenStep {
+        let line = |s: &str, size: f32, ink: Rgba, x: f32, y: f32, lines: u32| UiText {
+            offset: [x, y],
+            max_width: row_w - x - 12.0,
+            max_lines: lines,
+            line_height: 1.3,
+            z: 83,
+            ..label(s, TEXT, size, ink, UiAlign::Left, UiAnchor::TopLeft)
+        };
+        let title = line(&row.request, BODY, T.ink, text_x, 32.0, 3);
+        // Below the picture and the title, whichever is the taller.
+        let mut y = (32.0 + measure(&title)[1]).max(8.0 + STEP_PICTURE[1]) + 12.0;
+        let summary = (!row.summary.is_empty()).then(|| line(&row.summary, SMALL, T.text2(), 8.0, y, 5));
+        if let Some(s) = &summary {
+            y += measure(s)[1] + 8.0;
+        }
+        let foot = line(&row.meta(), SMALL, T.text2(), 8.0, y, 1);
+        let height = ((y + measure(&foot)[1] + 12.0) / 4.0).ceil() * 4.0;
+        OpenStep { title, summary, foot, height }
+    }
+}
+
+/// One step at `rect` in the scrolling `view`. The one the world is at (`open`) is a card with a
+/// gold edge and nothing to press. The rest lie on the panel's ground until the pointer is on
+/// them, and then say what pressing does; `ahead` ones, gone back past, are paler.
+fn step(b: &mut B, view: EntityId, row: &Row, rect: [f32; 4], text_x: f32, open: Option<&OpenStep>, ahead: bool) {
+    let a = Action::Goto(row.id);
+    let lit = b.lit(a);
+    let base = UiPanel {
+        anchor: UiAnchor::TopLeft,
+        offset: [rect[0], rect[1] + if open.is_some() { 0.0 } else { b.sink(a) }],
+        size: [rect[2], rect[3]],
+        corner_radius: R_CARD,
+        z: 81,
+        ..Default::default()
+    };
+    let r = b.panel(
+        Some(view),
+        match open {
+            Some(_) => UiPanel { color: T.card, border_width: 1.0, border_color: T.gold, ..base },
+            None => UiPanel { color: alpha(T.card_hover, T.card_hover[3] * lit), ..base },
+        },
+    );
+    if let Some(th) = &row.thumb {
+        b.image(
+            Some(r),
+            UiImage {
+                texture: th.display().to_string(),
+                anchor: UiAnchor::TopLeft,
+                offset: [8.0, 8.0],
+                size: STEP_PICTURE,
+                corner_radius: R_PICTURE,
+                opacity: if ahead { 0.45 + 0.55 * lit } else { 1.0 },
+                z: 82,
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(o) = open {
+        let mut here = label("You're here", CONTROL, SMALL, T.gold, UiAlign::Left, UiAnchor::TopLeft);
+        here.offset = [text_x, 9.0];
+        here.z = 83;
+        b.text(Some(r), here);
+        for t in [Some(&o.title), o.summary.as_ref(), Some(&o.foot)].into_iter().flatten() {
+            b.text(Some(r), t.clone());
+        }
+        return;
+    }
+    b.act(r, a);
+    let ink = if ahead { mix(T.text2(), T.ink, lit) } else { T.ink };
+    let mut title = label(&row.request, TEXT, BODY, ink, UiAlign::Left, UiAnchor::TopLeft);
+    (title.offset, title.z) = ([text_x, 8.0], 82);
+    (title.max_width, title.max_lines, title.line_height) = (rect[2] - text_x - 12.0, 2, 1.3);
+    let under = 8.0 + measure(&title)[1] + 4.0;
+    b.text(Some(r), title);
+    // Under the pointer the quiet line says what a press does, in the same place.
+    let (words, ink) = match lit > 0.5 {
+        true if ahead => ("Go forward to this".into(), T.gold),
+        true => ("Go back to this".into(), T.gold),
+        false => (row.meta(), T.text2()),
+    };
+    let mut meta = label(&words, TEXT, SMALL, ink, UiAlign::Left, UiAnchor::TopLeft);
+    (meta.offset, meta.z) = ([text_x, under], 82);
+    (meta.max_width, meta.max_lines) = (rect[2] - text_x - 12.0, 1);
+    b.text(Some(r), meta);
 }
 
 /// Spawns the overlay into `world` (a copy of the game world) for a window `w`×`h` points in
@@ -1205,18 +1337,27 @@ fn history_panel(b: &mut B, rows: &[Row], width: f32, dock_top: f32) {
 /// shares the world and keeps its own unit (720 to the window's height, or what the game's
 /// `UiSettings` say), so what is spawned here is converted to that unit at the end.
 pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Action)> {
-    build_with_text(world, st, w, h).0
+    build_all(world, st, w, h).actions
 }
 
-/// [`build`], and where the bar's text is, when there is a bar.
-pub fn build_with_text(world: &mut World, st: &State, w: f32, h: f32) -> (Vec<(EntityId, Action)>, Option<TextAt>) {
+/// What [`build_all`] drew.
+pub struct Built {
+    pub actions: Vec<(EntityId, Action)>,
+    /// Where the bar's text is, when there is a bar.
+    pub text_at: Option<TextAt>,
+    /// How far the history's steps can scroll, in points.
+    pub scroll_most: f32,
+}
+
+/// [`build`], and what the studio needs to know of the result.
+pub fn build_all(world: &mut World, st: &State, w: f32, h: f32) -> Built {
     let first = world.next_id();
     let (w, h) = (w.max(1.0), h.max(1.0));
-    let mut b = B { world, actions: Vec::new(), touch: &st.touch, text_at: None };
+    let mut b = B { world, actions: Vec::new(), touch: &st.touch, text_at: None, scroll_most: 0.0 };
     lay_out(&mut b, st, w, h);
-    let (actions, text_at) = (b.actions, b.text_at);
+    let built = Built { actions: b.actions, text_at: b.text_at, scroll_most: b.scroll_most };
     in_the_games_units(world, first, h);
-    (actions, text_at)
+    built
 }
 
 /// Converts everything spawned since `first` from points to the unit `world`'s screen UI is laid
@@ -1362,14 +1503,14 @@ fn lay_out(b: &mut B, st: &State, uw: f32, uh: f32) {
     // way back, and nothing else until it's closed.
     if let Some(rows) = st.history.as_ref().filter(|_| covering) {
         if hands_free {
-            history_panel(b, rows, uw, foot - ORB_LINE);
+            history_panel(b, rows, st.history_scroll, uw, foot - ORB_LINE);
             sphere(b, st, cx, orb[1], ORB_SMALL, 92);
             let back = if st.listen { Action::ToggleListen } else { Action::ToggleTuck };
             type_capsule(b, capsule[0], capsule[1], back);
         } else {
             let w = uw - 32.0;
             let dock = uh - 16.0;
-            history_panel(b, rows, uw, dock - bar_form(st, w, most, true, true).height());
+            history_panel(b, rows, st.history_scroll, uw, dock - bar_form(st, w, most, true, true).height());
             bar(b, st, [16.0, dock, w], most, true, true);
         }
         return;
@@ -1377,7 +1518,7 @@ fn lay_out(b: &mut B, st: &State, uw: f32, uh: f32) {
 
     // History: the steps, with the input docked under them.
     if let Some(rows) = history {
-        history_panel(b, rows, PANEL_W, if hands_free { uh - 16.0 } else { bar_top });
+        history_panel(b, rows, st.history_scroll, PANEL_W, if hands_free { uh - 16.0 } else { bar_top });
         if !hands_free {
             bar(b, st, [bar_x, bar_bottom, bar_w], most, true, st.mode == Mode::Chat);
         }
@@ -1710,6 +1851,7 @@ mod tests {
             note: None,
             greeting: false,
             history: None,
+            history_scroll: 0.0,
             question: None,
             pointing: None,
             banner: None,
@@ -1946,6 +2088,7 @@ mod tests {
             summary: "added a tower".into(),
             thumb: None,
             cost: None,
+            ..Default::default()
         }]);
         let mut w = World::new();
         let acts = build(&mut w, &st, 1280.0, 720.0);
@@ -1988,6 +2131,7 @@ mod tests {
                     summary: "what changed".into(),
                     thumb: Some("t.png".into()),
                     cost: Some("$0.02".into()),
+                    ..Default::default()
                 })
                 .collect(),
         );
@@ -2055,6 +2199,7 @@ mod tests {
                         summary: "what changed, also at some length so it meets the cost".into(),
                         thumb: Some("a.png".into()),
                         cost: Some("$0.12".into()),
+                        ..Default::default()
                     })
                     .collect(),
             );
@@ -2417,6 +2562,7 @@ mod tests {
                     summary: "what changed".into(),
                     thumb: None,
                     cost: None,
+                    ..Default::default()
                 })
                 .collect(),
         );
@@ -2429,11 +2575,63 @@ mod tests {
             let rows: Vec<[f32; 4]> =
                 acts.iter().filter(|a| matches!(a.1, Action::Goto(_))).map(|a| rect_of(&w, a.0)).collect();
             assert!(!rows.is_empty());
-            for r in rows {
+            // What runs past the steps' own space is clipped to it: neither drawn nor pressed.
+            let layout = velay_ui::layout_world(&w, &mut velay_ui::Fonts::default(), 1280.0, 720.0, &mut |_| None);
+            for (a, r) in acts.iter().filter(|a| matches!(a.1, Action::Goto(_))).zip(rows) {
+                let clip = layout.get(a.0).unwrap().clip.expect("the steps are in a viewport");
+                let r = velay_ui::intersect(r, clip).expect("only steps in view are drawn");
                 assert!(r[1] > 60.0 && r[1] + r[3] <= bar[1], "a step at {r:?} runs into the bar at {bar:?}");
             }
-            // The newest step is the one next to the bar.
+            // The newest step is the first.
             assert_eq!(acts.iter().find(|a| matches!(a.1, Action::Goto(_))).unwrap().1, Action::Goto(30));
+        }
+    }
+
+    #[test]
+    fn every_step_can_be_reached_and_the_one_the_world_is_at_is_marked() {
+        let mut st = state(Mode::Chat, true);
+        let rows = |here: u64| -> Vec<Row> {
+            (1..=30)
+                .map(|id| Row {
+                    id,
+                    request: format!("request {id}, with a good many words in it so that it wraps to the next line"),
+                    summary: "what changed, at some length. ".repeat(6),
+                    when: "Yesterday 12:56 PM".into(),
+                    cost: Some("$10.12".into()),
+                    thumb: Some("a.png".into()),
+                    here: id == here,
+                })
+                .collect()
+        };
+        for here in [1, 12, 30] {
+            st.history = Some(rows(here));
+            st.history_scroll = 0.0;
+            let mut seen = std::collections::BTreeSet::new();
+            loop {
+                let mut w = World::new();
+                let built = build_all(&mut w, &st, 1280.0, 720.0);
+                assert!(issues(&w).is_empty(), "at {here}, {}: {:#?}", st.history_scroll, issues(&w));
+                let layout = velay_ui::layout_world(&w, &mut velay_ui::Fonts::default(), 1280.0, 720.0, &mut |_| None);
+                for (e, a) in &built.actions {
+                    let el = layout.get(*e).unwrap();
+                    if let Action::Goto(id) = a
+                        && el.clip.and_then(|c| velay_ui::intersect(el.rect, c)).is_some_and(|r| {
+                            // Whole, but for rounding.
+                            r.iter().zip(el.rect).all(|(a, b)| (a - b).abs() < 0.01)
+                        })
+                    {
+                        seen.insert(*id);
+                    }
+                }
+                let marks = w.view::<UiText>().iter().filter(|(_, t)| t.text == "You're here").count();
+                assert!(marks <= 1);
+                if st.history_scroll >= built.scroll_most {
+                    break;
+                }
+                st.history_scroll = (st.history_scroll + 100.0).min(built.scroll_most);
+            }
+            // Every step but the one the world is at, which has nowhere to go.
+            assert_eq!(seen, (1..=30).filter(|i| *i != here).collect(), "at {here}");
         }
     }
 

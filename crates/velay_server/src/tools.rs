@@ -354,14 +354,15 @@ fn history_json() -> Value {
         },
         {
             "name": "history.list",
-            "description": "List history steps (compact): id, op range, request, summary, author, hash, code, cost. since: a step id (pass the returned next to get only new steps). Default: the last 20.",
+            "description": "List history steps (compact): id, op range, request, summary, author, hash, code, cost; and at, the step the world stands at \
+    (the newest, or the one last gone back to). since: a step id (pass the returned next to get only new steps). Default: the last 20.",
             "inputSchema": {"type": "object", "properties": {"since": {"type": "integer"}, "limit": {"type": "integer"}, "branch": {"type": "string"}}}
         },
         {
             "name": "history.goto",
             "description": "Move the trunk (or a branch) to the world right after a step: rebuilt from the inverses in the op log and committed as \
     ordinary ops, so it is itself in the history (go to a later step, or world_undo, to come back). Returns hash_matches (the world hash equals the \
-    one recorded with the step) and a note when the code running now differs from the step's. Going back past an approval needs override: {reason}.",
+    one recorded with the step), code_matches, and a note when the code running now differs from the step's. Going back past an approval needs override: {reason}.",
             "inputSchema": {"type": "object", "required": ["step"], "properties": {
                 "step": {"type": "integer"},
                 "branch": {"type": "string"},

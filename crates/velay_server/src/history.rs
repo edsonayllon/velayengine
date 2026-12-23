@@ -242,7 +242,7 @@ impl Engine {
     pub(crate) fn history_list(&self, p: Value) -> Result<Value> {
         let since = p.get("since").and_then(Value::as_u64).unwrap_or(0);
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(20).max(1) as usize;
-        let render = |log: &OpLog| {
+        let render = |log: &OpLog, trunk: bool| {
             let all: Vec<&Step> = log.steps.iter().filter(|s| s.id >= since).collect();
             let start = all.len().saturating_sub(limit);
             let next = log.steps.last().map(|s| s.id + 1).unwrap_or(1).max(since);
@@ -250,6 +250,7 @@ impl Engine {
             let mut r = json!({
                 "total": all.len(), "steps": all[start..].iter().map(|s| step_row(s)).collect::<Vec<_>>(),
                 "next": next, "head": log.head(), "ops_since_last_step": unstepped,
+                "at": self.step_at(log, trunk),
             });
             if start > 0 {
                 r["truncated"] = json!(format!("showing the last {limit} of {}; raise limit or pass since", all.len()));
@@ -257,9 +258,20 @@ impl Engine {
             r
         };
         match p.get("branch").and_then(Value::as_str) {
-            Some(b) => Ok(render(&rd(&self.branch_cell(b)?.branch).log)),
-            None => Ok(render(&rd(&self.trunk))),
+            Some(b) => Ok(render(&rd(&self.branch_cell(b)?.branch).log, false)),
+            None => Ok(render(&rd(&self.trunk), true)),
         }
+    }
+
+    /// The step `log`'s world stands at: the one last gone to, if that was after the newest step,
+    /// else the newest. Work since then doesn't move it. `None` before the first step.
+    fn step_at(&self, log: &OpLog, trunk: bool) -> Option<u64> {
+        let newest = log.steps.last()?;
+        // An op log that can't be read back only loses the mark, not the list.
+        let since = self.entries_from(log, newest.head, trunk).unwrap_or_default();
+        let gone_to = since.iter().rev().find_map(|e| e.author.strip_prefix("goto:")?.parse().ok());
+        // Gone back, then undone: the newest again.
+        Some(gone_to.filter(|_| log.world.hash() != newest.hash).unwrap_or(newest.id))
     }
 
     // ----- history.goto -----
@@ -307,7 +319,9 @@ impl Engine {
                 ));
             }
             let now = self.code_snapshot();
-            if step.code.is_some() && !same_code(&step.code, &now) {
+            let code_matches = step.code.is_none() || same_code(&step.code, &now);
+            r["code_matches"] = json!(code_matches);
+            if !code_matches {
                 notes.push(format!(
                     "the world is back at step {id}, but the code is not: the step ran with {}, the code now is {}. \
                      Check out that commit (and code_reload) to pair them again",
