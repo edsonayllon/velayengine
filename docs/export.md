@@ -206,6 +206,10 @@ velay export android && adb install -r dist/android/<slug>.apk
 A JDK (`keytool`) creates `~/.android/debug.keystore` if missing. Release signing:
 `VELAY_ANDROID_KEYSTORE`, `VELAY_ANDROID_KEYSTORE_PASS`, `VELAY_ANDROID_KEY_ALIAS`.
 `VELAY_ANDROID_LIB=/path/libvelay_game.so` packages a library built elsewhere (CI).
+A release also writes `dist/<android|quest>/symbols/libvelay_game.so`, the same library with its line
+tables; the APK's copy has only function names. Upload it with the build so the store's crash reports
+name lines (the Horizon Store: `ovr-platform-util upload-quest-build --debug-symbols-dir`). The two share
+a build ID, so symbols only fit the build they came from.
 The APK is a NativeActivity (`android:hasCode="false"`); the project ships as APK assets and is
 copied to internal storage on first launch of each build.
 

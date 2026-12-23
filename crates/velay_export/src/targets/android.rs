@@ -6,6 +6,7 @@
 //!   apk/AndroidManifest.xml       generated
 //!   apk/assets/project/...        the game (extracted to internal storage on first launch)
 //!   apk/lib/arm64-v8a/libvelay_game.so   (+ libopenxr_loader.so for Quest)
+//!   symbols/libvelay_game.so      a release's library with its line tables, for the store's crash reports
 //! ```
 //!
 //! Tools: the NDK's clang links the Rust `cdylib`; the SDK's `aapt2`, `zipalign` and
@@ -42,6 +43,9 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
 
     let sdk = sdk_dir()
         .context("no Android SDK; install the command-line tools and set ANDROID_HOME (see docs/export.md)")?;
+    // A library from an earlier export would name the wrong lines for this one.
+    let symbols = ctx.out.join("symbols");
+    util::remove(&symbols)?;
     // The native library: prebuilt (CI, another machine) or built here with the NDK.
     let lib = match std::env::var_os("VELAY_ANDROID_LIB") {
         Some(p) => PathBuf::from(p),
@@ -57,14 +61,21 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
             })?;
             let mut b = Build::new(ctx, &dir, Kind::CDylib);
             ndk_env(&mut b.cmd, &ndk, ctx.cfg.min_os.android_api)?;
+            if ctx.opts.release {
+                b.cmd.env("CARGO_PROFILE_RELEASE_DEBUG", "line-tables-only");
+            }
             let lib = b.run(ctx.target)?;
             check_cxx_runtime(&ndk, &lib)?;
-            lib
+            if ctx.opts.release { split_symbols(&ndk, &lib, &symbols, &ctx.out)? } else { lib }
         }
     };
     let libdir = stage.join("lib/arm64-v8a");
     std::fs::create_dir_all(&libdir)?;
     std::fs::copy(&lib, libdir.join("libvelay_game.so")).with_context(|| format!("copying {}", lib.display()))?;
+    if symbols.is_dir() {
+        util::remove(&lib)?;
+        notes.push(format!("Debug symbols for the store's crash reports: {}.", symbols.display()));
+    }
     if quest {
         let loader = openxr_loader(ctx)?;
         std::fs::copy(&loader, libdir.join("libopenxr_loader.so"))?;
@@ -150,8 +161,23 @@ fn ndk_env(cmd: &mut Command, ndk: &Path, api: u32) -> Result<()> {
         // C++ code in the dependencies needs the C++ runtime inside the library: Android's own
         // libstdc++ is a stub without exception support, and the game then fails to load on
         // the device ("cannot locate symbol __gxx_personality_v0").
-        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "-C link-arg=-lc++_static -C link-arg=-lc++abi");
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", ANDROID_RUSTFLAGS);
     Ok(())
+}
+
+/// The C++ runtime (see `ndk_env`), and a build ID, which is how a crash report finds the symbols
+/// of the library it came from.
+const ANDROID_RUSTFLAGS: &str = "-C link-arg=-lc++_static -C link-arg=-lc++abi -C link-arg=-Wl,--build-id=sha1";
+
+/// Keeps a release's library whole in `symbols/`, and returns the copy players download: the same
+/// one without its line tables. Function names stay in it, so a trace on the device has them too.
+fn split_symbols(ndk: &Path, lib: &Path, symbols: &Path, out: &Path) -> Result<PathBuf> {
+    let bin = newest_child(&ndk.join("toolchains/llvm/prebuilt")).context("NDK has no llvm toolchain")?.join("bin");
+    std::fs::create_dir_all(symbols)?;
+    std::fs::copy(lib, symbols.join("libvelay_game.so")).with_context(|| format!("copying {}", lib.display()))?;
+    let stripped = out.join("libvelay_game.stripped.so");
+    util::run(Command::new(bin.join("llvm-objcopy")).arg("--strip-debug").arg(lib).arg(&stripped), mins(2))?;
+    Ok(stripped)
 }
 
 /// Fails if the library needs C++ runtime symbols that nothing it loads provides, which would
