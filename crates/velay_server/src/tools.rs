@@ -354,7 +354,7 @@ fn history_json() -> Value {
         },
         {
             "name": "history.list",
-            "description": "List history steps (compact): id, op range, request, summary, author, hash, code, cost; and at, the step the world stands at \
+            "description": "List history steps (compact): id, op range, request, summary, author, hash, code, cost, changed (false when it left the world and the code as they were); and at, the step the world stands at \
     (the newest, or the one last gone back to). since: a step id (pass the returned next to get only new steps). Default: the last 20.",
             "inputSchema": {"type": "object", "properties": {"since": {"type": "integer"}, "limit": {"type": "integer"}, "branch": {"type": "string"}}}
         },

@@ -26,6 +26,8 @@ look at; (4) a problem you can't get past. For long jobs, set a progress note wi
 the first person about what you're doing now (\"Making the cards swing as they move\"), never a bare label, because the person may \
 hear it read aloud. Set a new one when you move on to the next part, not for every tool call. For behaviour a still \
 frame can't show, use ui_demo. The person may attach pictures: a reference to work from, or a screenshot of what's wrong. When the person points at something, the message tells you which entity. Keep turns short. \
+Begin your last message of a turn with one plain sentence of at most ten words saying what changed in the game (\"The tower is twice as \
+tall.\"): it names the step in the person's history. \
 Game rules and logic are Rust code in this world's game/ folder: create and edit those files with your file tools (you may write \
 anywhere inside this world's folder, and nowhere else), then build with code_build and load with code_reload. Until code_reload succeeds the person still sees the old game: \
 when it isn't playing, their window shows the game's first frame under the loaded code (view_capture {session:'preview'} is exactly \

@@ -1692,7 +1692,7 @@ impl Studio {
                 Signal::Thinking => self.set_state(Sphere::Thinking),
                 Signal::Tool(_) => self.set_state(Sphere::Working),
                 Signal::Text(t) => self.engine.ui_text(&t),
-                Signal::Done { text, cost_usd, error } => {
+                Signal::Done { text, error, .. } => {
                     self.busy = false;
                     self.taking_in = None;
                     let open = self.engine.ui_state().open().count() > 0;
@@ -1701,10 +1701,7 @@ impl Studio {
                         self.subtitle = Some((one_line(&text), Instant::now()));
                     }
                     let summary = one_line(text.lines().find(|l| !l.trim().is_empty()).unwrap_or("done"));
-                    let mut p = json!({"request": self.last_request.take().unwrap_or_else(|| "on its own".into()), "summary": summary});
-                    if let Some(c) = cost_usd.filter(|c| *c > 0.0) {
-                        p["cost"] = json!(format!("${c:.2}"));
-                    }
+                    let p = json!({"request": self.last_request.take().unwrap_or_else(|| "on its own".into()), "summary": summary});
                     if let Ok(step) = self.engine.call("history.step", p)
                         && let Some(id) = step["id"].as_u64()
                     {
@@ -1916,24 +1913,25 @@ impl Studio {
 
     fn history_rows(&self) -> Vec<Row> {
         let r = self.engine.call("history.list", json!({"limit": HISTORY_STEPS})).unwrap_or(Value::Null);
-        let (at, now) = (r["at"].as_u64(), chrono::Local::now());
-        r["steps"]
-            .as_array()
+        let now = chrono::Local::now();
+        // A turn that changed nothing (a question answered, a "thanks") isn't a step to go back to.
+        // The world is at the one before it.
+        let changed: Vec<&Value> =
+            r["steps"].as_array().into_iter().flatten().filter(|s| s["changed"] != json!(false)).collect();
+        let at = r["at"].as_u64().and_then(|at| changed.iter().filter_map(|s| s["id"].as_u64()).rfind(|id| *id <= at));
+        changed
             .into_iter()
-            .flatten()
             .map(|s| {
                 let id = s["id"].as_u64().unwrap_or(0);
                 let thumb = self.root.join(format!(".velay/thumbs/{id}.png"));
-                let (request, summary) =
-                    step_words(s["request"].as_str().unwrap_or(""), s["summary"].as_str().unwrap_or(""));
+                let (day, time) = when(s["at"].as_str().unwrap_or(""), now);
                 Row {
                     id,
-                    request,
-                    summary,
-                    when: s["at"].as_str().map(|t| when(t, now)).unwrap_or_default(),
+                    title: step_title(s["request"].as_str().unwrap_or(""), s["summary"].as_str().unwrap_or("")),
+                    day,
+                    time,
                     here: at == Some(id),
                     thumb: thumb.exists().then_some(thumb),
-                    cost: s["cost"].as_str().map(String::from),
                 }
             })
             .collect()
@@ -2509,31 +2507,34 @@ pub fn match_answer(text: &str, q: &overlay::Question) -> Option<usize> {
 /// How many steps the history shows.
 const HISTORY_STEPS: usize = 1000;
 
-/// A step's title and what's under it. A step nobody asked for is titled by what it did. A summary
-/// that was cut short when it was kept ends at its last whole sentence, if it has one.
-fn step_words(request: &str, summary: &str) -> (String, String) {
-    let summary = match summary.strip_suffix('…').and_then(|s| Some(&s[..=s.rfind(". ")?])) {
-        Some(whole) => whole,
-        None => summary,
+/// What the history calls a step: what changed, in one plain sentence, from the agent's `summary`.
+/// What was asked for can run to pages, so it's the title only when there is no summary to use.
+fn step_title(request: &str, summary: &str) -> String {
+    let said = match summary.trim().trim_end_matches('.').to_lowercase().as_str() {
+        "" | "done" => request,
+        _ => summary,
     };
-    match request {
-        "" | "on its own" => (summary.into(), String::new()),
-        _ => (request.into(), summary.into()),
-    }
+    // Written as Markdown, read as plain words.
+    let plain = said.replace("**", "").replace('`', "");
+    let plain = plain.trim_start_matches(['#', '-', '*', ' ']).trim_end();
+    // The first sentence with something in it: "Done." alone says nothing.
+    let end = plain.match_indices(". ").map(|(i, _)| i).find(|i| *i >= 12).unwrap_or(plain.len());
+    plain[..end].trim_end_matches('.').into()
 }
 
-/// When a step was made (`at`, RFC 3339), as a person says it on the day of `now`.
-fn when<Z: chrono::TimeZone>(at: &str, now: chrono::DateTime<Z>) -> String {
+/// The day and the time a step was made (`at`, RFC 3339), as a person says them on the day of `now`.
+fn when<Z: chrono::TimeZone>(at: &str, now: chrono::DateTime<Z>) -> (String, String) {
     use chrono::Datelike;
-    let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else { return String::new() };
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(at) else { return ("Earlier".into(), String::new()) };
     let at = at.with_timezone(&now.timezone()).naive_local();
     let (day, today) = (at.date(), now.naive_local().date());
-    match (today - day).num_days() {
-        ..=0 => at.format("Today %-I:%M %p").to_string(),
-        1 => at.format("Yesterday %-I:%M %p").to_string(),
+    let named = match (today - day).num_days() {
+        ..=0 => "Today".into(),
+        1 => "Yesterday".into(),
         _ if day.year() == today.year() => at.format("%b %-d").to_string(),
         _ => at.format("%b %-d, %Y").to_string(),
-    }
+    };
+    (named, at.format("%-I:%M %p").to_string())
 }
 
 fn one_line(s: &str) -> String {
@@ -3095,18 +3096,20 @@ mod tests {
     }
 
     #[test]
-    fn a_step_says_when_it_was_and_what_it_was_in_the_persons_words() {
+    fn a_step_is_named_by_what_changed_and_dated_as_a_person_would() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-03-02T01:00:00-05:00").unwrap();
+        let when = |at: &str| when(at, now);
+        let said = |day: &str, time: &str| (day.to_string(), time.to_string());
         // Days are the person's own, not UTC's.
-        assert_eq!(when("2026-03-02T05:30:00Z", now), "Today 12:30 AM");
-        assert_eq!(when("2026-03-02T04:30:00Z", now), "Yesterday 11:30 PM");
-        assert_eq!(when("2026-02-11T18:00:00Z", now), "Feb 11");
-        assert_eq!(when("2025-02-11T18:00:00Z", now), "Feb 11, 2025");
-        assert_eq!(when("", now), "");
-        let words = |r: &str, s: &str| step_words(r, s);
-        assert_eq!(words("a tower", "It's up. It has a do…"), ("a tower".into(), "It's up.".into()));
-        assert_eq!(words("a tower", "It's up and it has a do…").1, "It's up and it has a do…");
-        assert_eq!(words("on its own", "Tidied up."), ("Tidied up.".into(), String::new()));
+        assert_eq!(when("2026-03-02T05:30:00Z"), said("Today", "12:30 AM"));
+        assert_eq!(when("2026-03-02T04:30:00Z"), said("Yesterday", "11:30 PM"));
+        assert_eq!(when("2026-02-11T18:00:00Z").0, "Feb 11");
+        assert_eq!(when("2025-02-11T18:00:00Z").0, "Feb 11, 2025");
+        let pasted = "Here is the plan. ".repeat(50);
+        assert_eq!(step_title(&pasted, "The tower is **twice** as tall. It leans, a…"), "The tower is twice as tall");
+        assert_eq!(step_title("a tower", "Done. The tower stands."), "Done. The tower stands");
+        assert_eq!(step_title("a tower", "Done."), "a tower");
+        assert_eq!(step_title("a tower", "It's up and it has a do…"), "It's up and it has a do…");
     }
 
     #[test]

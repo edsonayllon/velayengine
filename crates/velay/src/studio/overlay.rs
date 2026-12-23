@@ -46,22 +46,14 @@ pub enum Mode {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub id: u64,
-    pub request: String,
-    pub summary: String,
+    /// What changed, in a line or two.
+    pub title: String,
     pub thumb: Option<PathBuf>,
-    pub cost: Option<String>,
-    /// When it was made, as a person says it ("Today 3:56 PM").
-    pub when: String,
+    /// The day it was made ("Today", "Nov 16"), which heads the steps made that day, and the time.
+    pub day: String,
+    pub time: String,
     /// The world stands at this step.
     pub here: bool,
-}
-
-impl Row {
-    /// The quiet line: when, and what it cost.
-    fn meta(&self) -> String {
-        let parts = [Some(self.when.as_str()), self.cost.as_deref()];
-        parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
-    }
 }
 
 /// An open question, as the overlay shows it.
@@ -848,8 +840,9 @@ fn tile(b: &mut B, bar: EntityId, at: [f32; 2], thumb: &str, i: usize) {
 /// The studio's icons: where its renderer finds each (`Studio::open` puts the bytes there), and
 /// its picture. They are one family, drawn on a 24-unit square with one 1.5-unit stroke and round
 /// ends, white to be tinted, so no control is heavier than its neighbour.
-pub const ICONS: [(&str, &[u8]); 7] = [
+pub const ICONS: [(&str, &[u8]); 8] = [
     ("velay/icons/clock.png", include_bytes!("../../assets/icons/clock.png")),
+    ("velay/icons/close.png", include_bytes!("../../assets/icons/close.png")),
     ("velay/icons/eye.png", include_bytes!("../../assets/icons/eye.png")),
     ("velay/icons/keyboard.png", include_bytes!("../../assets/icons/keyboard.png")),
     ("velay/icons/mic.png", include_bytes!("../../assets/icons/mic.png")),
@@ -1125,6 +1118,9 @@ const STEP_PICTURE: [f32; 2] = [112.0, 63.0];
 /// A step's height in the history, and the gap to the next.
 const STEP_H: f32 = 80.0;
 const STEP_GAP: f32 = 4.0;
+/// A day's heading over its steps, and the space above it when it isn't the first.
+const DAY_H: f32 = 28.0;
+const DAY_GAP: f32 = 16.0;
 /// Where the steps start, under the panel's title.
 const STEPS_TOP: f32 = 68.0;
 
@@ -1146,13 +1142,32 @@ fn history_panel(b: &mut B, rows: &[Row], scroll: f32, width: f32, dock_top: f32
     title.offset = [24.0, 18.0];
     title.z = 81;
     b.text(Some(p), title);
-    // The way out is always there; the timelapse only once there is a change to see in it.
-    let close_w = button_w("Close", BUTTON_S, 72.0);
-    b.button(Some(p), [width - 16.0 - close_w, 20.0, close_w, BUTTON_S], "Close", false, 81, Action::ToggleHistory);
+    // Both quiet: the steps are what this is for. The way out is always there; the timelapse only
+    // once there is a change to see in it.
+    let bare = |b: &mut B, x: f32, w: f32, a: Action| {
+        let lit = b.lit(a);
+        let e = b.panel(
+            Some(p),
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [x, 18.0 + b.sink(a)],
+                size: [w, BAR_BUTTON],
+                color: alpha(T.ink, 0.10 * lit),
+                corner_radius: BAR_BUTTON * 0.5,
+                z: 81,
+                ..Default::default()
+            },
+        );
+        b.act(e, a);
+        (e, mix(T.text2(), T.ink, lit))
+    };
+    let close_x = width - 16.0 - BAR_BUTTON;
+    let (close, ink) = bare(b, close_x, BAR_BUTTON, Action::ToggleHistory);
+    icon(b, close, "close", ink);
     if rows.len() > 1 {
-        let tw = button_w("Timelapse", BUTTON_S, 0.0);
-        let rect = [width - 16.0 - close_w - 8.0 - tw, 20.0, tw, BUTTON_S];
-        b.button(Some(p), rect, "Timelapse", false, 81, Action::Timelapse);
+        let w = button_w("Timelapse", BUTTON_S, 0.0);
+        let (e, ink) = bare(b, close_x - 4.0 - w, w, Action::Timelapse);
+        b.world.insert(e, UiText { z: 82, ..look::text("Timelapse", CONTROL, SMALL, ink) });
     }
     if rows.is_empty() {
         let text = "Ask for something, and it becomes the first step here.";
@@ -1168,13 +1183,30 @@ fn history_panel(b: &mut B, rows: &[Row], scroll: f32, width: f32, dock_top: f32
     let row_w = width - 32.0;
     let pictured = rows.iter().any(|r| r.thumb.is_some());
     let text_x = if pictured { 8.0 + STEP_PICTURE[0] + 12.0 } else { 16.0 };
-    // The step the world is at is open: its words in full, under its picture.
     let here = rows.iter().position(|r| r.here);
-    let open = here.map(|i| OpenStep::of(&rows[i], row_w, text_x));
-    let open_h = open.as_ref().map_or(STEP_H, |o| o.height);
+    // Where everything goes, newest first: each step's top and height, and a heading over each day.
+    let mut content = 0.0;
+    let mut days: Vec<(&str, f32)> = Vec::new();
+    let mut steps: Vec<(usize, f32, f32)> = Vec::new();
+    for (i, row) in rows.iter().enumerate().rev() {
+        if days.last().is_none_or(|(d, _)| *d != row.day) {
+            content += if days.is_empty() { 0.0 } else { DAY_GAP - STEP_GAP };
+            days.push((&row.day, content));
+            content += DAY_H;
+        }
+        // The one the world is at has its words in full.
+        let h = if row.here {
+            let words = 8.0 + measure(&step_title(row, row_w, text_x))[1] + STEP_META + 8.0;
+            ((words / 4.0).ceil() * 4.0).max(STEP_H)
+        } else {
+            STEP_H
+        };
+        steps.push((i, content, h));
+        content += h + STEP_GAP;
+    }
+    content -= STEP_GAP;
 
     let view_h = (dock_top - 12.0 - STEPS_TOP).max(0.0);
-    let content = rows.len() as f32 * (STEP_H + STEP_GAP) - STEP_GAP + open_h - STEP_H;
     let most = (content - view_h).max(0.0);
     b.scroll_most = most;
     let scroll = scroll.clamp(0.0, most);
@@ -1191,17 +1223,19 @@ fn history_panel(b: &mut B, rows: &[Row], scroll: f32, width: f32, dock_top: f32
         },
     );
     b.world.insert(view, UiScroll::default());
-    for (i, row) in rows.iter().rev().enumerate() {
-        let index = rows.len() - 1 - i;
-        // The open step, when it's above this one, pushes it down.
-        let pushed = if here.is_some_and(|h| h > index) { open_h - STEP_H } else { 0.0 };
-        let y = i as f32 * (STEP_H + STEP_GAP) + pushed - scroll;
-        let h = if row.here { open_h } else { STEP_H };
-        if y + h <= 0.0 || y >= view_h {
-            continue;
+    for (day, y) in days {
+        let y = y - scroll;
+        if y + DAY_H > 0.0 && y < view_h {
+            let mut t = label(day, CONTROL, SMALL, T.text2(), UiAlign::Left, UiAnchor::TopLeft);
+            (t.offset, t.z) = ([24.0, y + 4.0], 82);
+            b.text(Some(view), t);
         }
-        let ahead = here.is_some_and(|h| index > h);
-        step(b, view, row, [16.0, y, row_w, h], text_x, open.as_ref().filter(|_| row.here), ahead);
+    }
+    for (i, y, h) in steps {
+        let y = y - scroll;
+        if y + h > 0.0 && y < view_h {
+            step(b, view, &rows[i], [16.0, y, row_w, h], text_x, here.is_some_and(|at| i > at));
+        }
     }
     if most > 0.0 {
         if scroll > 0.0 {
@@ -1233,100 +1267,96 @@ fn history_panel(b: &mut B, rows: &[Row], scroll: f32, width: f32, dock_top: f32
     }
 }
 
-/// The open step's words, laid out: the step the world is at.
-struct OpenStep {
-    title: UiText,
-    summary: Option<UiText>,
-    /// When it was and what it cost, and how far down it goes.
-    foot: UiText,
-    height: f32,
-}
+/// The room a step's quiet line takes under its title.
+const STEP_META: f32 = 24.0;
 
-impl OpenStep {
-    fn of(row: &Row, row_w: f32, text_x: f32) -> OpenStep {
-        let line = |s: &str, size: f32, ink: Rgba, x: f32, y: f32, lines: u32| UiText {
-            offset: [x, y],
-            max_width: row_w - x - 12.0,
-            max_lines: lines,
-            line_height: 1.3,
-            z: 83,
-            ..label(s, TEXT, size, ink, UiAlign::Left, UiAnchor::TopLeft)
-        };
-        let title = line(&row.request, BODY, T.ink, text_x, 32.0, 3);
-        // Below the picture and the title, whichever is the taller.
-        let mut y = (32.0 + measure(&title)[1]).max(8.0 + STEP_PICTURE[1]) + 12.0;
-        let summary = (!row.summary.is_empty()).then(|| line(&row.summary, SMALL, T.text2(), 8.0, y, 5));
-        if let Some(s) = &summary {
-            y += measure(s)[1] + 8.0;
-        }
-        let foot = line(&row.meta(), SMALL, T.text2(), 8.0, y, 1);
-        let height = ((y + measure(&foot)[1] + 12.0) / 4.0).ceil() * 4.0;
-        OpenStep { title, summary, foot, height }
+/// A step's title in a row `row_w` wide: two lines, or all of it on the step the world is at.
+fn step_title(row: &Row, row_w: f32, text_x: f32) -> UiText {
+    UiText {
+        max_width: row_w - text_x - 12.0,
+        max_lines: if row.here { 6 } else { 2 },
+        line_height: 1.3,
+        z: 82,
+        ..label(&row.title, TEXT, BODY, T.ink, UiAlign::Left, UiAnchor::TopLeft)
     }
 }
 
-/// One step at `rect` in the scrolling `view`. The one the world is at (`open`) is a card with a
-/// gold edge and nothing to press. The rest lie on the panel's ground until the pointer is on
-/// them, and then say what pressing does; `ahead` ones, gone back past, are paler.
-fn step(b: &mut B, view: EntityId, row: &Row, rect: [f32; 4], text_x: f32, open: Option<&OpenStep>, ahead: bool) {
+/// One step at `rect` in the scrolling `view`: its picture, what changed, and when. The one the
+/// world is at is raised and says "Current", with nothing to press. The rest lie on the panel's
+/// ground until the pointer is on them, and then say what a press does; `ahead` ones, gone back
+/// past, are paler.
+fn step(b: &mut B, view: EntityId, row: &Row, rect: [f32; 4], text_x: f32, ahead: bool) {
     let a = Action::Goto(row.id);
     let lit = b.lit(a);
-    let base = UiPanel {
-        anchor: UiAnchor::TopLeft,
-        offset: [rect[0], rect[1] + if open.is_some() { 0.0 } else { b.sink(a) }],
-        size: [rect[2], rect[3]],
-        corner_radius: R_CARD,
-        z: 81,
-        ..Default::default()
-    };
     let r = b.panel(
         Some(view),
-        match open {
-            Some(_) => UiPanel { color: T.card, border_width: 1.0, border_color: T.gold, ..base },
-            None => UiPanel { color: alpha(T.card_hover, T.card_hover[3] * lit), ..base },
+        UiPanel {
+            anchor: UiAnchor::TopLeft,
+            offset: [rect[0], rect[1] + if row.here { 0.0 } else { b.sink(a) }],
+            size: [rect[2], rect[3]],
+            color: if row.here { T.card_hover } else { alpha(T.card, T.card[3] * lit) },
+            corner_radius: R_CARD,
+            z: 81,
+            ..Default::default()
         },
     );
+    if !row.here {
+        b.act(r, a);
+    }
     if let Some(th) = &row.thumb {
+        let (offset, size) = ([8.0, 8.0], STEP_PICTURE);
         b.image(
             Some(r),
             UiImage {
                 texture: th.display().to_string(),
                 anchor: UiAnchor::TopLeft,
-                offset: [8.0, 8.0],
-                size: STEP_PICTURE,
+                offset,
+                size,
                 corner_radius: R_PICTURE,
                 opacity: if ahead { 0.45 + 0.55 * lit } else { 1.0 },
                 z: 82,
                 ..Default::default()
             },
         );
+        // A hairline, so a dark picture still has an edge on a dark ground.
+        b.panel(
+            Some(r),
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset,
+                size,
+                color: [0.0; 4],
+                corner_radius: R_PICTURE,
+                border_width: 1.0,
+                border_color: T.rim,
+                z: 83,
+                ..Default::default()
+            },
+        );
     }
-    if let Some(o) = open {
-        let mut here = label("You're here", CONTROL, SMALL, T.gold, UiAlign::Left, UiAnchor::TopLeft);
-        here.offset = [text_x, 9.0];
-        here.z = 83;
-        b.text(Some(r), here);
-        for t in [Some(&o.title), o.summary.as_ref(), Some(&o.foot)].into_iter().flatten() {
-            b.text(Some(r), t.clone());
-        }
-        return;
+    let mut title = step_title(row, rect[2], text_x);
+    if ahead {
+        title.color = mix(T.text2(), T.ink, lit);
     }
-    b.act(r, a);
-    let ink = if ahead { mix(T.text2(), T.ink, lit) } else { T.ink };
-    let mut title = label(&row.request, TEXT, BODY, ink, UiAlign::Left, UiAnchor::TopLeft);
-    (title.offset, title.z) = ([text_x, 8.0], 82);
-    (title.max_width, title.max_lines, title.line_height) = (rect[2] - text_x - 12.0, 2, 1.3);
-    let under = 8.0 + measure(&title)[1] + 4.0;
+    // The words stand level with the middle of the picture, however many lines they take.
+    let title_h = measure(&title)[1];
+    let top = ((rect[3] - title_h - STEP_META) * 0.5).max(8.0);
+    title.offset = [text_x, top];
     b.text(Some(r), title);
-    // Under the pointer the quiet line says what a press does, in the same place.
-    let (words, ink) = match lit > 0.5 {
+    // The quiet line. Under the pointer it says what a press does, in the same place.
+    let mut meta = label("", TEXT, SMALL, T.text2(), UiAlign::Left, UiAnchor::TopLeft);
+    (meta.offset, meta.z) = ([text_x, top + title_h + 4.0], 82);
+    if row.here {
+        let mut here = UiText { text: "Current".into(), font: CONTROL.into(), color: T.gold, ..meta.clone() };
+        here.z = 82;
+        meta.offset[0] += measure(&here)[0] + 8.0;
+        b.text(Some(r), here);
+    }
+    (meta.text, meta.color) = match lit > 0.5 && !row.here {
         true if ahead => ("Go forward to this".into(), T.gold),
         true => ("Go back to this".into(), T.gold),
-        false => (row.meta(), T.text2()),
+        false => (row.time.clone(), T.text2()),
     };
-    let mut meta = label(&words, TEXT, SMALL, ink, UiAlign::Left, UiAnchor::TopLeft);
-    (meta.offset, meta.z) = ([text_x, under], 82);
-    (meta.max_width, meta.max_lines) = (rect[2] - text_x - 12.0, 1);
     b.text(Some(r), meta);
 }
 
@@ -2082,14 +2112,7 @@ mod tests {
         assert!(text_at(&st, GREETING).is_none() && text_at(&st, GREETING_TYPED).is_some());
         // History open: the panel on the left with the input docked at its bottom.
         let mut st = state(Mode::Voice, true);
-        st.history = Some(vec![Row {
-            id: 1,
-            request: "a red tower".into(),
-            summary: "added a tower".into(),
-            thumb: None,
-            cost: None,
-            ..Default::default()
-        }]);
+        st.history = Some(vec![Row { id: 1, title: "a red tower".into(), thumb: None, ..Default::default() }]);
         let mut w = World::new();
         let acts = build(&mut w, &st, 1280.0, 720.0);
         assert!(acts.contains(&(acts.iter().find(|a| a.1 == Action::Goto(1)).unwrap().0, Action::Goto(1))));
@@ -2127,10 +2150,8 @@ mod tests {
             (1..=30)
                 .map(|i| Row {
                     id: i,
-                    request: format!("request number {i} with quite a lot of words in it"),
-                    summary: "what changed".into(),
+                    title: format!("request number {i} with quite a lot of words in it"),
                     thumb: Some("t.png".into()),
-                    cost: Some("$0.02".into()),
                     ..Default::default()
                 })
                 .collect(),
@@ -2195,10 +2216,8 @@ mod tests {
                 (1..=30)
                     .map(|i| Row {
                         id: i,
-                        request: format!("request {i}, with a good many words in it to be cut to the row"),
-                        summary: "what changed, also at some length so it meets the cost".into(),
+                        title: format!("request {i}, with a good many words in it to be cut to the row"),
                         thumb: Some("a.png".into()),
-                        cost: Some("$0.12".into()),
                         ..Default::default()
                     })
                     .collect(),
@@ -2555,16 +2574,7 @@ mod tests {
     fn steps_never_run_under_the_docked_bar_however_much_is_typed() {
         let mut st = state(Mode::Chat, true);
         st.history = Some(
-            (1..=30)
-                .map(|i| Row {
-                    id: i,
-                    request: format!("request {i}"),
-                    summary: "what changed".into(),
-                    thumb: None,
-                    cost: None,
-                    ..Default::default()
-                })
-                .collect(),
+            (1..=30).map(|i| Row { id: i, title: format!("request {i}"), thumb: None, ..Default::default() }).collect(),
         );
         for typed in ["", "one line", &"a great many words to say about this tower ".repeat(6)] {
             st.input = typed.into();
@@ -2594,10 +2604,9 @@ mod tests {
             (1..=30)
                 .map(|id| Row {
                     id,
-                    request: format!("request {id}, with a good many words in it so that it wraps to the next line"),
-                    summary: "what changed, at some length. ".repeat(6),
-                    when: "Yesterday 12:56 PM".into(),
-                    cost: Some("$10.12".into()),
+                    title: format!("request {id}, with a good many words in it so that it wraps to the next line"),
+                    day: format!("Nov {}", id / 4 + 1),
+                    time: "12:56 PM".into(),
                     thumb: Some("a.png".into()),
                     here: id == here,
                 })
@@ -2623,7 +2632,7 @@ mod tests {
                         seen.insert(*id);
                     }
                 }
-                let marks = w.view::<UiText>().iter().filter(|(_, t)| t.text == "You're here").count();
+                let marks = w.view::<UiText>().iter().filter(|(_, t)| t.text == "Current").count();
                 assert!(marks <= 1);
                 if st.history_scroll >= built.scroll_most {
                     break;

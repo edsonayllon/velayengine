@@ -151,6 +151,15 @@ fn step_row(s: &Step) -> Value {
     v
 }
 
+/// Whether a step changed the world or the game's code since the one before it. A question answered,
+/// or a "thanks", closes a step that didn't. Uncommitted code with no build number can't be told
+/// apart, so it counts as changed.
+fn step_changed(steps: &[Step], s: &Step) -> bool {
+    let before = steps.iter().rev().find(|b| b.id < s.id);
+    let unknown = s.code.as_ref().is_some_and(|c| c.dirty && c.build.is_none());
+    s.first.is_some() || unknown || before.is_none_or(|b| !same_code(&b.code, &s.code))
+}
+
 /// The step holding op `seq`.
 fn step_of(steps: &[Step], seq: u64) -> Option<&Step> {
     steps.iter().find(|s| s.first.zip(s.last).is_some_and(|(a, b)| a <= seq && seq <= b))
@@ -247,8 +256,13 @@ impl Engine {
             let start = all.len().saturating_sub(limit);
             let next = log.steps.last().map(|s| s.id + 1).unwrap_or(1).max(since);
             let unstepped = log.head() - log.steps.last().map(|s| s.head).unwrap_or(1).min(log.head());
+            let rows = all[start..].iter().map(|s| {
+                let mut row = step_row(s);
+                row["changed"] = json!(step_changed(&log.steps, s));
+                row
+            });
             let mut r = json!({
-                "total": all.len(), "steps": all[start..].iter().map(|s| step_row(s)).collect::<Vec<_>>(),
+                "total": all.len(), "steps": rows.collect::<Vec<_>>(),
                 "next": next, "head": log.head(), "ops_since_last_step": unstepped,
                 "at": self.step_at(log, trunk),
             });
@@ -558,7 +572,9 @@ impl Engine {
                 anyhow::bail!("no steps yet: history_step records one after each finished request");
             }
             let head = log.head();
-            let picked: Vec<_> = log.steps.iter().rev().take(last).rev().cloned().collect();
+            let changed = log.steps.iter().rev().filter(|s| step_changed(&log.steps, s));
+            let mut picked: Vec<_> = changed.take(last).cloned().collect();
+            picked.reverse();
             let mut worlds = Vec::new();
             for step in &picked {
                 let entries = self.entries_from(&log, step.head, true)?;

@@ -179,6 +179,11 @@ fn steps_rewind_and_replay_exactly() {
     assert_eq!(at(&e), Some(2));
     e.call("history.step", json!({"summary": "dug a well"})).unwrap();
     assert_eq!(at(&e), Some(4));
+
+    // A turn that only talked is recorded, and says it changed nothing.
+    e.call("history.step", json!({"request": "thanks", "summary": "You're welcome."})).unwrap();
+    let list = e.call("history.list", json!({"since": 4})).unwrap();
+    assert_eq!((&list["steps"][0]["changed"], &list["steps"][1]["changed"]), (&json!(true), &json!(false)), "{list}");
 }
 
 #[test]
