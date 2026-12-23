@@ -1215,10 +1215,9 @@ macro_rules! entry_points {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn velay_embed_accessibility_choose(
             handle: *mut ::std::ffi::c_void,
-            entity: u64,
             action: *const ::std::ffi::c_char,
-        ) {
-            unsafe { $crate::player::embed::accessibility_choose_raw(handle, entity, action) }
+        ) -> u32 {
+            unsafe { $crate::player::embed::accessibility_choose_raw(handle, action) }
         }
 
         /// Advances the game without drawing the window (the immersive space draws the eyes).

@@ -30,7 +30,7 @@
 //! void  velay_embed_set_active(void *h, uint32_t active);  // 0 leaving the foreground, 1 back
 //! const char *velay_embed_accessibility(void *h);  // the VoiceOver tree (JSON)
 //! uint32_t velay_embed_accessibility_scroll(void *h, float x, float y);  // turns a page; 1 if it moved
-//! void  velay_embed_accessibility_choose(void *h, uint64_t entity, const char *action);  // a VoiceOver action
+//! uint32_t velay_embed_accessibility_choose(void *h, const char *action);  // a VoiceOver action; 1 if on offer
 //! const char *velay_embed_store_take(void *h);   // store, cloud and haptic requests (JSON)
 //! void  velay_embed_store_result(void *h, const char *json);  // StoreKit / iCloud results
 //! ```
@@ -162,7 +162,8 @@ impl Embedded {
         let world = &self.session.world;
         let on = world.view::<velay_core::UiSettings>().values().first().is_none_or(|s| s.haptics);
         let Some(ev) = world.resource::<velay_sim::Events>() else { return };
-        let (taps, last) = haptic_requests(ev, self.haptic_tick, on);
+        let now = world.resource::<velay_core::Time>().map_or(0, |t| t.tick);
+        let (taps, last) = haptic_requests(ev, self.haptic_tick, now, on);
         self.haptic_tick = last;
         if let Some(c) = self.session.store_channel() {
             for t in taps {
@@ -354,18 +355,21 @@ impl Embedded {
         }
     }
 
-    /// The player chose `action` from button `entity`'s screen reader actions (`UiButton::choices`).
-    pub fn accessibility_choose(&mut self, entity: u64, action: &str) {
+    /// The player chose `action` from a button's screen reader actions (`UiButton::choices`). The
+    /// button is found by what it offers now: the reader may hold one from before the screen was
+    /// last rebuilt. False when nothing on screen offers it any more.
+    pub fn accessibility_choose(&mut self, action: &str) -> bool {
         self.woken();
+        let Some(entity) = offering(&self.session.world, action) else { return false };
         // Through ops, so a recording replays it.
         let op =
             serde_json::json!({"op": "patch", "entity": entity, "component": "UiButton", "value": {"chosen": action}});
         match serde_json::from_value::<velay_core::Op>(op).map(|op| self.session.host_ops(&[op])) {
-            Ok(Ok(())) => {}
-            // The button went while the menu was open.
+            Ok(Ok(())) => return true,
             Ok(Err(err)) => log::warn!("couldn't take the screen reader's choice: {err:#}"),
             Err(err) => log::warn!("couldn't build the screen reader's choice: {err}"),
         }
+        false
     }
 
     /// The VoiceOver tree of the screen UI as JSON:
@@ -480,14 +484,21 @@ impl Embedded {
     }
 }
 
+/// The button that offers `action` to a screen reader now.
+fn offering(world: &velay_core::World, action: &str) -> Option<velay_core::EntityId> {
+    let buttons = world.view::<velay_core::UiButton>();
+    buttons.iter().find(|(_, b)| b.enabled && b.choices.iter().any(|c| c.action == action)).map(|(e, _)| e)
+}
+
 /// The host's requests for events after `since` (with `buttons`, a `ui_click` taps lightly; the game's own
 /// `haptic` events carry a style), the words to say to a player with a screen reader (`announce {text}`),
 /// the store's own request for a rating (`request_review {}`) and the pages the game asks to open (`open_url`), and the last
-/// tick seen.
-pub fn haptic_requests(ev: &velay_sim::Events, since: u64, buttons: bool) -> (Vec<serde_json::Value>, u64) {
+/// tick seen. An event already stamped with a tick after `now` (`emit_next`) waits for it, as others
+/// may still happen on that tick.
+pub fn haptic_requests(ev: &velay_sim::Events, since: u64, now: u64, buttons: bool) -> (Vec<serde_json::Value>, u64) {
     let mut taps = Vec::new();
     let mut last = since;
-    for e in ev.since(since + 1) {
+    for e in ev.since(since + 1).filter(|e| e.tick <= now) {
         last = last.max(e.tick);
         match e.kind.as_str() {
             "ui_click" if buttons => taps.push(serde_json::json!({"type": "haptic", "style": "light"})),
@@ -751,14 +762,16 @@ pub unsafe fn accessibility_scroll_raw(h: *mut c_void, x: f32, y: f32) -> u32 {
 ///
 /// # Safety
 /// `h` is null or a live handle; `action` is null or a NUL-terminated string.
-pub unsafe fn accessibility_choose_raw(h: *mut c_void, entity: u64, action: *const c_char) {
+pub unsafe fn accessibility_choose_raw(h: *mut c_void, action: *const c_char) -> u32 {
     if action.is_null() {
-        return;
+        return 0;
     }
     // SAFETY: caller guarantee.
     let action = unsafe { std::ffi::CStr::from_ptr(action) }.to_string_lossy();
+    let mut took = false;
     // SAFETY: caller guarantee; null is ignored.
-    unsafe { with(h, |e| e.accessibility_choose(entity, &action)) }
+    unsafe { with(h, |e| took = e.accessibility_choose(&action)) };
+    took as u32
 }
 
 /// C entry: [`Embedded::accessibility`]. The string stays valid until the next call.
@@ -854,6 +867,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_screen_readers_choice_finds_its_button_after_a_rebuild() {
+        use velay_core::{UiButton, UiChoice, World};
+        let copy = UiChoice { label: "Copy".into(), action: "copy:3".into() };
+        let button = |enabled| UiButton { enabled, choices: vec![copy.clone()], ..Default::default() };
+        let mut w = World::new();
+        let old = w.spawn();
+        w.insert(old, button(true));
+        assert_eq!(offering(&w, "copy:3"), Some(old));
+        // The screen was built again: another button offers it now.
+        w.despawn(old);
+        let new = w.spawn();
+        w.insert(new, button(true));
+        assert_eq!(offering(&w, "copy:3"), Some(new));
+        assert_eq!(offering(&w, "copy:4"), None);
+        w.insert(new, button(false));
+        assert_eq!(offering(&w, "copy:3"), None, "not while it is off");
+    }
+
+    #[test]
     fn clicks_tap_the_haptics_once() {
         let mut ev = velay_sim::Events::default();
         let at = |tick, kind: &str, data| velay_sim::Event { tick, kind: kind.into(), entity: None, name: None, data };
@@ -866,7 +898,7 @@ mod tests {
         ev.events.push_back(at(5, "request_review", serde_json::json!({})));
         ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "https://velay.dev"})));
         ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "file:///etc/passwd"})));
-        let (taps, last) = haptic_requests(&ev, 0, true);
+        let (taps, last) = haptic_requests(&ev, 0, 5, true);
         assert_eq!(
             taps,
             vec![
@@ -879,7 +911,15 @@ mod tests {
             ]
         );
         assert_eq!(last, 5);
-        assert!(haptic_requests(&ev, last, true).0.is_empty(), "each event taps once");
-        assert_eq!(haptic_requests(&ev, 0, false).0, taps[1..], "without the buttons' taps, only the game's own");
+        assert!(haptic_requests(&ev, last, 5, true).0.is_empty(), "each event taps once");
+        // One stamped for the next tick waits for it, and what else happens on that tick isn't missed.
+        ev.events.push_back(at(6, "ui_click", serde_json::json!({"action": "reward"})));
+        let (none, last) = haptic_requests(&ev, last, 5, true);
+        assert!(none.is_empty());
+        ev.events.push_back(at(6, "announce", serde_json::json!({"text": "Badge earned"})));
+        let (both, _) = haptic_requests(&ev, last, 6, true);
+        assert_eq!(both.len(), 2, "{both:?}");
+        ev.events.truncate(ev.events.len() - 2);
+        assert_eq!(haptic_requests(&ev, 0, 5, false).0, taps[1..], "without the buttons' taps, only the game's own");
     }
 }

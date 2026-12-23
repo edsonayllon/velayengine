@@ -147,6 +147,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.window = window
         #if targetEnvironment(macCatalyst)
         windowScene.sizeRestrictions?.minimumSize = CGSize(width: 480, height: 600)
+        #elseif os(iOS)
+        // An iPad's window may be made as small as the smallest phone, no smaller.
+        windowScene.sizeRestrictions?.minimumSize = CGSize(width: 320, height: 480)
         #endif
     }
 
@@ -406,7 +409,13 @@ final class GameView: UIView {
     /// The margins the camera island, the rounded corners and the home indicator take, in pixels:
     /// the game draws to the edges and keeps what is read or touched inside them.
     private func sendSafeArea() {
-        let i = safeAreaInsets
+        var i = safeAreaInsets
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        // An iPad window's own buttons stand in its top corner, below the safe area's edge.
+        if #available(iOS 26.0, *), traitCollection.userInterfaceIdiom == .pad {
+            i = edgeInsets(for: .safeArea(cornerAdaptation: .vertical))
+        }
+        #endif
         velay_embed_set_safe_area(game, Float(i.top * scale), Float(i.right * scale), Float(i.bottom * scale), Float(i.left * scale))
         velay_embed_set_points(game, Float(bounds.width), Float(bounds.height))
         sendFold()
@@ -1130,17 +1139,17 @@ func velayAccessibilityElements(in view: UIView, game: UnsafeMutableRawPointer?,
         e.accessibilityTraits = (item["role"] as? String) == "button" ? .button : .staticText
         if item["enabled"] as? Bool == false { e.accessibilityTraits.insert(.notEnabled) }
         if item["selected"] as? Bool == true { e.accessibilityTraits.insert(.selected) }
-        if let choices = item["choices"] as? [[String: String]], let id = (item["entity"] as? NSNumber)?.uint64Value {
+        if let choices = item["choices"] as? [[String: String]] {
             e.accessibilityCustomActions = choices.compactMap { c in
                 guard let label = c["label"], let action = c["action"] else { return nil }
                 return UIAccessibilityCustomAction(name: label) { _ in
-                    let choose = { (g: UnsafeMutableRawPointer?) in velay_embed_accessibility_choose(g, id, action) }
+                    var took = false
                     #if os(visionOS)
-                    VelayGame.shared.with(choose)
+                    VelayGame.shared.with { took = velay_embed_accessibility_choose($0, action) != 0 }
                     #else
-                    choose(game)
+                    took = velay_embed_accessibility_choose(game, action) != 0
                     #endif
-                    return true
+                    return took
                 }
             }
         }
@@ -1587,7 +1596,7 @@ void velay_embed_pen_tap(void *game);
 void velay_embed_set_active(void *game, uint32_t active);
 const char *velay_embed_accessibility(void *game, float scale);
 uint32_t velay_embed_accessibility_scroll(void *game, float x, float y);
-void velay_embed_accessibility_choose(void *game, uint64_t entity, const char *action);
+uint32_t velay_embed_accessibility_choose(void *game, const char *action);
 int velay_embed_render_eye(void *game, void *texture, const float *eye, float left, float right, float top,
                            float bottom, uint32_t width, uint32_t height, uint32_t pixel_format);
 "#;
