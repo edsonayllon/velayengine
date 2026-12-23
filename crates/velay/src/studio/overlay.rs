@@ -85,7 +85,7 @@ pub struct State {
     pub speak: bool,
     /// How far sphere and bar have travelled to their hands-free places, 0..1, already eased.
     pub hands: f32,
-    /// The text bar was clicked: it shows a caret and a topaz edge until a click elsewhere.
+    /// The text bar was clicked: it shows a caret and a gold edge until a click elsewhere.
     pub focused: bool,
     /// The bar's text is all selected (⌘A): drawn on the selection, with no caret.
     pub selected: bool,
@@ -179,7 +179,7 @@ pub enum Action {
     ToggleTuck,
 }
 
-/// Width of the history panel, in UI units.
+/// Width of the history panel beside the game, in points. In a compact window it takes the width.
 pub const PANEL_W: f32 = 380.0;
 
 /// The studio's glass is always night: it stands over the person's game.
@@ -235,7 +235,8 @@ impl B<'_> {
     fn button(&mut self, parent: Option<EntityId>, rect: [f32; 4], text: &str, primary: bool, z: i32, a: Action) {
         let rect = [rect[0], rect[1] + self.sink(a), rect[2], rect[3]];
         let lit = self.lit(a);
-        let e = look::button(self.world, parent, &T, look::Button { rect, text, primary, lit, z });
+        let e =
+            look::button(self.world, parent, &T, look::Button { rect, text, primary, lit, alone: parent.is_none(), z });
         self.act(e, a);
     }
     /// One option of a choice (a model, an effort): capsule `rect` in `parent`, `chosen` or not.
@@ -260,26 +261,28 @@ impl B<'_> {
         self.world.insert(e, UiText { z, ..look::text(text, CONTROL, SMALL, ink) });
         self.act(e, a);
     }
-    /// A plate: the surface that holds words over a game. Near solid, with a rim and a soft
-    /// shadow. `edge` is its rim's colour (topaz where the person's attention is).
-    fn plate(&mut self, rect: [f32; 4], radius: f32, edge: Rgba, opacity: f32, z: i32) -> EntityId {
+    /// A plate: the surface that holds words over a game. Glass with a hairline round it and
+    /// a soft shadow. `gilt` (0..1) turns the hairline to gold, where the person is.
+    fn plate(&mut self, rect: [f32; 4], radius: f32, gilt: f32, opacity: f32, z: i32) -> EntityId {
         if opacity >= 1.0 {
             look::rest_shadow(self.world, &T, rect, radius, z - 1);
         }
         self.panel(
             None,
-            UiPanel {
-                anchor: UiAnchor::TopLeft,
-                offset: [rect[0], rect[1]],
-                size: [rect[2], rect[3]],
-                color: T.plate,
-                corner_radius: radius,
-                border_width: 1.0,
-                border_color: edge,
-                opacity,
-                z,
-                ..Default::default()
-            },
+            look::glass(
+                UiPanel {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [rect[0], rect[1]],
+                    size: [rect[2], rect[3]],
+                    color: T.plate,
+                    corner_radius: radius,
+                    opacity,
+                    z,
+                    ..Default::default()
+                },
+                &T,
+                gilt,
+            ),
         )
     }
 }
@@ -336,10 +339,14 @@ fn sphere(b: &mut B, st: &State, cx: f32, cy: f32, d: f32, z: i32) -> EntityId {
     body
 }
 
-/// The sphere's body over a game, and the room its halo takes in the bottom-left corner. The bar
+/// The sphere's body over a game: shorter than the bar beside it, and small enough that its halo
+/// ends inside the window ([`EDGE`] below the bar). Then the room its halo takes in the bottom-left corner. The bar
 /// keeps clear of that much on both sides, so it stays centred.
-const ORB_SMALL: f32 = 56.0;
+const ORB_SMALL: f32 = 44.0;
 const ORB_COLUMN: f32 = 144.0;
+/// The height of the row the small sphere sits in, along the foot: the bar's own, on one line, so
+/// the two are level.
+const ORB_LINE: f32 = BAR_LINE;
 
 /// One thing the sphere is thinking: the words, their ink, how opaque the bubble is, and how far
 /// it has arrived (0..1; it rises the last few units as it appears).
@@ -352,9 +359,9 @@ struct Thought<'a> {
 
 /// What the helper says and is doing, drawn as thoughts rising from the sphere at `orb` (its
 /// centre): a trail of two small dots from its top, then one bubble per thought, the first
-/// nearest the sphere. Returns the top of the stack and its right edge, so nothing else is
+/// nearest the sphere. They stay above `over`, the top of a bar grown tall. Returns the top of the stack and its right edge, so nothing else is
 /// placed on it.
-fn thoughts(b: &mut B, said: &[Thought], orb: [f32; 2], max_w: f32, centred: bool) -> Option<(f32, f32)> {
+fn thoughts(b: &mut B, said: &[Thought], orb: [f32; 2], max_w: f32, over: f32, centred: bool) -> Option<(f32, f32)> {
     if said.is_empty() {
         return None;
     }
@@ -373,20 +380,20 @@ fn thoughts(b: &mut B, said: &[Thought], orb: [f32; 2], max_w: f32, centred: boo
         );
     }
     let x = orb[0] - ORB_SMALL * 0.5;
-    let (mut bottom, mut right) = (top - 40.0, x);
+    let (mut bottom, mut right) = ((top - 40.0).min(over), x);
     for th in said {
-        let mut t = label(th.text, VOICE, LARGE, th.ink, UiAlign::Left, UiAnchor::TopLeft);
+        let mut t = label(th.text, TEXT, BODY, th.ink, UiAlign::Left, UiAnchor::TopLeft);
         t.max_width = max_w - 32.0;
         t.line_height = 1.35;
         let [tw, th_h] = measure(&t);
-        let size = [tw + 32.0, th_h + 24.0];
+        let size = [tw + 32.0, th_h + 20.0];
         // Arriving, a thought rises the last few units from the sphere and comes clear.
         let rise = (1.0 - look::ease_out(th.arrive)) * 12.0;
         let x = if centred { orb[0] - size[0] * 0.5 } else { x };
         let rect = [x, bottom - size[1] + rise, size[0], size[1]];
         let opacity = th.opacity * look::ease_out(th.arrive);
-        let bubble = b.plate(rect, R_SHEET.min(size[1] * 0.5), T.rim, opacity, 118);
-        t.offset = [16.0, 12.0];
+        let bubble = b.plate(rect, R_SHEET.min(size[1] * 0.5), 0.0, opacity, 118);
+        t.offset = [16.0, 10.0];
         t.z = 119;
         b.text(Some(bubble), t);
         right = right.max(x + size[0]);
@@ -396,33 +403,82 @@ fn thoughts(b: &mut B, said: &[Thought], orb: [f32; 2], max_w: f32, centred: boo
 }
 
 /// The text bar's font size, and its line spacing as a multiple of it.
-const BAR_FONT: f32 = LARGE;
-const BAR_LINE_HEIGHT: f32 = 1.3;
-/// The most lines the bar grows to. Past this it shows the end of the text, where the caret is.
+const BAR_FONT: f32 = BODY;
+const BAR_LINE_HEIGHT: f32 = 1.4;
+/// The most lines the bar grows to, and in a short window. Past this it shows the end of the
+/// text, where the caret is.
 const BAR_MAX_LINES: usize = 5;
+const BAR_MAX_LINES_SHORT: usize = 3;
 
-/// The space around the bar's text, the size of the buttons under it and their inset.
-const BAR_PAD: f32 = 16.0;
+/// The space around the bar's text, the size of its buttons and their inset, and the gap between
+/// two of them. The buttons are bare glyphs, so they need no more room than that to stay apart.
+const BAR_PAD: f32 = 18.0;
 const BAR_BUTTON: f32 = BUTTON;
-const BAR_INSET: f32 = 12.0;
+const BAR_INSET: f32 = 10.0;
+const BAR_GAP: f32 = 4.0;
+/// The least room for words beside the controls. With less, they take a row of their own.
+const BAR_WORDS: f32 = 200.0;
 
-/// The bar's height with `lines` lines of text: the text, then the row of controls under it.
-fn bar_height(lines: usize) -> f32 {
-    BAR_PAD + lines as f32 * BAR_FONT * BAR_LINE_HEIGHT + 4.0 + BAR_BUTTON + BAR_INSET
+/// The bar on one line: a control and the space round it.
+const BAR_LINE: f32 = BAR_BUTTON + 2.0 * BAR_INSET;
+
+/// What the bar shows and how it's arranged.
+struct Bar {
+    lines: Vec<String>,
+    ink: Rgba,
+    /// The words share the controls' row. They do while they fit on it; longer, or with something
+    /// pointed at riding along, they take the width above it and the bar grows upward.
+    one_row: bool,
+    /// Where the words start.
+    text_x: f32,
 }
 
-/// What a bar `w` wide shows, wrapped into lines, and its colour. Typed words are never cut off:
-/// they wrap, and the bar grows a line at a time to hold them.
-fn bar_text(st: &State, w: f32) -> (Vec<String>, Rgba) {
-    if st.input.is_empty() && !st.focused {
-        return (vec!["Ask for anything".to_string()], T.text3());
+impl Bar {
+    fn height(&self) -> f32 {
+        if self.one_row {
+            BAR_LINE
+        } else {
+            BAR_PAD + self.lines.len() as f32 * BAR_FONT * BAR_LINE_HEIGHT + 6.0 + BAR_BUTTON + BAR_INSET
+        }
     }
-    let room = w - BAR_PAD * 2.0 - 4.0;
+}
+
+/// How wide the bar's controls are at its left end (the small sphere in `lone`, History and the
+/// eye unless it's `in_panel`) and at its right (the mind, the speaker, the microphone, Send).
+fn bar_ends(st: &State, in_panel: bool, lone: bool) -> [f32; 2] {
+    let step = BAR_BUTTON + BAR_GAP;
+    let left = lone as u32 + if in_panel { 0 } else { 1 + st.has_game as u32 };
+    let mind = button_w(&st.mind.label(), BUTTON_S, 0.0) + BAR_GAP;
+    [BAR_INSET + left as f32 * step, BAR_INSET + 3.0 * step + mind]
+}
+
+/// What a bar `w` wide shows, wrapped into lines, and how it's arranged. Typed words are never
+/// cut off: they wrap, and the bar grows a line at a time to hold them, up to `most`.
+fn bar_form(st: &State, w: f32, most: usize, in_panel: bool, lone: bool) -> Bar {
+    let [left, right] = bar_ends(st, in_panel, lone);
+    // Beside a glyph the words need a little air; at the bar's own edge, its padding.
+    let text_x = if left > BAR_INSET { left + 8.0 } else { BAR_PAD };
+    let beside = w - text_x - right - 8.0;
+    if beside >= BAR_WORDS && st.pointing.is_none() {
+        let (lines, ink) = bar_text(st, beside, most);
+        if lines.len() == 1 {
+            return Bar { lines, ink, one_row: true, text_x };
+        }
+    }
+    let (lines, ink) = bar_text(st, w - BAR_PAD * 2.0 - 4.0, most);
+    Bar { lines, ink, one_row: false, text_x: BAR_PAD }
+}
+
+/// The bar's words wrapped into `room`, and their colour.
+fn bar_text(st: &State, room: f32, most: usize) -> (Vec<String>, Rgba) {
+    if st.input.is_empty() && !st.focused {
+        return (vec!["Ask for anything".to_string()], T.text2());
+    }
     // Selected, the text sits on the selection and the caret steps aside, as everywhere on a Mac.
     if st.selected {
         let mut lines = wrap(&st.input, BAR_FONT, room);
-        if lines.len() > BAR_MAX_LINES {
-            lines.drain(..lines.len() - BAR_MAX_LINES);
+        if lines.len() > most {
+            lines.drain(..lines.len() - most);
             lines[0].insert(0, '…');
         }
         return (lines, T.ink);
@@ -436,8 +492,8 @@ fn bar_text(st: &State, w: f32) -> (Vec<String>, Rgba) {
         last.pop();
         last.push(' ');
     }
-    if lines.len() > BAR_MAX_LINES {
-        lines.drain(..lines.len() - BAR_MAX_LINES);
+    if lines.len() > most {
+        lines.drain(..lines.len() - most);
         lines[0].insert(0, '…');
     }
     (lines, T.ink)
@@ -475,20 +531,18 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
     lines
 }
 
-/// A round control in the bar's row, `right` units in from the bar's right edge: glass, or
-/// `fill` when it has one, with a rim that turns topaz under the pointer. It sinks when pressed.
-fn round(b: &mut B, bar: EntityId, right: f32, fill: Option<Rgba>, edge: Rgba, a: Action) -> EntityId {
+/// A control in the bar's row, its left edge at `x` in the bar and its top at `y`: a bare glyph,
+/// with a disc under it only while the pointer is on it. It sinks when pressed.
+fn bar_control(b: &mut B, bar: EntityId, [x, y]: [f32; 2], w: f32, a: Action) -> EntityId {
     let lit = b.lit(a);
     let e = b.panel(
         Some(bar),
         UiPanel {
-            anchor: UiAnchor::BottomRight,
-            offset: [-right, -BAR_INSET + b.sink(a)],
-            size: [BAR_BUTTON, BAR_BUTTON],
-            color: fill.unwrap_or(mix(T.glass, T.glass_hover, lit)),
+            anchor: UiAnchor::TopLeft,
+            offset: [x, y + b.sink(a)],
+            size: [w, BAR_BUTTON],
+            color: alpha(T.ink, 0.10 * lit),
             corner_radius: BAR_BUTTON * 0.5,
-            border_width: 1.0,
-            border_color: mix(edge, alpha(T.topaz, 0.6), lit),
             z: 97,
             ..Default::default()
         },
@@ -497,28 +551,30 @@ fn round(b: &mut B, bar: EntityId, right: f32, fill: Option<Rgba>, edge: Rgba, a
     e
 }
 
-/// The text bar, a rounded plate: the person's words (or a placeholder) across the top, and
-/// under them a row of controls that never move: History and what's being pointed at on the
-/// left, the microphone and Send on the right. Its lower edge sits at `bottom`; it grows upward
-/// a line at a time with what's typed. In chat mode, where there is no sphere on screen, a small
-/// one sits at the head of the row, so the mind's state is always somewhere to be seen.
-fn bar(b: &mut B, st: &State, x: f32, bottom: f32, w: f32, in_panel: bool) {
-    let (lines, color) = bar_text(st, w);
-    let h = bar_height(lines.len());
-    // Topaz where the caret is: the edge says the bar has the person's attention.
-    let edge = if st.focused { T.topaz } else { T.rim };
-    let bar = b.plate([x, bottom - h, w, h], R_SHEET, edge, 1.0, 95);
-    b.act(bar, Action::Input);
+/// The text bar, a rounded plate: one calm line, with the person's words (or a placeholder)
+/// between History on the left and the mind, the speaker, the microphone and Send on the right.
+/// The controls are bare glyphs, so the words are the only thing in it that speaks, and Send is
+/// gold once there is something to send. Its lower edge sits at `bottom` and its controls never
+/// move; longer words take the width above them, and it grows upward a line at a time. Where there
+/// is no sphere on screen (`lone`: chat mode, or the history over a compact window) a small one
+/// sits at the head of the row, so the mind's state is always somewhere to be seen.
+fn bar(b: &mut B, st: &State, [x, bottom, w]: [f32; 3], most: usize, in_panel: bool, lone: bool) {
+    let form = bar_form(st, w, most, in_panel, lone);
+    let h = form.height();
     let line_h = BAR_FONT * BAR_LINE_HEIGHT;
+    let text_y = if form.one_row { (h - line_h) * 0.5 } else { BAR_PAD };
+    // Gold where the caret is: the edge says the bar has the person's attention.
+    let bar = b.plate([x, bottom - h, w, h], R_SHEET, if st.focused { 1.0 } else { 0.0 }, 1.0, 95);
+    b.act(bar, Action::Input);
     if st.selected {
         // Under the words (spawned first, at their depth), one band per line, as wide as it is.
-        for (i, l) in lines.iter().enumerate() {
+        for (i, l) in form.lines.iter().enumerate() {
             let lw = measure(&look::text(l, TEXT, BAR_FONT, [1.0; 4]))[0];
             b.panel(
                 Some(bar),
                 UiPanel {
                     anchor: UiAnchor::TopLeft,
-                    offset: [BAR_PAD, BAR_PAD + i as f32 * line_h],
+                    offset: [form.text_x - 2.0, text_y + i as f32 * line_h],
                     size: [lw + 4.0, line_h],
                     color: T.selection(),
                     corner_radius: 4.0,
@@ -528,216 +584,106 @@ fn bar(b: &mut B, st: &State, x: f32, bottom: f32, w: f32, in_panel: bool) {
             );
         }
     }
-    let mut t = label(&lines.join("\n"), TEXT, BAR_FONT, color, UiAlign::Left, UiAnchor::TopLeft);
+    let mut t = label(&form.lines.join("\n"), TEXT, BAR_FONT, form.ink, UiAlign::Left, UiAnchor::TopLeft);
     t.line_height = BAR_LINE_HEIGHT;
-    t.offset = [BAR_PAD + 2.0, BAR_PAD];
+    t.offset = [form.text_x, text_y];
     t.z = 96;
     b.text(Some(bar), t);
 
     // The row's left end.
     let row_y = h - BAR_INSET - BAR_BUTTON; // the row's top, in the bar
+    let step = BAR_BUTTON + BAR_GAP;
     let mut at = BAR_INSET;
-    if st.mode == Mode::Chat {
+    if lone {
         let d = 18.0;
         sphere(b, st, x + at + BAR_BUTTON * 0.5, bottom - BAR_INSET - BAR_BUTTON * 0.5, d, 99);
-        at += BAR_BUTTON + 4.0;
+        at += step;
     }
     if !in_panel {
         // History: a clock (what was made, step by step). An icon; pressing it says the rest.
-        let a = Action::ToggleHistory;
-        let (fill, rim, _) = look::button_colors(&T, false, b.lit(a));
-        let clock = b.panel(
-            Some(bar),
-            UiPanel {
-                anchor: UiAnchor::TopLeft,
-                offset: [at, row_y + b.sink(a)],
-                size: [BAR_BUTTON, BAR_BUTTON],
-                color: fill,
-                corner_radius: BAR_BUTTON * 0.5,
-                border_width: 1.0,
-                border_color: rim,
-                z: 97,
-                ..Default::default()
-            },
-        );
-        b.act(clock, a);
-        clock_glyph(b, clock);
-        at += BAR_BUTTON + 8.0;
+        let clock = bar_control(b, bar, [at, row_y], BAR_BUTTON, Action::ToggleHistory);
+        icon(b, clock, "clock", T.text2());
+        at += step;
         // Beside History, which also changes the view: hide the bar, so the game has the window
         // (for a person talking to their agent elsewhere). It folds away as hands-free does.
         if st.has_game {
-            let a = Action::ToggleTuck;
-            let (fill, rim, _) = look::button_colors(&T, false, b.lit(a));
-            let eye = b.panel(
-                Some(bar),
-                UiPanel {
-                    anchor: UiAnchor::TopLeft,
-                    offset: [at, row_y + b.sink(a)],
-                    size: [BAR_BUTTON, BAR_BUTTON],
-                    color: fill,
-                    corner_radius: BAR_BUTTON * 0.5,
-                    border_width: 1.0,
-                    border_color: rim,
-                    z: 97,
-                    ..Default::default()
-                },
-            );
-            b.act(eye, a);
-            eye_glyph(b, eye);
-            at += BAR_BUTTON + 8.0;
+            let eye = bar_control(b, bar, [at, row_y], BAR_BUTTON, Action::ToggleTuck);
+            icon(b, eye, "eye", T.text2());
+            at += step;
         }
     }
-    // The mind, left of the microphone: which model works and how hard it thinks. Its right edge
-    // is fixed, so it grows leftward when the words change and the round buttons never move.
-    let mind = st.mind.label();
-    let mind_w = button_w(&mind, BUTTON_S, 0.0);
-    let mind_x = w - BAR_INSET - 3.0 * (BAR_BUTTON + 8.0) - mind_w;
-    b.button(
-        Some(bar),
-        [mind_x, row_y + (BAR_BUTTON - BUTTON_S) * 0.5, mind_w, BUTTON_S],
-        &mind,
-        false,
-        97,
-        Action::ToggleMind,
-    );
-    if let Some(p) = &st.pointing {
-        pointing_chip(b, Some(bar), [at, row_y + (BAR_BUTTON - BUTTON_S) * 0.5], p, mind_x - at - 8.0);
-    }
-
-    // Send, at the right end: the filled capsule once there are words to send.
+    // The right end, from the edge in. Send: gold once there are words to send, and until then as
+    // quiet as the rest.
     let ready = !st.input.trim().is_empty();
-    let lit = b.lit(Action::Send);
-    let fill = ready.then(|| mix(T.primary_fill, T.primary_hover, lit));
-    let send = round(b, bar, BAR_INSET, fill, if ready { [0.0; 4] } else { T.rim }, Action::Send);
+    let mut right = w - BAR_INSET - BAR_BUTTON;
+    let send = bar_control(b, bar, [right, row_y], BAR_BUTTON, Action::Send);
+    if ready {
+        let lit = b.lit(Action::Send);
+        let flat = b.world.get::<UiPanel>(send).unwrap_or_default();
+        b.world.insert(send, look::molten(flat, &T, lit));
+    }
     let ink = if ready { T.primary_text } else { T.text3() };
-    let mut arrow = label("↑", CONTROL, LARGE, ink, UiAlign::Center, UiAnchor::Center);
-    arrow.z = 98;
-    b.text(Some(send), arrow);
+    icon(b, send, "send", ink);
     // The microphone, beside it. Nothing listens until it's pressed, and pressing it is the way
     // into hands-free, where this bar steps aside: so here it is always at rest.
-    let mic = round(b, bar, BAR_INSET + BAR_BUTTON + 8.0, None, T.rim, Action::ToggleListen);
-    mic_glyph(b, mic);
+    right -= step;
+    let mic = bar_control(b, bar, [right, row_y], BAR_BUTTON, Action::ToggleListen);
+    icon(b, mic, "mic", T.text2());
     // The speaker, beside that: whether Velay says its replies aloud.
-    let speaker = round(b, bar, BAR_INSET + 2.0 * (BAR_BUTTON + 8.0), None, T.rim, Action::ToggleSpeak);
-    speaker_glyph(b, speaker, st.speak);
-}
-
-/// One flat shape of a glyph, centred in the round button `on` and offset from its centre. The
-/// glyphs are drawn on a 38-unit button and scale with it.
-fn shape(b: &mut B, on: EntityId, size: [f32; 2], offset: [f32; 2], radius: f32, ink: Rgba) {
-    let u = BAR_BUTTON / 38.0;
-    b.panel(
-        Some(on),
-        UiPanel {
-            anchor: UiAnchor::Center,
-            offset: [offset[0] * u, offset[1] * u],
-            size: [size[0] * u, size[1] * u],
-            color: ink,
-            corner_radius: radius * u,
-            z: 98,
-            ..Default::default()
-        },
-    );
-}
-
-/// The microphone: the capsule, its stem and its foot.
-fn mic_glyph(b: &mut B, on: EntityId) {
-    for (size, y, radius) in [([9.0, 15.0], -4.0, 4.5), ([2.0, 6.0], 7.5, 0.0), ([11.0, 2.0], 11.0, 1.0)] {
-        shape(b, on, size, [0.0, y], radius, T.text2());
+    right -= step;
+    let speaker = bar_control(b, bar, [right, row_y], BAR_BUTTON, Action::ToggleSpeak);
+    // The shape says whether it speaks, not the ink alone.
+    icon(b, speaker, if st.speak { "speaker" } else { "speaker-off" }, if st.speak { T.ink } else { T.text2() });
+    // The mind, left of those: which model works and how hard it thinks. Its right edge is fixed,
+    // so it grows leftward when the words change and the glyphs never move.
+    let mind = st.mind.label();
+    let mind_w = button_w(&mind, BUTTON_S, 0.0);
+    right -= mind_w + BAR_GAP;
+    let chip = bar_control(b, bar, [right, row_y], mind_w, Action::ToggleMind);
+    b.world.insert(chip, UiText { z: 98, ..look::text(&mind, CONTROL, SMALL, T.text2()) });
+    if let Some(p) = &st.pointing {
+        pointing_chip(b, Some(bar), [at + 4.0, row_y + (BAR_BUTTON - BUTTON_S) * 0.5], p, right - at - 12.0);
     }
 }
 
-/// The speaker: its body and cone, then two bars of sound while it speaks, or a cross while it's
-/// silent. The shape says which, not the colour alone.
-fn speaker_glyph(b: &mut B, on: EntityId, speaks: bool) {
-    let ink = if speaks { T.ink } else { T.text2() };
-    shape(b, on, [4.0, 6.0], [-7.0, 0.0], 1.0, ink);
-    shape(b, on, [4.0, 13.0], [-3.0, 0.0], 1.5, ink);
-    if speaks {
-        shape(b, on, [2.0, 6.0], [2.5, 0.0], 1.0, ink);
-        shape(b, on, [2.0, 12.0], [6.5, 0.0], 1.0, ink);
-    } else {
-        let mut x = label("×", CONTROL, SMALL, ink, UiAlign::Center, UiAnchor::Center);
-        x.offset = [5.5, -1.0];
-        x.z = 98;
-        b.text(Some(on), x);
-    }
-}
+/// The studio's icons: where its renderer finds each (`Studio::open` puts the bytes there), and
+/// its picture. They are one family, drawn on a 24-unit square with one 1.5-unit stroke and round
+/// ends, white to be tinted, so no control is heavier than its neighbour.
+pub const ICONS: [(&str, &[u8]); 7] = [
+    ("velay/icons/clock.png", include_bytes!("../../assets/icons/clock.png")),
+    ("velay/icons/eye.png", include_bytes!("../../assets/icons/eye.png")),
+    ("velay/icons/keyboard.png", include_bytes!("../../assets/icons/keyboard.png")),
+    ("velay/icons/mic.png", include_bytes!("../../assets/icons/mic.png")),
+    ("velay/icons/send.png", include_bytes!("../../assets/icons/send.png")),
+    ("velay/icons/speaker.png", include_bytes!("../../assets/icons/speaker.png")),
+    ("velay/icons/speaker-off.png", include_bytes!("../../assets/icons/speaker-off.png")),
+];
+/// An icon's square.
+const ICON: f32 = 22.0;
 
-/// The clock: its face and two hands. Opens the history.
-fn clock_glyph(b: &mut B, on: EntityId) {
-    let u = BAR_BUTTON / 38.0;
-    b.panel(
+/// The icon called `name` in [`ICONS`], in the middle of the control `on`.
+fn icon(b: &mut B, on: EntityId, name: &str, ink: Rgba) {
+    b.image(
         Some(on),
-        UiPanel {
+        UiImage {
+            texture: format!("velay/icons/{name}.png"),
             anchor: UiAnchor::Center,
-            size: [18.0 * u, 18.0 * u],
-            color: [0.0; 4],
-            corner_radius: 9.0 * u,
-            border_width: 1.5,
-            border_color: T.text2(),
-            z: 98,
-            ..Default::default()
-        },
-    );
-    // The hands meet without overlapping (two flat shapes, side by side).
-    shape(b, on, [2.0, 5.5], [0.0, -3.9], 1.0, T.text2());
-    shape(b, on, [5.0, 2.0], [3.6, 0.0], 1.0, T.text2());
-}
-
-/// The studio's eye icon, as its renderer finds it (`Studio::open` puts the bytes there).
-pub const EYE_ICON: &str = "velay/icons/eye.png";
-/// The icon's picture: a pointed lens and a ring for the iris, white to be tinted.
-pub const EYE_PNG: &[u8] = include_bytes!("../../assets/icons/eye.png");
-
-/// The eye: a pointed lens and its iris (a picture, since its corners are points). Hides the bar.
-fn eye_glyph(b: &mut B, on: EntityId) {
-    let u = BAR_BUTTON / 38.0;
-    let e = b.world.spawn();
-    b.world.insert(e, velay_core::Parent { entity: on });
-    b.world.insert(
-        e,
-        velay_core::UiImage {
-            texture: EYE_ICON.into(),
-            anchor: UiAnchor::Center,
-            size: [22.0 * u, 15.8 * u],
-            tint: T.text2(),
+            size: [ICON, ICON],
+            tint: ink,
             z: 98,
             ..Default::default()
         },
     );
 }
 
-/// The keyboard: its outline, three keys and the space bar. The way back to typing.
-fn keyboard_glyph(b: &mut B, on: EntityId) {
-    let u = BAR_BUTTON / 38.0;
-    b.panel(
-        Some(on),
-        UiPanel {
-            anchor: UiAnchor::Center,
-            size: [20.0 * u, 14.0 * u],
-            color: [0.0; 4],
-            corner_radius: 3.5 * u,
-            border_width: 1.5,
-            border_color: T.text2(),
-            z: 98,
-            ..Default::default()
-        },
-    );
-    for x in [-5.0, 0.0, 5.0] {
-        shape(b, on, [2.0, 2.0], [x, -2.0], 0.5, T.text2());
-    }
-    shape(b, on, [9.0, 2.0], [0.0, 2.5], 1.0, T.text2());
-}
-
-/// What's pointed at, marked in topaz like the thing itself: it rides along with the person's
+/// What's pointed at, marked in gold like the thing itself: it rides along with the person's
 /// words, typed or spoken. A capsule at `at` in `parent` (or on the screen), `room` wide at most.
 fn pointing_chip(b: &mut B, parent: Option<EntityId>, at: [f32; 2], name: &str, room: f32) {
     let name = fit(name, CONTROL, SMALL, (room - 44.0).min(200.0));
     let mut l = label(&name, CONTROL, SMALL, T.ink, UiAlign::Left, UiAnchor::Left);
     l.offset = [32.0, 0.0];
     l.z = 98;
-    let mut arrow = label("→", CONTROL, BODY, T.topaz, UiAlign::Left, UiAnchor::Left);
+    let mut arrow = label("→", CONTROL, BODY, T.gold, UiAlign::Left, UiAnchor::Left);
     arrow.offset = [12.0, -1.0];
     arrow.z = 98;
     let chip = b.panel(
@@ -746,10 +692,10 @@ fn pointing_chip(b: &mut B, parent: Option<EntityId>, at: [f32; 2], name: &str, 
             anchor: UiAnchor::TopLeft,
             offset: at,
             size: [measure(&l)[0] + 44.0, BUTTON_S],
-            color: alpha(T.topaz, 0.16),
+            color: alpha(T.gold, 0.16),
             corner_radius: BUTTON_S * 0.5,
             border_width: 1.0,
-            border_color: alpha(T.topaz, 0.6),
+            border_color: alpha(T.gold, 0.6),
             z: 97,
             ..Default::default()
         },
@@ -771,20 +717,22 @@ fn type_capsule(b: &mut B, cx: f32, cy: f32, a: Action) {
     let w = type_capsule_w();
     let rect = [cx - w * 0.5, cy - BAR_BUTTON * 0.5 + b.sink(a), w, BAR_BUTTON];
     look::rest_shadow(b.world, &T, rect, BAR_BUTTON * 0.5, 96);
-    let (fill, rim, _) = look::button_colors(&T, false, b.lit(a));
+    let (fill, _, _) = look::button_colors(&T, false, b.lit(a));
     let e = b.panel(
         None,
-        UiPanel {
-            anchor: UiAnchor::TopLeft,
-            offset: [rect[0], rect[1]],
-            size: [rect[2], rect[3]],
-            color: fill,
-            corner_radius: BAR_BUTTON * 0.5,
-            border_width: 1.0,
-            border_color: rim,
-            z: 97,
-            ..Default::default()
-        },
+        look::glass(
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [rect[0], rect[1]],
+                size: [rect[2], rect[3]],
+                color: fill,
+                corner_radius: BAR_BUTTON * 0.5,
+                z: 97,
+                ..Default::default()
+            },
+            &T,
+            0.0,
+        ),
     );
     b.act(e, a);
     let glyph = b.panel(
@@ -798,7 +746,7 @@ fn type_capsule(b: &mut B, cx: f32, cy: f32, a: Action) {
             ..Default::default()
         },
     );
-    keyboard_glyph(b, glyph);
+    icon(b, glyph, "keyboard", T.text2());
     l.offset = [40.0, 0.0];
     l.z = 98;
     b.text(Some(e), l);
@@ -816,17 +764,19 @@ fn folding_bar(b: &mut B, from: [f32; 4], to: [f32; 4], m: f32, a: Action) {
     look::rest_shadow(b.world, &T, rect, radius, 94);
     let e = b.panel(
         None,
-        UiPanel {
-            anchor: UiAnchor::TopLeft,
-            offset: [rect[0], rect[1]],
-            size: [rect[2], rect[3]],
-            color: mix(T.plate, glass, m),
-            corner_radius: radius,
-            border_width: 1.0,
-            border_color: T.rim,
-            z: 95,
-            ..Default::default()
-        },
+        look::glass(
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [rect[0], rect[1]],
+                size: [rect[2], rect[3]],
+                color: mix(T.plate, glass, m),
+                corner_radius: radius,
+                z: 95,
+                ..Default::default()
+            },
+            &T,
+            0.0,
+        ),
     );
     b.act(e, a);
 }
@@ -834,7 +784,7 @@ fn folding_bar(b: &mut B, from: [f32; 4], to: [f32; 4], m: f32, a: Action) {
 /// The sheet shown before the studio starts: each thing it needs, why, and a button that grants
 /// it. The system's own prompt appears only after the person presses **Allow**, so it never
 /// arrives unexplained.
-fn setup_sheet(b: &mut B, rows: &[SetupRow], uw: f32) {
+fn setup_sheet(b: &mut B, rows: &[SetupRow], [uw, uh]: [f32; 2]) {
     let (card_w, pad, btn_w) = (560.0_f32.min(uw - 48.0), 32.0, 136.0);
     let inner = card_w - pad * 2.0;
     let text_w = inner - btn_w - 24.0;
@@ -850,8 +800,8 @@ fn setup_sheet(b: &mut B, rows: &[SetupRow], uw: f32) {
     let head = 84.0; // the title and the line under it
     let card_h = pad + head + rows_h + 16.0 + BUTTON_L + pad;
     b.panel(None, UiPanel { size: [0.0, 0.0], color: look::SCRIM, z: 150, ..Default::default() });
-    let rect = [(uw - card_w) * 0.5, ((720.0 - card_h) * 0.5).max(16.0), card_w, card_h];
-    let card = b.plate(rect, R_SHEET, T.rim, 1.0, 151);
+    let rect = [(uw - card_w) * 0.5, ((uh - card_h) * 0.5).max(16.0), card_w, card_h];
+    let card = b.plate(rect, R_SHEET, 0.0, 1.0, 151);
     let put = |b: &mut B, mut t: UiText, x: f32, y: f32| {
         t.offset = [x, y];
         t.z = 152;
@@ -904,7 +854,7 @@ fn setup_sheet(b: &mut B, rows: &[SetupRow], uw: f32) {
 /// The Model sheet: which Claude works for the person and how hard it thinks. Each choice takes
 /// effect on a press and is kept for every world; the next request runs on it. Clicking off the
 /// sheet, Return or Escape closes it, and Done is the one filled capsule.
-fn mind_sheet(b: &mut B, mind: Mind, uw: f32) {
+fn mind_sheet(b: &mut B, mind: Mind, [uw, uh]: [f32; 2]) {
     let (card_w, pad) = (560.0_f32.min(uw - 48.0), 32.0);
     let inner = card_w - pad * 2.0;
     let note = |s: &str| {
@@ -922,8 +872,8 @@ fn mind_sheet(b: &mut B, mind: Mind, uw: f32) {
     let card_h = pad + head + heights.iter().sum::<f32>() + 32.0 * sections.len() as f32 + 16.0 + BUTTON_L + pad;
     let scrim = b.panel(None, UiPanel { size: [0.0, 0.0], color: look::SCRIM, z: 150, ..Default::default() });
     b.act(scrim, Action::CloseMind);
-    let rect = [(uw - card_w) * 0.5, ((720.0 - card_h) * 0.5).max(16.0), card_w, card_h];
-    let card = b.plate(rect, R_SHEET, T.rim, 1.0, 151);
+    let rect = [(uw - card_w) * 0.5, ((uh - card_h) * 0.5).max(16.0), card_w, card_h];
+    let card = b.plate(rect, R_SHEET, 0.0, 1.0, 151);
     // The card itself takes a click, so a press between its controls doesn't close it.
     b.act(card, Action::Input);
     let put = |b: &mut B, mut t: UiText, x: f32, y: f32| {
@@ -972,12 +922,12 @@ fn mind_sheet(b: &mut B, mind: Mind, uw: f32) {
 }
 
 /// The history panel: steps on the left, newest at the bottom next to the input, which docks
-/// under them at `dock_top`.
-fn history_panel(b: &mut B, rows: &[Row], dock_top: f32) {
+/// under them at `dock_top`. `width` is [`PANEL_W`], or the whole of a compact window.
+fn history_panel(b: &mut B, rows: &[Row], width: f32, dock_top: f32) {
     let p = b.panel(
         None,
         // Solid: the game is drawn beside the panel, not under it.
-        UiPanel { anchor: UiAnchor::TopLeft, size: [PANEL_W, 0.0], color: look::NIGHT, z: 80, ..Default::default() },
+        UiPanel { anchor: UiAnchor::TopLeft, size: [width, 0.0], color: look::NIGHT, z: 80, ..Default::default() },
     );
     // Its edge against the game.
     b.panel(
@@ -990,10 +940,10 @@ fn history_panel(b: &mut B, rows: &[Row], dock_top: f32) {
     b.text(Some(p), title);
     // The way out is always there; the timelapse only once there is something to play.
     let close_w = button_w("Close", BUTTON_S, 72.0);
-    b.button(Some(p), [PANEL_W - 16.0 - close_w, 20.0, close_w, BUTTON_S], "Close", false, 81, Action::ToggleHistory);
+    b.button(Some(p), [width - 16.0 - close_w, 20.0, close_w, BUTTON_S], "Close", false, 81, Action::ToggleHistory);
     if !rows.is_empty() {
         let tw = button_w("Timelapse", BUTTON_S, 0.0);
-        let rect = [PANEL_W - 16.0 - close_w - 8.0 - tw, 20.0, tw, BUTTON_S];
+        let rect = [width - 16.0 - close_w - 8.0 - tw, 20.0, tw, BUTTON_S];
         b.button(Some(p), rect, "Timelapse", false, 81, Action::Timelapse);
     }
     let (row_h, top) = (78.0_f32, 72.0);
@@ -1015,11 +965,11 @@ fn history_panel(b: &mut B, rows: &[Row], dock_top: f32) {
             UiPanel {
                 anchor: UiAnchor::TopLeft,
                 offset: [12.0, y],
-                size: [PANEL_W - 24.0, row_h - 8.0],
+                size: [width - 24.0, row_h - 8.0],
                 color: mix(T.card, T.card_hover, lit),
                 corner_radius: R_CARD,
                 border_width: 1.0,
-                border_color: mix(T.rim, alpha(T.topaz, 0.6), lit),
+                border_color: look::rim(&T, lit),
                 z: 81,
                 ..Default::default()
             },
@@ -1042,7 +992,7 @@ fn history_panel(b: &mut B, rows: &[Row], dock_top: f32) {
         } else {
             16.0
         };
-        let room = PANEL_W - 24.0 - text_x - 12.0;
+        let room = width - 24.0 - text_x - 12.0;
         let mut req = label(&fit(&row.request, TEXT, BODY, room), TEXT, BODY, T.ink, UiAlign::Left, UiAnchor::TopLeft);
         req.offset = [text_x, 13.0];
         req.z = 82;
@@ -1065,23 +1015,75 @@ fn history_panel(b: &mut B, rows: &[Row], dock_top: f32) {
     }
 }
 
-/// Spawns the overlay into `world` (a copy of the game world) for a `w`×`h` pixel window.
-/// Returns which entity triggers which action on a click.
+/// Spawns the overlay into `world` (a copy of the game world) for a window `w`×`h` points in
+/// size. Returns which entity triggers which action on a click.
+///
+/// The overlay is laid out in points, so a control is one size in any window. The game's UI
+/// shares the world and keeps its own unit (720 to the window's height, or what the game's
+/// `UiSettings` say), so what is spawned here is converted to that unit at the end.
 pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Action)> {
+    let first = world.next_id();
+    let (w, h) = (w.max(1.0), h.max(1.0));
+    let actions = lay_out(world, st, w, h);
+    in_the_games_units(world, first, h);
+    actions
+}
+
+/// Converts everything spawned since `first` from points to the unit `world`'s screen UI is laid
+/// out in, for a window `h` points tall, and undoes the game's own text scale.
+fn in_the_games_units(world: &mut World, first: EntityId, h: f32) {
+    let (units, text_scale) = match world.view::<velay_core::UiSettings>().values().first() {
+        Some(s) => (s.ui_height, s.text_scale.clamp(0.5, 4.0)),
+        None => (velay_ui::UI_HEIGHT, 1.0),
+    };
+    let units = if units.is_finite() && units >= 1.0 { units } else { velay_ui::UI_HEIGHT };
+    let k = units / h;
+    if k == 1.0 && text_scale == 1.0 {
+        return;
+    }
+    let two = |v: &mut [f32; 2]| *v = v.map(|x| x * k);
+    for id in first.0..world.next_id().0 {
+        let e = EntityId(id);
+        if let Some(p) = world.view_mut::<UiPanel>().get_mut(e) {
+            two(&mut p.offset);
+            two(&mut p.size);
+            p.corner_radius *= k;
+            p.border_width *= k;
+        }
+        if let Some(i) = world.view_mut::<UiImage>().get_mut(e) {
+            two(&mut i.offset);
+            two(&mut i.size);
+            i.corner_radius *= k;
+        }
+        if let Some(t) = world.view_mut::<UiText>().get_mut(e) {
+            two(&mut t.offset);
+            t.max_width *= k;
+            t.font_size *= k / text_scale;
+        }
+    }
+}
+
+/// The overlay itself, in points.
+fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Action)> {
     let mut b = B { world, actions: Vec::new(), touch: &st.touch };
-    let uw = w / h.max(1.0) * 720.0; // screen width in UI units
-    let panel_open = st.history.is_some();
+    let (compact, short) = (look::compact(uw), look::short(uh));
+    let most = if short { BAR_MAX_LINES_SHORT } else { BAR_MAX_LINES };
+    // In a compact window the history covers the game instead of standing beside it, and steps
+    // aside while there's a question only the person can answer.
+    let covering = compact && st.history.is_some() && st.question.is_none() && !st.playing;
+    let history = st.history.as_ref().filter(|_| !compact);
+    let panel_open = history.is_some();
     let left = if panel_open { PANEL_W } else { 0.0 };
     let cx = left + (uw - left) * 0.5;
 
     // Leave to ask for comes first, on its own: nothing else competes with it.
     if let Some(rows) = &st.setup {
-        setup_sheet(&mut b, rows, uw);
+        setup_sheet(&mut b, rows, [uw, uh]);
         return b.actions;
     }
     // The Model sheet, likewise on its own.
     if st.mind_open && !st.playing {
-        mind_sheet(&mut b, st.mind, uw);
+        mind_sheet(&mut b, st.mind, [uw, uh]);
         return b.actions;
     }
 
@@ -1089,7 +1091,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     // sphere and bar step aside, and only the way back stays. Play is the filled capsule while
     // playing is the person's next step; once they're typing or being asked something, that
     // takes the fill and Play waits in glass.
-    if st.has_game || st.playing {
+    if (st.has_game || st.playing) && !covering {
         let primary = !st.playing && !st.waiting && st.input.trim().is_empty() && st.question.is_none();
         let rect = [cx - 44.0, EDGE, 88.0, BUTTON];
         look::rest_shadow(b.world, &T, rect, BUTTON * 0.5, 119);
@@ -1104,9 +1106,13 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
         let back =
             b.panel(None, UiPanel { size: [0.0, 0.0], color: alpha(look::NIGHT, 0.96), z: 200, ..Default::default() });
         b.act(back, Action::CloseTimelapse);
+        // As large as fits under the title, whichever way the window is the tighter.
+        let (room_w, room_h) = (uw - 2.0 * EDGE, uh - 120.0);
+        let aspect = image::image_dimensions(img).map_or(16.0 / 9.0, |(w, h)| w as f32 / h.max(1) as f32);
+        let tall = room_h.min(room_w / aspect.max(0.01));
         b.image(
             Some(back),
-            UiImage { texture: img.display().to_string(), size: [0.0, 600.0], z: 201, ..Default::default() },
+            UiImage { texture: img.display().to_string(), size: [tall * aspect, tall], z: 201, ..Default::default() },
         );
         let mut t = label("How we got here", VOICE, HEADING, T.ink, UiAlign::Center, UiAnchor::Top);
         t.offset = [0.0, 16.0];
@@ -1127,35 +1133,64 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     let mode = if hands_free { Mode::Voice } else { st.mode };
     let companion = mode == Mode::Voice && st.has_game;
     let centred = mode == Mode::Chat && !st.has_game && st.question.is_none() && !panel_open;
-    let room = uw - left - if companion { ORB_COLUMN * 2.0 } else { 80.0 };
-    let bar_w = (if st.has_game { 720.0_f32 } else { 640.0 }).min(room);
-    let foot = 720.0 - EDGE;
-    let (bar_x, bar_bottom, bar_w) = if panel_open {
-        (16.0, 720.0 - 16.0, PANEL_W - 32.0)
-    } else if centred {
-        (cx - bar_w * 0.5, 408.0, bar_w)
-    } else {
-        (cx - bar_w * 0.5, foot, bar_w)
+    // In a compact window there isn't width to keep clear on both sides: the bar runs from the
+    // sphere to the far edge.
+    let slot = |companion: bool| {
+        let most = if st.has_game { 720.0_f32 } else { 640.0 };
+        if companion && compact {
+            (left + ORB_COLUMN, most.min(uw - left - ORB_COLUMN - EDGE))
+        } else {
+            let w = most.min(uw - left - if companion { ORB_COLUMN * 2.0 } else { 80.0 });
+            (cx - w * 0.5, w)
+        }
     };
-    let bar_top = bar_bottom - bar_height(bar_text(st, bar_w).0.len());
+    let (bar_x, bar_w) = slot(companion);
+    // The bar's lower edge in an empty world: a little under the middle.
+    let middle = (uh * 17.0 / 30.0).round();
+    let foot = uh - EDGE;
+    let (bar_x, bar_bottom, bar_w) = if panel_open {
+        (16.0, uh - 16.0, PANEL_W - 32.0)
+    } else if centred {
+        (bar_x, middle, bar_w)
+    } else {
+        (bar_x, foot, bar_w)
+    };
+    let bar_top = bar_bottom - bar_form(st, bar_w, most, panel_open, st.mode == Mode::Chat).height();
     // What everything over the game stays above. With the history open the bar is in the panel,
     // and the line a one-row bar would draw is kept, so nothing jumps when the panel opens.
-    let floor = if panel_open || centred || hands_free { foot - bar_height(1) } else { bar_top };
+    let floor = if panel_open || centred || hands_free { foot - ORB_LINE } else { bar_top };
     // The small sphere: in the corner beside the bar, or at the centre of the foot in hands-free.
     // It glides between the two (`hands`); everything else is already where it will be.
     let corner = left + ORB_COLUMN * 0.5;
     let fold = st.hands;
-    let orb = [corner + (cx - corner) * fold, foot - bar_height(1) * 0.5];
+    let orb = [corner + (cx - corner) * fold, foot - ORB_LINE * 0.5];
     // Where the bar folds to: the bottom-right corner, the sphere's corner mirrored. Sphere and
     // bar both shift right together, so the order on screen never swaps: the mind, then the words.
     let capsule = [uw - ORB_COLUMN * 0.5, orb[1]];
     let folding = st.hands > 0.0 && st.hands < 1.0 && !panel_open;
 
+    // History over a compact window: the steps and the bar, or in hands-free the sphere and the
+    // way back, and nothing else until it's closed.
+    if let Some(rows) = st.history.as_ref().filter(|_| covering) {
+        if hands_free {
+            history_panel(&mut b, rows, uw, foot - ORB_LINE);
+            sphere(&mut b, st, cx, orb[1], ORB_SMALL, 92);
+            let back = if st.listen { Action::ToggleListen } else { Action::ToggleTuck };
+            type_capsule(&mut b, capsule[0], capsule[1], back);
+        } else {
+            let w = uw - 32.0;
+            let dock = uh - 16.0;
+            history_panel(&mut b, rows, uw, dock - bar_form(st, w, most, true, true).height());
+            bar(&mut b, st, [16.0, dock, w], most, true, true);
+        }
+        return b.actions;
+    }
+
     // History: the steps, with the input docked under them.
-    if let Some(rows) = &st.history {
-        history_panel(&mut b, rows, if hands_free { 720.0 - 16.0 } else { bar_top });
+    if let Some(rows) = history {
+        history_panel(&mut b, rows, PANEL_W, if hands_free { uh - 16.0 } else { bar_top });
         if !hands_free {
-            bar(&mut b, st, bar_x, bar_bottom, bar_w, true);
+            bar(&mut b, st, [bar_x, bar_bottom, bar_w], most, true, st.mode == Mode::Chat);
         }
     }
 
@@ -1175,7 +1210,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
             said.push(Thought { text, ink: T.ink, opacity: 1.0, arrive: 1.0 });
         }
         let room = if hands_free { 520.0_f32.min(uw - left - 48.0) } else { 420.0_f32.min(uw - orb[0] - 16.0) };
-        thought_edge = thoughts(&mut b, &said, orb, room, hands_free);
+        thought_edge = thoughts(&mut b, &said, orb, room, floor - 16.0, hands_free);
     }
 
     // Where there's no small sphere to think them, Velay's words float in the open: under the
@@ -1195,12 +1230,12 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
         };
         if let Some((s, a)) = &st.subtitle {
             let arrived = look::ease_out(st.arrive);
-            let mut t = voice(s, HEADING);
+            let mut t = voice(s, LARGE);
             t.opacity = *a * arrived;
             lines.push((t, (1.0 - arrived) * 12.0));
         }
         if let Some(n) = &st.note {
-            lines.push((voice(n, LARGE), 0.0));
+            lines.push((UiText { font: TEXT.into(), ..voice(n, BODY) }, 0.0));
         }
         if lines.is_empty() && st.greeting && mode == Mode::Voice && st.question.is_none() {
             lines.push((voice(if st.listen { GREETING } else { GREETING_TYPED }, HEADING), 0.0));
@@ -1230,6 +1265,9 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     // there still isn't room for both, the question stays and the floating words give way: they
     // pass, and the question is what the person has to answer.
     let mut words_fit = true;
+    // The big sphere's centre and size while it's asking: above the card, the pair of them
+    // coming down from the top of a tall window.
+    let asking = if short { [56.0, 48.0] } else { [120.0 + ((uh - 720.0) * 0.4).max(0.0), 80.0] };
     if let Some(q) = &st.question {
         let pad = 28.0;
         let n = q.variants.len().max(1) as f32;
@@ -1244,7 +1282,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
         }
         let under_sphere = mode == Mode::Voice && !st.has_game;
         let ceiling = if under_sphere {
-            216.0
+            asking[0] + asking[1] * 0.5 + if short { 20.0 } else { 56.0 }
         } else if st.banner.is_some() {
             banner_y + DISPLAY * 1.25 + 16.0
         } else if st.has_game {
@@ -1316,7 +1354,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
         }
         let (tile_w, card_w, text_h, tall, card_h, card_y) = placed;
         let (tile_h, inner) = (tile_w * 9.0 / 16.0, card_w - pad * 2.0);
-        let card = b.plate([cx - card_w * 0.5, card_y, card_w, card_h], R_SHEET, T.rim, 1.0, 110);
+        let card = b.plate([cx - card_w * 0.5, card_y, card_w, card_h], R_SHEET, 0.0, 1.0, 110);
         let mut qt = question(inner);
         qt.offset = [0.0, pad - 4.0];
         qt.z = 111;
@@ -1337,7 +1375,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
                         color: mix(T.card, T.card_hover, lit),
                         corner_radius: R_CARD,
                         border_width: 1.0,
-                        border_color: mix(T.rim, alpha(T.topaz, 0.6), lit),
+                        border_color: look::rim(&T, lit),
                         z: 111,
                         ..Default::default()
                     },
@@ -1397,10 +1435,10 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     match (mode, st.has_game) {
         // A question is up: the sphere moves above it, smaller, instead of sitting behind it.
         (Mode::Voice, false) if st.question.is_some() => {
-            sphere(&mut b, st, cx, 120.0, 80.0, 92);
+            sphere(&mut b, st, cx, asking[0], asking[1], 92);
         }
         (Mode::Voice, false) => {
-            sphere(&mut b, st, cx, 300.0, 200.0, 92);
+            sphere(&mut b, st, cx, (uh * 5.0 / 12.0).round(), if short { 140.0 } else { 200.0 }, 92);
         }
         // Small, in the corner to the left of the bar: its halo fades out before the bar.
         (Mode::Voice, true) => {
@@ -1411,11 +1449,10 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
     if folding {
         // Between the two: the bar as it is when typing, folding into the capsule (or back out).
         let t_centred = st.mode == Mode::Chat && !st.has_game && st.question.is_none();
-        let t_room = uw - left - if st.mode == Mode::Voice && st.has_game { ORB_COLUMN * 2.0 } else { 80.0 };
-        let t_w = (if st.has_game { 720.0_f32 } else { 640.0 }).min(t_room);
-        let t_bottom = if t_centred { 408.0 } else { foot };
-        let t_h = bar_height(bar_text(st, t_w).0.len());
-        let from = [cx - t_w * 0.5, t_bottom - t_h, t_w, t_h];
+        let (t_x, t_w) = slot(st.mode == Mode::Voice && st.has_game);
+        let t_bottom = if t_centred { middle } else { foot };
+        let t_h = bar_form(st, t_w, most, false, st.mode == Mode::Chat).height();
+        let from = [t_x, t_bottom - t_h, t_w, t_h];
         let w = type_capsule_w();
         let to = [capsule[0] - w * 0.5, capsule[1] - BAR_BUTTON * 0.5, w, BAR_BUTTON];
         let back = if st.listen {
@@ -1442,7 +1479,7 @@ pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Ac
             pointing_chip(&mut b, None, [x, orb[1] - BUTTON_S * 0.5], p, room);
         }
     } else if !panel_open {
-        bar(&mut b, st, bar_x, bar_bottom, bar_w, false);
+        bar(&mut b, st, [bar_x, bar_bottom, bar_w], most, false, st.mode == Mode::Chat);
     }
     b.actions
 }
@@ -1543,12 +1580,12 @@ mod tests {
     }
 
     #[test]
-    fn a_clicked_text_bar_shows_a_caret_and_a_brighter_edge() {
+    fn a_clicked_text_bar_shows_a_caret_and_a_gold_edge() {
         let edge = |st: &State| {
             let mut w = World::new();
             let acts = build(&mut w, st, 1280.0, 720.0);
             let bar = acts.iter().find(|a| a.1 == Action::Input && w.get::<UiPanel>(a.0).is_some_and(|p| p.z == 95));
-            let border = w.get::<UiPanel>(bar.unwrap().0).unwrap().border_color[3];
+            let border = w.get::<UiPanel>(bar.unwrap().0).unwrap().gild;
             (border, w.view::<UiText>().iter().any(|(_, t)| t.text == "Ask for anything"))
         };
         let mut st = state(Mode::Chat, true);
@@ -1556,7 +1593,7 @@ mod tests {
         assert!(hint, "unselected and empty: the hint");
         st.focused = true;
         let (lit, hint) = edge(&st);
-        assert!(lit > idle + 0.3 && !hint, "selected: a brighter edge, the caret instead of the hint");
+        assert!(idle == 0.0 && lit == 1.0 && !hint, "selected: a gold edge, the caret instead of the hint");
     }
 
     #[test]
@@ -1591,6 +1628,7 @@ mod tests {
                 format!("{said}|").replace(' ', "")
             );
             assert!(text.contains('\n') && !text.contains('…'), "{text:?}");
+            assert_eq!(one[3], BAR_LINE, "empty, the bar is one line");
             // It grew upward: taller, with its lower edge where it was.
             assert!(grown[3] > one[3] + 20.0, "{grown:?} vs {one:?}");
             assert!((grown[1] + grown[3] - one[1] - one[3]).abs() < 0.01);
@@ -1780,6 +1818,125 @@ mod tests {
         out
     }
 
+    /// Every state the studio can be in, with the words that make each one largest.
+    fn every_state() -> Vec<(String, State)> {
+        let mut out: Vec<(String, State)> = views()
+            .into_iter()
+            .map(|s| {
+                (format!("{:?} game={} listen={} asked={}", s.mode, s.has_game, s.listen, s.question.is_some()), s)
+            })
+            .collect();
+        for (what, s) in out.clone() {
+            let mut said = s.clone();
+            said.subtitle = Some(("Here are two towers. Tell me which you'd like to keep.".into(), 1.0));
+            said.note = Some("Painting the bricks".into());
+            said.pointing = Some("the old lighthouse on the hill".into());
+            if !said.input.is_empty() {
+                said.input = "the taller one, and make it lean a little toward the sea ".repeat(4);
+            }
+            let mut history = said.clone();
+            history.history = Some(
+                (1..=30)
+                    .map(|i| Row {
+                        id: i,
+                        request: format!("request {i}, with a good many words in it to be cut to the row"),
+                        summary: "what changed, also at some length so it meets the cost".into(),
+                        thumb: Some("a.png".into()),
+                        cost: Some("$0.12".into()),
+                    })
+                    .collect(),
+            );
+            out.push((format!("{what} said"), said));
+            out.push((format!("{what} history"), history));
+        }
+        let mut mind = state(Mode::Voice, true);
+        mind.mind_open = true;
+        out.push(("the Model sheet".into(), mind));
+        let mut setup = state(Mode::Voice, false);
+        let row = |title: &str| SetupRow {
+            title: title.into(),
+            why: "I found Claude Code on this computer, signed in to your account. May I build with it? It works \
+                  through your Claude plan and counts toward its limits."
+                .into(),
+            grant: Grant::Ask,
+            ask: "Allow".into(),
+        };
+        setup.setup = Some(vec![row("Microphone"), row("Your Claude Code")]);
+        out.push(("setup".into(), setup));
+        let mut playing = state(Mode::Voice, true);
+        playing.playing = true;
+        out.push(("playing".into(), playing));
+        out
+    }
+
+    #[test]
+    fn every_state_fits_every_window_down_to_the_smallest() {
+        let [min_w, min_h] = look::MIN_WINDOW;
+        let mut wrong = Vec::new();
+        for (w_pt, h_pt) in [
+            (min_w, min_h),
+            (min_w, 1200.0),
+            (look::COMPACT - 1.0, look::SHORT - 1.0),
+            (look::COMPACT, look::SHORT),
+            (1280.0, min_h),
+            (1280.0, 720.0),
+            (2560.0, 1440.0),
+        ] {
+            for (what, st) in every_state() {
+                let mut w = World::new();
+                build(&mut w, &st, w_pt, h_pt);
+                let layout =
+                    velay_ui::layout_world(&w, &mut velay_ui::Fonts::default(), w_pt, h_pt, &mut |_| Some((16, 9)));
+                let found = velay_ui::check(&w, &layout, &velay_ui::CheckOptions::default());
+                wrong.extend(found.iter().map(|i| format!("{what} at {w_pt}x{h_pt}: {} {}", i.kind, i.detail)));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_control_is_the_same_size_in_every_window_and_the_games_ui_keeps_its_own() {
+        // Play's button and its label, in points, and a card of the game's, in pixels.
+        let sizes = |w_pt: f32, h_pt: f32, scale: f32, settings: Option<velay_core::UiSettings>| {
+            let mut w = World::new();
+            if let Some(s) = settings {
+                look::spawn_ui(&mut w, None, s);
+            }
+            let card = look::spawn_ui(&mut w, None, UiPanel { size: [100.0, 50.0], ..Default::default() });
+            let acts = build(&mut w, &state(Mode::Voice, true), w_pt, h_pt);
+            let play = acts.iter().find(|a| a.1 == Action::TogglePlay).unwrap().0;
+            let (pw, ph) = (w_pt * scale, h_pt * scale);
+            let l = velay_ui::layout_world(&w, &mut velay_ui::Fonts::default(), pw, ph, &mut |_| None);
+            let el = l.get(play).unwrap();
+            let round = |v: f32| (v * 100.0).round() / 100.0;
+            let own = [el.rect[2], el.rect[3], el.rect[1], el.text.as_ref().unwrap().px].map(|v| round(v / scale));
+            (own, round(l.get(card).unwrap().rect[3]))
+        };
+        let want = [88.0, BUTTON, EDGE, SMALL];
+        assert_eq!(sizes(1280.0, 720.0, 1.0, None), (want, 50.0));
+        assert_eq!(sizes(1280.0, 1440.0, 1.0, None), (want, 100.0), "the game still fills its window");
+        assert_eq!(sizes(900.0, 540.0, 2.0, None), (want, 75.0));
+        // A game that sets its own UI height and text size changes neither for the studio.
+        let own = velay_core::UiSettings { ui_height: 900.0, text_scale: 1.5, ..Default::default() };
+        assert_eq!(sizes(1280.0, 900.0, 1.0, Some(own)), (want, 50.0));
+    }
+
+    #[test]
+    fn a_compact_window_shows_the_history_or_a_question_never_both() {
+        let mut st = state(Mode::Voice, true);
+        st.history = Some(vec![]);
+        let kinds = |st: &State, w: f32| -> Vec<Action> {
+            build(&mut World::new(), st, w, 720.0).into_iter().map(|a| a.1).collect()
+        };
+        let (narrow, wide) = (kinds(&st, look::COMPACT - 1.0), kinds(&st, look::COMPACT));
+        assert!(wide.contains(&Action::TogglePlay) && !narrow.contains(&Action::TogglePlay), "it covers the game");
+        assert!(narrow.contains(&Action::ToggleHistory) && narrow.contains(&Action::Send), "a way out, and the bar");
+        st.question =
+            Some(Question { id: 1, text: "Stone or wood?".into(), choices: vec!["Stone".into()], variants: vec![] });
+        let asked = kinds(&st, look::COMPACT - 1.0);
+        assert!(asked.contains(&Action::Answer(0)) && asked.contains(&Action::TogglePlay), "{asked:?}");
+    }
+
     #[test]
     fn one_capsule_per_view_is_filled_and_it_is_the_persons_next_step() {
         // Service: the filled button is the person's next step, and there is only one. Play when
@@ -1957,22 +2114,31 @@ mod tests {
 
     #[test]
     fn the_sphere_is_the_only_light() {
-        // Intelligence: nothing but the sphere carries a saturated colour, so wherever there is
-        // light a mind is present. Topaz marks the person's attention as a line and is not a light.
+        // Intelligence: nothing but the sphere is a light or a cool colour, so wherever there is
+        // either, a mind is present. Gold is the person's, and it is matter: the edge of what
+        // they're on, the chosen option's rim, and one gold button at most, their next step.
         let saturated = |c: Rgba| {
             let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
             c[3] > 0.0 && hi - lo > 0.25
         };
+        let warm = |c: Rgba| c[0] >= c[1] && c[1] > c[2];
         for mut st in views() {
             st.focused = false;
             let mut w = World::new();
             build(&mut w, &st, 1280.0, 720.0);
+            let mut molten = 0;
             for (e, p) in w.view::<UiPanel>().iter() {
                 if p.orb > 0.0 {
                     continue;
                 }
-                assert!(!saturated(p.color) && !saturated(p.border_color), "{e:?} is coloured: {p:?}");
+                molten += (p.liquid_metal > 0.0) as u32;
+                assert!(p.liquid_metal > 0.0 || !saturated(p.color), "{e:?} is filled with colour: {p:?}");
+                for c in [p.color, p.border_color] {
+                    assert!(!saturated(c) || warm(c), "{e:?} has the sphere's colour: {p:?}");
+                }
+                assert_eq!(p.liquid_flow, 0.0, "{e:?} moves with nothing on it");
             }
+            assert!(molten <= 1, "{:?}: {molten} next steps", st.mode);
             for (e, t) in w.view::<UiText>().iter() {
                 assert!(!saturated(t.color), "{e:?} is coloured: {t:?}");
             }
@@ -2002,7 +2168,11 @@ mod tests {
             let mut lit = st.clone();
             lit.touch.glow.insert(a, 1.0);
             let (hot, hot_at) = panel(&lit, a);
-            assert_ne!(hot.border_color, rest.border_color, "{a:?} lights under the pointer");
+            assert_ne!(
+                (hot.color, hot.border_color),
+                (rest.color, rest.border_color),
+                "{a:?} lights under the pointer"
+            );
             assert_eq!(hot_at, at, "{a:?} keeps its place when lit, so hover can't flicker");
             let mut pressed = st.clone();
             pressed.touch.press_down(a);

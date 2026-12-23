@@ -263,6 +263,92 @@ fn an_orb_panel_is_rings_of_light_with_no_square_edge() {
     assert_ne!(a.as_raw(), turned.as_raw(), "turning moves the rings in 3D");
 }
 
+/// A liquid panel shows what is under it, softened and bent, both the frame and the UI drawn
+/// before it, and leaves every pixel outside it exactly as it was. It moves only when its flow does.
+#[test]
+fn a_liquid_panel_bends_what_is_behind_it_and_touches_nothing_else() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 5.0), glam::Vec3::ZERO, 45.0);
+    // A red half and a blue half meet down the middle, under a clear drop 200x100 at the centre.
+    let mut shot = |liquid: serde_json::Value| {
+        let mut ops = json!([
+            {"op": "spawn", "name": "env", "components": {"Environment": {"ambient_intensity": 0.5}}},
+            {"op": "spawn", "name": "ball", "components": {"MeshRenderer": {"mesh": {"shape": "sphere", "radius": 2.0}}}},
+            {"op": "spawn", "name": "red", "components": {"UiPanel": {"anchor": "center", "offset": [-150, 0], "size": [300, 300], "color": [0.9, 0.1, 0.1, 1.0], "z": 1}}},
+            {"op": "spawn", "name": "blue", "components": {"UiPanel": {"anchor": "center", "offset": [150, 0], "size": [300, 300], "color": [0.1, 0.1, 0.9, 1.0], "z": 1}}}
+        ]);
+        if !liquid.is_null() {
+            let panel = json!({"op": "spawn", "name": "drop", "components": {"UiPanel": liquid}});
+            ops.as_array_mut().unwrap().push(panel);
+        }
+        r.capture(&gpu, &world(ops), &view, 1280, 720).unwrap()
+    };
+    let drop = |body: f32, opacity: f32, flow: f32| {
+        json!({"anchor": "center", "size": [200, 100], "corner_radius": 50, "color": [0.1, 0.1, 0.1, body],
+            "border_color": [0.95, 0.78, 0.4, 1.0], "opacity": opacity, "z": 2,
+            "liquid": 1.0, "gild": 1.0, "border_width": 6, "liquid_flow": flow})
+    };
+    let bare = shot(json!(null));
+    let clear = shot(drop(0.02, 1.0, 0.0));
+    clear.save(out_dir().join("liquid.png")).unwrap();
+    for (x, y, p) in clear.enumerate_pixels() {
+        let inside = (538..742).contains(&x) && (308..412).contains(&y);
+        assert!(inside || p == bare.get_pixel(x, y), "({x}, {y}) is outside the drop and changed");
+    }
+    // The hard edge between the halves is soft through the glass, and each side still shows.
+    let [red, _, blue, _] = clear.get_pixel(636, 360).0;
+    assert!(red > 60 && blue > 60, "the halves run together at the middle: {red}, {blue}");
+    let (left, right) = (clear.get_pixel(590, 360).0, clear.get_pixel(690, 360).0);
+    assert!(left[0] > left[2] + 60 && right[2] > right[0] + 60, "{left:?} {right:?}");
+    // Its edge is gold all the way round, from bronze to champagne, never the grey of the body.
+    for (x, y) in [(640, 312), (640, 407), (542, 360), (737, 360)] {
+        let [r, g, b, _] = clear.get_pixel(x, y).0;
+        assert!(r > 90 && r >= g && g > b, "gold at ({x}, {y}): {r} {g} {b}");
+    }
+    // A solid body hides what is behind it; a faded one leaves nothing at all.
+    let solid = shot(drop(1.0, 1.0, 0.0)).get_pixel(600, 360).0;
+    assert!(solid[0] < 50 && solid[2] < 50, "{solid:?}");
+    assert_eq!(shot(drop(0.02, 0.0, 0.0)).as_raw(), bare.as_raw());
+    // Still until its flow moves.
+    assert_eq!(shot(drop(0.02, 1.0, 0.0)).as_raw(), clear.as_raw());
+    assert_ne!(shot(drop(0.02, 1.0, 0.6)).as_raw(), clear.as_raw());
+}
+
+/// Polished gold is told from yellow by its range: bronze and champagne in one surface, every
+/// tone of it warm, the same each time it's drawn. Calmer (`liquid_calm`), it ranges less, so words
+/// read on it.
+#[test]
+fn liquid_metal_runs_from_bronze_to_champagne_and_lies_calmer_under_words() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let view = View::look_at(glam::Vec3::new(0.0, 0.0, 5.0), glam::Vec3::ZERO, 45.0);
+    let mut shot = |calm: f32| {
+        let w = world(
+            json!([{"op": "spawn", "name": "gold", "components": {"UiPanel": {"anchor": "center", "size": [240, 80],
+            "corner_radius": 40, "liquid": 1.0, "liquid_metal": 1.0, "liquid_calm": calm, "gild": 1.0, "border_width": 1.0, "seed": 26}}}]),
+        );
+        r.capture(&gpu, &w, &view, 1280, 720).unwrap()
+    };
+    // The darkest and lightest of its body, as red + green + blue.
+    let range = |img: &image::RgbaImage| {
+        let (mut lo, mut hi) = (765, 0);
+        for (x, y) in (560..720).flat_map(|x| (324..396).map(move |y| (x, y))) {
+            let [r, g, b, _] = img.get_pixel(x, y).0.map(i32::from);
+            assert!(r >= g && g >= b, "warm at ({x}, {y}): {r} {g} {b}");
+            (lo, hi) = (lo.min(r + g + b), hi.max(r + g + b));
+        }
+        (lo, hi)
+    };
+    let folded = shot(0.0);
+    folded.save(out_dir().join("liquid-metal.png")).unwrap();
+    assert_eq!(folded.as_raw(), shot(0.0).as_raw(), "one piece of metal, always the same");
+    let (lo, hi) = range(&folded);
+    assert!(lo < 330 && hi > 620, "from bronze to champagne: {lo}..{hi}");
+    let (calm_lo, calm_hi) = range(&shot(0.5));
+    assert!(calm_lo > lo && calm_hi - calm_lo < hi - lo, "calmer: {calm_lo}..{calm_hi} in {lo}..{hi}");
+}
+
 /// `corner_radii`: each corner rounds on its own (a tag's round end, square corners elsewhere).
 #[test]
 fn a_panel_rounds_each_corner_on_its_own() {

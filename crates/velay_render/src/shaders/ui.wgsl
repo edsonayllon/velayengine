@@ -10,13 +10,17 @@ struct Ui {
     // (zero for the screen or a panel). Fills drawn from pixel positions add it, so they come
     // out the same kept or not.
     origin: vec2f,
-    pad: vec2f,
+    // Whether what is under the UI can be sampled (1), in `mask_tex`, for a liquid panel to
+    // bend. 0 in a kept picture and on a world-space panel.
+    lens: f32,
+    pad: f32,
 }
 
 @group(0) @binding(0) var<uniform> ui: Ui;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
-// The mask a picture is revealed through (the atlas, unread, for everything else).
+// The mask a picture is revealed through. For everything else: the frame under the UI, with its
+// blurrier levels, when `ui.lens` is 1, and otherwise the atlas, unread.
 @group(2) @binding(0) var mask_tex: texture_2d<f32>;
 @group(2) @binding(1) var mask_samp: sampler;
 
@@ -30,7 +34,9 @@ struct Quad {
     // An image's params.z is how far it is softened, in pixels.
     @location(3) color2: vec4f,
     // Mode 4 is an orb: y liveliness, z time in seconds, w swirl. Mode 5 is a kept picture,
-    // laid down texel for pixel as it was drawn.
+    // laid down texel for pixel as it was drawn. Mode 6 is liquid: z how far in it curves in
+    // pixels, w how much of it is metal; `paint` holds x its strength, y its flow, z the pixels
+    // in a UI unit and w its opacity.
     @location(4) params: vec4f, // x mode (0 panel, 1 image, 2 glyph, 3 glyph shadow), y corner radius, z border, w blur (glyph shadows) or wash (panels)
     @location(5) radii: vec4f,  // per-corner radii in pixels (top left, top right, bottom right, bottom left); x < 0 uses params.y
     // A hand-drawn outline and dashes (panels and the textures on them): x how far the edge
@@ -92,7 +98,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, q: Quad) -> VsOut {
     o.uv = vec4f(mix(q.uv.xy, q.uv.zw, corner), mix(q.paint.xy, q.paint.zw, corner));
     o.local = (corner - 0.5) * q.rect.zw;
     // The shape is the quad less the room it was given for a wavering outline.
-    o.half_size = q.rect.zw * 0.5 - q.extra.x;
+    o.half_size = q.rect.zw * 0.5 - select(q.extra.x, 0.0, q.params.x > 5.5);
     o.extra = q.extra;
     let panel = q.params.x < 0.5;
     o.flags = vec4f(select(q.color2.y, q.uv.x, panel), select(0.0, q.uv.y, panel), select(1.0, max(q.uv.z, 1e-3), panel), select(0.0, q.uv.w, panel));
@@ -139,10 +145,14 @@ fn rounded_box4(p: vec2f, half_size: vec2f, r4: vec4f) -> f32 {
 
 // The quad's shape: its per-corner radii when it has them, else one radius.
 fn shape(i: VsOut) -> f32 {
+    return shape_at(i, i.local);
+}
+
+fn shape_at(i: VsOut, p: vec2f) -> f32 {
     if (i.radii.x >= 0.0) {
-        return rounded_box4(i.local, i.half_size, i.radii);
+        return rounded_box4(p, i.half_size, i.radii);
     }
-    return rounded_box(i.local, i.half_size, i.params.y);
+    return rounded_box(p, i.half_size, i.params.y);
 }
 
 // How far along the box's outline the point nearest `p` is, in pixels, clockwise from the top
@@ -598,12 +608,124 @@ fn orb(p: vec2f, tint: vec3f, ring_tint: vec3f, energy: f32, t: f32, swirl: f32,
     return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), alpha);
 }
 
+// Eight directions round a disc, for softening what liquid shows behind it.
+const LENS_TAPS = array<vec2f, 8>(
+    vec2f(1.0, 0.0), vec2f(0.38, 0.92), vec2f(-0.71, 0.71), vec2f(-0.92, -0.38),
+    vec2f(0.0, -0.5), vec2f(0.46, -0.19), vec2f(0.19, 0.46), vec2f(-0.46, 0.19),
+);
+
+// Gold by how much light it returns, 0..1, as displayed: umber, bronze, gold, champagne, white.
+// Metal has no colour of its own to lighten and darken; it is these tones, side by side.
+fn gold(t: f32) -> vec3f {
+    let x = clamp(t, 0.0, 1.0);
+    var c = mix(vec3f(0.075, 0.045, 0.022), vec3f(0.227, 0.133, 0.055), smoothstep(0.0, 0.16, x));
+    c = mix(c, vec3f(0.455, 0.282, 0.118), smoothstep(0.12, 0.34, x));
+    c = mix(c, vec3f(0.690, 0.482, 0.216), smoothstep(0.30, 0.54, x));
+    c = mix(c, vec3f(0.870, 0.698, 0.404), smoothstep(0.50, 0.72, x));
+    c = mix(c, vec3f(0.973, 0.886, 0.671), smoothstep(0.68, 0.88, x));
+    return mix(c, vec3f(1.0, 0.988, 0.941), smoothstep(0.86, 1.0, x));
+}
+
+// The room polished gold mirrors, by the direction it sends the eye (`r`, y down): dark at the
+// foot, one tall window above, and a dark line under the window. Few lights and long ones: a
+// surface that mirrors many small ones reads as foil.
+fn room(r: vec2f) -> f32 {
+    let up = -r.y * 0.94 - r.x * 0.34;
+    var l = 0.52 + 0.34 * up;
+    l += 0.34 * smoothstep(0.16, 0.34, up) * (1.0 - smoothstep(0.50, 0.95, up));
+    l -= 0.20 * smoothstep(0.10, -0.06, up) * (1.0 - smoothstep(-0.16, -0.42, up));
+    return l;
+}
+
+// The height of a slow swell at `p`: long, drawn out along x, and bent once, so what it mirrors
+// runs in one or two sweeping lines.
+fn swell(p: vec2f, flow: f32) -> f32 {
+    let q = p * vec2f(0.55, 1.0);
+    let bend = vec2f(snoise2(q * 0.7 + vec2f(flow * 0.23, 1.7), 7u));
+    return snoise2(q + 0.9 * bend + vec2f(2.8, flow * 0.11), 19u).x;
+}
+
+// Glass or gold with a fine edge (`UiPanel.liquid`). Blended as displayed, since how much it
+// hides and how bright it looks are judged by eye.
+fn liquid(i: VsOut) -> vec4f {
+    let d = shape(i);
+    let fill = clamp(0.5 - d, 0.0, 1.0);
+    if (fill <= 0.0) {
+        return vec4f(0.0);
+    }
+    let unit = max(i.paint.z, 1e-3);
+    let flow = i.paint.y;
+    let metal = i.params.w;
+    let seed = i.extra.x;
+    let gild = i.extra.w;
+    // Out from the nearest edge.
+    let e = 0.75;
+    let g = vec2f(
+        shape_at(i, i.local + vec2f(e, 0.0)) - shape_at(i, i.local - vec2f(e, 0.0)),
+        shape_at(i, i.local + vec2f(0.0, e)) - shape_at(i, i.local - vec2f(0.0, e)),
+    ) / (2.0 * e);
+    let p = i.local / unit;
+
+    var body = to_srgb(i.color.rgb);
+    var alpha = i.color.a;
+    if (metal > 0.0) {
+        // A flat polished plate with one slow swell running through it, so a long reflection
+        // sweeps across. No bulge and no bevel: gold drawn as a cushion reads as plastic. Under
+        // words it is calmer and faces the light, so ink reads on it.
+        let size = max(i.half_size.y / unit, 14.0);
+        // A wide plate gets a longer sweep, not more of them.
+        let long = max(size * 3.2, 0.9 * i.half_size.x / unit);
+        let at = p / vec2f(long, size * 3.2) + seed;
+        let k = 0.05;
+        let h = swell(at, flow);
+        let lean = vec2f(swell(at + vec2f(k, 0.0), flow) - h, swell(at + vec2f(0.0, k), flow) - h) / k;
+        let down = i.local.y / max(i.half_size.y, 1.0);
+        let n = normalize(vec3f(lean * 0.30, 1.0));
+        let tone = room(2.0 * n.z * n.xy + vec2f(0.0, -0.10)) - 0.05 * down;
+        body = mix(body, gold(mix(tone, 0.72 + 0.26 * (tone - 0.6), i.extra.y)), metal);
+        alpha = max(alpha, metal);
+    } else if (ui.lens > 0.5 && alpha > 0.0 && alpha < 1.0) {
+        // What is behind, bent toward the middle at the edge as through a lens, and softened.
+        let lean = 1.0 - clamp(-d / (12.0 * unit), 0.0, 1.0);
+        let at = i.pos.xy - g * lean * lean * 16.0 * unit;
+        let soft = mix(14.0, 5.0, lean) * unit;
+        let level = max(log2(soft * 0.6), 0.0);
+        var seen = vec3f(0.0);
+        for (var k = 0; k < 8; k++) {
+            seen += textureSampleLevel(mask_tex, mask_samp, (at + LENS_TAPS[k] * soft) / ui.screen, level).rgb;
+        }
+        seen /= 8.0;
+        if (ui.encode_srgb < 0.5) {
+            seen = to_srgb(seen);
+        }
+        body = mix(seen, body, alpha);
+        alpha = 1.0;
+    }
+
+    // The edge: a hairline in `border_color`, or a bezel of polished gold. Its tone runs slowly
+    // along the outline, light where it faces the window, and rolls over across its width.
+    let width = max(i.params.z, 1.0);
+    let on_edge = clamp(0.5 + d + width, 0.0, 1.0);
+    let across = clamp(-d / width, 0.0, 1.0);
+    let run = snoise2(p / 74.0 + seed + vec2f(flow * 0.5, 0.0), 41u).x;
+    let facing = dot(g, vec2f(-0.34, -0.94));
+    let bezel = gold(0.60 + 0.20 * facing + 0.50 * run + 0.16 * sin(across * 6.2831853));
+    let line = mix(to_srgb(i.color2.rgb), bezel, gild);
+    let line_a = on_edge * mix(i.color2.a, 1.0, gild);
+    let a = line_a + alpha * (1.0 - line_a);
+    let rgb = (line * line_a + body * alpha * (1.0 - line_a)) / max(a, 1e-4);
+    return out(vec4f(to_linear(clamp(rgb, vec3f(0.0), vec3f(1.0))), a * i.paint.w * fill));
+}
+
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4f {
     // Derivatives up front, in uniform control flow, for mip-correct image sampling below.
     let dx = dpdx(i.uv);
     let dy = dpdy(i.uv);
     let mode = i.params.x;
+    if (mode > 5.5) {
+        return liquid(i);
+    }
     if (mode > 4.5) {
         // A kept picture: already blended, premultiplied and encoded for this target.
         return textureSampleLevel(tex, samp, i.uv.xy, 0.0) * i.color.a;

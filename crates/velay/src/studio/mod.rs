@@ -398,6 +398,9 @@ pub struct Studio {
     demo: Option<DemoRun>,
     timelapse: Option<PathBuf>,
     actions: Vec<(EntityId, Action)>,
+    /// Pixels per point on the display the window is on. The studio's own controls are laid out
+    /// in points, so they stay one size to the eye; the game keeps its own scale.
+    pub scale: f32,
     /// The control the pointer is on, and how lit and how pressed each control is (eased).
     hot: Option<Action>,
     touch: crate::look::Touch<Action>,
@@ -423,7 +426,9 @@ impl Studio {
         let seen_head = engine.trunk().head();
         let registration = crate::agent_hook::Registration::new(&project.root, &server.addr);
         // The studio's own icons ship inside the app: put where its renderer looks for them.
-        velay_assets::put(project.root.join(overlay::EYE_ICON), overlay::EYE_PNG.to_vec());
+        for (path, png) in overlay::ICONS {
+            velay_assets::put(project.root.join(path), png.to_vec());
+        }
         Ok(Studio {
             _registration: registration,
             engine,
@@ -458,6 +463,7 @@ impl Studio {
             variant_images: BTreeMap::new(),
             demo: None,
             timelapse: None,
+            scale: 1.0,
             setup: None,
             play: None,
             preview_key: None,
@@ -1773,17 +1779,17 @@ impl Studio {
         };
         // What the person is pointing at stays marked until they point elsewhere or send: an
         // outline on something drawn on the screen, a steady light on something in the scene.
-        // Topaz, the colour of the person's attention everywhere in Velay.
-        let topaz = crate::look::Theme::DARK.topaz;
+        // Gold, the colour of the person's attention everywhere in Velay.
+        let gold = crate::look::Theme::DARK.gold;
         if let Some((e, _, _)) = &self.pointing
             && self.play.is_none()
         {
             if let Some(mut p) = w.get::<velay_core::UiPanel>(*e) {
                 p.border_width = p.border_width.max(3.0);
-                p.border_color = topaz;
+                p.border_color = gold;
                 w.insert(*e, p);
             } else if let Some(mut r) = w.get::<MeshRenderer>(*e) {
-                for (c, g) in r.material.emissive.iter_mut().zip(topaz) {
+                for (c, g) in r.material.emissive.iter_mut().zip(gold) {
                     *c += 0.3 * g;
                 }
                 w.insert(*e, r);
@@ -1908,12 +1914,13 @@ impl Studio {
             spawn_cover(&mut world, picture.is_file().then_some(picture.as_path()), opacity);
         }
         let mut view = View::for_world(&world);
-        // With the history open, the game is centred in the space to the right of the panel.
-        if self.history_open {
-            view.shift[0] += overlay::PANEL_W * h as f32 / 720.0 / w.max(1) as f32;
+        let (pw, ph) = (w as f32 / self.scale, h as f32 / self.scale);
+        // With the history open beside the game, the game is centred in the space to its right.
+        if self.history_open && !crate::look::compact(pw) {
+            view.shift[0] += overlay::PANEL_W / pw.max(1.0);
         }
         let st = self.overlay_state();
-        self.actions = overlay::build(&mut world, &st, w as f32, h as f32);
+        self.actions = overlay::build(&mut world, &st, pw, ph);
         (world, view)
     }
 
@@ -2324,6 +2331,7 @@ impl App {
     fn frame(&mut self) {
         let Some(g) = self.gfx.as_mut() else { return };
         let (w, h) = g.size();
+        self.studio.scale = g.scale();
         // Hover is decided against the frame as last drawn, then eased; this frame is built from
         // the eased values. Only when the pointer moved or the controls changed, so a still
         // pointer costs nothing.
@@ -2367,6 +2375,7 @@ impl ApplicationHandler for App {
                 Ok(g) => {
                     // macOS Dictation (and other input methods) type into the studio through IME.
                     g.window.set_ime_allowed(true);
+                    g.keep_usable();
                     self.gfx = Some(g);
                     self.menu = crate::menu::AppMenu::for_game();
                 }
@@ -2526,6 +2535,8 @@ pub struct Capture {
     pub out: PathBuf,
     pub width: u32,
     pub height: u32,
+    /// Pixels per point, as on the display being pictured (2 for Retina).
+    pub scale: f32,
     pub sphere: Sphere,
     pub mode: Mode,
     pub history: bool,
@@ -2555,13 +2566,15 @@ pub struct Capture {
 pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
     let mut studio = Studio::open(root, game)?;
     if let Some(c) = capture {
+        studio.scale = c.scale;
         studio.mode = c.mode;
         studio.engine.call("ui.status", json!({"state": c.sphere, "speech": false}))?;
         if let Some(s) = &c.say {
             studio.engine.call("ui.say", json!({"text": s}))?;
         }
         if let Some(t) = &c.typed {
-            studio.input = t.clone();
+            // Typed, so the caret is in the bar.
+            (studio.input, studio.focused) = (t.clone(), true);
         }
         (studio.listen, studio.speak) = (c.voice, c.speak);
 

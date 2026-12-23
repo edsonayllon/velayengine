@@ -434,9 +434,9 @@ fn pointing_at_something_on_the_screen_marks_it() {
     let (world, _) = s.frame_world(1280, 720);
     let id = world.view::<velay_core::UiPanel>().iter().find(|(e, _)| world.name(*e) == Some("card")).unwrap().0;
     let card = world.get::<velay_core::UiPanel>(id).unwrap();
-    // Topaz: the colour of the person's attention everywhere in Velay.
-    let topaz = velay::look::Theme::DARK.topaz;
-    assert!(card.border_width >= 3.0 && card.border_color == topaz, "and it's outlined in topaz: {card:?}");
+    // Gold: the colour of the person's attention everywhere in Velay.
+    let gold = velay::look::Theme::DARK.gold;
+    assert!(card.border_width >= 3.0 && card.border_color == gold, "and it's outlined in gold: {card:?}");
     // The outline is only drawn, never written into the world.
     let trunk = s.engine.trunk();
     let saved = trunk.world.get::<velay_core::UiPanel>(id).unwrap();
@@ -670,4 +670,46 @@ fn a_game_whose_code_doesnt_build_keeps_its_picture_and_says_so() {
     wait(&mut s, 240, "the fixed code to load", |s| !s.overlay_state().waiting);
     s.update();
     assert!(s.frame_world(1280, 720).0.find("dealt").is_some());
+}
+
+/// Words on gold are read off the metal itself, not a token: every button size the hub and the
+/// studio use, at rest and as its reflection runs under the pointer. The darkest thing under the
+/// words still gives their ink 4.5:1.
+#[test]
+fn words_read_on_gold_wherever_its_reflection_runs() {
+    use velay::look::{self, Theme};
+    use velay_core::{UiAnchor, UiPanel, World};
+    let Ok(gpu) = velay_render::Gpu::headless() else { return };
+    let mut r = velay_render::Renderer::new(&gpu);
+    let light = |c: [f32; 3]| {
+        let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+    };
+    let t = Theme::DARK;
+    let ink = light([t.primary_text[0], t.primary_text[1], t.primary_text[2]]);
+    // Each button's size, and how much of it its words can cover.
+    let sizes = [
+        ([58.0, 28.0], [34.0, 14.0]),
+        ([36.0, 36.0], [16.0, 18.0]),
+        ([92.0, 36.0], [56.0, 18.0]),
+        ([496.0, 44.0], [300.0, 20.0]),
+    ];
+    for (size, words) in sizes {
+        for step in 0..=5 {
+            let mut w = World::new();
+            let e = w.spawn();
+            let flat = UiPanel { anchor: UiAnchor::Center, size, corner_radius: size[1] / 2.0, ..Default::default() };
+            w.insert(e, look::molten(flat, &t, step as f32 / 5.0));
+            let img = r.capture(&gpu, &w, &velay_render::View::for_world(&w), 1280, 720).unwrap();
+            let mut dark = f32::MAX;
+            for x in (640 - words[0] as u32 / 2)..(640 + words[0] as u32 / 2) {
+                for y in (360 - words[1] as u32 / 2)..(360 + words[1] as u32 / 2) {
+                    let [r, g, b, _] = img.get_pixel(x, y).0.map(|v| v as f32 / 255.0);
+                    dark = dark.min(light([r, g, b]));
+                }
+            }
+            let ratio = (dark + 0.05) / (ink + 0.05);
+            assert!(ratio >= 4.5, "{size:?} at step {step}: {ratio:.2}:1");
+        }
+    }
 }

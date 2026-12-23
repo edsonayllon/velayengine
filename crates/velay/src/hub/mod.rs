@@ -393,7 +393,7 @@ pub enum Status {
 //
 // The hub draws from Velay's one look (`crate::look`): one title in Velay's light voice, and
 // worlds as pictures, edge to edge as one mosaic. Nothing on a picture until the pointer is on it;
-// then the picture comes a little toward you with a topaz rim (the person's attention), and a
+// then the picture comes a little toward you with a gold rim (the person's attention), and a
 // night plate under it names the world and says "Open". The ground is the chosen world's own
 // colour, blurred, and the mosaic softens where the window cuts it.
 //
@@ -526,10 +526,10 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// The mosaic for a window `screen_w` UI units wide: as many columns as fit [`TILE_MIN`]
-    /// (two to six), each picture filling its share of the width, 4:5.
+    /// The mosaic for a window `screen_w` points wide: as many columns as fit [`TILE_MIN`] (at
+    /// least two), so a wider window shows more pictures rather than bigger ones. Each picture fills its share of the width, 4:5.
     pub fn for_width(screen_w: f32) -> Grid {
-        let cols = (((screen_w - 2.0 * PAGE + GAP_TILE) / (TILE_MIN + GAP_TILE)).floor() as usize).clamp(2, 6);
+        let cols = (((screen_w - 2.0 * PAGE + GAP_TILE) / (TILE_MIN + GAP_TILE)).floor() as usize).max(2);
         let w = (screen_w - 2.0 * PAGE - GAP_TILE * (cols as f32 - 1.0)) / cols as f32;
         Grid { cols, tile: [w, w * 5.0 / 4.0] }
     }
@@ -541,14 +541,15 @@ impl Grid {
     }
 }
 
-/// How soft a tile is, 0..1, from where it sits (its top `y`, height `h`, on screen): 0 while
+/// How soft a tile is, 0..1, from where it sits (its top `y`, height `h`, in a window `screen_h`
+/// tall): 0 while
 /// it's all in view, rising with the share of it the window has cut (past the top or the foot),
 /// and 1 only when none of it is left. It rises fast at first, so the mosaic's
 /// edge is plainly a dream and never a near-miss. A tile in full view is never softened, so
 /// nothing being chosen among is blurred.
-pub fn softness(y: f32, h: f32) -> f32 {
+pub fn softness(y: f32, h: f32, screen_h: f32) -> f32 {
     let under = -y / h;
-    let past = (y + h - 720.0) / h;
+    let past = (y + h - screen_h) / h;
     under.max(past).clamp(0.0, 1.0).sqrt()
 }
 
@@ -573,11 +574,13 @@ fn one_line(text: &str, size: f32, width: f32) -> String {
     crate::look::fit(text, TEXT, size, width)
 }
 
-/// Lays out the hub for a `width`×`height` pixel window.
-pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
+/// Lays out the hub for a window `screen_w`×`screen_h` points in size. The world it returns says
+/// so itself (`UiSettings.ui_height`), so a unit is a point at any window size and pixel density.
+pub fn build(state: &HubState, screen_w: f32, screen_h: f32) -> Scene {
     let t = &state.theme;
     let mut world = World::new();
-    let screen_w = 720.0 * width as f32 / height.max(1) as f32;
+    let screen_h = screen_h.max(1.0);
+    spawn_ui(&mut world, None, velay_core::UiSettings { ui_height: screen_h, ..Default::default() });
     let mut hits = Vec::new();
     let grid = Grid::for_width(screen_w);
     let [tw, th] = grid.tile;
@@ -594,7 +597,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
                 UiImage {
                     texture: p.to_string_lossy().into_owned(),
                     anchor: UiAnchor::TopLeft,
-                    size: [screen_w, 720.0],
+                    size: [screen_w, screen_h],
                     opacity: GROUND * opacity,
                     z,
                     ..Default::default()
@@ -621,7 +624,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
         let right = if state.update_ready { RESTART_W + 12.0 } else { 0.0 };
         let rect = [screen_w - PAGE - right - IMPORT_W, 30.0 - state.scroll, IMPORT_W, BUTTON];
         let lit = state.glow(Hot::AddFolder);
-        button(&mut world, None, t, Button { rect, text: "Import", primary: false, lit, z: 41 });
+        button(&mut world, None, t, Button { rect, text: "Import", primary: false, lit, alone: true, z: 41 });
         hits.push(Hit { rect, hot: Hot::AddFolder, action: Some(Action::AddFolder) });
     }
     if state.update_ready {
@@ -630,7 +633,12 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
         let rect = [screen_w - PAGE - RESTART_W, 30.0, RESTART_W, BUTTON];
         rest_shadow(&mut world, t, rect, BUTTON / 2.0, 40);
         let lit = state.glow(Hot::Restart);
-        button(&mut world, None, t, Button { rect, text: "Restart to update", primary: false, lit, z: 41 });
+        button(
+            &mut world,
+            None,
+            t,
+            Button { rect, text: "Restart to update", primary: false, lit, alone: true, z: 41 },
+        );
         hits.push(Hit { rect, hot: Hot::Restart, action: Some(Action::Restart) });
     }
 
@@ -638,7 +646,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
     let tiles = n + 1;
     let rows = tiles.div_ceil(grid.cols);
     let content_bottom = GRID_TOP + rows as f32 * (th + GAP_TILE) - GAP_TILE + PAGE;
-    let max_scroll = (content_bottom - 720.0).max(0.0);
+    let max_scroll = (content_bottom - screen_h).max(0.0);
 
     if n == 0 && !state.can_add_folder {
         // No worlds yet, and no folder picker for Import: say how to point the hub at worlds
@@ -652,8 +660,8 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
         let y = y0 - state.scroll;
         // A tile the window cuts melts into blur and into the ground, instead of ending in a
         // hard cut.
-        let soft = softness(y, th);
-        if soft >= 1.0 || y > 720.0 {
+        let soft = softness(y, th, screen_h);
+        if soft >= 1.0 || y > screen_h {
             continue;
         }
         let seen = 1.0 - 0.85 * soft * soft;
@@ -694,6 +702,12 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             ..Default::default()
         };
 
+        // The person is on this one: a fine frame of gold, as round a picture.
+        let frame = |z: i32| {
+            let whole = surface([0.0; 4], 0.0, [0.0; 4], z);
+            crate::look::gilt(UiPanel { opacity: whole.opacity * lit, ..whole }, 2.0)
+        };
+
         let Some(i) = world_of(k) else {
             // New world: an empty tile, a place a picture will be.
             spawn_ui(&mut world, None, surface(mix(t.card, t.card_hover, lit), 1.0, t.rim, z));
@@ -718,7 +732,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             let ww = crate::look::measure(&words)[0];
             spawn_ui(&mut world, None, top_left(cx - ww / 2.0, cy + 32.0, words));
             if lit > 0.0 {
-                spawn_ui(&mut world, None, surface([0.0; 4], 2.0, alpha(t.topaz, lit), z + 2));
+                spawn_ui(&mut world, None, frame(z + 2));
             }
             if soft < 0.5 {
                 hits.push(Hit { rect: [x, y, tw, th], hot: Hot::Tile(k), action: Some(Action::NewWorld) });
@@ -749,8 +763,8 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             }
         }
         if lit > 0.0 {
-            // Topaz: the person's attention is here. Over the band, so the rim stays whole.
-            spawn_ui(&mut world, None, surface([0.0; 4], 2.0, alpha(t.topaz, lit), z + 6));
+            // Gold: the person's attention is here. Over the band, so the rim stays whole.
+            spawn_ui(&mut world, None, frame(z + 6));
         }
 
         let pill = match status {
@@ -822,7 +836,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
             let mid = foot - PLATE_H / 2.0;
             let ink = alpha(PEARL, lit);
             if let Some(draft) = renaming {
-                // The name as it's typed, its end in view, and the caret after it in topaz (the
+                // The name as it's typed, its end in view, and the caret after it in gold (the
                 // person's attention). Return keeps it, Escape leaves the name as it was.
                 let room = drawn[2] - 32.0 - 4.0;
                 let mut shown = draft.to_string();
@@ -839,7 +853,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
                         anchor: UiAnchor::TopLeft,
                         offset: [drawn[0] + 16.0 + w + 1.0, mid - NAME * 0.65],
                         size: [2.0, NAME * 1.3],
-                        color: t.topaz,
+                        color: t.gold,
                         z: z + 5,
                         ..Default::default()
                     },
@@ -847,25 +861,30 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
                 hits.push(Hit { rect: [x, y, tw, th], hot: Hot::Tile(k), action: Some(Action::Open(i)) });
                 continue;
             }
-            // Open: the next step, so the one filled capsule on the page, pearl with night
+            // Open: the next step, so the one filled capsule on the page, polished gold with dark
             // lettering in both themes (it sits on the night shade). The name is the person's
             // words, set larger and plain, so the two can't be mistaken for each other.
             let verb = if matches!(status, Some(Status::Opening)) { "Opening…" } else { "Open" };
-            let lettering = UiText { font: CONTROL.into(), z: z + 6, ..label(verb, CAPTION, alpha(NIGHT, lit)) };
+            let lettering =
+                UiText { font: CONTROL.into(), z: z + 6, ..label(verb, CAPTION, alpha(t.primary_text, lit)) };
             let cap_w = crate::look::measure(&lettering)[0] + 2.0 * 14.0;
             let cap = [drawn[0] + drawn[2] - 14.0 - cap_w, mid - OPEN_H / 2.0, cap_w, OPEN_H];
             let capsule = spawn_ui(
                 &mut world,
                 None,
-                UiPanel {
-                    anchor: UiAnchor::TopLeft,
-                    offset: [cap[0], cap[1]],
-                    size: [cap[2], cap[3]],
-                    color: alpha(PEARL, lit),
-                    corner_radius: OPEN_H / 2.0,
-                    z: z + 5,
-                    ..Default::default()
-                },
+                crate::look::molten(
+                    UiPanel {
+                        anchor: UiAnchor::TopLeft,
+                        offset: [cap[0], cap[1]],
+                        size: [cap[2], cap[3]],
+                        corner_radius: OPEN_H / 2.0,
+                        opacity: lit,
+                        z: z + 5,
+                        ..Default::default()
+                    },
+                    t,
+                    lit,
+                ),
             );
             world.insert(capsule, lettering);
             let room = cap[0] - 12.0 - (drawn[0] + 16.0);
@@ -895,7 +914,7 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
         }
     }
     if let Some(r) = &state.removed {
-        sheet(&mut world, &mut hits, state, r, screen_w);
+        sheet(&mut world, &mut hits, state, r, [screen_w, screen_h]);
     }
     Scene { world, hits, max_scroll, grid }
 }
@@ -903,27 +922,29 @@ pub fn build(state: &HubState, width: u32, height: u32) -> Scene {
 /// The sheet after a world is taken off the hub. Velay speaks here because what's left (the
 /// files) is the person's to decide: taking a world off the hub deletes nothing, and the sheet
 /// says where the files are and offers the Trash, with keeping them as the safe default.
-fn sheet(world: &mut World, hits: &mut Vec<Hit>, state: &HubState, r: &Removed, screen_w: f32) {
+fn sheet(world: &mut World, hits: &mut Vec<Hit>, state: &HubState, r: &Removed, [screen_w, screen_h]: [f32; 2]) {
     let t = &state.theme;
     const W: f32 = 560.0;
     const PAD: f32 = 24.0;
     let h = PAD + LARGE * 1.3 + 8.0 + SMALL * 1.4 + 20.0 + BUTTON + PAD;
-    let rect = [(screen_w - W) / 2.0, 720.0 - PAGE - h, W, h];
+    let rect = [(screen_w - W) / 2.0, screen_h - PAGE - h, W, h];
     shadow(world, rect, R_SHEET, 0.2 * t.shadow, 24.0, 8.0, 59);
     spawn_ui(
         world,
         None,
-        UiPanel {
-            anchor: UiAnchor::TopLeft,
-            offset: [rect[0], rect[1]],
-            size: [W, h],
-            color: t.plate,
-            corner_radius: R_SHEET,
-            border_width: 1.0,
-            border_color: t.rim,
-            z: 60,
-            ..Default::default()
-        },
+        crate::look::glass(
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [rect[0], rect[1]],
+                size: [W, h],
+                color: t.plate,
+                corner_radius: R_SHEET,
+                z: 60,
+                ..Default::default()
+            },
+            t,
+            0.0,
+        ),
     );
     let room = W - 2.0 * PAD;
     let said = format!("Removed \u{201c}{}\u{201d} from your worlds.", r.name);
@@ -939,7 +960,7 @@ fn sheet(world: &mut World, hits: &mut Vec<Hit>, state: &HubState, r: &Removed, 
     spawn_ui(world, None, top_left(rect[0] + PAD, y2, UiText { z: 61, ..label(&where_, SMALL, t.text2()) }));
 
     // Right to left: keeping the files is the filled, safe default (Return); the Trash and
-    // Undo stand beside it in glass.
+    // Undo stand beside it, plain on the sheet.
     let mut buttons = vec![("Keep files", Action::KeepFiles, true)];
     if state.can_trash {
         buttons.push(("Move to Trash", Action::Trash, false));
@@ -953,7 +974,7 @@ fn sheet(world: &mut World, hits: &mut Vec<Hit>, state: &HubState, r: &Removed, 
         let hot = Hot::Sheet(action);
         let pressed = state.press(hot);
         let drawn = [b[0], b[1] + SINK * 0.5 * pressed, b[2], b[3]];
-        button(world, None, t, Button { rect: drawn, text, primary, lit: state.glow(hot), z: 62 });
+        button(world, None, t, Button { rect: drawn, text, primary, lit: state.glow(hot), alone: false, z: 62 });
         hits.push(Hit { rect: b, hot, action: Some(action) });
         right -= w + 8.0;
     }
@@ -1124,7 +1145,7 @@ struct HubApp {
     state: HubState,
     scene_hits: Vec<Hit>,
     max_scroll: f32,
-    /// The pointer in UI units, or `None` when it's outside the window.
+    /// The pointer in points, or `None` when it's outside the window.
     cursor: Option<(f32, f32)>,
     /// The chosen tile (0 is New world): the last one pointed at, or moved to with the arrow
     /// keys.
@@ -1509,7 +1530,7 @@ impl HubApp {
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         let Some(g) = self.gfx.as_ref() else { return };
-        let (w, h) = g.size();
+        let [w, h] = g.points();
         // Hover is decided against the layout as it stands (cards never move under the pointer),
         // then eased; the frame is built from the eased values.
         let scene = build(&self.state, w, h);
@@ -1568,6 +1589,7 @@ impl HubApp {
                 return;
             }
         }
+        let screen_h = self.gfx.as_ref().map_or(720.0, |g| g.points()[1]);
         let next = match code {
             KeyCode::ArrowLeft => k.saturating_sub(1),
             KeyCode::ArrowRight => (k + 1).min(last),
@@ -1601,7 +1623,7 @@ impl HubApp {
         let s = &mut self.state.scroll;
         // The first row keeps the title over it; any other sits a margin under the window's top.
         let above = if next < cols { GRID_TOP } else { PAGE };
-        *s = s.min(top - above).max(top + self.tile_h + PAGE - 720.0).clamp(0.0, self.max_scroll);
+        *s = s.min(top - above).max(top + self.tile_h + PAGE - screen_h).clamp(0.0, self.max_scroll);
     }
 }
 
@@ -1611,6 +1633,7 @@ impl ApplicationHandler for HubApp {
             match Gfx::new(el, "Velay", None) {
                 Ok(g) => {
                     let dark = g.window.theme() == Some(winit::window::Theme::Dark);
+                    g.keep_usable();
                     self.gfx = Some(g);
                     self.set_theme(dark);
                     self.menu = crate::menu::AppMenu::for_hub(self.state.can_add_folder);
@@ -1659,9 +1682,8 @@ impl ApplicationHandler for HubApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let h = self.gfx.as_ref().map(|g| g.size().1).unwrap_or(720).max(1) as f32;
-                let unit = 720.0 / h;
-                let p = (position.x as f32 * unit, position.y as f32 * unit);
+                let scale = self.gfx.as_ref().map_or(1.0, |g| g.scale());
+                let p = (position.x as f32 / scale, position.y as f32 / scale);
                 // A real move (not the synthetic one some systems send after a key) hands control
                 // back to the pointer.
                 if self.cursor.is_some_and(|c| (c.0 - p.0).abs() + (c.1 - p.1).abs() > 2.0) {
@@ -1680,10 +1702,7 @@ impl ApplicationHandler for HubApp {
             WindowEvent::MouseWheel { delta, .. } => {
                 let d = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => {
-                        let h = self.gfx.as_ref().map(|g| g.size().1).unwrap_or(720).max(1) as f32;
-                        p.y as f32 * 720.0 / h
-                    }
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / self.gfx.as_ref().map_or(1.0, |g| g.scale()),
                 };
                 self.state.scroll = (self.state.scroll - d).clamp(0.0, self.max_scroll);
             }
@@ -1722,11 +1741,13 @@ impl ApplicationHandler for HubApp {
 }
 
 /// How `velay hub --capture` renders: the output PNG, its size, the theme, whether the first
-/// world is shown under the pointer, and how far the mosaic is scrolled (UI units).
+/// world is shown under the pointer, and how far the mosaic is scrolled (points).
 pub struct Capture<'a> {
     pub out: &'a Path,
     pub width: u32,
     pub height: u32,
+    /// Pixels per point, as on the display being pictured (2 for Retina).
+    pub scale: f32,
     pub dark: bool,
     pub hover: bool,
     pub scroll: f32,
@@ -1776,15 +1797,16 @@ pub fn run(game: Game, folders: &[PathBuf], capture: Option<Capture>) -> Result<
                 Err(err) => log::debug!("no picture for {}: {err:#}", e.root.display()),
             }
         }
+        let (w, h) = (c.width as f32 / c.scale, c.height as f32 / c.scale);
         state.ground.choose(state.entries.first().and_then(|e| e.picture.as_ref()).map(|p| p.soft.clone()));
         if c.hover && !state.entries.is_empty() {
             state.touch.glow.insert(Hot::Tile(tile_of(0)), 1.0);
         }
-        state.scroll = c.scroll.clamp(0.0, build(&state, c.width, c.height).max_scroll);
+        state.scroll = c.scroll.clamp(0.0, build(&state, w, h).max_scroll);
         if c.removed {
             state.removed = state.entries.first().map(|e| Removed { name: e.name.clone(), root: e.root.clone() });
         }
-        let scene = build(&state, c.width, c.height);
+        let scene = build(&state, w, h);
         let gpu = match gpu {
             Some(g) => g,
             None => velay_render::Gpu::headless()?,
@@ -1966,7 +1988,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_the_way_in_and_the_first_tile_makes_a_world() {
-        let scene = build(&state(5), 1280, 720);
+        let scene = build(&state(5), 1280.0, 720.0);
         let [tw, th] = scene.grid.tile;
         assert!((th / tw - 1.25).abs() < 1e-4, "pictures are 4:5");
         // Anywhere on a world's picture lights it and opens it: there are no buttons to aim for.
@@ -1989,12 +2011,41 @@ mod tests {
 
     #[test]
     fn the_mosaic_fills_the_width_at_any_window_size() {
-        for (w, cols) in [(1280, 4), (2560, 4), (900, 3), (800, 2), (500, 2), (2200, 6)] {
-            let screen_w = 720.0 * w as f32 / if w == 2560 { 1440.0 } else { 720.0 };
+        // A wider window holds more pictures, not bigger ones.
+        for (screen_w, cols) in [(1280.0, 4), (2560.0, 9), (900.0, 3), (800.0, 2), (640.0, 2), (2200.0, 8)] {
             let g = Grid::for_width(screen_w);
-            assert_eq!(g.cols, cols, "{w}");
+            assert_eq!(g.cols, cols, "{screen_w}");
             let right = g.at(g.cols - 1)[0] + g.tile[0];
-            assert!((right - (screen_w - PAGE)).abs() < 0.01, "the last picture ends at the margin: {w}");
+            assert!((right - (screen_w - PAGE)).abs() < 0.01, "the last picture ends at the margin: {screen_w}");
+        }
+    }
+
+    #[test]
+    fn a_control_is_the_same_size_in_every_window() {
+        let sizes = |w: f32, h: f32, scale: f32| {
+            let mut s = state(3);
+            s.removed = Some(Removed { name: "Lanterns".into(), root: "/p/0".into() });
+            s.update_ready = true;
+            let scene = build(&s, w, h);
+            let layout = velay_ui::layout_world(
+                &scene.world,
+                &mut velay_ui::Fonts::default(),
+                w * scale,
+                h * scale,
+                &mut |_| None,
+            );
+            assert!((layout.unit - scale).abs() < 1e-4, "a unit is a point: {w}x{h} at {scale}");
+            // The title scrolls and the mosaic runs past the foot by design; the sheet must fit.
+            for hit in scene.hits.iter().filter(|h| !matches!(h.hot, Hot::Tile(_))) {
+                let [x, y, bw, bh] = hit.rect;
+                assert!(x >= 0.0 && y >= 0.0 && x + bw <= w && y + bh <= h, "{w}x{h}: {hit:?}");
+            }
+            scene.hits.iter().filter(|h| !matches!(h.hot, Hot::Tile(_))).map(|h| [h.rect[2], h.rect[3]]).collect()
+        };
+        let usual: Vec<[f32; 2]> = sizes(1280.0, 720.0, 1.0);
+        let [min_w, min_h] = crate::look::MIN_WINDOW;
+        for (w, h, scale) in [(min_w, min_h, 2.0), (1280.0, 1400.0, 1.0), (2560.0, 1440.0, 2.0)] {
+            assert_eq!(sizes(w, h, scale), usual, "{w}x{h} at {scale}");
         }
     }
 
@@ -2002,32 +2053,35 @@ mod tests {
     fn only_tiles_the_window_cuts_are_soft() {
         let g = Grid::for_width(1280.0);
         // In full view: sharp, whatever row it's on.
-        assert_eq!(softness(GRID_TOP, g.tile[1]), 0.0);
-        assert_eq!(softness(720.0 - g.tile[1], g.tile[1]), 0.0);
+        assert_eq!(softness(GRID_TOP, g.tile[1], 720.0), 0.0);
+        assert_eq!(softness(720.0 - g.tile[1], g.tile[1], 720.0), 0.0);
         // Cut by the foot or sliding under the title: softer the further it goes.
-        let (a, b) = (softness(720.0 - g.tile[1] + 40.0, g.tile[1]), softness(720.0 - g.tile[1] + 120.0, g.tile[1]));
+        let (a, b) = (
+            softness(720.0 - g.tile[1] + 40.0, g.tile[1], 720.0),
+            softness(720.0 - g.tile[1] + 120.0, g.tile[1], 720.0),
+        );
         assert!(0.0 < a && a < b && b < 1.0, "{a} {b}");
-        assert!(softness(-30.0, g.tile[1]) > 0.0 && softness(0.0, g.tile[1]) == 0.0);
-        assert_eq!(softness(-g.tile[1], g.tile[1]), 1.0, "gone only when none of it is left");
+        assert!(softness(-30.0, g.tile[1], 720.0) > 0.0 && softness(0.0, g.tile[1], 720.0) == 0.0);
+        assert_eq!(softness(-g.tile[1], g.tile[1], 720.0), 1.0, "gone only when none of it is left");
         // A tile mostly gone can't be pressed.
         let s = state(9);
-        let scene = build(&s, 1280, 720);
+        let scene = build(&s, 1280.0, 720.0);
         for h in scene.hits.iter().filter(|h| matches!(h.hot, Hot::Tile(_))) {
-            assert!(softness(h.rect[1], h.rect[3]) < 0.5);
+            assert!(softness(h.rect[1], h.rect[3], 720.0) < 0.5);
         }
     }
 
     #[test]
     fn hover_eases_in_and_out_without_moving_the_tile() {
         let mut s = state(1);
-        let rest = build(&s, 1280, 720).hits;
+        let rest = build(&s, 1280.0, 720.0).hits;
         assert!(s.ease(&[Hot::Tile(1)], 0.016), "still easing after one frame");
         assert!(s.glow(Hot::Tile(1)) > 0.1 && s.glow(Hot::Tile(1)) < 0.5);
         for _ in 0..60 {
             s.ease(&[Hot::Tile(1)], 0.016);
         }
         assert_eq!(s.glow(Hot::Tile(1)), 1.0);
-        assert_eq!(build(&s, 1280, 720).hits, rest, "a lit picture leans, but its hot spot keeps its place");
+        assert_eq!(build(&s, 1280.0, 720.0).hits, rest, "a lit picture leans, but its hot spot keeps its place");
         for _ in 0..60 {
             s.ease(&[], 0.016);
         }
@@ -2037,7 +2091,7 @@ mod tests {
     #[test]
     fn the_plate_names_the_world_only_under_the_pointer() {
         let texts = |s: &HubState| -> Vec<String> {
-            let scene = build(s, 1280, 720);
+            let scene = build(s, 1280.0, 720.0);
             let view = scene.world.view::<UiText>();
             scene.world.entities().filter_map(|e| view.get(e).map(|t| t.text.clone())).collect()
         };
@@ -2062,20 +2116,20 @@ mod tests {
     #[test]
     fn rows_below_the_fold_are_reached_by_scrolling() {
         let s = state(9);
-        let scene = build(&s, 1280, 720);
+        let scene = build(&s, 1280.0, 720.0);
         assert!(scene.max_scroll > 0.0);
         assert!(!scene.hits.iter().any(|h| h.hot == Hot::Tile(9)));
-        let scrolled = build(&HubState { scroll: scene.max_scroll, ..s.clone() }, 1280, 720);
+        let scrolled = build(&HubState { scroll: scene.max_scroll, ..s.clone() }, 1280.0, 720.0);
         assert!(scrolled.hits.iter().any(|h| h.hot == Hot::Tile(9)));
     }
 
     #[test]
     fn a_press_sinks_and_springs_back_without_moving_hits() {
         let mut s = state(1);
-        let rest = build(&s, 1280, 720).hits;
+        let rest = build(&s, 1280.0, 720.0).hits;
         s.press_down(Hot::Tile(1));
         assert_eq!(s.press(Hot::Tile(1)), 1.0);
-        assert_eq!(build(&s, 1280, 720).hits, rest);
+        assert_eq!(build(&s, 1280.0, 720.0).hits, rest);
         let mut frames = 0;
         while s.ease(&[], 0.016) {
             frames += 1;
@@ -2121,20 +2175,20 @@ mod tests {
 
     #[test]
     fn with_no_worlds_the_hub_offers_a_new_one_and_a_folder() {
-        let scene = build(&state(0), 1280, 720);
+        let scene = build(&state(0), 1280.0, 720.0);
         let new = scene.hits.iter().find(|h| h.action == Some(Action::NewWorld)).expect("the New world tile").rect;
         let add = scene.hits.iter().find(|h| h.action == Some(Action::AddFolder)).expect("Import").rect;
         assert!(add[1] + add[3] <= new[1], "Import sits in the header, above the tile");
         // While Restart is offered, the two stand side by side.
         let mut s = state(0);
         s.update_ready = true;
-        let scene = build(&s, 1280, 720);
+        let scene = build(&s, 1280.0, 720.0);
         let add = scene.hits.iter().find(|h| h.action == Some(Action::AddFolder)).expect("Import").rect;
         let restart = scene.hits.iter().find(|h| h.action == Some(Action::Restart)).expect("Restart").rect;
         assert!(add[0] + add[2] < restart[0]);
         let mut s = state(0);
         s.can_add_folder = false;
-        assert!(!build(&s, 1280, 720).hits.iter().any(|h| h.action == Some(Action::AddFolder)));
+        assert!(!build(&s, 1280.0, 720.0).hits.iter().any(|h| h.action == Some(Action::AddFolder)));
     }
 
     #[test]
@@ -2195,7 +2249,7 @@ mod tests {
     fn after_a_removal_the_sheet_offers_the_trash_and_keeping_is_the_default() {
         let mut s = state(3);
         s.removed = Some(Removed { name: "Lanterns".into(), root: PathBuf::from("/p/0") });
-        let scene = build(&s, 1280, 720);
+        let scene = build(&s, 1280.0, 720.0);
         let sheet: Vec<Action> = scene
             .hits
             .iter()
@@ -2210,7 +2264,7 @@ mod tests {
         assert_eq!(scene.at((keep[0] + 4.0, keep[1] + 4.0)).1, Some(Action::KeepFiles));
         // No Trash to offer where there's none to use.
         s.can_trash = false;
-        let scene = build(&s, 1280, 720);
+        let scene = build(&s, 1280.0, 720.0);
         assert!(!scene.hits.iter().any(|h| h.hot == Hot::Sheet(Action::Trash)));
     }
 
@@ -2233,7 +2287,7 @@ mod tests {
     #[test]
     fn a_name_being_typed_shows_on_its_picture() {
         let texts = |s: &HubState| -> Vec<String> {
-            let scene = build(s, 1280, 720);
+            let scene = build(s, 1280.0, 720.0);
             let view = scene.world.view::<UiText>();
             scene.world.entities().filter_map(|e| view.get(e).map(|t| t.text.clone())).collect()
         };
@@ -2279,9 +2333,9 @@ mod tests {
 
         // The button appears only then, clear of the others.
         let mut st = state(3);
-        assert!(!build(&st, 1280, 720).hits.iter().any(|h| h.action == Some(Action::Restart)));
+        assert!(!build(&st, 1280.0, 720.0).hits.iter().any(|h| h.action == Some(Action::Restart)));
         st.update_ready = true;
-        let scene = build(&st, 1280, 720);
+        let scene = build(&st, 1280.0, 720.0);
         let restart = scene.hits.iter().find(|h| h.action == Some(Action::Restart)).expect("Restart to update").rect;
         for other in scene.hits.iter().filter(|h| matches!(h.hot, Hot::Tile(_))) {
             assert!(restart[1] + restart[3] <= other.rect[1], "Restart sits over the mosaic, clear of {:?}", other.hot);

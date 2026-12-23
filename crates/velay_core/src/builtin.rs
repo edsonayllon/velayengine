@@ -1941,6 +1941,29 @@ pub struct UiPanel {
     /// panel paints the same every frame.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub seed: u32,
+    /// Draws the panel as liquid, 0..1 (0 = a flat box). Clear, it is glass: it softens what is
+    /// behind it, bends it at the edge, and tints it with `color`, whose alpha is how much it
+    /// hides (keep it high where words sit). With `liquid_metal` it is polished gold. Its edge
+    /// is a hairline in `border_color`, or gold (`gild`). It is still: nothing moves unless
+    /// `liquid_flow` does. `wash`, `sketch`, `border_dash` and the painted fills don't apply.
+    /// What is behind is seen through a panel on the screen; in a `UiKeep` or on a world-space
+    /// panel the body is only as clear as `color`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub liquid: f32,
+    /// How much of the body is polished gold, 0..1.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub liquid_metal: f32,
+    /// How calm and bright the gold lies away from its edge, 0..1, so dark words read on it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub liquid_calm: f32,
+    /// Where the gold's slow swell has got to. Whoever animates it moves this; the renderer reads
+    /// no clock.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub liquid_flow: f32,
+    /// With `liquid`: how much of the edge (`border_width` thick) is polished gold, 0..1, over
+    /// `border_color`. With a clear `color` the panel is a gold frame round what's behind it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gild: f32,
 }
 component!(UiPanel, "UiPanel");
 
@@ -2013,6 +2036,11 @@ impl Default for UiPanel {
             stroke: 0.0,
             veins: 0.0,
             seed: 0,
+            liquid: 0.0,
+            liquid_metal: 0.0,
+            liquid_calm: 0.0,
+            liquid_flow: 0.0,
+            gild: 0.0,
         }
     }
 }

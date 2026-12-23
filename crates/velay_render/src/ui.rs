@@ -52,6 +52,13 @@ const NO_TURN: [f32; 4] = [0.0; 4];
 /// The quad mode of a kept picture laid down where its element sits (see `ui.wgsl`).
 const MODE_KEPT: f32 = 5.0;
 
+/// The quad mode of a liquid panel (`UiPanel.liquid`).
+const MODE_LIQUID: f32 = 6.0;
+
+/// The most levels the frame under liquid panels is halved into: past this it is softer than
+/// any of them shows it.
+const LENS_LEVELS: u32 = 6;
+
 /// `p` turned about `pivot` by `angle` radians, clockwise on screen (as the shader turns a quad).
 fn turned(p: [f32; 2], pivot: [f32; 2], angle: f32) -> [f32; 2] {
     let (s, c) = angle.sin_cos();
@@ -102,6 +109,7 @@ fn panel_extra(panel: &velay_core::UiPanel, unit: f32) -> [f32; 4] {
 /// would look unlike one drawn there.
 fn paints_dearly(panel: &velay_core::UiPanel) -> bool {
     panel.orb <= 0.0
+        && panel.liquid <= 0.0
         && panel.wash <= 0.0
         && (panel_paint(panel).iter().any(|v| *v > 0.0)
             || panel.sketch > 0.0
@@ -142,7 +150,9 @@ struct Uniform {
     /// zero for the screen or a panel), so fills drawn from pixel positions come out the same
     /// kept or not.
     origin: [f32; 2],
-    _pad: [f32; 2],
+    /// 1 when what is under the UI is bound where a mask goes, for liquid panels to bend.
+    lens: f32,
+    _pad: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,6 +262,8 @@ pub(crate) struct UiPass {
     keep_stamp: u64,
     /// Clamped to the picture's edge, texel for pixel.
     kept_sampler: wgpu::Sampler,
+    /// The frame under the screen's liquid panels, made when there first is one.
+    lens: Option<Lens>,
     /// What each world-space panel's texture was last drawn from (a hash of its quads), so a
     /// panel that hasn't changed isn't drawn again.
     panel_drawn: FxHashMap<u64, u64>,
@@ -287,6 +299,30 @@ pub(crate) struct UiPass {
     layouts: u32,
     buffer: wgpu::Buffer,
     capacity: u64,
+}
+
+/// What liquid panels show behind them: the frame, and the UI under the first of them, drawn here
+/// instead of into the target (which can't be read), with smaller levels for softening it.
+struct Lens {
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    /// Each level on its own, to draw into.
+    levels: Vec<wgpu::TextureView>,
+    /// What fills each level but the first: the one above it.
+    halve: wgpu::RenderPipeline,
+    from: Vec<wgpu::BindGroup>,
+    /// All the levels, to sample.
+    bind_group: wgpu::BindGroup,
+}
+
+/// Whether the screen has glass that shows, so the frame under it must be readable. Gold, solid
+/// panels and bare gold frames show nothing through, so they don't cost the screen a second pass.
+pub(crate) fn has_liquid(world: &World) -> bool {
+    let clear = |p: &UiPanel| p.liquid_metal < 1.0 && p.color[3] > 0.0 && p.color[3] < 1.0;
+    world
+        .view::<UiPanel>()
+        .iter()
+        .any(|(_, p)| p.liquid > 0.0 && clear(p) && p.visible && p.opacity > 0.0 && p.orb <= 0.0)
 }
 
 /// How a quad's colour meets the target (`UiPanel.blend`).
@@ -408,6 +444,8 @@ enum Source {
     Pixel(u32),
     /// A kept element's picture.
     Kept(EntityId),
+    /// The frame under the screen's liquid panels ([`Lens`]), laid down as it is.
+    Lens,
 }
 
 /// How long a kept layout is trusted while files can change (`Renderer::set_watch_files`).
@@ -558,6 +596,7 @@ impl UiPass {
             keep_stamp: 0,
             kept_sampler: device
                 .create_sampler(&wgpu::SamplerDescriptor { label: Some("kept ui"), ..Default::default() }),
+            lens: None,
             panel_drawn: FxHashMap::default(),
             panel_quads: FxHashMap::default(),
             kept_quads: FxHashMap::default(),
@@ -800,13 +839,14 @@ impl UiPass {
             }
             if let Some(panel) = panel {
                 let color = linear(panel.color, opacity);
+                let liquid = panel.liquid > 0.0 && panel.orb <= 0.0;
                 let mut border = linear(panel.border_color, opacity);
                 if panel.orb > 0.0 {
                     // The orb's rings are opaque, so their alpha carries the turn instead.
                     border[3] = panel.orb_turn.rem_euclid(std::f32::consts::TAU);
                 }
-                let extra = if panel.orb > 0.0 { NO_EXTRA } else { panel_extra(panel, unit) };
-                let blend = if panel.orb > 0.0 { Blend::Over } else { Blend::of(panel) };
+                let extra = if panel.orb > 0.0 || liquid { NO_EXTRA } else { panel_extra(panel, unit) };
+                let blend = if panel.orb > 0.0 || liquid { Blend::Over } else { Blend::of(panel) };
                 // A fill painted from noise (stone, grain, a wash...) comes out the same every
                 // frame but costs tens of times a plain one to paint: it is painted once into a
                 // picture of its own, and laid down from that until it changes. Its fade is
@@ -822,25 +862,55 @@ impl UiPass {
                     }
                 }
                 self.blend = blend;
-                self.push(
-                    Source::Atlas,
-                    Quad {
-                        rect: grown(el.rect, extra),
-                        // An orb paints itself.
-                        uv: if panel.orb > 0.0 { [0.0, 0.0, unit, 0.0] } else { panel_uv(panel, e, blend, unit) },
-                        color,
-                        color2: border,
-                        params: if panel.orb > 0.0 {
-                            [4.0, panel.orb.clamp(0.0, 1.0), panel.orb_time, panel.orb_swirl.clamp(0.0, 1.0)]
-                        } else {
-                            [0.0, panel.corner_radius * unit, panel.border_width * unit, panel.wash.clamp(0.0, 1.0)]
+                if liquid {
+                    self.push(
+                        Source::Atlas,
+                        Quad {
+                            rect: el.rect,
+                            uv: [0.0; 4],
+                            // Its fade is applied to the whole of it: a body fading by its own
+                            // alpha would only turn clearer.
+                            color: linear(panel.color, 1.0),
+                            color2: linear(panel.border_color, 1.0),
+                            params: [
+                                MODE_LIQUID,
+                                panel.corner_radius * unit,
+                                panel.border_width.max(0.0) * unit,
+                                panel.liquid_metal.clamp(0.0, 1.0),
+                            ],
+                            radii: panel_radii(panel, unit),
+                            // x its seed, y how calm the metal lies under words, w how gold its edge is.
+                            extra: [
+                                paint_seed(panel, e) * 0.37 % 97.0,
+                                panel.liquid_calm,
+                                0.0,
+                                panel.gild.clamp(0.0, 1.0),
+                            ],
+                            paint: [panel.liquid.min(1.0), panel.liquid_flow, unit, opacity],
+                            turn: NO_TURN,
                         },
-                        radii: if panel.orb > 0.0 { NO_RADII } else { panel_radii(panel, unit) },
-                        extra,
-                        paint: if panel.orb > 0.0 { NO_PAINT } else { panel_paint(panel) },
-                        turn: [0.0, 0.0, 0.0, if panel.orb > 0.0 { 0.0 } else { panel.crisp.clamp(0.0, 1.0) }],
-                    },
-                );
+                    );
+                } else {
+                    self.push(
+                        Source::Atlas,
+                        Quad {
+                            rect: grown(el.rect, extra),
+                            // An orb paints itself.
+                            uv: if panel.orb > 0.0 { [0.0, 0.0, unit, 0.0] } else { panel_uv(panel, e, blend, unit) },
+                            color,
+                            color2: border,
+                            params: if panel.orb > 0.0 {
+                                [4.0, panel.orb.clamp(0.0, 1.0), panel.orb_time, panel.orb_swirl.clamp(0.0, 1.0)]
+                            } else {
+                                [0.0, panel.corner_radius * unit, panel.border_width * unit, panel.wash.clamp(0.0, 1.0)]
+                            },
+                            radii: if panel.orb > 0.0 { NO_RADII } else { panel_radii(panel, unit) },
+                            extra,
+                            paint: if panel.orb > 0.0 { NO_PAINT } else { panel_paint(panel) },
+                            turn: [0.0, 0.0, 0.0, if panel.orb > 0.0 { 0.0 } else { panel.crisp.clamp(0.0, 1.0) }],
+                        },
+                    );
+                }
                 if let Some(k) = alone {
                     self.end_keep(k, &mut kept);
                     (self.clip, self.turn) = (clip, panel_turn);
@@ -1162,6 +1232,7 @@ impl UiPass {
         w: u32,
         h: u32,
         timer: &GpuTimer,
+        lensed: bool,
     ) {
         self.prepare(gpu, res, world, None, layer, w as f32, h as f32);
         let signature = Self::signature_of(res, w, h, &self.quads, &self.batches, &self.kept);
@@ -1169,7 +1240,85 @@ impl UiPass {
         self.screen_same = signature == *last;
         *last = signature;
         self.draw_kept(gpu, res, format, timer, "ui");
-        self.flush(gpu, res, enc, target, format, w, h, timer, "ui");
+        if lensed {
+            self.flush_lensed(gpu, res, enc, target, format, w, h, timer);
+        } else {
+            self.flush(gpu, res, enc, target, format, w, h, timer, "ui");
+        }
+    }
+
+    /// Where to draw a `w` x `h` frame whose UI has liquid panels: the texture they show behind
+    /// them. [`UiPass::draw`] with `lensed` then lays it into the target, under the UI.
+    pub fn lens_target(
+        &mut self,
+        device: &wgpu::Device,
+        res: &Resources,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+    ) -> wgpu::TextureView {
+        if self.lens.as_ref().is_none_or(|l| l.size != (w, h) || l.format != format) {
+            self.lens = Some(Lens::new(device, res, format, w, h));
+        }
+        self.lens.as_ref().unwrap().levels[0].clone()
+    }
+
+    /// Draws the layout just prepared over the frame in [`Lens`]: what is under the first liquid
+    /// panel goes into the lens too, so it is seen through the glass, then all of it is laid
+    /// into the target and the rest drawn over it.
+    #[allow(clippy::too_many_arguments)]
+    fn flush_lensed(
+        &mut self,
+        gpu: &Gpu,
+        res: &Resources,
+        enc: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        timer: &GpuTimer,
+    ) {
+        let (quads, batches) = (std::mem::take(&mut self.quads), std::mem::take(&mut self.batches));
+        let cut = quads.iter().position(|q| q.params[0] == MODE_LIQUID).unwrap_or(quads.len()) as u32;
+        let mut under = Vec::new();
+        // The frame itself first, texel for pixel.
+        let frame = Quad {
+            rect: [0.0, 0.0, w as f32, h as f32],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            color2: [0.0; 4],
+            params: [MODE_KEPT, 0.0, 0.0, 0.0],
+            radii: NO_RADII,
+            extra: NO_EXTRA,
+            paint: NO_PAINT,
+            turn: NO_TURN,
+        };
+        let mut over =
+            vec![Batch { blend: Blend::Over, texture: Source::Lens, mask: None, first: 0, count: 1, clip: None }];
+        for b in &batches {
+            let end = b.first + b.count;
+            if b.first < cut {
+                under.push(Batch { count: end.min(cut) - b.first, ..*b });
+            }
+            if end > cut {
+                let first = b.first.max(cut);
+                // One on, for the frame's own quad.
+                over.push(Batch { first: first - cut + 1, count: end - first, ..*b });
+            }
+        }
+        let mut upper = vec![frame];
+        upper.extend_from_slice(&quads[cut as usize..]);
+        let lens = self.lens.take().expect("lens_target is called before a lensed draw");
+        let below = &quads[..cut as usize];
+        self.paint(gpu, res, enc, &lens.levels[0], format, w, h, timer, "ui", below, &under, [0.0; 2], false, None);
+        lens.soften(enc);
+        // The quads go to the GPU before the next ones rewrite the buffer they share.
+        let next = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        gpu.queue.submit([std::mem::replace(enc, next).finish()]);
+        let behind = Some(&lens.bind_group);
+        self.paint(gpu, res, enc, target, format, w, h, timer, "ui", &upper, &over, [0.0; 2], true, behind);
+        self.lens = Some(lens);
+        (self.quads, self.batches) = (quads, batches);
     }
 
     /// Whether the layer of screen UI just drawn was the same as the last frame's, to the quad.
@@ -1732,7 +1881,7 @@ impl UiPass {
         }
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui part") });
         let origin = [origin[0] + ox, origin[1] + oy];
-        self.paint(gpu, res, &mut enc, &view, format, sw, sh, timer, stage, &quads, &batches, origin, true);
+        self.paint(gpu, res, &mut enc, &view, format, sw, sh, timer, stage, &quads, &batches, origin, true, None);
         enc.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &scratch,
@@ -1766,12 +1915,13 @@ impl UiPass {
         stage: &'static str,
     ) {
         let (quads, batches) = (std::mem::take(&mut self.quads), std::mem::take(&mut self.batches));
-        self.paint(gpu, res, enc, target, format, w, h, timer, stage, &quads, &batches, [0.0; 2], false);
+        self.paint(gpu, res, enc, target, format, w, h, timer, stage, &quads, &batches, [0.0; 2], false, None);
         (self.quads, self.batches) = (quads, batches);
     }
 
     /// Draws `quads` into `target`, over what it holds or (`clear`) over nothing. `origin` is
     /// where the target's corner sits in what it is part of (a kept picture's; else zero).
+    /// `behind` is what liquid panels show behind them, when it can be read.
     #[allow(clippy::too_many_arguments)]
     fn paint(
         &mut self,
@@ -1788,6 +1938,7 @@ impl UiPass {
         batches: &[Batch],
         origin: [f32; 2],
         clear: bool,
+        behind: Option<&wgpu::BindGroup>,
     ) {
         let (fw, fh) = (w as f32, h as f32);
         if quads.is_empty() {
@@ -1805,7 +1956,8 @@ impl UiPass {
             encode_srgb: if format.is_srgb() { 0.0 } else { 1.0 },
             atlas_size: ATLAS as f32,
             origin,
-            _pad: [0.0; 2],
+            lens: behind.is_some() as u8 as f32,
+            _pad: 0.0,
         };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let mut pipelines: FxHashMap<Blend, wgpu::RenderPipeline> = FxHashMap::default();
@@ -1855,6 +2007,10 @@ impl UiPass {
                     Some(p) => &p.bind_group,
                     None => continue,
                 },
+                Source::Lens => match behind {
+                    Some(bg) => bg,
+                    None => continue,
+                },
             };
             if bound != Some(b.blend) {
                 pass.set_pipeline(&pipelines[&b.blend]);
@@ -1862,10 +2018,111 @@ impl UiPass {
             }
             pass.set_scissor_rect(x, y, sw, sh);
             pass.set_bind_group(1, bg, &[]);
-            // Every draw needs a mask bound; one that has none is given the atlas and ignores it.
-            let mask = b.mask.map_or(&self.atlas.bind_group, |id| &res.texture(id).bind_group);
+            // Every draw needs a mask bound; one that has none is given what liquid panels show
+            // behind them, or the atlas, which it ignores.
+            let mask = b.mask.map_or(behind.unwrap_or(&self.atlas.bind_group), |id| &res.texture(id).bind_group);
             pass.set_bind_group(2, mask, &[]);
             pass.draw(0..4, b.first..b.first + b.count);
+        }
+    }
+}
+
+impl Lens {
+    fn new(device: &wgpu::Device, res: &Resources, format: wgpu::TextureFormat, w: u32, h: u32) -> Lens {
+        let count = (w.max(h).max(1).ilog2() + 1).min(LENS_LEVELS);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui lens"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui lens"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let bind = |view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui lens"),
+                layout: &res.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            })
+        };
+        let levels: Vec<_> = (0..count)
+            .map(|l| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: l,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let from = levels[..count as usize - 1].iter().map(&bind).collect();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui lens"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mip.wgsl").into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui lens"),
+            bind_group_layouts: &[Some(&res.texture_layout)],
+            immediate_size: 0,
+        });
+        let halve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui lens"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bind_group = bind(&texture.create_view(&Default::default()));
+        Lens { size: (w, h), format, levels, halve, from, bind_group }
+    }
+
+    /// Fills each smaller level from the one above it.
+    fn soften(&self, enc: &mut wgpu::CommandEncoder) {
+        for (from, to) in self.from.iter().zip(&self.levels[1..]) {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui lens"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: to,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.halve);
+            pass.set_bind_group(0, from, &[]);
+            pass.draw(0..3, 0..1);
         }
     }
 }
@@ -1943,7 +2200,8 @@ fn quad_keys(
                 whole
             } else {
                 // A wavering edge, a soft shadow's blur, and a little more for filtering.
-                let m = q.extra[0].abs() + q.params[3].abs() * 2.0 + PART_MARGIN;
+                let waver = if q.params[0] == MODE_LIQUID { 0.0 } else { q.extra[0].abs() };
+                let m = waver + q.params[3].abs() * 2.0 + PART_MARGIN;
                 clipped([q.rect[0] - m, q.rect[1] - m, q.rect[2] + 2.0 * m, q.rect[3] + 2.0 * m], b.clip)
             };
             keys.push((hasher.finish(), reach));
@@ -1996,9 +2254,8 @@ fn dirty_rects(
     for r in changed_rects(old, new, changed) {
         let mut r = r;
         // Merge until nothing it overlaps is left (a merge can reach another part).
-        while let Some(i) = parts
-            .iter()
-            .position(|p| p[0] - GAP < r[2] && r[0] - GAP < p[2] && p[1] - GAP < r[3] && r[1] - GAP < p[3])
+        while let Some(i) =
+            parts.iter().position(|p| p[0] - GAP < r[2] && r[0] - GAP < p[2] && p[1] - GAP < r[3] && r[1] - GAP < p[3])
         {
             let p = parts.swap_remove(i);
             r = [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[2]), r[3].max(p[3])];

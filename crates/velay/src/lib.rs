@@ -49,6 +49,8 @@ COMMANDS
                               otherwise macOS Dictation types into it), pointing, history (Tab). Runs your own
                               Claude Code as the agent (--credits: Velay's own agent on credits,
                               or ANTHROPIC_API_KEY). --capture F renders one frame instead
+                              (for the hub too: --width W --height H in pixels, --scale S pixels
+                              per point)
   tidy [--dry-run]            Remove old builds from the engine's and your projects' build folders
                               (the hub does it daily); keeps what hot reload links to
   agent-hook [working|idle]   Tell open studios an outside agent is working (Claude Code's hooks run
@@ -100,6 +102,12 @@ struct Args {
     cmd: String,
     positional: Vec<String>,
     flags: Vec<(String, Option<String>)>,
+}
+
+/// `--scale S`: the pixels per point a capture of Velay's own screens is drawn at (default 1; 2
+/// is a Retina display, so `--width 2560 --scale 2` pictures a window 1280 points wide).
+fn capture_scale(args: &Args) -> f32 {
+    args.flag("scale").and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite()).unwrap_or(1.0).clamp(0.5, 4.0)
 }
 
 impl Args {
@@ -283,6 +291,7 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 out: Path::new(out),
                 width: args.flag("width").and_then(|w| w.parse::<u32>().ok()).unwrap_or(1280),
                 height: args.flag("height").and_then(|h| h.parse::<u32>().ok()).unwrap_or(720),
+                scale: capture_scale(&args),
                 dark: args.has("dark"),
                 hover: args.has("hover"),
                 scroll: args.flag("scroll").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
@@ -379,6 +388,7 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 out: PathBuf::from(out),
                 width: args.flag("width").and_then(|w| w.parse::<u32>().ok()).unwrap_or(1280),
                 height: args.flag("height").and_then(|h| h.parse::<u32>().ok()).unwrap_or(720),
+                scale: capture_scale(&args),
                 sphere: args
                     .flag("sphere")
                     .and_then(|s| serde_json::from_value(serde_json::json!(s)).ok())

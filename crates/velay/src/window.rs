@@ -328,6 +328,23 @@ impl Gfx {
         (self.config.width, self.config.height)
     }
 
+    /// Physical pixels per point on the display the window is on (2 on a Retina display).
+    pub fn scale(&self) -> f32 {
+        (self.window.scale_factor() as f32).max(0.1)
+    }
+
+    /// The window's size in points: what Velay's own screens are laid out in.
+    pub fn points(&self) -> [f32; 2] {
+        let (w, h) = self.size();
+        [w as f32 / self.scale(), h as f32 / self.scale()]
+    }
+
+    /// Keeps the window from being dragged smaller than Velay's own screens fit.
+    pub fn keep_usable(&self) {
+        let [w, h] = crate::look::MIN_WINDOW;
+        self.window.set_min_inner_size(Some(winit::dpi::LogicalSize::new(w, h)));
+    }
+
     /// Follows a window resize.
     pub fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
         self.config.width = size.width.max(1);

@@ -2568,10 +2568,7 @@ impl Renderer {
         let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
         // A lens's blur is not for the room behind a mixed-reality scene, a plan drawn without
         // perspective, or a channel.
-        let dof_on = !view.depth_of_field.is_off()
-            && self.debug == DebugView::Lit
-            && !view.is_ortho()
-            && !passthrough;
+        let dof_on = !view.depth_of_field.is_off() && self.debug == DebugView::Lit && !view.is_ortho() && !passthrough;
         // Past the depth where the lens spreads a point over `SOFT_SHADING_PX` or more, surfaces
         // are shaded the cheap way (`soft_far` in scene.wgsl): one shadow tap, no blend between
         // cascades, the sky's diffuse light for its reflection. The blur averages away more than
@@ -3528,7 +3525,8 @@ impl Renderer {
 
         // ----- the background out of focus, before the particles (each spread by its own blur) -----
         // A scene about to be kept needs its blur in it; otherwise it is laid in the particles' pass.
-        let blur_later = dof_on && still == StillStep::Draw && (particle_count > 0 || mist.is_some()) && self.particles.is_some();
+        let blur_later =
+            dof_on && still == StillStep::Draw && (particle_count > 0 || mist.is_some()) && self.particles.is_some();
         if dof_on
             && !reuse
             && let Some(dof) = &self.dof
@@ -3654,6 +3652,13 @@ impl Renderer {
         };
         let mut ui_counts = (0, 0);
         let mut ui_same = true;
+        // Liquid panels bend what is behind them, and a target can't be read: the frame is
+        // finished in a texture of the UI's own, which it lays into the target under itself. A
+        // direct frame is already in the target, and its liquid panels go without.
+        let shown = target;
+        let lensed = !direct && self.debug == DebugView::Lit && crate::ui::has_liquid(world);
+        let lens = lensed.then(|| self.ui.lens_target(device, &self.res, format, out_width, out_height));
+        let target = lens.as_ref().unwrap_or(target);
         if backdrop {
             // ----- the UI behind the world: cleared, then drawn, then the world laid over it -----
             drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3684,6 +3689,7 @@ impl Renderer {
                 out_width,
                 out_height,
                 &self.timer,
+                false,
             );
             ui_counts = self.ui.screen_counts();
             ui_same &= self.ui.screen_unchanged();
@@ -3720,7 +3726,19 @@ impl Renderer {
         }
         // ----- screen-space UI over the finished image -----
         let layer = if backdrop { crate::ui::Layer::Front } else { crate::ui::Layer::All };
-        self.ui.draw(gpu, &mut self.res, world, layer, &mut enc, target, format, out_width, out_height, &self.timer);
+        self.ui.draw(
+            gpu,
+            &mut self.res,
+            world,
+            layer,
+            &mut enc,
+            shown,
+            format,
+            out_width,
+            out_height,
+            &self.timer,
+            lensed,
+        );
         ui_same &= self.ui.screen_unchanged();
         if ends_frame {
             self.timer.resolve(&mut enc);

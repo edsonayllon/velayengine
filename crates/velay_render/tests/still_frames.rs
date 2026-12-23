@@ -342,3 +342,39 @@ fn mist_drifts_over_a_kept_scene() {
     assert!(!whole.stats.still);
     assert!(screen.read(&gpu) == frames[4], "a frame over the kept scene is the frame drawn whole");
 }
+
+/// Glass (`UiPanel.liquid`) over a scene that is kept: every frame that reuses the scene shows
+/// the same picture through it, and when the glass or the scene changes, neither shows an old one.
+#[test]
+fn glass_over_a_kept_scene_never_shows_an_old_picture() {
+    let Some(gpu) = gpu() else { return };
+    let (screen, view) = (Screen::new(&gpu), camera());
+    let mut w = garden();
+    patch(&mut w, json!({"op": "despawn", "entity": "motes"}));
+    patch(
+        &mut w,
+        json!({"op": "spawn", "name": "glass", "components": {"UiPanel": {"size": [400, 240], "corner_radius": 22,
+        "color": [0.1, 0.1, 0.1, 0.4], "border_color": [0.95, 0.78, 0.4, 0.6], "liquid": 1.0, "gild": 1.0, "border_width": 2.0}}}),
+    );
+    let mut r = Renderer::new(&gpu);
+    let fresh = |w: &World| {
+        let mut r = Renderer::new(&gpu);
+        screen.frame(&mut r, &gpu, w, &view);
+        screen.read(&gpu)
+    };
+    let first = fresh(&w);
+    for frame in 1..7 {
+        screen.frame(&mut r, &gpu, &w, &view);
+        assert!(screen.read(&gpu).as_raw() == first.as_raw(), "frame {frame} differs");
+    }
+    assert!(r.stats.scene_unchanged && r.stats.unchanged, "the frame was held");
+    // The pointer arrives on the glass over the kept scene; then the scene moves under it.
+    for op in [
+        json!({"op": "patch", "entity": "glass", "component": "UiPanel", "value": {"liquid_flow": 0.4}}),
+        json!({"op": "patch", "entity": "ball", "component": "Transform", "value": {"translation": [0.8, 1, 0]}}),
+    ] {
+        patch(&mut w, op);
+        screen.frame(&mut r, &gpu, &w, &view);
+        assert!(screen.read(&gpu).as_raw() == fresh(&w).as_raw(), "an old picture shows");
+    }
+}
