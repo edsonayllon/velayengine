@@ -2219,6 +2219,16 @@ pub struct UiButton {
     /// button; set it where that isn't enough: a button that is only a picture, or a bare number.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// It is the chosen one of its kind (a tab, a cell, a swatch): a screen reader says so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub selected: bool,
+    /// What else can be done with it, for a player whose screen reader lists it as this button's
+    /// actions; choosing one is a `ui_click` with that action and `via: "reader"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<UiChoice>,
+    /// The action chosen from `choices`, written by the host and taken by the sim on its next tick.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub chosen: String,
     /// Disabled buttons don't click or take focus.
     pub enabled: bool,
     /// Pad and keyboard navigation (`ui_up/down/left/right`) can move focus here.
@@ -2236,11 +2246,24 @@ pub struct UiButton {
 }
 component!(UiButton, "UiButton");
 
+/// One more thing a [`UiButton`] can do ([`UiButton::choices`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct UiChoice {
+    /// What the screen reader calls it, e.g. `"Open the map"`.
+    pub label: String,
+    /// The `ui_click` action it sends.
+    pub action: String,
+}
+
 impl Default for UiButton {
     fn default() -> Self {
         UiButton {
             action: String::new(),
             label: String::new(),
+            selected: false,
+            choices: Vec::new(),
+            chosen: String::new(),
             enabled: true,
             focusable: true,
             focus_color: [1.0, 0.85, 0.35, 1.0],

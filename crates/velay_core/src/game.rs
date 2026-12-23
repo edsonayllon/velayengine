@@ -177,6 +177,11 @@ pub struct HostState {
     /// A screen reader (VoiceOver) is reading the game's UI out, one element at a time: a game
     /// offers what can be read and pressed that way. False when the host doesn't say.
     pub screen_reader: bool,
+    /// The text size the player set on their device (Dynamic Type on Apple's), as a percentage of
+    /// the designed one: for a game that lays its screens out by it, rather than have the engine
+    /// draw its text larger where it stands ([`crate::UiSettings::text_scale`]). 0 when the host
+    /// doesn't say.
+    pub text_percent: u16,
     /// How long the host's frames are taking, in milliseconds: the median time from one drawn
     /// frame to the next over the last second or two, refreshed about once a second. 16 or 17
     /// at sixty frames a second, 33 at thirty. A game that can draw itself more cheaply lowers
@@ -662,6 +667,7 @@ mod tests {
         assert_eq!(
             input.host,
             HostState {
+                text_percent: 0,
                 fullscreen: false,
                 utc_offset_minutes: -300,
                 unix_seconds: 0,

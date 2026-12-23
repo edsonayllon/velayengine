@@ -1207,6 +1207,20 @@ macro_rules! entry_points {
             unsafe { $crate::player::embed::accessibility_scroll_raw(handle, x, y) }
         }
 
+        /// The player chose `action` from a button's screen reader actions.
+        ///
+        /// # Safety
+        /// As for `velay_embed_frame`; `action` is a NUL-terminated string.
+        #[cfg(target_vendor = "apple")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn velay_embed_accessibility_choose(
+            handle: *mut ::std::ffi::c_void,
+            entity: u64,
+            action: *const ::std::ffi::c_char,
+        ) {
+            unsafe { $crate::player::embed::accessibility_choose_raw(handle, entity, action) }
+        }
+
         /// Advances the game without drawing the window (the immersive space draws the eyes).
         ///
         /// # Safety

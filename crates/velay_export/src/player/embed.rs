@@ -30,6 +30,7 @@
 //! void  velay_embed_set_active(void *h, uint32_t active);  // 0 leaving the foreground, 1 back
 //! const char *velay_embed_accessibility(void *h);  // the VoiceOver tree (JSON)
 //! uint32_t velay_embed_accessibility_scroll(void *h, float x, float y);  // turns a page; 1 if it moved
+//! void  velay_embed_accessibility_choose(void *h, uint64_t entity, const char *action);  // a VoiceOver action
 //! const char *velay_embed_store_take(void *h);   // store, cloud and haptic requests (JSON)
 //! void  velay_embed_store_result(void *h, const char *json);  // StoreKit / iCloud results
 //! ```
@@ -307,6 +308,8 @@ impl Embedded {
     /// The player's text size (Dynamic Type) as a multiple of the designed size.
     pub fn set_text_scale(&mut self, scale: f32) {
         let scale = scale.clamp(0.5, 4.0);
+        self.input.host.text_percent = (scale * 100.0).round() as u16;
+        self.woken();
         let existing =
             self.session.world.view::<velay_core::UiSettings>().iter().next().map(|(e, s)| (e, s.text_scale));
         let op = match existing {
@@ -351,7 +354,22 @@ impl Embedded {
         }
     }
 
-    /// The VoiceOver tree of the screen UI as JSON: `[{entity, label, role, frame, enabled}]` in points
+    /// The player chose `action` from button `entity`'s screen reader actions (`UiButton::choices`).
+    pub fn accessibility_choose(&mut self, entity: u64, action: &str) {
+        self.woken();
+        // Through ops, so a recording replays it.
+        let op =
+            serde_json::json!({"op": "patch", "entity": entity, "component": "UiButton", "value": {"chosen": action}});
+        match serde_json::from_value::<velay_core::Op>(op).map(|op| self.session.host_ops(&[op])) {
+            Ok(Ok(())) => {}
+            // The button went while the menu was open.
+            Ok(Err(err)) => log::warn!("couldn't take the screen reader's choice: {err:#}"),
+            Err(err) => log::warn!("couldn't build the screen reader's choice: {err}"),
+        }
+    }
+
+    /// The VoiceOver tree of the screen UI as JSON:
+    /// `[{entity, label, role, frame, enabled, selected, choices: [{label, action}]}]` in points
     /// (pixels divided by `scale`).
     pub fn accessibility(&mut self, scale: f32) -> *const c_char {
         let screen = self.input.screen;
@@ -361,6 +379,7 @@ impl Embedded {
             .into_iter()
             .map(|a| {
                 serde_json::json!({"entity": a.entity, "label": a.label, "role": a.role, "enabled": a.enabled,
+                "selected": a.selected, "choices": a.choices,
                 "frame": [a.frame[0] / s, a.frame[1] / s, a.frame[2] / s, a.frame[3] / s]})
             })
             .collect();
@@ -462,7 +481,8 @@ impl Embedded {
 }
 
 /// The host's requests for events after `since` (with `buttons`, a `ui_click` taps lightly; the game's own
-/// `haptic` events carry a style) and the pages the game asks to open (`open_url`), and the last
+/// `haptic` events carry a style), the words to say to a player with a screen reader (`announce {text}`),
+/// the store's own request for a rating (`request_review {}`) and the pages the game asks to open (`open_url`), and the last
 /// tick seen.
 pub fn haptic_requests(ev: &velay_sim::Events, since: u64, buttons: bool) -> (Vec<serde_json::Value>, u64) {
     let mut taps = Vec::new();
@@ -479,6 +499,12 @@ pub fn haptic_requests(ev: &velay_sim::Events, since: u64, buttons: bool) -> (Ve
                 }
                 taps.push(tap);
             }
+            "announce" => {
+                if let Some(text) = e.data["text"].as_str().filter(|t| !t.is_empty()) {
+                    taps.push(serde_json::json!({"type": "announce", "text": text}));
+                }
+            }
+            "request_review" => taps.push(serde_json::json!({"type": "request_review"})),
             "open_url" => {
                 if let Some(velay_core::HostRequest::OpenUrl(url)) =
                     velay_core::HostRequest::from_event(&e.kind, &e.data)
@@ -721,6 +747,20 @@ pub unsafe fn accessibility_scroll_raw(h: *mut c_void, x: f32, y: f32) -> u32 {
     }
 }
 
+/// C entry: [`Embedded::accessibility_choose`].
+///
+/// # Safety
+/// `h` is null or a live handle; `action` is null or a NUL-terminated string.
+pub unsafe fn accessibility_choose_raw(h: *mut c_void, entity: u64, action: *const c_char) {
+    if action.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantee.
+    let action = unsafe { std::ffi::CStr::from_ptr(action) }.to_string_lossy();
+    // SAFETY: caller guarantee; null is ignored.
+    unsafe { with(h, |e| e.accessibility_choose(entity, &action)) }
+}
+
 /// C entry: [`Embedded::accessibility`]. The string stays valid until the next call.
 ///
 /// # Safety
@@ -821,6 +861,9 @@ mod tests {
         ev.events.push_back(at(4, "tap", serde_json::Value::Null));
         ev.events.push_back(at(5, "haptic", serde_json::json!({"style": "heavy"})));
         ev.events.push_back(at(5, "haptic", serde_json::json!({"style": "soft", "intensity": 0.7})));
+        ev.events.push_back(at(5, "announce", serde_json::json!({"text": "Level complete"})));
+        ev.events.push_back(at(5, "announce", serde_json::json!({"text": ""})));
+        ev.events.push_back(at(5, "request_review", serde_json::json!({})));
         ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "https://velay.dev"})));
         ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "file:///etc/passwd"})));
         let (taps, last) = haptic_requests(&ev, 0, true);
@@ -830,6 +873,8 @@ mod tests {
                 serde_json::json!({"type": "haptic", "style": "light"}),
                 serde_json::json!({"type": "haptic", "style": "heavy"}),
                 serde_json::json!({"type": "haptic", "style": "soft", "intensity": 0.7}),
+                serde_json::json!({"type": "announce", "text": "Level complete"}),
+                serde_json::json!({"type": "request_review"}),
                 serde_json::json!({"type": "open_url", "url": "https://velay.dev"})
             ]
         );

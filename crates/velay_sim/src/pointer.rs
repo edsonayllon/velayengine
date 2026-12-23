@@ -10,7 +10,7 @@
 //! - `pointer_down` / `pointer_up`: `{pointer, kind, pos, ui, ...hit}`;
 //! - `tap`: a press and release on the same target without dragging, with the full hit: for the
 //!   world `{point, normal, uv, triangle, face}`, so a tap on a cube face names the cell;
-//! - `ui_click` on the button: `{action, via: "pointer" | "pad"}`;
+//! - `ui_click` on the button: `{action, via: "pointer" | "pad" | "reader"}`;
 //! - `ui_focus` on the newly focused button;
 //! - `ui_slide` on a slider whose value changed: `{action, value}`.
 //!
@@ -497,8 +497,23 @@ fn slide_to(world: &mut World, s: EntityId, value: f32, events: &mut Vec<(&'stat
     }
 }
 
+/// The choices players made in their screen reader's own menu (`UiButton::choices`), as clicks.
+fn take_choices(world: &mut World) {
+    let chosen: Vec<_> =
+        world.view::<UiButton>().iter().filter(|(_, b)| !b.chosen.is_empty()).map(|(e, b)| (e, b.clone())).collect();
+    for (e, mut b) in chosen {
+        let action = std::mem::take(&mut b.chosen);
+        let offered = b.enabled && b.choices.iter().any(|c| c.action == action);
+        world.insert(e, b);
+        if offered {
+            crate::emit(world, "ui_click", Some(e), json!({"action": action, "via": "reader"}));
+        }
+    }
+}
+
 /// System: pointers, buttons, focus and scrolling for this tick.
 pub fn ui_pointers(world: &mut World) {
+    take_choices(world);
     let input = world.resource::<Input>().cloned().unwrap_or_default();
     let prev_held = std::mem::take(&mut world.resource_or_default::<Pointers>().prev_held);
     let pressed_now = |a: &str| input.held(a) && !prev_held.contains(a);

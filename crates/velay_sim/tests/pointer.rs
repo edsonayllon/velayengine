@@ -262,6 +262,29 @@ fn buttons_click_by_pointer_and_by_pad() {
     assert_eq!((click.name.as_deref(), click.data["via"].as_str()), (Some("levels"), Some("pad")));
 }
 
+#[test]
+fn a_screen_readers_choice_clicks_the_button_once() {
+    let (mut w, mut s) = new_world();
+    menu(&mut w);
+    let play = id(&w, "play");
+    let mut b = w.get::<UiButton>(play).unwrap();
+    b.choices = vec![velay_core::UiChoice { label: "Play the last level".into(), action: "play:last".into() }];
+    b.chosen = "play:last".into();
+    w.insert(play, b.clone());
+    let ev = tick(&mut w, &mut s, vec![], &[]);
+    let clicks: Vec<_> = ev.iter().filter(|e| e.kind == "ui_click").collect();
+    assert_eq!(clicks.len(), 1);
+    assert_eq!(
+        (clicks[0].data["action"].as_str(), clicks[0].data["via"].as_str()),
+        (Some("play:last"), Some("reader"))
+    );
+    assert!(!kinds(&tick(&mut w, &mut s, vec![], &[])).contains(&"ui_click"), "taken once");
+    // One it doesn't offer (the screen changed while the reader's menu was open) does nothing.
+    b.chosen = "gone".into();
+    w.insert(play, b);
+    assert!(!kinds(&tick(&mut w, &mut s, vec![], &[])).contains(&"ui_click"));
+}
+
 /// The level select: 500 tiles, 10 per row, in a scrolling viewport.
 fn level_grid(w: &mut World) {
     let grid = spawn(

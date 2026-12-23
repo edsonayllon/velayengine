@@ -220,7 +220,10 @@ final class LaunchCover: UIView {
         backgroundColor = UIColor(named: "LaunchGround") ?? .black
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
         isUserInteractionEnabled = false
-        wheel.color = .white
+        // Dark on a light ground, light on a dark one.
+        var (r, g, b): (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
+        backgroundColor?.getRed(&r, green: &g, blue: &b, alpha: nil)
+        wheel.color = 0.299 * r + 0.587 * g + 0.114 * b > 0.6 ? .black : .white
         wheel.alpha = 0
         addSubview(picture)
         addSubview(wheel)
@@ -866,6 +869,18 @@ final class VelayServices {
             if let text = r["url"] as? String, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) {
                 UIApplication.shared.open(url)
             }
+        case "announce":
+            if let text = r["text"] as? String {
+                // Behind what VoiceOver is saying (the button just pressed), not over it.
+                let said = NSAttributedString(string: text, attributes: [.accessibilitySpeechQueueAnnouncement: true])
+                UIAccessibility.post(notification: .announcement, argument: said)
+            }
+        case "request_review":
+            // The system decides whether to ask: a few times a year at most.
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            if #available(iOS 16.0, *), let scene = scenes.first(where: { $0.activationState == .foregroundActive }) {
+                AppStore.requestReview(in: scene)
+            }
         case "haptic":
             #if os(iOS)
             let style: UIImpactFeedbackGenerator.FeedbackStyle
@@ -1114,6 +1129,21 @@ func velayAccessibilityElements(in view: UIView, game: UnsafeMutableRawPointer?,
         e.accessibilityLabel = item["label"] as? String
         e.accessibilityTraits = (item["role"] as? String) == "button" ? .button : .staticText
         if item["enabled"] as? Bool == false { e.accessibilityTraits.insert(.notEnabled) }
+        if item["selected"] as? Bool == true { e.accessibilityTraits.insert(.selected) }
+        if let choices = item["choices"] as? [[String: String]], let id = (item["entity"] as? NSNumber)?.uint64Value {
+            e.accessibilityCustomActions = choices.compactMap { c in
+                guard let label = c["label"], let action = c["action"] else { return nil }
+                return UIAccessibilityCustomAction(name: label) { _ in
+                    let choose = { (g: UnsafeMutableRawPointer?) in velay_embed_accessibility_choose(g, id, action) }
+                    #if os(visionOS)
+                    VelayGame.shared.with(choose)
+                    #else
+                    choose(game)
+                    #endif
+                    return true
+                }
+            }
+        }
         e.accessibilityFrameInContainerSpace = CGRect(x: f[0], y: f[1], width: f[2], height: f[3])
         e.center = CGPoint(x: (f[0] + f[2] / 2) * Double(scale), y: (f[1] + f[3] / 2) * Double(scale))
         e.tap = { p in
@@ -1557,6 +1587,7 @@ void velay_embed_pen_tap(void *game);
 void velay_embed_set_active(void *game, uint32_t active);
 const char *velay_embed_accessibility(void *game, float scale);
 uint32_t velay_embed_accessibility_scroll(void *game, float x, float y);
+void velay_embed_accessibility_choose(void *game, uint64_t entity, const char *action);
 int velay_embed_render_eye(void *game, void *texture, const float *eye, float left, float right, float top,
                            float bottom, uint32_t width, uint32_t height, uint32_t pixel_format);
 "#;
@@ -1588,11 +1619,12 @@ pub fn info_plist(s: &Spec) -> String {
     // A folding phone reads the phone's keys on both its screens. Where the large one may be held
     // any way up, the phone's list has to allow that, and the host keeps the small screen to
     // `orientation` (`GameViewController`); and the app mustn't claim the full screen, or the
-    // inner display shows it scaled, with bars at its sides. An iPad keeps the claim.
+    // inner display shows it scaled, with bars at its sides. Nor on an iPad then, where a game that
+    // may be held any way up can stand beside other apps, in a window of any size.
     let unfolds = s.tablet_orientation == Orientation::Any;
     let (orient, orient_tablet) =
         (orientations(if unfolds { Orientation::Any } else { s.orientation }), orientations(s.tablet_orientation));
-    let full = if unfolds { "UIRequiresFullScreen~ipad" } else { "UIRequiresFullScreen" };
+    let full = if unfolds { "" } else { "\t<key>UIRequiresFullScreen</key>\n\t<true/>\n" };
     // Xcode says yes to both for a Mac app, and macOS would then end the game at log out without a
     // word, before it could save.
     let stays = if s.mac_catalyst {
@@ -1611,7 +1643,7 @@ pub fn info_plist(s: &Spec) -> String {
     let no_bar = s.status_bar == StatusBar::Hidden;
     let platform_keys = match s.platform {
         Platform::Ios => format!(
-            "{stays}{fast}\t<key>UILaunchScreen</key>\n\t<dict>\n{launch}\t</dict>\n\t<key>{full}</key>\n\t<true/>\n\
+            "{stays}{fast}\t<key>UILaunchScreen</key>\n\t<dict>\n{launch}\t</dict>\n{full}\t<key>UIApplicationSupportsIndirectInputEvents</key>\n\t<true/>\n\
              \t<key>UIStatusBarHidden</key>\n\t<{no_bar}/>\n\t<key>UIRequiredDeviceCapabilities</key>\n\t<array>\n\t\t<string>metal</string>\n\t</array>\n\
              \t<key>UISupportedInterfaceOrientations</key>\n\t<array>\n{orient}\t</array>\n\
              \t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n{orient_tablet}\t</array>\n"
@@ -2585,9 +2617,11 @@ print("same")
         let (phone, tablet) = tall.split_once("UISupportedInterfaceOrientations~ipad").unwrap();
         assert!(tablet.contains("UIInterfaceOrientationLandscapeLeft") && tablet.contains("PortraitUpsideDown"));
         // A folding phone's inner display is a phone's to the plist: its list allows every way up,
-        // the full screen is claimed on an iPad only, and the host holds a small screen upright.
+        // the full screen isn't claimed, and the host holds a small screen upright.
         assert!(phone.contains("UIInterfaceOrientationLandscapeLeft"));
-        assert!(tall.contains("UIRequiresFullScreen~ipad") && !tall.contains("<key>UIRequiresFullScreen</key>"));
+        assert!(!tall.contains("UIRequiresFullScreen"));
+        // A trackpad's pinch and pointer are told apart from fingers.
+        assert!(tall.contains("<key>UIApplicationSupportsIndirectInputEvents</key>\n\t<true/>"));
         let host = app_swift(Platform::Ios, &[], false, 60, (Orientation::Portrait, Orientation::Any));
         assert!(host.contains("let velayOrientations: UIInterfaceOrientationMask = .portrait\n"));
         assert!(host.contains("let velayLargeOrientations: UIInterfaceOrientationMask = .all\n"));

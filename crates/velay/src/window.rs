@@ -132,6 +132,7 @@ pub(crate) fn set_fullscreen(window: &Window, on: bool) {
 /// What this host tells the game with each tick's input.
 pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
     velay_core::HostState {
+        text_percent: 0,
         fullscreen: window.is_some_and(|w| w.fullscreen().is_some()),
         utc_offset_minutes: utc_offset_minutes(),
         unix_seconds: chrono::Utc::now().timestamp(),

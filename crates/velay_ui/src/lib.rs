@@ -1146,6 +1146,10 @@ pub struct AccessibleElement {
     /// False for a button that can't be pressed now: it is read out as dimmed, so a listener knows
     /// it is there.
     pub enabled: bool,
+    /// The chosen one of its kind (`UiButton::selected`).
+    pub selected: bool,
+    /// What else it can do (`UiButton::choices`).
+    pub choices: Vec<velay_core::UiChoice>,
 }
 
 /// The screen's accessibility tree, in reading order (top to bottom, then left to right): every
@@ -1177,7 +1181,15 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
             // could land past the page, on something else.
             let frame = el.clip.and_then(|c| intersect(c, el.rect)).unwrap_or(el.rect);
             let label = words.unwrap_or_else(|| b.action.clone());
-            out.push(AccessibleElement { entity: e, label, role: "button", frame, enabled: b.enabled });
+            out.push(AccessibleElement {
+                entity: e,
+                label,
+                role: "button",
+                frame,
+                enabled: b.enabled,
+                selected: b.selected,
+                choices: b.choices.clone(),
+            });
         } else if let Some(t) = texts.get(e)
             && !t.text.is_empty()
             && layout.up(e, |a| a != e && buttons.contains(a)).is_none()
@@ -1188,6 +1200,8 @@ pub fn accessibility(world: &World, layout: &Layout) -> Vec<AccessibleElement> {
                 role: "text",
                 frame: el.text_rect.unwrap_or(el.rect),
                 enabled: true,
+                selected: false,
+                choices: Vec::new(),
             });
         }
     }
@@ -1848,6 +1862,19 @@ mod tests {
         let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
         let said: Vec<String> = accessibility(&w, &l).into_iter().map(|a| a.label).collect();
         assert_eq!(said, ["Item 4, locked", "Item 5", "Play"]);
+    }
+
+    #[test]
+    fn a_screen_reader_hears_what_is_chosen_and_what_else_a_button_does() {
+        let w = world(serde_json::json!([
+            {"op": "spawn", "name": "red", "components": {"UiPanel": {"anchor": "top", "size": [60, 60]}, "UiButton": {"action": "red", "label": "Red", "selected": true, "choices": [{"label": "Copy the colour", "action": "copy:red"}]}}},
+            {"op": "spawn", "name": "blue", "components": {"UiPanel": {"anchor": "bottom", "size": [60, 60]}, "UiButton": {"action": "blue", "label": "Blue"}}}
+        ]));
+        let l = layout_world(&w, &mut Fonts::default(), 1280.0, 720.0, &mut |_| None);
+        let read = accessibility(&w, &l);
+        assert_eq!(read.iter().map(|a| a.selected).collect::<Vec<_>>(), [true, false]);
+        let copy = velay_core::UiChoice { label: "Copy the colour".into(), action: "copy:red".into() };
+        assert_eq!((read[0].choices.as_slice(), read[1].choices.len()), ([copy].as_slice(), 0));
     }
 
     #[test]
