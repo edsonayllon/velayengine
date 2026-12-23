@@ -261,14 +261,15 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
     // The achievements the game earned since the last pump (`achievement {id}` events).
     if let Some(log) = world.resource::<velay_sim::Events>() {
         let from = st.achievements_to;
-        for e in log.events.iter().filter(|e| e.tick >= from && e.kind == "achievement") {
+        // One already stamped for the coming tick (`emit_next`) waits for it: others may still be
+        // earned on that tick.
+        let now = world.resource::<velay_core::Time>().map_or(0, |t| t.tick);
+        for e in log.events.iter().filter(|e| (from..=now).contains(&e.tick) && e.kind == "achievement") {
             if let Some(id) = e.data["id"].as_str() {
                 host.achievement(id);
             }
         }
-        if let Some(last) = log.events.back() {
-            st.achievements_to = st.achievements_to.max(last.tick + 1);
-        }
+        st.achievements_to = from.max(now + 1);
     }
     let store = world.view::<Store>().iter().find(|(_, s)| !s.test).map(|(e, s)| (e, s.clone()));
     if let Some((e, s)) = &store {
@@ -458,14 +459,21 @@ mod tests {
                 data: json!({"id": id}),
             });
         };
+        let at = |w: &mut World, tick| w.insert_resource(velay_core::Time { tick, ..Default::default() });
+        at(&mut w, 3);
         earn(&mut w, 3, "RUNG_10");
         earn(&mut w, 3, "RUNG_EASY");
         pump(&mut w, &mut host, &mut st);
         pump(&mut w, &mut host, &mut st);
         assert_eq!(host.achievements, ["RUNG_10", "RUNG_EASY"]);
+        // Something stamped for the next tick doesn't take the scan past it.
+        earn(&mut w, 4, "RUNG_50");
+        pump(&mut w, &mut host, &mut st);
+        assert_eq!(host.achievements.len(), 2, "not yet");
+        at(&mut w, 4);
         earn(&mut w, 4, "RUNG_100");
         pump(&mut w, &mut host, &mut st);
-        assert_eq!(host.achievements, ["RUNG_10", "RUNG_EASY", "RUNG_100"]);
+        assert_eq!(host.achievements, ["RUNG_10", "RUNG_EASY", "RUNG_50", "RUNG_100"]);
     }
 
     #[test]

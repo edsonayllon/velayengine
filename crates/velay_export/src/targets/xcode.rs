@@ -148,8 +148,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         #if targetEnvironment(macCatalyst)
         windowScene.sizeRestrictions?.minimumSize = CGSize(width: 480, height: 600)
         #elseif os(iOS)
-        // An iPad's window may be made as small as the smallest phone, no smaller.
-        windowScene.sizeRestrictions?.minimumSize = CGSize(width: 320, height: 480)
+        // An iPad's window may be as narrow as the smallest phone, and keeps a phone's height, which
+        // is less than any iPad's either way up: with its own buttons at the top, less leaves a
+        // game too little to be touched.
+        windowScene.sizeRestrictions?.minimumSize = CGSize(width: 320, height: 640)
         #endif
     }
 
