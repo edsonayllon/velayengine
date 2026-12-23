@@ -29,18 +29,21 @@ serde.workspace = true
 serde_json.workspace = true
 glam.workspace = true
 winit.workspace = true
-image.workspace = true
+# The kinds of picture people paste or drop into the studio's bar.
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "tiff"] }
 base64.workspace = true
 log.workspace = true
+# Where characters and words end in the studio's text bar, so an emoji is one step of the caret.
+unicode-segmentation = "1"
 env_logger.workspace = true
 # The local time zone (minutes ahead of UTC) the host hands a game with its input, so dates show
 # in the player's own time. Only the clock: no formatting, no parsing.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
-# Paste into and copy from the studio's text bar (text only, so no image support). Not on
+# Paste into and copy from the studio's text bar, pictures included. Not on
 # Android, where arboard doesn't build: a game that depends on `velay` still exports there.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 # Gamepads in the window and the studio (exported players read pads through their platform).
 gilrs = "0.11"
 

@@ -58,7 +58,9 @@ fn a_request_runs_through_the_metered_proxy() {
         engine.clone(),
         Box::new(Proxy { base_url: format!("http://{addr}"), token: "tok".into() }),
     );
-    agent.send("put a sphere next to the tower").unwrap();
+    let dot = image::DynamicImage::new_rgb8(4, 4);
+    let picture = velay::studio::picture::Picture::from_image(&std::env::temp_dir(), dot).unwrap();
+    agent.send("put a sphere next to the tower", &[picture]).unwrap();
     let mut seen = Vec::new();
     let done = loop {
         let s = agent.signals.recv_timeout(std::time::Duration::from_secs(20)).expect("the agent answers");
@@ -83,6 +85,8 @@ fn a_request_runs_through_the_metered_proxy() {
     assert!(calls[0]["system"].as_str().unwrap().contains("ui_say"));
     let (list, _) = tools(&engine);
     assert_eq!(calls[0]["tools"], list);
+    let asked = &calls[0]["messages"][0]["content"];
+    assert_eq!((&asked[0]["type"], &asked[1]["text"]), (&json!("image"), &json!("put a sphere next to the tower")));
     let second = calls[1]["messages"].as_array().unwrap();
     assert_eq!(second[1]["content"][0]["type"], "thinking");
     let results = second[2]["content"].as_array().unwrap();
@@ -96,7 +100,7 @@ fn a_request_runs_through_the_metered_proxy() {
     // A wrong token is refused, and nothing is charged.
     let mut bad =
         CreditsAgent::start(engine, Box::new(Proxy { base_url: format!("http://{addr}"), token: "nope".into() }));
-    bad.send("hi").unwrap();
+    bad.send("hi", &[]).unwrap();
     let s = loop {
         if let s @ Signal::Done { .. } = bad.signals.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
             break s;

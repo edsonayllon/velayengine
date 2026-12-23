@@ -9,6 +9,8 @@
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+
+use super::picture::{self, Picture};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -23,7 +25,7 @@ answer; (2) something costly or hard to undo (spending credits, publishing, dele
 look at; (4) a problem you can't get past. For long jobs, set a progress note with ui_status: one short plain sentence in \
 the first person about what you're doing now (\"Making the cards swing as they move\"), never a bare label, because the person may \
 hear it read aloud. Set a new one when you move on to the next part, not for every tool call. For behaviour a still \
-frame can't show, use ui_demo. When the person points at something, the message tells you which entity. Keep turns short. \
+frame can't show, use ui_demo. The person may attach pictures: a reference to work from, or a screenshot of what's wrong. When the person points at something, the message tells you which entity. Keep turns short. \
 Game rules and logic are Rust code in this world's game/ folder: create and edit those files with your file tools (you may write \
 anywhere inside this world's folder, and nowhere else), then build with code_build and load with code_reload. Until code_reload succeeds the person still sees the old game: \
 when it isn't playing, their window shows the game's first frame under the loaded code (view_capture {session:'preview'} is exactly \
@@ -249,8 +251,8 @@ pub fn parse_line(line: &str) -> Vec<Signal> {
 }
 
 /// A user message in stream-json input format.
-pub fn user_message(text: &str) -> String {
-    json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}).to_string()
+pub fn user_message(text: &str, pictures: &[Picture]) -> String {
+    json!({"type": "user", "message": {"role": "user", "content": picture::content(text, pictures)}}).to_string()
 }
 
 /// A running agent.
@@ -338,9 +340,9 @@ impl Agent {
         Ok(Agent { child, stdin, signals: rx })
     }
 
-    /// Sends the person's words.
-    pub fn send(&mut self, text: &str) -> Result<()> {
-        writeln!(self.stdin, "{}", user_message(text)).context("the agent isn't running")?;
+    /// Sends the person's words, and the pictures that go with them.
+    pub fn send(&mut self, text: &str, pictures: &[Picture]) -> Result<()> {
+        writeln!(self.stdin, "{}", user_message(text, pictures)).context("the agent isn't running")?;
         self.stdin.flush()?;
         Ok(())
     }
@@ -472,7 +474,7 @@ mod tests {
         // PATH wins when it has one; nothing anywhere is None.
         assert_eq!(find(&["/custom"], &nvm, &["/custom/claude", both[1]]), Some("/custom/claude".into()));
         assert_eq!(find(&dock, &nvm, &[]), None);
-        let m: Value = serde_json::from_str(&user_message("make it red")).unwrap();
+        let m: Value = serde_json::from_str(&user_message("make it red", &[])).unwrap();
         assert_eq!(m["message"]["content"][0]["text"], "make it red");
     }
 }

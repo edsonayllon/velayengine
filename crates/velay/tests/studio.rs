@@ -2,7 +2,7 @@
 //! to `target/studio-shots/` so a person can look at them.
 
 use serde_json::json;
-use velay::studio::{Studio, overlay::Mode};
+use velay::studio::{Pick, Studio, overlay::Mode};
 use velay_server::ui::Sphere;
 
 /// Points the Velay home at a folder of this run's own, before any studio opens. A studio reads
@@ -56,9 +56,9 @@ fn select_all_then_a_key_clears_or_replaces_the_bar() {
     let mut s = Studio::open(&project("select", false), velay_core::Game::empty()).unwrap();
     s.type_text("a red barn");
     s.select_all();
-    assert!(s.selected && s.overlay_state().selected);
-    s.backspace();
-    assert_eq!((s.input.as_str(), s.selected), ("", false), "Backspace clears it all");
+    assert_eq!(s.overlay_state().input.selected_text(), "a red barn");
+    s.delete(Pick::Char, true);
+    assert_eq!(s.input, "", "Backspace clears it all");
     s.type_text("a red barn");
     s.select_all();
     s.type_text("b");
@@ -66,12 +66,86 @@ fn select_all_then_a_key_clears_or_replaces_the_bar() {
     s.select_all();
     s.paste("a blue barn");
     assert_eq!(s.input, "a blue barn", "so does a paste");
-    s.backspace();
+    s.delete(Pick::Char, true);
     assert_eq!(s.input, "a blue bar", "with nothing selected, one character");
     // An empty bar has nothing to select.
     s.input.clear();
     s.select_all();
-    assert!(!s.overlay_state().selected);
+    assert!(!s.overlay_state().input.has_selection());
+}
+
+/// The bar's words select as in any text field: drag, double click, Shift, and across lines.
+#[test]
+fn dragging_across_the_bars_words_selects_them() {
+    let mut s = Studio::open(&project("drag", false), velay_core::Game::empty()).unwrap();
+    (s.scale, s.mode) = (2.0, velay::studio::overlay::Mode::Chat);
+    let (w, h) = (2560, 1440);
+    s.type_text("a red barn by the sea");
+    let (world, view) = s.frame_world(w, h);
+    // The words as drawn: where they start, and how far each part of them reaches, in pixels.
+    let words = world.view::<velay_core::UiText>().iter().find(|(_, t)| t.text.starts_with("a red")).unwrap().0;
+    let layout =
+        velay_ui::layout_world(&world, &mut velay_ui::Fonts::default(), w as f32, h as f32, &mut |_| Some((1, 1)));
+    let rect = layout.elements.iter().find(|e| e.entity == words).unwrap().rect;
+    let text = |t: &str| velay::look::measure(&velay::look::text(t, velay::look::TEXT, velay::look::BODY, [1.0; 4]))[0];
+    let x = |before: &str| rect[0] + (text(&format!("{before}|")) - text("|")) * 2.0;
+    let y = rect[1] + rect[3] * 0.5;
+    let press = |s: &mut Studio, x: f32, clicks: u32, shift: bool| {
+        assert!(s.click(&world, &view, x, y, w, h) && s.on_text, "the click is on the words");
+        s.press_text((x, y), clicks, shift);
+    };
+    // Drag from before "red" to after "barn", let go, and the pointer no longer matters.
+    press(&mut s, x("a "), 1, false);
+    assert!(s.focused && !s.input.has_selection(), "a click only puts the caret there");
+    s.drag_text((x("a red barn"), y));
+    s.let_go();
+    s.drag_text((x("a"), y));
+    assert_eq!(s.input.selected_text(), "red barn");
+    // One key replaces it all.
+    s.delete(Pick::Char, true);
+    assert_eq!(s.input, "a  by the sea");
+    s.type_text("tower");
+    assert_eq!(s.input, "a tower by the sea", "typed where the caret is");
+    s.input = "a red barn by the sea".into();
+    // Backwards, and well past the bar's end.
+    press(&mut s, x("a red"), 1, false);
+    s.drag_text((0.0, y));
+    assert_eq!(s.input.selected_text(), "a red");
+    s.let_go();
+    // Two clicks take the word, and dragging on takes whole words; three take everything.
+    press(&mut s, x("a re"), 2, false);
+    assert_eq!(s.input.selected_text(), "red");
+    s.drag_text((x("a red ba"), y));
+    assert_eq!(s.input.selected_text(), "red barn");
+    s.let_go();
+    press(&mut s, x("a re"), 3, false);
+    assert_eq!(s.input.selected_text(), "a red barn by the sea");
+    s.let_go();
+    // Shift carries on from the caret, by mouse and by key.
+    press(&mut s, x("a "), 1, false);
+    s.let_go();
+    press(&mut s, x("a red"), 1, true);
+    s.let_go();
+    s.step(Pick::Word, false, true);
+    assert_eq!(s.input.selected_text(), "red barn");
+    s.step(Pick::Char, true, false);
+    assert_eq!((s.input.has_selection(), s.input.caret()), (false, 2), "an arrow closes it");
+    // A click on the game lets go of the words.
+    s.select_all();
+    s.click(&world, &view, 40.0, 40.0, w, h);
+    assert!(!s.input.has_selection() && !s.focused);
+
+    // Longer than the bar shows: the caret stays in view, and a drag past the edge goes on.
+    let long = "make the tower taller and paint it the colour of old brick ".repeat(20);
+    s.input = long.as_str().into();
+    s.focused = true;
+    s.frame_world(w, h);
+    assert!(s.input.top > 0, "the end is in view");
+    for _ in 0..80 {
+        s.step_line(true, true);
+        s.frame_world(w, h);
+    }
+    assert_eq!((s.input.top, s.input.selected_text()), (0, long.as_str()), "up to the start, selecting");
 }
 
 #[test]
@@ -148,6 +222,21 @@ fn the_studio_draws_every_wireframe_layout() {
     assert!(s.mode == Mode::Voice);
 }
 
+/// What can't be attached is said, never dropped in silence.
+#[test]
+fn a_picture_that_cannot_be_attached_says_why() {
+    use velay::studio::picture::{MOST, Picture};
+    let root = project("pictures", false);
+    let mut s = Studio::open(&root, velay_core::Game::empty()).unwrap();
+    let said = |s: &Studio| s.overlay_state().subtitle.map(|(t, _)| t).unwrap_or_default();
+    s.attach(Picture::from_bytes(&root, b"not a picture"));
+    assert!(s.pictures.is_empty() && said(&s).contains("couldn't read"), "{}", said(&s));
+    for _ in 0..=MOST {
+        s.attach(Picture::from_image(&root, image::DynamicImage::new_rgb8(4, 4)));
+    }
+    assert!(s.pictures.len() == MOST && said(&s).contains("at a time"), "{}", said(&s));
+}
+
 /// The studio's loop with an agent: a stand-in for `claude` that speaks the same stream-json and
 /// works through the real `velay` CLI against the studio's own server.
 #[test]
@@ -158,7 +247,8 @@ fn a_request_flows_through_the_agent_to_a_history_step() {
         &script,
         r#"#!/bin/sh
 echo "$@" > "$(dirname "$0")/agent-args.txt"
-read line
+read -r line
+printf '%s' "$line" > "$(dirname "$0")/agent-read.json"
 echo '{"type":"system","subtype":"init","model":"stand-in"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Adding a wall."},{"type":"tool_use","name":"mcp__velay__world_apply_ops","input":{}}]}}'
 "$VELAY_BIN" call world.apply_ops '{"ops":[{"op":"spawn","name":"wall","components":{"Transform":{"translation":[3,0.5,0]},"MeshRenderer":{}}}]}' >/dev/null || exit 1
@@ -209,7 +299,10 @@ cat >/dev/null
     #[cfg(not(feature = "voice"))]
     {
         s.input = "add a wall".into();
+        let dot = image::DynamicImage::new_rgb8(4, 4);
+        s.attach(velay::studio::picture::Picture::from_image(&root, dot));
         s.send();
+        assert!(s.input.is_empty() && s.pictures.is_empty(), "both went with the request");
     }
     let asked = s.overlay_state().question.expect("the studio asks before spending credits");
     assert!(asked.text.contains("own plan"), "{}", asked.text);
@@ -219,8 +312,18 @@ cat >/dev/null
         !steps["steps"].as_array().unwrap().iter().any(|st| st["request"] == "add a wall"),
         "nothing ran before the answer"
     );
+    // A picture in the bar while the question is answered isn't part of the answer: it stays.
+    let next = image::DynamicImage::new_rgb8(4, 4);
+    s.attach(velay::studio::picture::Picture::from_image(&root, next));
     s.input = "my own plan".into();
     s.send();
+    assert_eq!(s.pictures.len(), 1);
+    // Backspace takes it off once there are no words left to take.
+    s.type_text("a");
+    s.delete(Pick::Char, true);
+    assert_eq!((s.input.as_str(), s.pictures.len()), ("", 1));
+    s.delete(Pick::Char, true);
+    assert!(s.pictures.is_empty());
     assert_eq!(s.path, velay::studio::AgentPath::Own);
     assert_eq!(
         velay::studio::AgentPath::remembered(&root),
@@ -247,6 +350,14 @@ cat >/dev/null
     };
     assert_eq!(step["summary"], "Added a wall east of the tower.");
     // It ran on the person's model and effort (nothing chosen yet: Opus, high).
+    // The picture waited with the request while the studio asked, and reached the agent with it.
+    #[cfg(not(feature = "voice"))]
+    {
+        let read: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("agent-read.json")).unwrap()).unwrap();
+        let content = &read["message"]["content"];
+        assert_eq!((&content[0]["type"], &content[1]["text"]), (&json!("image"), &json!("add a wall")));
+    }
     let args = std::fs::read_to_string(root.join("agent-args.txt")).unwrap();
     assert!(args.contains("--model claude-opus-5-5 --effort high"), "{args}");
     let w = s.engine.call("world.query", json!({"entities": ["wall"]})).unwrap();

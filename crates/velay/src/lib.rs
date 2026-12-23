@@ -404,6 +404,7 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 fold: args.flag("fold").and_then(|f| f.parse::<f32>().ok()),
                 mind: args.has("mind"),
                 selected: args.has("selected"),
+                pictures: args.flag("pictures").map(|p| p.split(',').map(PathBuf::from).collect()).unwrap_or_default(),
                 code: args.flag("code").map(String::from),
             });
             studio::run(&root, game, capture)

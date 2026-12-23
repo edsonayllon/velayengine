@@ -8,6 +8,7 @@
 //! function (tests). [`serve_proxy`] is the reference proxy server.
 
 use super::agent::{Mind, RULES, Signal};
+use super::picture::{self, Picture};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -290,7 +291,7 @@ fn turn(
 
 /// Velay's agent, running on its own thread; the same signals as the Claude Code runner.
 pub struct CreditsAgent {
-    requests: Sender<(String, Mind)>,
+    requests: Sender<(Value, Mind)>,
     /// The model and effort the next request runs on. It changes between requests without a
     /// restart: the conversation is kept, and a model that can't read the earlier thinking
     /// blocks drops them.
@@ -300,7 +301,7 @@ pub struct CreditsAgent {
 
 impl CreditsAgent {
     pub fn start(engine: Arc<Engine>, transport: Box<dyn Transport>) -> CreditsAgent {
-        let (requests, rx) = channel::<(String, Mind)>();
+        let (requests, rx) = channel::<(Value, Mind)>();
         let (tx, signals) = channel();
         std::thread::Builder::new()
             .name("velay-credits-agent".into())
@@ -309,8 +310,8 @@ impl CreditsAgent {
                 // Each request names its own model, so there is none to report up front.
                 let _ = tx.send(Signal::Started { model: None, session: None });
                 let mut messages: Vec<Value> = Vec::new();
-                for (text, mind) in rx {
-                    messages.push(json!({"role": "user", "content": text}));
+                for (content, mind) in rx {
+                    messages.push(json!({"role": "user", "content": content}));
                     let done = match turn(&engine, transport.as_ref(), &mut messages, &tools, &names, &tx, mind) {
                         Ok((text, cost)) => Signal::Done { text, cost_usd: Some(cost), error: false },
                         Err(e) => {
@@ -336,9 +337,9 @@ impl CreditsAgent {
         self.mind = mind;
     }
 
-    /// Sends the person's words.
-    pub fn send(&mut self, text: &str) -> Result<()> {
-        self.requests.send((text.to_string(), self.mind)).map_err(|_| anyhow!("Velay's agent stopped"))
+    /// Sends the person's words, and the pictures that go with them.
+    pub fn send(&mut self, text: &str, pictures: &[Picture]) -> Result<()> {
+        self.requests.send((picture::content(text, pictures), self.mind)).map_err(|_| anyhow!("Velay's agent stopped"))
     }
 }
 

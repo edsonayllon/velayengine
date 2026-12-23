@@ -18,13 +18,16 @@
 
 pub mod agent;
 pub mod credits;
+pub mod field;
 pub mod overlay;
+pub mod picture;
 
 use crate::window::{FramePacer, Gfx};
 use agent::{Agent, Effort, Mind, Model, Signal};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use overlay::{Action, Mode, Row};
+use picture::Picture;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -274,7 +277,17 @@ pub struct Studio {
     root: PathBuf,
     _server: ServerHandle,
     pub mode: Mode,
-    pub input: String,
+    pub input: field::Field,
+    /// The pictures attached to the words in the bar, in the order they came.
+    pub pictures: Vec<Picture>,
+    /// When the caret last moved: it blinks from then.
+    caret_at: Instant,
+    /// Where the bar's text is in the frame last built, if the bar is in it.
+    text_at: Option<overlay::TextAt>,
+    /// The pointer is on the bar's words, where it takes the shape of a text cursor.
+    pub on_text: bool,
+    /// The pointer is down on the words, selecting: by what, and what it first took.
+    selecting: Option<(Pick, std::ops::Range<usize>)>,
     pointing: Option<(EntityId, String, [f32; 3])>,
     agent: Option<Driver>,
     /// Which agent runs requests (the person's own Claude Code by default).
@@ -294,7 +307,7 @@ pub struct Studio {
     #[cfg(feature = "voice")]
     mouth: Option<velay_voice::speak::Speaker>,
     /// A question the studio itself asked about which agent to use, with the request it holds.
-    agent_question: Option<(u64, String, [Option<AgentPath>; 2])>,
+    agent_question: Option<Held>,
     play: Option<PlayRun>,
     /// What the preview session was last built from: the trunk's head and version, the code
     /// epoch and the window's size. `None` until the first frame.
@@ -346,8 +359,6 @@ pub struct Studio {
     hands_at: Option<Instant>,
     /// The text bar was clicked (typing reaches it either way; this is what shows it).
     pub focused: bool,
-    /// All of the bar's text is selected (⌘A): the next keystroke replaces it.
-    pub selected: bool,
     /// The model and effort the agent works with, kept for every world on this computer.
     pub mind: Mind,
     /// The Model sheet is up.
@@ -435,7 +446,12 @@ impl Studio {
             root: project.root.clone(),
             _server: server,
             mode: Mode::Voice,
-            input: String::new(),
+            input: field::Field::default(),
+            pictures: Vec::new(),
+            caret_at: Instant::now(),
+            text_at: None,
+            on_text: false,
+            selecting: None,
             pointing: None,
             agent: None,
             path: AgentPath::from_env(),
@@ -486,7 +502,6 @@ impl Studio {
             speak: pref_on("speak"),
             hands_at: None,
             focused: false,
-            selected: false,
             mind: Mind::from_prefs(&prefs()),
             mind_open: false,
             agent_mind: None,
@@ -533,53 +548,135 @@ impl Studio {
     /// so line breaks become spaces and other control characters are dropped.
     pub fn paste(&mut self, text: &str) {
         self.take_the_keyboard();
-        self.replace_selection();
-        let mut last_space = self.input.ends_with(' ');
+        let before = &self.input[..self.input.selection().start];
+        let mut last_space = before.is_empty() || before.ends_with(' ');
+        let mut line = String::new();
         for c in text.chars() {
             if c == '\n' || c == '\r' || c == '\t' {
-                if !last_space && !self.input.is_empty() {
-                    self.input.push(' ');
+                if !last_space {
+                    line.push(' ');
                     last_space = true;
                 }
             } else if !c.is_control() {
-                self.input.push(c);
+                line.push(c);
                 last_space = c == ' ';
             }
         }
-        self.focused = true;
+        self.input.insert(&line);
+        self.caret_moved();
     }
 
-    /// Typed or dictated characters join the bar (replacing the text if it's all selected).
+    /// Typed or dictated characters go in at the caret, in place of what's selected.
     pub fn type_text(&mut self, text: &str) {
         if text.chars().all(char::is_control) {
             return;
         }
         self.take_the_keyboard();
-        self.replace_selection();
-        self.input.extend(text.chars().filter(|c| !c.is_control()));
-        self.focused = true;
+        self.input.insert(&text.chars().filter(|c| !c.is_control()).collect::<String>());
+        self.caret_moved();
     }
 
-    /// Backspace: the last character, or everything when it's all selected.
-    pub fn backspace(&mut self) {
-        if !self.replace_selection() {
-            self.input.pop();
+    /// Backspace (`back`) or Delete: what's selected or, with nothing selected, as far as `by`
+    /// reaches from the caret.
+    /// Backspace in a bar with no words takes the last picture.
+    pub fn delete(&mut self, by: Pick, back: bool) {
+        if back && self.input.is_empty() && !self.listen {
+            self.pictures.pop();
+        }
+        self.input.delete(self.reach(by, back));
+        self.caret_moved();
+    }
+
+    /// An arrow key: the caret goes one `by` back or on, taking the selection with it if `extend`.
+    /// Without, a selection closes to the end it was heading for.
+    pub fn step(&mut self, by: Pick, back: bool, extend: bool) {
+        let to = if by == Pick::Char && !extend && self.input.has_selection() {
+            let picked = self.input.selection();
+            if back { picked.start } else { picked.end }
+        } else {
+            self.reach(by, back)
+        };
+        self.input.go(to, extend);
+        self.caret_moved();
+    }
+
+    /// The up and down arrows: the line above or below in a bar that has grown, else the start or
+    /// the end of the text.
+    pub fn step_line(&mut self, up: bool, extend: bool) {
+        let Some(at) = &self.text_at else { return };
+        self.input.go(at.line_step(&self.input, self.input.caret(), up), extend);
+        self.caret_moved();
+    }
+
+    /// Where the caret lands one `by` back or on.
+    fn reach(&self, by: Pick, back: bool) -> usize {
+        match by {
+            Pick::Char => self.input.by_char(back),
+            Pick::Word => self.input.by_word(back),
+            Pick::Line => match &self.text_at {
+                Some(at) => at.line_edge(self.input.caret(), back),
+                None if back => 0,
+                None => self.input.len(),
+            },
         }
     }
 
-    /// ⌘A: selects all of the bar's text, so a keystroke clears or replaces it.
+    /// ⌘A: selects all of the bar's text.
     pub fn select_all(&mut self) {
-        self.selected = !self.input.is_empty();
-        self.focused = true;
+        self.input.select_all();
+        self.caret_moved();
     }
 
-    /// Clears the bar if its text is all selected. Returns whether it was.
-    fn replace_selection(&mut self) -> bool {
-        let was = std::mem::take(&mut self.selected);
-        if was {
-            self.input.clear();
-        }
-        was
+    /// The bar has the person's attention, and its caret shows where it landed.
+    fn caret_moved(&mut self) {
+        self.focused = !self.listen;
+        self.caret_at = Instant::now();
+    }
+
+    /// The pointer went down on the bar's words at pixel (x, y): the caret goes there. A second
+    /// click in place (`clicks`) takes the word and a third everything; `extend` (Shift) selects
+    /// from where the caret was. Until [`Studio::let_go`], moving selects by the same measure.
+    pub fn press_text(&mut self, (x, y): (f32, f32), clicks: u32, extend: bool) {
+        let Some(at) = &self.text_at else { return };
+        let spot = at.offset(&self.input, [x / self.scale, y / self.scale]);
+        let (pick, first) = match clicks {
+            0 | 1 if extend => {
+                let picked = self.input.selection();
+                let anchor = if self.input.caret() == picked.start { picked.end } else { picked.start };
+                (Pick::Char, anchor..anchor)
+            }
+            0 | 1 => (Pick::Char, spot..spot),
+            2 => (Pick::Word, self.input.word_at(spot)),
+            _ => (Pick::Line, 0..self.input.len()),
+        };
+        self.selecting = Some((pick, first));
+        self.drag_text((x, y));
+    }
+
+    /// The pointer moved to pixel (x, y) with the button down: the selection reaches to it.
+    pub fn drag_text(&mut self, (x, y): (f32, f32)) {
+        let (Some((pick, first)), Some(at)) = (&self.selecting, &self.text_at) else { return };
+        let spot = at.offset(&self.input, [x / self.scale, y / self.scale]);
+        let under = match pick {
+            Pick::Char => spot..spot,
+            Pick::Word => self.input.word_at(spot),
+            Pick::Line => first.clone(),
+        };
+        // What was first taken stays taken, whichever way the pointer goes from it.
+        let (anchor, caret) =
+            if under.start < first.start { (first.end, under.start) } else { (first.start, under.end.max(first.end)) };
+        self.input.select(anchor, caret);
+        self.caret_moved();
+    }
+
+    /// Whether a drag is selecting.
+    pub fn selecting(&self) -> bool {
+        self.selecting.is_some()
+    }
+
+    /// The button came up: the selection stays as it is.
+    pub fn let_go(&mut self) {
+        self.selecting = None;
     }
 
     /// Opens or closes the Model sheet.
@@ -630,26 +727,72 @@ impl Studio {
             return;
         }
         let text = self.input.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.pictures.is_empty() {
             return;
         }
         self.input.clear();
-        self.selected = false;
-        self.say_to_velay(text);
+        let pictures = std::mem::take(&mut self.pictures);
+        self.say_to_velay(text, pictures);
+    }
+
+    /// Attaches a picture to the words in the bar. One that can't be read, or is one too many, is
+    /// said rather than dropped in silence.
+    pub fn attach(&mut self, picture: Result<Picture>) {
+        self.take_the_keyboard();
+        self.focused = true;
+        let trouble = match picture {
+            _ if self.pictures.len() >= picture::MOST => {
+                format!("I can take {} pictures at a time. Send these first.", picture::MOST)
+            }
+            Ok(p) => return self.pictures.push(p),
+            Err(e) => {
+                log::warn!("attaching a picture: {e:#}");
+                "I couldn't read that picture. A PNG or a JPEG will work.".to_string()
+            }
+        };
+        self.subtitle = Some((trouble, Instant::now()));
+    }
+
+    /// ⌘V: the pictures among copied files, else the copied words, else a copied picture. Words
+    /// come first because word processors and spreadsheets copy a picture of the words beside
+    /// them; a lone link gives way, because browsers copy a picture's address beside it.
+    fn paste_clipboard(&mut self) -> Result<()> {
+        let mut cb = clipboard()?;
+        let files: Vec<PathBuf> =
+            cb.get().file_list().unwrap_or_default().into_iter().filter(|f| picture::is_picture(f)).collect();
+        if !files.is_empty() {
+            for f in files {
+                self.attach(Picture::from_file(&self.root, &f));
+            }
+            return Ok(());
+        }
+        let text = cb.get_text().ok().filter(|t| !t.trim().is_empty());
+        if text.as_ref().is_none_or(|t| picture::is_link(t))
+            && let Ok(img) = cb.get_image()
+        {
+            let (w, h) = (img.width as u32, img.height as u32);
+            let img = image::RgbaImage::from_raw(w, h, img.bytes.into_owned()).context("the copied picture is damaged");
+            self.attach(img.and_then(|i| Picture::from_image(&self.root, i.into())));
+            return Ok(());
+        }
+        self.paste(&text.context("nothing on the clipboard goes in the bar")?);
+        Ok(())
     }
 
     /// The person's words, typed or spoken: an answer to the open question, or a request.
-    fn say_to_velay(&mut self, text: String) {
+    fn say_to_velay(&mut self, text: String, pictures: Vec<Picture>) {
         // Talking over the AI stops its speech.
         self.hush();
         // "left", "the tall one", a choice's label: answers the open question.
         if let Some(q) = self.open_question()
             && let Some(i) = match_answer(&text, &q)
         {
+            // An answer carries no pictures: they wait in the bar for the request they're for.
+            self.pictures = pictures;
             self.answer(q.id, i);
             return;
         }
-        self.request(text);
+        self.request(text, pictures);
     }
 
     /// Answers an open question. If it was the studio's own question about which agent to use,
@@ -664,7 +807,7 @@ impl Studio {
                 Some(path) => {
                     self.path = path;
                     self.path.remember(&self.root);
-                    self.request(held);
+                    self.request(held.0, held.1);
                 }
                 // Declined: nothing runs and nothing is remembered, so the next request asks again.
                 None => {
@@ -677,7 +820,7 @@ impl Studio {
 
     /// Sends a request to the agent, starting it first. Before the first one it settles which
     /// agent that is, asking once if the choice could cost the person money.
-    fn request(&mut self, text: String) {
+    fn request(&mut self, text: String, pictures: Vec<Picture>) {
         // The last reply answered the last request. Left up, it reads as if nothing was sent.
         self.subtitle = None;
         if self.agent.is_none() && self.agent_question.is_none() {
@@ -688,7 +831,7 @@ impl Studio {
                 Start::Ask { question, choices, paths } => {
                     let asked = self.engine.call("ui.ask", json!({"question": question, "choices": choices}));
                     match asked.ok().and_then(|r| r["question"].as_u64()) {
-                        Some(id) => self.agent_question = Some((id, text, paths)),
+                        Some(id) => self.agent_question = Some((id, (text, pictures), paths)),
                         None => self.fail("I couldn't ask which agent to use.".into()),
                     }
                     return;
@@ -702,8 +845,14 @@ impl Studio {
         let pointing = self.pointing.take();
         let pointed =
             pointing.as_ref().map(|(e, n, p)| json!([{"entity": e, "name": n, "point": p}])).unwrap_or(Value::Null);
-        let _ = self.engine.call("ui.tell", json!({"text": text, "pointing": pointed}));
         let mut message = text.clone();
+        // What the history and the note call a request that is only pictures.
+        let text = match pictures.len() {
+            _ if !text.is_empty() => text,
+            1 => "A picture".into(),
+            n => format!("{n} pictures"),
+        };
+        let _ = self.engine.call("ui.tell", json!({"text": text, "pointing": pointed}));
         if let Some((e, n, p)) = &pointing {
             message.push_str(&format!(
                 "\n[The person is pointing at {n} (entity {e}), at [{:.2}, {:.2}, {:.2}].]",
@@ -744,7 +893,7 @@ impl Studio {
             }
         }
         if let Some(a) = &mut self.agent
-            && let Err(e) = a.send(&message)
+            && let Err(e) = a.send(&message, &pictures)
         {
             self.agent = None;
             self.fail(format!("{e:#}"));
@@ -1191,7 +1340,8 @@ impl Studio {
         save_pref("listen", json!(on));
         if on {
             self.focused = false;
-            self.selected = false;
+            self.input.deselect();
+            self.let_go();
             let needs = self.hands_free_needs();
             self.setup = (!needs.is_empty()).then_some(needs);
         } else if !self.speak {
@@ -1341,7 +1491,7 @@ impl Studio {
                 // Straight to Velay, never through the bar: what the person typed is theirs,
                 // and no sound in the room may replace it.
                 self.hush();
-                self.say_to_velay(text);
+                self.say_to_velay(text, Vec::new());
             }
             Heard::Note(note) => self.own_note(note),
             Heard::Failed(why) => {
@@ -1863,8 +2013,9 @@ impl Studio {
             turn: self.turn,
             has_game,
             input: self.input.clone(),
+            pictures: self.pictures.iter().map(|p| p.thumb.clone()).collect(),
+            still: self.caret_at.elapsed().as_secs_f32(),
             focused: self.focused,
-            selected: self.selected && !self.input.is_empty(),
             mind: self.mind,
             mind_open: self.mind_open,
             tucked: self.tucked,
@@ -1920,7 +2071,10 @@ impl Studio {
             view.shift[0] += overlay::PANEL_W / pw.max(1.0);
         }
         let st = self.overlay_state();
-        self.actions = overlay::build(&mut world, &st, pw, ph);
+        (self.actions, self.text_at) = overlay::build_with_text(&mut world, &st, pw, ph);
+        if let Some(at) = &self.text_at {
+            self.input.top = at.top;
+        }
         (world, view)
     }
 
@@ -1953,9 +2107,18 @@ impl Studio {
     /// control under it lights. Returns whether it is on one of the studio's controls.
     pub fn hover(&mut self, world: &World, at: Option<(f32, f32)>, w: u32, h: u32) -> bool {
         self.hot = at.and_then(|(x, y)| self.control_at(&self.layout(world, w, h), x, y));
+        self.on_text = at.is_some_and(|(x, y)| self.is_text(self.hot, x, y));
         // The bar and the sphere take a click, but they aren't buttons: they don't light.
         self.hot = self.hot.filter(|a| !matches!(a, Action::Input | Action::CloseTimelapse | Action::CloseMind));
         self.hot.is_some()
+    }
+
+    /// Whether pixel (x, y), where the control is `hit`, is on the bar's words. The sheets take the
+    /// same action over it, and the bar isn't in reach under them.
+    fn is_text(&self, hit: Option<Action>, x: f32, y: f32) -> bool {
+        hit == Some(Action::Input)
+            && !self.mind_open
+            && self.text_at.as_ref().is_some_and(|t| t.holds([x / self.scale, y / self.scale]))
     }
 
     /// A click at pixel (x, y) on the frame last built.
@@ -1963,9 +2126,12 @@ impl Studio {
     pub fn click(&mut self, world: &World, view: &View, x: f32, y: f32, w: u32, h: u32) -> bool {
         let layout = self.layout(world, w, h);
         let hit = self.control_at(&layout, x, y);
-        // A click anywhere but the bar lets go of it, and any click lets go of a selection.
+        // A click anywhere but the bar lets go of it and of what's selected in it.
         self.focused = false;
-        self.selected = false;
+        self.on_text = self.is_text(hit, x, y);
+        if !self.on_text {
+            self.input.deselect();
+        }
         match hit {
             Some(a) => {
                 // It sinks on this frame and springs back; the action has already happened.
@@ -2035,6 +2201,11 @@ impl Studio {
             },
             Action::CloseTimelapse => self.timelapse = None,
             Action::Send => self.send(),
+            Action::Detach(i) => {
+                if i < self.pictures.len() {
+                    self.pictures.remove(i);
+                }
+            }
             // On the Model sheet the card takes a click only so it doesn't close; the bar is behind it.
             // In hands-free there is no bar to put the caret in.
             Action::Input => self.focused = !self.mind_open && !self.listen,
@@ -2223,6 +2394,10 @@ impl AgentPath {
     }
 }
 
+/// A request waiting on the studio's own question about which agent to use: the question, the words
+/// and pictures, and the agent each choice stands for.
+type Held = (u64, (String, Vec<Picture>), [Option<AgentPath>; 2]);
+
 /// A running agent of either kind.
 enum Driver {
     Own(Agent),
@@ -2237,10 +2412,10 @@ impl Driver {
         }
     }
 
-    fn send(&mut self, text: &str) -> Result<()> {
+    fn send(&mut self, text: &str, pictures: &[Picture]) -> Result<()> {
         match self {
-            Driver::Own(a) => a.send(text),
-            Driver::Velay(a) => a.send(text),
+            Driver::Own(a) => a.send(text, pictures),
+            Driver::Velay(a) => a.send(text, pictures),
         }
     }
 }
@@ -2283,6 +2458,27 @@ fn shortcut(m: ModifiersState) -> bool {
     if cfg!(target_os = "macos") { m.super_key() } else { m.control_key() }
 }
 
+/// What a press or a key takes of the bar's text at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Char,
+    Word,
+    Line,
+}
+
+/// How far a caret key goes with these modifiers held: on a Mac ⌥ takes words and ⌘ the line;
+/// elsewhere Ctrl takes words.
+fn pick(m: ModifiersState) -> Pick {
+    let mac = cfg!(target_os = "macos");
+    if mac && m.super_key() {
+        Pick::Line
+    } else if if mac { m.alt_key() } else { m.control_key() } {
+        Pick::Word
+    } else {
+        Pick::Char
+    }
+}
+
 /// The system clipboard. Opened per use: holding one open on Linux (X11) keeps a thread alive.
 #[cfg(not(target_os = "android"))]
 fn clipboard() -> Result<arboard::Clipboard> {
@@ -2298,9 +2494,26 @@ fn clipboard() -> Result<NoClipboard> {
 #[cfg(target_os = "android")]
 struct NoClipboard;
 
+/// What a clipboard with pictures would hand over.
+#[cfg(target_os = "android")]
+struct NoImage {
+    width: usize,
+    height: usize,
+    bytes: std::borrow::Cow<'static, [u8]>,
+}
+
 #[cfg(target_os = "android")]
 impl NoClipboard {
     fn get_text(&mut self) -> Result<String> {
+        anyhow::bail!("no clipboard on Android")
+    }
+    fn get(&mut self) -> &mut Self {
+        self
+    }
+    fn file_list(&mut self) -> Result<Vec<PathBuf>> {
+        anyhow::bail!("no clipboard on Android")
+    }
+    fn get_image(&mut self) -> Result<NoImage> {
         anyhow::bail!("no clipboard on Android")
     }
     fn set_text(&mut self, _text: String) -> Result<()> {
@@ -2321,6 +2534,9 @@ struct App {
     /// How many controls the last frame had: when that changes, what's under a still pointer may too.
     controls: usize,
     mods: ModifiersState,
+    /// The last press on the bar's words, where it was and how many came in a row: two take a
+    /// word, three everything.
+    pressed: Option<(Instant, (f32, f32), u32)>,
     last: Option<(World, View)>,
     error: Option<anyhow::Error>,
     /// The game being played asked for the full screen: the window gives it back when Play ends.
@@ -2340,7 +2556,13 @@ impl App {
         {
             let at = self.inside.then_some(self.cursor);
             let on = self.studio.hover(world, at, w, h);
-            g.window.set_cursor(if on { CursorIcon::Pointer } else { CursorIcon::Default });
+            g.window.set_cursor(if self.studio.on_text || self.studio.selecting() {
+                CursorIcon::Text
+            } else if on {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
             self.moved = false;
             self.controls = self.studio.actions.len();
         }
@@ -2424,7 +2646,13 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.studio.let_go();
                 self.studio.play_pointer(self.cursor, Some(false));
+            }
+            // Pictures dropped on the window go where pasted ones do.
+            WindowEvent::DroppedFile(file) if !self.studio.playing() => {
+                let picture = Picture::from_file(&self.studio.root, &file);
+                self.studio.attach(picture);
             }
             WindowEvent::Ime(Ime::Commit(text)) => self.studio.type_text(&text),
             // On the Model sheet the keys choose: arrows change it, Return or Escape closes it.
@@ -2444,7 +2672,18 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match &event.logical_key {
                     Key::Named(NamedKey::Enter) => self.studio.send(),
-                    Key::Named(NamedKey::Backspace | NamedKey::Delete) => self.studio.backspace(),
+                    Key::Named(NamedKey::Backspace) => self.studio.delete(pick(self.mods), true),
+                    Key::Named(NamedKey::Delete) => self.studio.delete(pick(self.mods), false),
+                    // The caret, wherever the bar is up. Shift selects on the way.
+                    Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) if !self.studio.listen => {
+                        self.studio.step(pick(self.mods), *key == NamedKey::ArrowLeft, self.mods.shift_key());
+                    }
+                    Key::Named(key @ (NamedKey::Home | NamedKey::End)) if !self.studio.listen => {
+                        self.studio.step(Pick::Line, *key == NamedKey::Home, self.mods.shift_key());
+                    }
+                    Key::Named(key @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) if !self.studio.listen => {
+                        self.studio.step_line(*key == NamedKey::ArrowUp, self.mods.shift_key());
+                    }
                     // Escape steps back: out of hands-free first.
                     Key::Named(NamedKey::Escape) if self.studio.listen && self.studio.timelapse.is_none() => {
                         self.studio.set_listen(false);
@@ -2452,13 +2691,12 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Escape) => {
                         if self.studio.timelapse.take().is_none() && self.studio.input.is_empty() {
                             self.studio.pointing = None;
+                            self.studio.pictures.clear();
                         }
                         self.studio.input.clear();
-                        self.studio.selected = false;
                     }
                     Key::Named(NamedKey::Tab) if self.mods.shift_key() => self.studio.toggle_mode(),
                     Key::Named(NamedKey::Tab) => self.studio.toggle_history(),
-                    // The bar has no selection, so copy and cut take the whole line.
                     Key::Character(c) if shortcut(self.mods) => match c.to_lowercase().as_str() {
                         "a" => self.studio.select_all(),
                         // Tuck the text bar away, or bring it back.
@@ -2466,17 +2704,15 @@ impl ApplicationHandler for App {
                         // Close: back to the hub, when the studio was opened from it.
                         "w" => el.exit(),
                         "," => self.studio.toggle_mind(),
-                        "v" => match clipboard().and_then(|mut cb| Ok(cb.get_text()?)) {
-                            Ok(t) => self.studio.paste(&t),
-                            Err(e) => log::warn!("paste: {e:#}"),
-                        },
-                        "c" | "x" if !self.studio.input.is_empty() => {
-                            let text = self.studio.input.clone();
+                        "v" => {
+                            if let Err(e) = self.studio.paste_clipboard() {
+                                log::warn!("paste: {e:#}");
+                            }
+                        }
+                        "c" | "x" if self.studio.input.has_selection() => {
+                            let text = self.studio.input.selected_text().to_string();
                             match clipboard().and_then(|mut cb| Ok(cb.set_text(text)?)) {
-                                Ok(()) if c.eq_ignore_ascii_case("x") => {
-                                    self.studio.input.clear();
-                                    self.studio.selected = false;
-                                }
+                                Ok(()) if c.eq_ignore_ascii_case("x") => self.studio.delete(Pick::Char, true),
                                 Ok(()) => {}
                                 Err(e) => log::warn!("copy: {e:#}"),
                             }
@@ -2496,6 +2732,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
                 (self.inside, self.moved) = (true, true);
+                self.studio.drag_text(self.cursor);
                 self.studio.play_pointer(self.cursor, None);
             }
             WindowEvent::CursorLeft { .. } => (self.inside, self.moved) = (false, true),
@@ -2513,6 +2750,21 @@ impl ApplicationHandler for App {
                     let (world, view) = (world.clone(), *view);
                     if !self.studio.click(&world, &view, self.cursor.0, self.cursor.1, w, h) {
                         self.studio.play_pointer(self.cursor, Some(true));
+                    } else if self.studio.on_text {
+                        // Clicks count as one after another while they're quick and in one place.
+                        let near = 4.0 * self.studio.scale;
+                        let clicks = match self.pressed {
+                            Some((at, (x, y), n))
+                                if at.elapsed().as_secs_f32() < 0.5
+                                    && (x - self.cursor.0).abs() < near
+                                    && (y - self.cursor.1).abs() < near =>
+                            {
+                                n + 1
+                            }
+                            _ => 1,
+                        };
+                        self.pressed = Some((Instant::now(), self.cursor, clicks));
+                        self.studio.press_text(self.cursor, clicks, self.mods.shift_key());
                     }
                 }
             }
@@ -2556,6 +2808,8 @@ pub struct Capture {
     pub mind: bool,
     /// Draw the typed text selected (⌘A).
     pub selected: bool,
+    /// Image files to show attached to the words in the bar.
+    pub pictures: Vec<PathBuf>,
     /// Draw the game's code as still to come, with the world's picture standing in for it:
     /// `loading` (a kept library), `building` (the compiler), `failed` (it doesn't build) or
     /// `updated` (Velay was rebuilt while the studio was open).
@@ -2574,12 +2828,17 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
         }
         if let Some(t) = &c.typed {
             // Typed, so the caret is in the bar.
-            (studio.input, studio.focused) = (t.clone(), true);
+            (studio.input, studio.focused) = (t.as_str().into(), true);
         }
         (studio.listen, studio.speak) = (c.voice, c.speak);
 
         studio.mind_open = c.mind;
-        studio.selected = c.selected;
+        for f in &c.pictures {
+            studio.attach(Ok(Picture::from_file(&studio.root, f)?));
+        }
+        if c.selected {
+            studio.input.select_all();
+        }
         if c.setup {
             studio.setup = Some(vec![Need::Microphone, Need::OwnAgent]);
         }
@@ -2618,6 +2877,8 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
             let back = std::time::Duration::from_secs_f32(f.clamp(0.0, 0.999) * crate::look::PANEL);
             studio.hands_at = Instant::now().checked_sub(back);
         }
+        // The caret is caught as it shows, not between blinks.
+        studio.caret_at = Instant::now();
         let img = studio.capture_frame(&gpu, c.width, c.height)?;
         img.save(&c.out).with_context(|| format!("writing {}", c.out.display()))?;
         println!("wrote {}", c.out.display());
@@ -2637,6 +2898,7 @@ pub fn run(root: &Path, game: Game, capture: Option<Capture>) -> Result<()> {
         moved: false,
         controls: 0,
         mods: ModifiersState::empty(),
+        pressed: None,
         last: None,
         error: None,
         game_fullscreen: false,

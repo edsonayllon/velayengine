@@ -141,7 +141,7 @@ impl Theme {
 
     /// Selected text's band: gold, the person's attention, faint enough that ink reads on it.
     pub fn selection(&self) -> Rgba {
-        alpha(self.gold, 0.32)
+        alpha(self.gold, 0.22)
     }
 }
 
@@ -576,6 +576,7 @@ mod tests {
                 let at = format!("dark={}, over {behind:?}", t.dark);
                 assert!(ratio(lum(t.ink), ground) >= 7.0, "ink, {at}");
                 assert!(ratio(over(t.text2(), ground), ground) >= 4.5, "secondary, {at}");
+                assert!(ratio(lum(t.ink), over(t.selection(), ground)) >= 4.5, "selected words, {at}");
                 assert!(ratio(over(t.text3(), ground), ground) >= 3.0, "idle glyphs, {at}");
             }
         }

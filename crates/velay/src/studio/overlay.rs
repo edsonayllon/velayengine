@@ -25,10 +25,12 @@
 //! by Velay's own layout checks).
 
 use super::agent::{Effort, Mind, Model};
+use super::field::Field;
 use crate::look::{
     self, BODY, BUTTON, BUTTON_L, BUTTON_S, CONTROL, DISPLAY, EDGE, HEADING, LARGE, R_CARD, R_PICTURE, R_SHEET, Rgba,
     SMALL, TEXT, Theme, Touch, VOICE, alpha, fit, measure, mix,
 };
+use std::ops::Range;
 use std::path::PathBuf;
 use velay_core::{EntityId, UiAlign, UiAnchor, UiImage, UiPanel, UiText, World};
 use velay_server::ui::Sphere;
@@ -71,7 +73,12 @@ pub struct State {
     pub turn: f32,
     /// Whether the world has anything to show yet.
     pub has_game: bool,
-    pub input: String,
+    /// The words in the bar, their caret and what's selected of them.
+    pub input: Field,
+    /// The thumbnails of the pictures attached to those words.
+    pub pictures: Vec<String>,
+    /// Seconds since the caret last moved. It blinks from then, so it's always seen where it lands.
+    pub still: f32,
     /// The game is running in the window: clicks and keys are the player's.
     pub playing: bool,
     /// The game's code isn't in yet (it's loading, or couldn't be): its picture stands in for
@@ -87,8 +94,6 @@ pub struct State {
     pub hands: f32,
     /// The text bar was clicked: it shows a caret and a gold edge until a click elsewhere.
     pub focused: bool,
-    /// The bar's text is all selected (⌘A): drawn on the selection, with no caret.
-    pub selected: bool,
     /// The model and effort the agent works with (the chip in the bar).
     pub mind: Mind,
     /// The Model sheet is up.
@@ -155,6 +160,8 @@ pub enum Action {
     Timelapse,
     CloseTimelapse,
     Send,
+    /// Take this attached picture off the request.
+    Detach(usize),
     /// Focus the input (a click on the bar or the sphere).
     Input,
     /// Start playing the game in the window, or stop.
@@ -189,6 +196,8 @@ struct B<'a> {
     world: &'a mut World,
     actions: Vec<(EntityId, Action)>,
     touch: &'a Touch<Action>,
+    /// Where the bar's text went, once it's drawn.
+    text_at: Option<TextAt>,
 }
 
 impl B<'_> {
@@ -405,8 +414,10 @@ fn thoughts(b: &mut B, said: &[Thought], orb: [f32; 2], max_w: f32, over: f32, c
 /// The text bar's font size, and its line spacing as a multiple of it.
 const BAR_FONT: f32 = BODY;
 const BAR_LINE_HEIGHT: f32 = 1.4;
-/// The most lines the bar grows to, and in a short window. Past this it shows the end of the
-/// text, where the caret is.
+/// The caret's width and height.
+const CARET: [f32; 2] = [1.5, 20.0];
+/// The most lines the bar grows to, and in a short window. Past this it shows the part of the
+/// text the caret is in.
 const BAR_MAX_LINES: usize = 5;
 const BAR_MAX_LINES_SHORT: usize = 3;
 
@@ -422,9 +433,22 @@ const BAR_WORDS: f32 = 200.0;
 /// The bar on one line: a control and the space round it.
 const BAR_LINE: f32 = BAR_BUTTON + 2.0 * BAR_INSET;
 
+/// An attached picture in the bar, square, the gap between two, and the button that takes one off.
+const TILE: f32 = 56.0;
+const TILE_GAP: f32 = 8.0;
+const TILE_OFF: f32 = 22.0;
+
 /// What the bar shows and how it's arranged.
 struct Bar {
+    /// How much of the bar's top the attached pictures take (none: 0), and how many go in a row.
+    tray: f32,
+    across: usize,
+    /// The lines in view, as drawn.
     lines: Vec<String>,
+    /// Every line of the typed text, as a range of its bytes (none for the placeholder), and the
+    /// first of them in view.
+    all: Vec<Range<usize>>,
+    top: usize,
     ink: Rgba,
     /// The words share the controls' row. They do while they fit on it; longer, or with something
     /// pointed at riding along, they take the width above it and the bar grows upward.
@@ -435,11 +459,12 @@ struct Bar {
 
 impl Bar {
     fn height(&self) -> f32 {
-        if self.one_row {
-            BAR_LINE
-        } else {
-            BAR_PAD + self.lines.len() as f32 * BAR_FONT * BAR_LINE_HEIGHT + 6.0 + BAR_BUTTON + BAR_INSET
-        }
+        self.tray
+            + if self.one_row {
+                BAR_LINE
+            } else {
+                BAR_PAD + self.lines.len() as f32 * BAR_FONT * BAR_LINE_HEIGHT + 6.0 + BAR_BUTTON + BAR_INSET
+            }
     }
 }
 
@@ -455,79 +480,159 @@ fn bar_ends(st: &State, in_panel: bool, lone: bool) -> [f32; 2] {
 /// What a bar `w` wide shows, wrapped into lines, and how it's arranged. Typed words are never
 /// cut off: they wrap, and the bar grows a line at a time to hold them, up to `most`.
 fn bar_form(st: &State, w: f32, most: usize, in_panel: bool, lone: bool) -> Bar {
+    let across = (((w - BAR_PAD * 2.0 + TILE_GAP) / (TILE + TILE_GAP)) as usize).max(1);
+    let rows = st.pictures.len().div_ceil(across) as f32;
+    let tray = if rows > 0.0 { BAR_PAD + rows * (TILE + TILE_GAP) - TILE_GAP } else { 0.0 };
+    Bar { tray, across, ..words_form(st, w, most, in_panel, lone) }
+}
+
+/// The bar's words and controls, without what's attached to them.
+fn words_form(st: &State, w: f32, most: usize, in_panel: bool, lone: bool) -> Bar {
     let [left, right] = bar_ends(st, in_panel, lone);
     // Beside a glyph the words need a little air; at the bar's own edge, its padding.
     let text_x = if left > BAR_INSET { left + 8.0 } else { BAR_PAD };
     let beside = w - text_x - right - 8.0;
     if beside >= BAR_WORDS && st.pointing.is_none() {
-        let (lines, ink) = bar_text(st, beside, most);
-        if lines.len() == 1 {
-            return Bar { lines, ink, one_row: true, text_x };
+        let form = Bar { one_row: true, text_x, ..bar_text(st, beside, most) };
+        if form.all.len() <= 1 {
+            return form;
         }
     }
-    let (lines, ink) = bar_text(st, w - BAR_PAD * 2.0 - 4.0, most);
-    Bar { lines, ink, one_row: false, text_x: BAR_PAD }
+    Bar { text_x: BAR_PAD, ..bar_text(st, w - BAR_PAD * 2.0 - 4.0, most) }
 }
 
 /// The bar's words wrapped into `room`, and their colour.
-fn bar_text(st: &State, room: f32, most: usize) -> (Vec<String>, Rgba) {
+fn bar_text(st: &State, room: f32, most: usize) -> Bar {
+    let form = |lines, ink, all, top| Bar { tray: 0.0, across: 1, lines, ink, all, top, one_row: false, text_x: 0.0 };
     if st.input.is_empty() && !st.focused {
-        return (vec!["Ask for anything".to_string()], T.text2());
+        return form(vec!["Ask for anything".to_string()], T.text2(), Vec::new(), 0);
     }
-    // Selected, the text sits on the selection and the caret steps aside, as everywhere on a Mac.
-    if st.selected {
-        let mut lines = wrap(&st.input, BAR_FONT, room);
-        if lines.len() > most {
-            lines.drain(..lines.len() - most);
-            lines[0].insert(0, '…');
-        }
-        return (lines, T.ink);
+    let all = wrap(&st.input, BAR_FONT, room);
+    // The view stays where it was unless the caret has left it.
+    let caret = line_of(&all, st.input.caret());
+    let top = st.input.top.clamp((caret + 1).saturating_sub(most), caret).min(all.len().saturating_sub(most));
+    let mut lines: Vec<String> = all.iter().skip(top).take(most).map(|r| st.input[r.clone()].to_string()).collect();
+    // Marked where it goes on out of sight.
+    if top > 0 {
+        lines[0].insert_str(0, MORE);
     }
-    // Wrapped with the caret drawn, so the lines don't shift as it blinks. Selected and empty,
-    // the caret alone says "type here".
-    let mut lines = wrap(&format!("{}|", st.input), BAR_FONT, room);
-    if (st.t * 2.0).fract() >= 0.5
+    if top + most < all.len()
         && let Some(last) = lines.last_mut()
     {
-        last.pop();
-        last.push(' ');
+        last.push_str(MORE);
     }
-    if lines.len() > most {
-        lines.drain(..lines.len() - most);
-        lines[0].insert(0, '…');
-    }
-    (lines, T.ink)
+    form(lines, T.ink, all, top)
 }
 
-/// Breaks `text` into lines no wider than `width` at `size`: at spaces, at every `\n`, and inside
-/// a word that is wider than a line by itself (a path, a link).
-fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
-    let wide = |s: &str| measure(&look::text(s, TEXT, size, [1.0; 4]))[0];
-    let mut lines = Vec::new();
-    for para in text.split('\n') {
-        let mut line = String::new();
-        for (i, word) in para.split(' ').enumerate() {
-            let joined = if i == 0 { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && wide(&joined) > width {
-                lines.push(std::mem::replace(&mut line, word.to_string()));
-            } else {
-                line = joined;
-            }
-            while wide(&line) > width && line.chars().count() > 1 {
-                // The longest start of the word that fits; always at least one character.
-                let mut cut = line.chars().next().map_or(0, char::len_utf8);
-                for (at, c) in line.char_indices().skip(1) {
-                    if wide(&line[..at + c.len_utf8()]) > width {
-                        break;
-                    }
-                    cut = at + c.len_utf8();
-                }
-                let rest = line.split_off(cut);
-                lines.push(std::mem::replace(&mut line, rest));
+/// Marks a line that has more of the text above or below it, out of view.
+const MORE: &str = "…";
+
+/// Which of `lines` the offset `at` is on.
+fn line_of(lines: &[Range<usize>], at: usize) -> usize {
+    lines.iter().rposition(|r| r.start <= at).unwrap_or(0)
+}
+
+/// How far along a line of the bar its first characters `s` reach. Measured up to a mark after
+/// them, so spaces at the end count.
+fn reach(s: &str) -> f32 {
+    let wide = |s: &str| measure(&look::text(s, TEXT, BAR_FONT, [1.0; 4]))[0];
+    if s.is_empty() { 0.0 } else { wide(&format!("{s}|")) - wide("|") }
+}
+
+/// Where the bar's text was drawn, in points: what turns a place on the screen into a place in
+/// the words, and a line into the one above it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextAt {
+    /// The whole bar, x, y, width, height.
+    pub bar: [f32; 4],
+    /// The top left of the first line in view, and the height of a line.
+    origin: [f32; 2],
+    line_h: f32,
+    /// Every line's range of the text, the first in view, and how many are.
+    lines: Vec<Range<usize>>,
+    pub top: usize,
+    shown: usize,
+}
+
+impl TextAt {
+    /// Whether (x, y) is on the bar.
+    pub fn holds(&self, [x, y]: [f32; 2]) -> bool {
+        let [bx, by, w, h] = self.bar;
+        (bx..bx + w).contains(&x) && (by..by + h).contains(&y)
+    }
+
+    /// The offset in `text` nearest (x, y). Above or below the lines in view it is on the next
+    /// one out of view, so a drag past the edge brings it in.
+    pub fn offset(&self, text: &str, [x, y]: [f32; 2]) -> usize {
+        let row = ((y - self.origin[1]) / self.line_h).floor().clamp(-1.0, self.shown as f32) as i32;
+        let line = (self.top as i32 + row).clamp(0, self.lines.len().max(1) as i32 - 1);
+        self.along(text, line as usize, x - self.origin[0])
+    }
+
+    /// The offset on `line` nearest `x`, measured from the start of the text.
+    fn along(&self, text: &str, line: usize, x: f32) -> usize {
+        let Some(r) = self.lines.get(line) else { return 0 };
+        let words = &text[r.clone()];
+        let lead = if line == self.top && self.top > 0 { reach(MORE) } else { 0.0 };
+        let mut best = (f32::MAX, r.start);
+        for i in words.char_indices().map(|(i, _)| i).chain([words.len()]) {
+            let away = (lead + reach(&words[..i]) - x).abs();
+            if away < best.0 {
+                best = (away, r.start + i);
             }
         }
-        lines.push(line);
+        best.1
     }
+
+    /// The start (`back`) or the end of the line `at` is on.
+    pub fn line_edge(&self, at: usize, back: bool) -> usize {
+        self.lines.get(line_of(&self.lines, at)).map_or(at, |r| if back { r.start } else { r.end })
+    }
+
+    /// The place on the line above (`up`) or below, under or over `at`; past the first or the last
+    /// line, the text's start or end.
+    pub fn line_step(&self, text: &str, at: usize, up: bool) -> usize {
+        let line = line_of(&self.lines, at);
+        let to = if up { line.checked_sub(1) } else { Some(line + 1).filter(|l| *l < self.lines.len()) };
+        match (to, self.lines.get(line)) {
+            (Some(to), Some(r)) => self.along(text, to, reach(&text[r.start..at])),
+            _ if up => 0,
+            _ => text.len(),
+        }
+    }
+}
+
+/// Breaks `text` into lines no wider than `width` at `size`, each a range of its bytes: at spaces
+/// (which end the line they're on, out of its range), and inside a word that is wider than a line
+/// by itself (a path, a link).
+fn wrap(text: &str, size: f32, width: f32) -> Vec<Range<usize>> {
+    let wide = |r: Range<usize>| measure(&look::text(&text[r], TEXT, size, [1.0; 4]))[0];
+    let mut lines = Vec::new();
+    let (mut start, mut end) = (0, 0);
+    let mut word = 0;
+    for (i, w) in text.split(' ').enumerate() {
+        let word_end = word + w.len();
+        if i > 0 && end > start && wide(start..word_end) > width {
+            lines.push(start..end);
+            start = word;
+        }
+        end = word_end;
+        while wide(start..end) > width && text[start..end].chars().count() > 1 {
+            // The longest start of the word that fits; always at least one character.
+            let mut chars = text[start..end].char_indices().map(|(i, c)| start + i + c.len_utf8());
+            let mut cut = chars.next().unwrap_or(end);
+            for next in chars {
+                if wide(start..next) > width {
+                    break;
+                }
+                cut = next;
+            }
+            lines.push(start..cut);
+            start = cut;
+        }
+        word = word_end + 1;
+    }
+    lines.push(start..end);
     lines
 }
 
@@ -562,33 +667,74 @@ fn bar(b: &mut B, st: &State, [x, bottom, w]: [f32; 3], most: usize, in_panel: b
     let form = bar_form(st, w, most, in_panel, lone);
     let h = form.height();
     let line_h = BAR_FONT * BAR_LINE_HEIGHT;
-    let text_y = if form.one_row { (h - line_h) * 0.5 } else { BAR_PAD };
+    let text_y = form.tray + if form.one_row { (BAR_LINE - line_h) * 0.5 } else { BAR_PAD };
     // Gold where the caret is: the edge says the bar has the person's attention.
     let bar = b.plate([x, bottom - h, w, h], R_SHEET, if st.focused { 1.0 } else { 0.0 }, 1.0, 95);
     b.act(bar, Action::Input);
-    if st.selected {
-        // Under the words (spawned first, at their depth), one band per line, as wide as it is.
-        for (i, l) in form.lines.iter().enumerate() {
-            let lw = measure(&look::text(l, TEXT, BAR_FONT, [1.0; 4]))[0];
-            b.panel(
-                Some(bar),
-                UiPanel {
-                    anchor: UiAnchor::TopLeft,
-                    offset: [form.text_x - 2.0, text_y + i as f32 * line_h],
-                    size: [lw + 4.0, line_h],
-                    color: T.selection(),
-                    corner_radius: 4.0,
-                    z: 96,
-                    ..Default::default()
-                },
-            );
-        }
+    for (i, p) in st.pictures.iter().enumerate() {
+        let step = TILE + TILE_GAP;
+        tile(b, bar, [BAR_PAD + (i % form.across) as f32 * step, BAR_PAD + (i / form.across) as f32 * step], p, i);
     }
+    // Where the offset `at` is along `line` of the text, from the start of the words.
+    let along = |line: usize, at: usize| {
+        let lead = if line == form.top && form.top > 0 { reach(MORE) } else { 0.0 };
+        lead + reach(&st.input[form.all[line].start..at])
+    };
+    let picked = st.input.selection();
+    for (row, line) in (form.top..form.all.len()).take(form.lines.len()).enumerate() {
+        // Under the words (spawned first, at their depth), a band on each line, as wide as what is
+        // selected of it.
+        let r = &form.all[line];
+        let (from, to) = (picked.start.max(r.start), picked.end.min(r.end));
+        if picked.is_empty() || from > to || (from == to && !r.is_empty()) {
+            continue;
+        }
+        let (x0, x1) = (along(line, from), along(line, to));
+        b.panel(
+            Some(bar),
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [form.text_x + x0 - 1.0, text_y + row as f32 * line_h],
+                size: [(x1 - x0).max(2.0) + 2.0, line_h],
+                color: T.selection(),
+                corner_radius: 3.0,
+                z: 96,
+                ..Default::default()
+            },
+        );
+    }
+    b.text_at = Some(TextAt {
+        bar: [x, bottom - h, w, h],
+        origin: [x + form.text_x, bottom - h + text_y],
+        line_h,
+        lines: form.all.clone(),
+        top: form.top,
+        shown: form.lines.len(),
+    });
     let mut t = label(&form.lines.join("\n"), TEXT, BAR_FONT, form.ink, UiAlign::Left, UiAnchor::TopLeft);
     t.line_height = BAR_LINE_HEIGHT;
     t.offset = [form.text_x, text_y];
     t.z = 96;
     b.text(Some(bar), t);
+    // The caret, a line of its own, so the words never shift as it blinks. With words selected it
+    // steps aside, as everywhere on a Mac.
+    if st.focused && picked.is_empty() && st.still.fract() < 0.5 {
+        let line = line_of(&form.all, st.input.caret());
+        b.panel(
+            Some(bar),
+            UiPanel {
+                anchor: UiAnchor::TopLeft,
+                offset: [
+                    form.text_x + along(line, st.input.caret()) - 0.5,
+                    text_y + (line - form.top) as f32 * line_h + (line_h - CARET[1]) * 0.5,
+                ],
+                size: CARET,
+                color: T.gold,
+                z: 97,
+                ..Default::default()
+            },
+        );
+    }
 
     // The row's left end.
     let row_y = h - BAR_INSET - BAR_BUTTON; // the row's top, in the bar
@@ -614,7 +760,7 @@ fn bar(b: &mut B, st: &State, [x, bottom, w]: [f32; 3], most: usize, in_panel: b
     }
     // The right end, from the edge in. Send: gold once there are words to send, and until then as
     // quiet as the rest.
-    let ready = !st.input.trim().is_empty();
+    let ready = !st.input.trim().is_empty() || !st.pictures.is_empty();
     let mut right = w - BAR_INSET - BAR_BUTTON;
     let send = bar_control(b, bar, [right, row_y], BAR_BUTTON, Action::Send);
     if ready {
@@ -644,6 +790,43 @@ fn bar(b: &mut B, st: &State, [x, bottom, w]: [f32; 3], most: usize, in_panel: b
     if let Some(p) = &st.pointing {
         pointing_chip(b, Some(bar), [at + 4.0, row_y + (BAR_BUTTON - BUTTON_S) * 0.5], p, right - at - 12.0);
     }
+}
+
+/// An attached picture, the `i`th, at `at` in the bar: its thumbnail, and the button that takes it
+/// off in the corner.
+fn tile(b: &mut B, bar: EntityId, at: [f32; 2], thumb: &str, i: usize) {
+    let picture = b.image(
+        Some(bar),
+        UiImage {
+            texture: thumb.to_string(),
+            anchor: UiAnchor::TopLeft,
+            offset: at,
+            size: [TILE, TILE],
+            corner_radius: R_PICTURE,
+            z: 96,
+            ..Default::default()
+        },
+    );
+    let a = Action::Detach(i);
+    let lit = b.lit(a);
+    let [red, green, blue, _] = mix(T.plate, T.ink, 0.25 * lit);
+    let off = b.panel(
+        Some(picture),
+        UiPanel {
+            anchor: UiAnchor::TopRight,
+            offset: [-3.0, 3.0 + b.sink(a)],
+            size: [TILE_OFF, TILE_OFF],
+            // Solid, so the glyph on it reads over any picture, a white one too.
+            color: [red, green, blue, 1.0],
+            corner_radius: TILE_OFF * 0.5,
+            z: 97,
+            ..Default::default()
+        },
+    );
+    b.act(off, a);
+    let mut x = label("×", CONTROL, BODY, T.ink, UiAlign::Center, UiAnchor::Center);
+    x.z = 98;
+    b.text(Some(off), x);
 }
 
 /// The studio's icons: where its renderer finds each (`Studio::open` puts the bytes there), and
@@ -1022,11 +1205,18 @@ fn history_panel(b: &mut B, rows: &[Row], width: f32, dock_top: f32) {
 /// shares the world and keeps its own unit (720 to the window's height, or what the game's
 /// `UiSettings` say), so what is spawned here is converted to that unit at the end.
 pub fn build(world: &mut World, st: &State, w: f32, h: f32) -> Vec<(EntityId, Action)> {
+    build_with_text(world, st, w, h).0
+}
+
+/// [`build`], and where the bar's text is, when there is a bar.
+pub fn build_with_text(world: &mut World, st: &State, w: f32, h: f32) -> (Vec<(EntityId, Action)>, Option<TextAt>) {
     let first = world.next_id();
     let (w, h) = (w.max(1.0), h.max(1.0));
-    let actions = lay_out(world, st, w, h);
+    let mut b = B { world, actions: Vec::new(), touch: &st.touch, text_at: None };
+    lay_out(&mut b, st, w, h);
+    let (actions, text_at) = (b.actions, b.text_at);
     in_the_games_units(world, first, h);
-    actions
+    (actions, text_at)
 }
 
 /// Converts everything spawned since `first` from points to the unit `world`'s screen UI is laid
@@ -1064,8 +1254,7 @@ fn in_the_games_units(world: &mut World, first: EntityId, h: f32) {
 }
 
 /// The overlay itself, in points.
-fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Action)> {
-    let mut b = B { world, actions: Vec::new(), touch: &st.touch };
+fn lay_out(b: &mut B, st: &State, uw: f32, uh: f32) {
     let (compact, short) = (look::compact(uw), look::short(uh));
     let most = if short { BAR_MAX_LINES_SHORT } else { BAR_MAX_LINES };
     // In a compact window the history covers the game instead of standing beside it, and steps
@@ -1078,13 +1267,13 @@ fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Ac
 
     // Leave to ask for comes first, on its own: nothing else competes with it.
     if let Some(rows) = &st.setup {
-        setup_sheet(&mut b, rows, [uw, uh]);
-        return b.actions;
+        setup_sheet(b, rows, [uw, uh]);
+        return;
     }
     // The Model sheet, likewise on its own.
     if st.mind_open && !st.playing {
-        mind_sheet(&mut b, st.mind, [uw, uh]);
-        return b.actions;
+        mind_sheet(b, st.mind, [uw, uh]);
+        return;
     }
 
     // Play and Stop, top centre. While the game runs it has the window to itself: the studio's
@@ -1098,7 +1287,7 @@ fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Ac
         b.button(None, rect, if st.playing { "Stop" } else { "Play" }, primary, 120, Action::TogglePlay);
     }
     if st.playing {
-        return b.actions;
+        return;
     }
 
     // The timelapse covers everything until it's clicked away.
@@ -1118,7 +1307,7 @@ fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Ac
         t.offset = [0.0, 16.0];
         t.z = 202;
         b.text(Some(back), t);
-        return b.actions;
+        return;
     }
 
     // Where the bar is. Along the foot of the screen, growing upward with what's typed, so its
@@ -1173,24 +1362,24 @@ fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Ac
     // way back, and nothing else until it's closed.
     if let Some(rows) = st.history.as_ref().filter(|_| covering) {
         if hands_free {
-            history_panel(&mut b, rows, uw, foot - ORB_LINE);
-            sphere(&mut b, st, cx, orb[1], ORB_SMALL, 92);
+            history_panel(b, rows, uw, foot - ORB_LINE);
+            sphere(b, st, cx, orb[1], ORB_SMALL, 92);
             let back = if st.listen { Action::ToggleListen } else { Action::ToggleTuck };
-            type_capsule(&mut b, capsule[0], capsule[1], back);
+            type_capsule(b, capsule[0], capsule[1], back);
         } else {
             let w = uw - 32.0;
             let dock = uh - 16.0;
-            history_panel(&mut b, rows, uw, dock - bar_form(st, w, most, true, true).height());
-            bar(&mut b, st, [16.0, dock, w], most, true, true);
+            history_panel(b, rows, uw, dock - bar_form(st, w, most, true, true).height());
+            bar(b, st, [16.0, dock, w], most, true, true);
         }
-        return b.actions;
+        return;
     }
 
     // History: the steps, with the input docked under them.
     if let Some(rows) = history {
-        history_panel(&mut b, rows, PANEL_W, if hands_free { uh - 16.0 } else { bar_top });
+        history_panel(b, rows, PANEL_W, if hands_free { uh - 16.0 } else { bar_top });
         if !hands_free {
-            bar(&mut b, st, [bar_x, bar_bottom, bar_w], most, true, st.mode == Mode::Chat);
+            bar(b, st, [bar_x, bar_bottom, bar_w], most, true, st.mode == Mode::Chat);
         }
     }
 
@@ -1210,7 +1399,7 @@ fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Ac
             said.push(Thought { text, ink: T.ink, opacity: 1.0, arrive: 1.0 });
         }
         let room = if hands_free { 520.0_f32.min(uw - left - 48.0) } else { 420.0_f32.min(uw - orb[0] - 16.0) };
-        thought_edge = thoughts(&mut b, &said, orb, room, floor - 16.0, hands_free);
+        thought_edge = thoughts(b, &said, orb, room, floor - 16.0, hands_free);
     }
 
     // Where there's no small sphere to think them, Velay's words float in the open: under the
@@ -1435,14 +1624,14 @@ fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Ac
     match (mode, st.has_game) {
         // A question is up: the sphere moves above it, smaller, instead of sitting behind it.
         (Mode::Voice, false) if st.question.is_some() => {
-            sphere(&mut b, st, cx, asking[0], asking[1], 92);
+            sphere(b, st, cx, asking[0], asking[1], 92);
         }
         (Mode::Voice, false) => {
-            sphere(&mut b, st, cx, (uh * 5.0 / 12.0).round(), if short { 140.0 } else { 200.0 }, 92);
+            sphere(b, st, cx, (uh * 5.0 / 12.0).round(), if short { 140.0 } else { 200.0 }, 92);
         }
         // Small, in the corner to the left of the bar: its halo fades out before the bar.
         (Mode::Voice, true) => {
-            sphere(&mut b, st, orb[0], orb[1], ORB_SMALL, 92);
+            sphere(b, st, orb[0], orb[1], ORB_SMALL, 92);
         }
         _ => {}
     }
@@ -1462,26 +1651,25 @@ fn lay_out(world: &mut World, st: &State, uw: f32, uh: f32) -> Vec<(EntityId, Ac
         } else {
             Action::Input
         };
-        folding_bar(&mut b, from, to, fold, back);
+        folding_bar(b, from, to, fold, back);
     } else if hands_free {
         // No bar: the person speaks, and points at the game while they do. Velay always answers
         // aloud here, so there is no speaker to turn off. Sphere and bar have both shifted right:
         // the sphere to the centre, the bar folded into "Type" in the bottom-right corner, the
         // sphere's old corner mirrored. What's being pointed at rides on the sphere's left,
         // balancing it; with no game yet (the big sphere is up in the middle) it's at the centre.
-        type_capsule(&mut b, capsule[0], capsule[1], if st.listen { Action::ToggleListen } else { Action::ToggleTuck });
+        type_capsule(b, capsule[0], capsule[1], if st.listen { Action::ToggleListen } else { Action::ToggleTuck });
         if let Some(p) = &st.pointing {
             let half = if st.has_game { ORB_COLUMN * 0.5 } else { 0.0 };
             let room = if st.has_game { cx - half - left - EDGE } else { uw - left - 2.0 * ORB_COLUMN };
             let name = fit(p, CONTROL, SMALL, (room - 44.0).min(200.0));
             let chip_w = measure(&label(&name, CONTROL, SMALL, T.ink, UiAlign::Left, UiAnchor::Left))[0] + 44.0;
             let x = if st.has_game { cx - half - chip_w } else { cx - chip_w * 0.5 };
-            pointing_chip(&mut b, None, [x, orb[1] - BUTTON_S * 0.5], p, room);
+            pointing_chip(b, None, [x, orb[1] - BUTTON_S * 0.5], p, room);
         }
     } else if !panel_open {
-        bar(&mut b, st, [bar_x, bar_bottom, bar_w], most, false, st.mode == Mode::Chat);
+        bar(b, st, [bar_x, bar_bottom, bar_w], most, false, st.mode == Mode::Chat);
     }
-    b.actions
 }
 
 #[cfg(test)]
@@ -1515,7 +1703,9 @@ mod tests {
             t: 0.3,
             turn: 0.9,
             has_game,
-            input: String::new(),
+            input: Field::default(),
+            pictures: Vec::new(),
+            still: 0.0,
             subtitle: None,
             note: None,
             greeting: false,
@@ -1530,7 +1720,6 @@ mod tests {
             speak: true,
             hands: 0.0,
             focused: false,
-            selected: false,
             mind: Mind::default(),
             mind_open: false,
             tucked: false,
@@ -1597,6 +1786,31 @@ mod tests {
     }
 
     #[test]
+    fn attached_pictures_sit_over_the_words_and_each_can_be_taken_off() {
+        let look_at = |st: &State| {
+            let mut w = World::new();
+            let acts = build(&mut w, st, 1280.0, 720.0);
+            let find = |a: Action| {
+                let e = acts.iter().find(|x| x.1 == a && w.get::<UiPanel>(x.0).is_some_and(|p| p.z != 201))?.0;
+                Some(rect_of(&w, e))
+            };
+            let gold = w.get::<UiPanel>(acts.iter().find(|x| x.1 == Action::Send).unwrap().0).unwrap().liquid_metal;
+            (find(Action::Input).unwrap(), find(Action::Send).unwrap(), find(Action::Detach(1)), gold, issues(&w))
+        };
+        let mut st = state(Mode::Chat, true);
+        let (bar, send, off, quiet, _) = look_at(&st);
+        assert!(off.is_none());
+        st.pictures = vec!["a.png".into(), "b.png".into()];
+        let (grown, moved, off, gold, issues) = look_at(&st);
+        assert!(issues.is_empty(), "{issues:#?}");
+        assert_eq!(send, moved, "the controls stay where they were");
+        assert_eq!(grown[3], bar[3] + BAR_PAD + TILE, "the bar grows upward by a row of pictures");
+        let off = off.expect("a button takes the second one off");
+        assert!(off[1] > grown[1] && off[1] + off[3] < send[1], "over the words' row");
+        assert!(gold != quiet, "pictures alone are enough to send");
+    }
+
+    #[test]
     fn typed_words_wrap_and_the_bar_grows_to_hold_them() {
         let bar_and_text = |st: &State| {
             let mut w = World::new();
@@ -1617,16 +1831,12 @@ mod tests {
         ] {
             let mut st = state(mode, has_game);
             st.focused = true;
-            st.t = 0.1; // the caret is showing
             let (one, _, _) = bar_and_text(&st);
             st.input = said.into();
             st.pointing = pointing.then(|| "Card 10D Corner".to_string());
             let (grown, text, issues) = bar_and_text(&st);
             // Every word is there, on more than one line, and nothing is cut with an ellipsis.
-            assert_eq!(
-                text.replace('\n', " ").replace("  ", " ").replace(' ', ""),
-                format!("{said}|").replace(' ', "")
-            );
+            assert_eq!(text.replace('\n', " ").replace("  ", " ").replace(' ', ""), said.replace(' ', ""));
             assert!(text.contains('\n') && !text.contains('…'), "{text:?}");
             assert_eq!(one[3], BAR_LINE, "empty, the bar is one line");
             // It grew upward: taller, with its lower edge where it was.
@@ -1634,10 +1844,10 @@ mod tests {
             assert!((grown[1] + grown[3] - one[1] - one[3]).abs() < 0.01);
             assert!(issues.is_empty(), "{mode:?} {has_game}: {issues:#?}");
             // Far more than fits: the end stays in view, marked as continuing from above.
-            st.input = format!("{said} ").repeat(12);
+            st.input = format!("{said} ").repeat(12).into();
             let (_, text, issues) = bar_and_text(&st);
             assert_eq!(text.lines().count(), BAR_MAX_LINES);
-            assert!(text.starts_with('…') && text.ends_with("made |"), "{text:?}");
+            assert!(text.starts_with('…') && text.ends_with("made "), "{text:?}");
             assert!(issues.is_empty(), "{mode:?} {has_game}: {issues:#?}");
         }
     }
@@ -1807,7 +2017,9 @@ mod tests {
                     choices: vec!["Stone".into(), "Wood".into(), "Something else".into()],
                     variants: vec![],
                 });
-                out.extend([plain, typing, asked]);
+                let mut shown = typing.clone();
+                shown.pictures = (0..super::super::picture::MOST).map(|i| format!("{i}.png")).collect();
+                out.extend([plain, typing, asked, shown]);
             }
         }
         // Hands-free, where there is no bar: plain, and being asked something.
@@ -1832,7 +2044,7 @@ mod tests {
             said.note = Some("Painting the bricks".into());
             said.pointing = Some("the old lighthouse on the hill".into());
             if !said.input.is_empty() {
-                said.input = "the taller one, and make it lean a little toward the sea ".repeat(4);
+                said.input = "the taller one, and make it lean a little toward the sea ".repeat(4).into();
             }
             let mut history = said.clone();
             history.history = Some(
@@ -2029,14 +2241,27 @@ mod tests {
     #[test]
     fn selected_text_sits_on_a_band_and_the_caret_steps_aside() {
         let mut st = state(Mode::Chat, true);
-        (st.focused, st.t, st.input, st.selected) = (true, 0.1, "a red tower".into(), true);
+        (st.focused, st.input) = (true, "a red tower".into());
+        st.input.select_all();
         let mut w = World::new();
         build(&mut w, &st, 1280.0, 720.0);
         let text = w.view::<UiText>().iter().find(|(_, t)| t.z == 96 && t.align == UiAlign::Left).unwrap().0;
-        assert_eq!(w.get::<UiText>(text).unwrap().text, "a red tower", "no caret");
+        assert!(!w.view::<UiPanel>().iter().any(|(_, p)| p.size == CARET), "no caret");
         let band = w.view::<UiPanel>().iter().find(|(_, p)| p.color == T.selection()).expect("a band").0;
         assert!(band < text, "drawn under the words");
         assert!(issues(&w).is_empty(), "{:#?}", issues(&w));
+        // Nothing selected: the caret, after the letters it follows, blinking from when it moved.
+        let caret = |st: &State| {
+            let mut w = World::new();
+            build(&mut w, st, 1280.0, 720.0);
+            w.view::<UiPanel>().iter().find(|(_, p)| p.size == CARET).map(|(_, p)| p.offset[0])
+        };
+        st.input.go(0, false);
+        let start = caret(&st).expect("a caret at the start");
+        st.input.go(5, false);
+        assert!((caret(&st).expect("a caret after \"a red\"") - start - reach("a red")).abs() < 0.01);
+        st.still = 0.6;
+        assert_eq!(caret(&st), None, "blinked off");
     }
 
     #[test]
@@ -2196,7 +2421,7 @@ mod tests {
                 .collect(),
         );
         for typed in ["", "one line", &"a great many words to say about this tower ".repeat(6)] {
-            st.input = typed.to_string();
+            st.input = typed.into();
             st.focused = true;
             let mut w = World::new();
             let acts = build(&mut w, &st, 1280.0, 720.0);
@@ -2219,7 +2444,7 @@ mod tests {
             for game in [false, true] {
                 for variants in [false, true] {
                     let mut st = state(mode, game);
-                    st.input = "the taller one, and make it lean a little toward the sea ".repeat(4);
+                    st.input = "the taller one, and make it lean a little toward the sea ".repeat(4).into();
                     st.focused = true;
                     st.subtitle = Some(("Here are two towers. Tell me which you'd like to keep.".into(), 1.0));
                     st.note = Some("Painting the bricks".into());
