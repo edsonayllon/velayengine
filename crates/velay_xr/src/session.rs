@@ -723,7 +723,9 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
             };
             let fov =
                 Fov { left: v.fov.angle_left, right: v.fov.angle_right, up: v.fov.angle_up, down: v.fov.angle_down };
-            eyes.push(rig.eye_view(pose, fov, cam.near.max(0.01), cam.far));
+            let mut eye = rig.eye_view(pose, fov, cam.near.max(0.01), cam.far);
+            eye.depth_of_field = cam.depth_of_field;
+            eyes.push(eye);
         }
         let drawn = if let [left, right] = eyes.as_slice() {
             let targets = [&sc.eye_views[image][0], &sc.eye_views[image][1]];

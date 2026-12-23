@@ -31,6 +31,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiFocusScope>();
     w.register::<UiKeep>();
     w.register::<NoPick>();
+    w.register::<PatternSpace>();
     w.register::<UiWorld>();
     w.register::<UiPin>();
     w.register::<UiTextField>();
@@ -390,7 +391,8 @@ impl Default for Silhouette {
 }
 
 /// The veining of a [`Material`]: thin wandering lines in one colour over the base colour, with
-/// a faint clouding of the stone between them.
+/// a faint clouding of the stone between them. The pattern is solid and fixed in the world, unless
+/// a [`PatternSpace`] carries it along with something that moves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Veins {
@@ -477,6 +479,17 @@ component!(MeshRenderer, "MeshRenderer");
 #[serde(default)]
 pub struct NoPick {}
 component!(NoPick, "NoPick");
+
+/// Solid patterns ([`Material::veins`], `patches` too) on this entity, and on everything parented
+/// under it, are laid out in this entity's own space instead of the world's: they are measured in
+/// its units and move, turn and scale with it. For an object built of many parts that is picked
+/// up or turned as one (a block of stone in a headset player's hand): the veins still run from
+/// part to part, and stay in the stone as it moves. The nearest one up the chain of [`Parent`]s
+/// counts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct PatternSpace {}
+component!(PatternSpace, "PatternSpace");
 
 /// Geometry built by game code, for shapes no primitive or asset file has: a surface grown from
 /// the game's own state (a carved block, a terrain, a ribbon). An entity with this and a
@@ -665,8 +678,13 @@ component!(Camera, "Camera");
 /// photographers call bokeh. It quiets a background so the eye rests on the subject.
 ///
 /// Only what is behind the subject blurs. What stands in front of it stays sharp, so nothing
-/// ever softens the subject's own edges. Perspective cameras only; it is left out of headsets,
-/// of mixed reality, and of the channel views. Sprites and screen UI are drawn sharp.
+/// ever softens the subject's own edges. Perspective cameras only; it is left out of mixed
+/// reality and of the channel views. Sprites and screen UI are drawn sharp.
+///
+/// In a headset both eyes have it, focused as this says. `blur` is a share of an eye's picture,
+/// which takes in about 100 degrees: for the softness a screen's narrower view has, make it
+/// smaller by the ratio of the two views' half-angle tangents. It costs each eye its passes, so
+/// ask for few `samples` there.
 ///
 /// Particles ([`ParticleEmitter`]) behind the subject are blurred too, each by its own distance:
 /// a far spark is spread into a disc and dimmed to give the same light. A few small bright
@@ -978,8 +996,8 @@ impl Default for RoomBlur {
 ///
 /// It is drawn over the finished scene, the lens included, at a quarter of the frame's size, so
 /// it costs little and drifts over a still view without the view being drawn again
-/// (`still_frames`). Mirrors don't show it, and neither do orthographic views, VR and
-/// `passthrough`.
+/// (`still_frames`). Mirrors don't show it, and neither do orthographic views and
+/// `passthrough`. A headset draws it for each eye.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Mist {
@@ -1003,6 +1021,11 @@ pub struct Mist {
     /// Keeps it off a subject: the middle (x and z) of a round, how far out the mist begins, and
     /// how far out it is full, in metres.
     pub clear: [f32; 4],
+    /// The entity whose ground it lies on, for a world that is itself turned or moved (a scene
+    /// swung round a player who stands still): `base`, `clear` and `drift` are then in that
+    /// entity's space, and it lies level there. Its scale isn't taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<EntityId>,
 }
 
 impl Default for Mist {
@@ -1016,6 +1039,7 @@ impl Default for Mist {
             drift: [0.25, 0.1],
             color: [1.0; 3],
             clear: [0.0; 4],
+            space: None,
         }
     }
 }

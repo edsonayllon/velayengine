@@ -18,7 +18,8 @@ struct Instance {
     figure: vec4f,
     // Veins through the material (Material::veins): rgb their colour, a their strength (0 = none)
     veins: vec4f,
-    // x the veins' spacing in metres, y how much of the surface is left out (1 - Material::opacity)
+    // x the veins' spacing in metres, y how much of the surface is left out (1 - Material::opacity), z the
+    // lights that reach it, w 1 for patches plus twice the pattern space's matrix in `joints`
     veins_shape: vec4f,
     // The wind on it (`Sway`): xy the furthest lean along x and z in metres (0 = none), z the
     // wind's clock in seconds, w two half floats: 1 / the height the lean builds over, and how

@@ -272,17 +272,19 @@ impl Particles {
         total
     }
 
-    /// Draws the frame's ground mist, if it has any, and then the emitters readied by
+    /// Lays the lens's blur over `hdr` if it was left for this pass, then draws the frame's ground
+    /// mist, if it has any, and then the emitters readied by
     /// [`Particles::prepare`] over `hdr`.
     pub fn draw(
         &self,
         enc: &mut wgpu::CommandEncoder,
         hdr: &wgpu::TextureView,
+        blurred: Option<&crate::dof::Dof>,
         mist: Option<&crate::mist::MistPass>,
         timer: &GpuTimer,
     ) {
         let bg = self.bind_group.as_ref().filter(|_| !self.draws.is_empty());
-        if bg.is_none() && mist.is_none() {
+        if bg.is_none() && mist.is_none() && blurred.is_none() {
             return;
         }
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -298,6 +300,9 @@ impl Particles {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(d) = blurred {
+            d.lay(&mut pass);
+        }
         if let Some(m) = mist {
             m.lay(&mut pass);
         }

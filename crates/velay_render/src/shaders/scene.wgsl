@@ -688,10 +688,16 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // </if cut>
     var base = albedo.rgb;
     if (inst.veins.a > 0.0) {
-        if (inst.veins_shape.w > 0.5) {
-            base = patched(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
+        // The point in the pattern's own space: the world, or what carries it (`PatternSpace`).
+        let laid = u32(inst.veins_shape.w);
+        var at = i.world_pos;
+        if (laid > 1u) {
+            at = (joints[laid >> 1u] * vec4f(at, 1.0)).xyz;
+        }
+        if ((laid & 1u) == 1u) {
+            base = patched(base, at / max(inst.veins_shape.x, 1e-3), inst.veins);
         } else {
-            base = veined(base, i.world_pos / max(inst.veins_shape.x, 1e-3), inst.veins);
+            base = veined(base, at / max(inst.veins_shape.x, 1e-3), inst.veins);
         }
     }
     let emissive = inst.emissive_metallic.rgb * emissive_tex_c;

@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use glam::Vec3;
 use serde_json::json;
-use velay_core::{DepthOfField, Op, World, ops::apply_batch};
+use velay_core::{DepthOfField, Op, ParticleEmitter, Time, Transform, World, ops::apply_batch};
 use velay_render::{Renderer, View};
 
 /// A white ball four metres from the camera, and thirty metres behind it a dark wall with a
@@ -262,4 +262,46 @@ fn what_is_out_of_focus_dims_a_blurred_particle_and_what_is_in_focus_cuts_it() {
         sharp_left == 0.0 && sharp_right > right * 0.5,
         "a sharp wall cuts the disc: {sharp_left} and {sharp_right} of {right}"
     );
+}
+
+/// Each eye of a headset has the lens: its picture is the one that eye has on its own.
+#[test]
+fn both_eyes_of_a_headset_have_the_lens() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let world = stage(2);
+    let eye = |x: f32, blur: f32| {
+        let mut v = View::from_tangents(Vec3::new(x, 0.0, 4.0), glam::Quat::IDENTITY, [-0.7, 0.7, 0.47, -0.47], 0.1, 100.0);
+        v.depth_of_field = DepthOfField { blur, distance: 4.0, depth: 1.0, samples: 16 };
+        v
+    };
+    let views = |blur| [eye(-0.032, blur), eye(0.032, blur)];
+    let [sharp, soft] = [0.0, 0.05].map(|b| {
+        let v = views(b);
+        r.capture_stereo(&gpu, &world, [&v[0], &v[1]], W, H).unwrap()
+    });
+    for i in 0..2 {
+        assert!(steepest(&soft[i], 40, 300, W - 2) * 3 < steepest(&sharp[i], 40, 300, W - 2), "eye {i} is soft behind");
+        let alone = r.capture(&gpu, &world, &views(0.05)[i], W, H).unwrap();
+        assert!((steepest(&alone, 40, 300, W - 2) - steepest(&soft[i], 40, 300, W - 2)).abs() < 12, "eye {i}");
+    }
+}
+
+/// The blur laid in the pass that draws the particles is the blur laid in one of its own, which a
+/// frame about to be kept has (the second in a row from the same inputs).
+#[test]
+fn the_blur_is_the_same_whichever_pass_lays_it() {
+    let Some(gpu) = gpu() else { return };
+    let mut world = stage(2);
+    let e = world.spawn();
+    world.insert(e, Transform { translation: Vec3::new(0.0, 0.0, -8.0), ..Default::default() });
+    world.insert(e, ParticleEmitter { max: 60, ..Default::default() });
+    world.insert_resource(Time { tick: 120, dt: 1.0 / 60.0, elapsed: 2.0 });
+    let mut r = Renderer::new(&gpu);
+    let mut v = View::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 45.0);
+    v.depth_of_field = DepthOfField { blur: 0.05, distance: 4.0, depth: 1.0, samples: 16 };
+    let frames = [(); 3].map(|_| r.capture(&gpu, &world, &v, W, H).unwrap());
+    assert!(frames[0] == frames[1] && frames[1] == frames[2]);
+    v.depth_of_field.blur = 0.0;
+    assert!(r.capture(&gpu, &world, &v, W, H).unwrap() != frames[0]);
 }

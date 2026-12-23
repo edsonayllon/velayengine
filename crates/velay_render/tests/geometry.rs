@@ -133,3 +133,53 @@ fn like_geometry_is_shared_and_drawn_at_once() {
     assert_eq!(r.stats.draw_calls, 1);
     assert!(one > 100 && (one as f32 - three as f32 / 3.0).abs() < three as f32 * 0.05, "{one} vs a third of {three}");
 }
+
+/// A stone of two parts under a [`PatternSpace`]: carried and turned, it looks the same from a
+/// camera that goes with it, veins and all. Without one the pattern stays behind in the world.
+#[test]
+fn veins_go_with_what_carries_them() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let picture = |r: &mut Renderer, carried: bool, moved: bool| {
+        let stone = json!({"base_color": [0.9, 0.9, 0.9, 1], "unlit": true, "veins": {"color": [0.1, 0.1, 0.1], "amount": 1.0, "scale": 1.0}});
+        let mut root = json!({"Transform": {}});
+        if carried {
+            root["PatternSpace"] = json!({});
+        }
+        let mut w = world(json!({"op": "spawn", "name": "block", "components": root}));
+        let block = w.find("block").unwrap();
+        for x in [-0.75f32, 0.75] {
+            let e = w.spawn();
+            let part: velay_core::Transform = serde_json::from_value(json!({"translation": [x, 0, 0]})).unwrap();
+            let mesh: velay_core::MeshRenderer =
+                serde_json::from_value(json!({"mesh": {"shape": "cube", "size": [1.5, 3, 0.2]}, "material": stone}))
+                    .unwrap();
+            w.insert(e, part);
+            w.insert(e, mesh);
+            w.insert(e, velay_core::Parent { entity: block });
+        }
+        if moved {
+            // A tenth the size, elsewhere and on its side; the camera goes to the same place by it.
+            let at: velay_core::Transform = serde_json::from_value(
+                json!({"translation": [2, 1, -3], "rotation": [0, 90, 0], "scale": [0.1, 0.1, 0.1]}),
+            )
+            .unwrap();
+            w.insert(block, at);
+            let cam = w.find("camera").unwrap();
+            let by: velay_core::Transform =
+                serde_json::from_value(json!({"translation": [2.5, 1, -3], "rotation": [0, 90, 0]})).unwrap();
+            w.insert(cam, by);
+        }
+        r.capture(&gpu, &w, &View::for_world(&w), 320, 320).unwrap()
+    };
+    let middle = |img: &image::RgbaImage| -> Vec<i32> {
+        (60..260).flat_map(|y| (60..260).map(move |x| (x, y))).map(|(x, y)| img.get_pixel(x, y)[0] as i32).collect()
+    };
+    let differ = |a: &[i32], b: &[i32]| a.iter().zip(b).filter(|(a, b)| (**a - **b).abs() > 24).count();
+    let still = middle(&picture(&mut r, true, false));
+    assert_eq!(differ(&still, &middle(&picture(&mut r, false, false))), 0, "at rest in the world the two are one");
+    let moved = middle(&picture(&mut r, true, true));
+    assert!(differ(&still, &moved) < still.len() / 200, "the veins go with it: {} differ", differ(&still, &moved));
+    let left = middle(&picture(&mut r, false, true));
+    assert!(differ(&still, &left) > still.len() / 100, "in the world's space they don't");
+}

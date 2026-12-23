@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 use velay_core::mesh::MeshData;
 use velay_core::{
     EntityId, Environment, FigureLight, Light, LightKind, LightProbes, MeshGeometry, MeshRenderer, MeshSource,
-    MorphWeights, Parent, Pose, Reflection, Splat, Sway, Time, Transform, World, global_transforms, storage::SparseSet,
+    MorphWeights, Parent, PatternSpace, Pose, Reflection, Splat, Sway, Time, Transform, World, global_transforms,
+    storage::SparseSet,
 };
 
 mod ids;
@@ -138,8 +139,10 @@ struct InstanceData {
     /// `Material::veins`: rgb colour, a strength (0 = none)
     veins: [f32; 4],
     /// x the veins' spacing in metres, y how much of the surface is left out (1 - opacity), z the
-    /// point and spot lights that reach this instance, one bit a light (a whole number), w 1
-    /// when the veins are drawn as patches (`Veins::patches`)
+    /// point and spot lights that reach this instance, one bit a light (a whole number), w a
+    /// whole number: 1 when the veins are drawn as patches (`Veins::patches`), plus twice the
+    /// index in `joints` of the matrix from the world into the pattern's space (`PatternSpace`;
+    /// 0 is the world's own)
     veins_shape: [f32; 4],
     /// The wind on it (`Sway`): xy the furthest lean along x and z (0 = none), z the wind's clock,
     /// w two half floats: 1 / the height the lean builds over, and how much leaves tremble
@@ -1067,7 +1070,8 @@ impl Renderer {
             uniform_entry(0, vf, false),
             storage_entry(1, vf),
             storage_entry(2, v),
-            storage_entry(3, v),
+            // Read per fragment too: the space a solid pattern is laid in (`PatternSpace`).
+            storage_entry(3, vf),
             storage_entry(6, v),
             wgpu::BindGroupLayoutEntry {
                 binding: 4,
@@ -1625,6 +1629,17 @@ impl Renderer {
         let sways = world.view::<Sway>();
         let air = world.view::<Environment>().values().first().map(|e| e.wind.clone()).unwrap_or_default();
         let geometry = world.view::<MeshGeometry>();
+        // The spaces solid patterns are laid in, each with its matrix's place in `joints`.
+        let pattern_spaces: Vec<(EntityId, u32)> = world
+            .view::<PatternSpace>()
+            .entities()
+            .iter()
+            .map(|&e| {
+                let into = global_matrix(e, &transforms, &parents, &mut s.parent_cache).inverse();
+                s.joints.push(into.to_cols_array());
+                (e, s.joints.len() as u32 - 1)
+            })
+            .collect();
         for seen in s.geometry.values_mut() {
             seen.1 = false;
         }
@@ -1859,10 +1874,13 @@ impl Renderer {
             let use_asset = model.from_asset && r.material.keeps_asset_materials();
             let tint = r.material.tint;
             let (veins, veins_shape) = match &r.material.veins {
-                Some(v) if v.amount > 0.0 => (
-                    [v.color[0], v.color[1], v.color[2], v.amount.min(1.0)],
-                    [v.scale.max(1e-3), 0.0, 0.0, if v.patches { 1.0 } else { 0.0 }],
-                ),
+                Some(v) if v.amount > 0.0 => {
+                    let space = pattern_space(e, &pattern_spaces, &parents);
+                    (
+                        [v.color[0], v.color[1], v.color[2], v.amount.min(1.0)],
+                        [v.scale.max(1e-3), 0.0, 0.0, (space * 2 + v.patches as u32) as f32],
+                    )
+                }
                 _ => ([0.0; 4], [0.0; 4]),
             };
             let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
@@ -2548,13 +2566,12 @@ impl Renderer {
         // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
         let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
         let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
-        // A lens's blur is for a flat picture seen through one camera: not for a headset's eyes,
-        // the room behind a mixed-reality scene, a plan drawn without perspective, or a channel.
+        // A lens's blur is not for the room behind a mixed-reality scene, a plan drawn without
+        // perspective, or a channel.
         let dof_on = !view.depth_of_field.is_off()
             && self.debug == DebugView::Lit
             && !view.is_ortho()
-            && !passthrough
-            && self.stereo.is_none();
+            && !passthrough;
         // Past the depth where the lens spreads a point over `SOFT_SHADING_PX` or more, surfaces
         // are shaded the cheap way (`soft_far` in scene.wgsl): one shadow tap, no blend between
         // cascades, the sky's diffuse light for its reflection. The blur averages away more than
@@ -2862,7 +2879,6 @@ impl Renderer {
                 && !view.is_ortho()
                 && !passthrough
                 && !direct
-                && self.stereo.is_none()
         });
         let mist_moves = mist.is_some_and(|m| m.drift != [0.0; 2]);
         // Compared (to say whether the frame is settled) whenever the inputs say everything; the
@@ -3511,12 +3527,14 @@ impl Renderer {
         }
 
         // ----- the background out of focus, before the particles (each spread by its own blur) -----
+        // A scene about to be kept needs its blur in it; otherwise it is laid in the particles' pass.
+        let blur_later = dof_on && still == StillStep::Draw && (particle_count > 0 || mist.is_some()) && self.particles.is_some();
         if dof_on
             && !reuse
             && let Some(dof) = &self.dof
         {
             let lens = crate::dof::DofParams { near: view.near, far: view.far, lens: view.depth_of_field };
-            dof.run(&gpu.queue, &mut enc, &targets.hdr_resolve, &lens, &self.timer);
+            dof.run(&gpu.queue, &mut enc, &targets.hdr_resolve, &lens, blur_later, &self.timer);
         }
 
         // ----- the second frame in a row from the same inputs: keep the scene -----
@@ -3563,6 +3581,16 @@ impl Renderer {
             let breadth = m.breadth.max(0.1);
             // The banks are other banks by the time one has drifted about its own breadth.
             let change = Vec2::from_array(m.drift).length() * secs / (breadth * 3.0);
+            // The walk is made in the space the mist lies level in.
+            let space = m.space.map_or(Mat4::IDENTITY, |e| {
+                let (transforms, parents) = (world.view::<Transform>(), world.view::<Parent>());
+                let whole = global_matrix(e, &transforms, &parents, &mut FxHashMap::default());
+                let (_, turn, at) = whole.to_scale_rotation_translation();
+                Mat4::from_rotation_translation(turn, at)
+            });
+            let into = space.inverse();
+            let way = |v: [f32; 4]| into.transform_vector3(Vec3::new(v[0], v[1], v[2])).extend(v[3]).to_array();
+            let ahead = way([fx, fy, fz, view.far.min(MIST_REACH)]);
             pass.run(
                 device,
                 &gpu.queue,
@@ -3574,12 +3602,15 @@ impl Renderer {
                     noise: (&self.vein_noise, &self.vein_sampler),
                 },
                 &crate::mist::MistUniform {
-                    inv_view_proj: frame.inv_view_proj,
-                    cascade_vp: frame.cascade_vp,
+                    inv_view_proj: (into * Mat4::from_cols_array_2d(&frame.inv_view_proj)).to_cols_array_2d(),
+                    cascade_vp: frame.cascade_vp.map(|m| (Mat4::from_cols_array_2d(&m) * space).to_cols_array_2d()),
                     cascade_splits: frame.cascade_splits,
-                    eye: view.eye.extend(cascades.as_ref().map_or(0.0, |c| c.count as f32)).into(),
-                    forward: [fx, fy, fz, view.far.min(MIST_REACH)],
-                    sun_dir: frame.sun_dir,
+                    eye: into
+                        .transform_point3(view.eye)
+                        .extend(cascades.as_ref().map_or(0.0, |c| c.count as f32))
+                        .into(),
+                    forward: ahead,
+                    sun_dir: way(frame.sun_dir),
                     sun_color: (sun * tint).extend(0.0).into(),
                     ambient: (sky * env.ambient_intensity * tint).extend(0.0).into(),
                     layer: [m.base, m.depth, m.density, m.patches.clamp(0.0, 1.0)],
@@ -3602,7 +3633,8 @@ impl Renderer {
             && let Some(particles) = &self.particles
         {
             let mist = self.mist.as_ref().filter(|_| mist.is_some());
-            particles.draw(&mut enc, &targets.hdr_resolve, mist, &self.timer);
+            let blurred = self.dof.as_ref().filter(|_| blur_later);
+            particles.draw(&mut enc, &targets.hdr_resolve, blurred, mist, &self.timer);
         }
 
         // ----- bloom, tone map, painterly -> target -----
@@ -4555,6 +4587,25 @@ fn draw_bucket(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket, fi
     }
     pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
     pass.draw_indexed(part.first_index..part.first_index + part.index_count, part.base_vertex, first..first + count);
+}
+
+/// The matrix (its place in `joints`) of the space `e`'s solid patterns are laid in: the nearest
+/// of `spaces` up its chain of parents, or 0, the world.
+fn pattern_space(e: EntityId, spaces: &[(EntityId, u32)], parents: &SparseSet<Parent>) -> u32 {
+    if spaces.is_empty() {
+        return 0;
+    }
+    let mut at = e;
+    for _ in 0..64 {
+        if let Some(&(_, joint)) = spaces.iter().find(|s| s.0 == at) {
+            return joint;
+        }
+        match parents.get(at) {
+            Some(p) if p.entity != at => at = p.entity,
+            _ => break,
+        }
+    }
+    0
 }
 
 /// An entity's world matrix. Unparented entities (the common case) cost one lookup; parent

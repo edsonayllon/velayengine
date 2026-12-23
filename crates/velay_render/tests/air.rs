@@ -249,3 +249,38 @@ fn mist_lies_low_and_drifts() {
     assert!(later([1.0, 0.0]) > 10.0, "banks drift");
     assert_eq!(later([0.0, 0.0]), 0.0, "still air holds them");
 }
+
+/// Mist laid in the space of an entity goes where that goes: a whole scene turned and moved, with
+/// the camera turned and moved as much, is the same picture.
+#[test]
+fn mist_lies_level_in_the_space_it_is_given() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut shot = |turn: glam::Quat, at: Vec3| {
+        let mut w = world(json!([
+            {"op": "spawn", "name": "env", "components": {"Environment": {"sky_zenith": [0.5, 0.5, 0.5], "sky_horizon": [0.5, 0.5, 0.5],
+                "ground": [0.5, 0.5, 0.5], "ambient_intensity": 1.0}}},
+        ]));
+        let ops: Vec<Op> = serde_json::from_value(json!([
+            {"op": "spawn", "name": "all", "components": {"Transform": {}}},
+            thing("floor", [0.0, 0.0, 0.0], json!({"shape": "plane", "size": [200, 200]}), [0.02, 0.02, 0.02], json!({})),
+            thing("wall", [0.0, 5.0, -30.0], json!({"shape": "cube", "size": [80, 10, 1]}), [0.02, 0.02, 0.02], json!({})),
+        ]))
+        .unwrap();
+        apply_batch(&mut w, &ops).unwrap();
+        let all = w.find("all").unwrap();
+        w.insert(all, velay_core::Transform { translation: at, rotation: turn, ..Default::default() });
+        for n in ["floor", "wall"] {
+            let e = w.find(n).unwrap();
+            w.insert(e, velay_core::Parent { entity: all });
+        }
+        change(&mut w, |e| e.mist = Some(velay_core::Mist { density: 0.2, patches: 1.0, space: Some(all), ..Default::default() }));
+        let mut v = View::look_at(Vec3::new(0.0, 3.0, 12.0), Vec3::new(0.0, 3.0, -30.0), 40.0);
+        (v.eye, v.rotation) = (at + turn * v.eye, turn * v.rotation);
+        r.capture(&gpu, &w, &v, W, H).unwrap()
+    };
+    let plain = shot(glam::Quat::IDENTITY, Vec3::ZERO);
+    let swung = shot(glam::Quat::from_rotation_x(0.7) * glam::Quat::from_rotation_y(1.1), Vec3::new(4.0, -2.0, 7.0));
+    let off = plain.pixels().zip(swung.pixels()).map(|(a, b)| (luma(&a.0) - luma(&b.0)).abs()).sum::<f32>() / (W * H) as f32;
+    assert!(off < 1.0, "{off}");
+}

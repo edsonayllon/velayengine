@@ -263,13 +263,16 @@ impl Dof {
         self.sized = Some(Sized { height: h, down_bg: bg(hdr), gather_bg: bg(&half[0]), apply_bg: bg(&half[1]), half });
     }
 
-    /// Blurs what lies behind the lens's subject in `hdr`, in place.
+    /// Blurs what lies behind the lens's subject in `hdr`: laid over it here, or, when `later`, by
+    /// [`Dof::lay`] in a pass that draws more over the frame. A tile GPU (a phone's, a headset's)
+    /// loads and stores the whole frame for every pass over it, so one fewer is worth having.
     pub fn run(
         &self,
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
         hdr: &wgpu::TextureView,
         p: &DofParams,
+        later: bool,
         timer: &GpuTimer,
     ) {
         let Some(s) = &self.sized else { return };
@@ -282,7 +285,7 @@ impl Dof {
             (&s.half[1], &self.gather, &s.gather_bg, false),
             (hdr, &self.apply, &s.apply_bg, true),
         ];
-        for (view, pipeline, bg, load) in passes {
+        for (view, pipeline, bg, load) in passes.into_iter().take(if later { 2 } else { 3 }) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dof"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -301,6 +304,16 @@ impl Dof {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Lays the blurred background over the lit frame `pass` draws to, after a [`Dof::run`] that
+    /// left it for `later`.
+    pub fn lay(&self, pass: &mut wgpu::RenderPass) {
+        if let Some(s) = &self.sized {
+            pass.set_pipeline(&self.apply);
+            pass.set_bind_group(0, &s.apply_bg, &[]);
             pass.draw(0..3, 0..1);
         }
     }
