@@ -7,7 +7,7 @@ use velay_core::{
     XrHand,
 };
 use velay_sim::controls::{is_source, source_label, sources};
-use velay_sim::{ControlAction, ControlDevice, ControlLabel, Controls, Event, drain_events};
+use velay_sim::{ControlAction, ControlDevice, ControlLabel, Controls, ControlsMenu, Event, drain_events};
 
 const SCREEN: [f32; 2] = [1280.0, 720.0];
 
@@ -519,4 +519,46 @@ fn a_prompt_needs_no_controls() {
     w.insert(p, ControlLabel { action: "jump".into(), text: "{}!".into(), ..Default::default() });
     velay_sim::schedule().step(&mut w);
     assert_eq!(w.get::<UiText>(p).unwrap().text, "Space!");
+}
+
+/// A menu copied with its fields (a prefab, a duplicate) lists the first one's rows.
+#[test]
+fn a_copied_menu_has_rows_of_its_own() {
+    let (mut w, mut s, _) = game();
+    let screen = |w: &mut World, menu: Value| {
+        let e = w.spawn();
+        w.insert(e, UiPanel { size: [860.0, 480.0], ..Default::default() });
+        w.set_json(e, "ControlsMenu", menu).unwrap();
+        e
+    };
+    let rows = |w: &World, e| w.get::<ControlsMenu>(e).unwrap().rows;
+    let first = screen(&mut w, json!({}));
+    press(&mut w, &mut s, &[]);
+    let copied = w.get_json(first, "ControlsMenu").unwrap();
+    let second = screen(&mut w, copied);
+    press(&mut w, &mut s, &[]);
+    let (a, b) = (rows(&w, first), rows(&w, second));
+    assert_eq!(a.len(), b.len());
+    assert!(a.iter().all(|r| !b.contains(r)) && a.iter().all(|r| w.has::<UiPanel>(*r)));
+    // Nor does changing the copy, or one of its rows going missing, touch the first.
+    w.despawn(b[1]);
+    press(&mut w, &mut s, &[]);
+    assert_eq!(rows(&w, second).len(), a.len());
+    assert_eq!(rows(&w, first), a);
+}
+
+/// `pause` is Escape by default, which can't be what a pad's button is changed to.
+#[test]
+fn escape_cancels_the_wait_for_another_device() {
+    let (mut w, mut s, e) = game_with(json!({"actions": [{"name": "pause", "bind": ["key_escape", "pad_start"]}]}));
+    for (on, down, kind) in [
+        (ControlDevice::Pad, "key_escape", "rebind_cancelled"),
+        (ControlDevice::Keys, "pad_start", "rebind_cancelled"),
+        (ControlDevice::Pad, "pad_start", "rebound"),
+    ] {
+        edit(&mut w, e, |c| c.listen("pause", Some(on), 0).unwrap());
+        press(&mut w, &mut s, &[]);
+        find(&tick(&mut w, &mut s, device(&[down])).1, kind);
+        press(&mut w, &mut s, &[]);
+    }
 }

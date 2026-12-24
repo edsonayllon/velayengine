@@ -200,9 +200,12 @@ pub fn controls_menus(world: &mut World) {
         if !world.get::<UiPanel>(e).is_some_and(|p| p.visible) {
             continue;
         }
-        let (made, rows) = (std::mem::take(&mut m.made), std::mem::take(&mut m.rows));
+        let (made, mut rows) = (std::mem::take(&mut m.made), std::mem::take(&mut m.rows));
         let from = serde_json::to_string(&(&m, &c.actions)).unwrap_or_default();
-        if made == from {
+        // A copy of a menu lists the first one's rows: those aren't its to show or remove.
+        let listed = rows.len();
+        rows.retain(|r| world.get::<ControlsRow>(*r).is_some_and(|r| r.menu == e));
+        if made == from && rows.len() == listed {
             mark(world, &c, &m, &rows);
             continue;
         }
@@ -230,6 +233,8 @@ fn inside(world: &World, e: EntityId) -> Vec<EntityId> {
     while i < all.len() {
         let parents = world.view::<Parent>();
         let mut kids: Vec<EntityId> = parents.iter().filter(|(_, p)| p.entity == all[i]).map(|(k, _)| k).collect();
+        // Parents that go round in a circle would never end.
+        kids.retain(|k| !all.contains(k));
         kids.sort_unstable();
         all.extend(kids);
         i += 1;

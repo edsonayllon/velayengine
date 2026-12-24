@@ -579,7 +579,7 @@ impl Controls {
     /// Starts waiting for the player to press what should do `action`: the next new press of
     /// `device` (of any, when none is given) replaces the `slot`th binding there. Until it comes
     /// the game hears no input. Escape, or Start on a pad, cancels (unless the action is on that
-    /// key by default); so do a touch and `wait_seconds` going by.
+    /// key by default and `device` takes it); so do a touch and `wait_seconds` going by.
     pub fn listen(&mut self, action: &str, device: Option<ControlDevice>, slot: usize) -> Result<(), String> {
         if !self.has(action) {
             return Err(format!("no action {action:?} in Controls.actions"));
@@ -683,7 +683,9 @@ pub fn map_controls(world: &mut World) {
             Some(was) => held.iter().filter(|s| !was.contains(s)).collect(),
             None => Vec::new(),
         };
-        let cancel = new.iter().any(|s| matches!(s.as_str(), "key_escape" | "pad_start") && !own.contains(s))
+        // The action's own Escape can be chosen again, but not while another device is asked for.
+        let wanted = |s: &String| own.contains(s) && (l.device.is_none() || device_of(s) == l.device);
+        let cancel = new.iter().any(|s| matches!(s.as_str(), "key_escape" | "pad_start") && !wanted(s))
             || device.pointers.iter().any(|p| p.kind == PointerKind::Touch && p.phase == PointerPhase::Down)
             || l.waited >= c.wait_seconds
             || !c.has(&l.action);
