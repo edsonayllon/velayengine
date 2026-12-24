@@ -54,7 +54,8 @@ struct Instance {
     // lights that reach it, w 1 for patches plus twice the pattern space's matrix in `joints`
     veins_shape: vec4f,
     // The wind on it (`Sway`): xy the furthest lean along x and z in metres (0 = none), z the
-    // wind's clock in seconds, w two half floats: 1 / the height the lean builds over, and how
+    // wind's clock in seconds (below 0: x and y are each two half floats, the lean and how far something
+    // treads it over, and the clock is -1 - z), w two half floats: 1 / the height the lean builds over, and how
     // much leaves tremble
     wind: vec4f,
 }
@@ -81,7 +82,7 @@ struct SkinIn {
 fn model_point(inst: Instance, p: vec3f) -> vec3f {
     let h = vec4f(p, 1.0);
     let at = vec3f(dot(inst.row0, h), dot(inst.row1, h), dot(inst.row2, h));
-    if (inst.wind.x == 0.0 && inst.wind.y == 0.0) {
+    if (inst.wind.x == 0.0 && inst.wind.y == 0.0 && inst.wind.z >= 0.0) {
         return at;
     }
     return blown(inst, at);
@@ -90,8 +91,16 @@ fn model_point(inst: Instance, p: vec3f) -> vec3f {
 // Where the wind has moved a point that stands at `at`. Every pass comes through here, so a
 // plant, its shadow and what a tap on it finds agree.
 fn blown(inst: Instance, at: vec3f) -> vec3f {
-    let lean = inst.wind.xy;
-    let t = inst.wind.z;
+    var lean = inst.wind.xy;
+    var push = vec2f(0.0);
+    var t = inst.wind.z;
+    if (t < 0.0) {
+        let x = unpack2x16float(bitcast<u32>(inst.wind.x));
+        let y = unpack2x16float(bitcast<u32>(inst.wind.y));
+        lean = vec2f(x.x, y.x);
+        push = vec2f(x.y, y.y);
+        t = -1.0 - t;
+    }
     let shape = unpack2x16float(bitcast<u32>(inst.wind.w));
     let up = at.y - inst.row1.w;
     // Bending like a rod held at one end: hardly at all near it, most at the tip.
@@ -99,7 +108,7 @@ fn blown(inst: Instance, at: vec3f) -> vec3f {
     let bend = k * k;
     // Gusts are waves that travel with the wind; three that never line up keep it from repeating.
     let far = length(lean);
-    let dir = lean / far;
+    let dir = select(vec2f(1.0, 0.0), lean / max(far, 1e-9), far > 0.0);
     let along = dot(at.xz, dir);
     let side = dot(at.xz, vec2f(-dir.y, dir.x));
     let gust = 0.45 + 0.3 * sin(along * 0.35 + side * 0.11 - t * 1.1)
@@ -112,6 +121,8 @@ fn blown(inst: Instance, at: vec3f) -> vec3f {
         sin(dot(at, vec3f(4.9, 7.1, 9.7)) - t * 6.1),
     ) * shape.y * far * 0.25 * min(k, 1.0);
     move_by += leaf.xz;
+    // (Trodden on it gives sooner, from low down.)
+    move_by += push * min(k, 1.0) * (2.0 - min(k, 1.0));
     // The tip comes down as it goes over, so nothing grows longer.
     let drop = dot(move_by, move_by) / max(2.0 * abs(up), 1e-3);
     return at + vec3f(move_by.x, leaf.y - sign(up) * min(drop, abs(up) * 0.5), move_by.y);

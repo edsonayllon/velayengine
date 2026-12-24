@@ -363,7 +363,8 @@ impl Finer {
         let unit = |v: f32| v.clamp(0.0, 1.0);
         let [c, w, g, sh, t] = [cover.color, wear.color, f.grime_color, f.sheen, f.translucent];
         joints.push([
-            unit(f.coat),
+            // (An eye is wet.)
+            if f.eye.is_some() { 1.0 } else { unit(f.coat) },
             unit(f.coat_roughness),
             unit(f.film),
             f.film_nm.clamp(0.0, 5000.0),
@@ -400,7 +401,18 @@ impl Finer {
         ]);
         let (tiles, bump, depth) = relief.map_or((0.0, 0.0, 0.0), |r| (r.tiles.max(1e-3), r.bump, r.depth));
         let mut last = [0.0; 16];
-        last[..6].copy_from_slice(&[g[0], g[1], g[2], tiles, bump, depth.clamp(0.0, 0.3)]);
+        let micro = unit(f.micro_shadow);
+        last[..8].copy_from_slice(&[
+            g[0],
+            g[1],
+            g[2],
+            tiles,
+            bump,
+            depth.clamp(0.0, 0.3),
+            cover.hollows.clamp(-1.0, 1.0),
+            micro,
+        ]);
+        last[12] = f.eye.is_some() as u32 as f32;
         if let Some(g) = &f.glass {
             last[8..12].copy_from_slice(&[
                 unit(g.clear),
@@ -410,6 +422,12 @@ impl Finer {
             ]);
         }
         joints.push(last);
+        if let Some(e) = &f.eye {
+            let mut eye = [0.0; 16];
+            let (iris, pupil) = (e.iris.clamp(0.05, 0.95), e.pupil.clamp(0.02, 0.95));
+            eye[..7].copy_from_slice(&[e.color[0], e.color[1], e.color[2], iris, pupil, unit(e.slit), unit(e.red)]);
+            joints.push(eye);
+        }
         self.met.push((f.clone(), at));
         at
     }
@@ -738,6 +756,74 @@ fn tiles_of(surface: Option<&velay_core::Surface>) -> f32 {
 
 /// How far off ground mist is walked to, in metres.
 const MIST_REACH: f32 = 160.0;
+
+/// Finds the size a frame can be drawn at in the time it has (`Environment::frame_ms`).
+#[derive(Clone, Debug)]
+struct Pace {
+    /// Of the width and the height asked for, 0.5 to 1.
+    share: f32,
+    /// The mean time of the frames drawn at this size, how many they are, and the last of them.
+    mean: f32,
+    timed: u32,
+    last: u32,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace { share: 1.0, mean: 0.0, timed: 0, last: 0 }
+    }
+}
+
+impl Pace {
+    /// Takes in how long the newest timed frame took. A size is kept for some frames at least, for those of the one
+    /// before are still coming in, and is raised only where there is room for it to stay.
+    fn follow(&mut self, budget: f32, ms: Option<f32>) {
+        let Some(ms) = ms.filter(|ms| ms.to_bits() != self.last) else { return };
+        self.last = ms.to_bits();
+        self.timed += 1;
+        // (The first few were drawn at the last size.)
+        if self.timed <= 4 {
+            self.mean = ms;
+            return;
+        }
+        self.mean += (ms - self.mean) * 0.2;
+        if self.timed < 16 {
+            return;
+        }
+        let was = self.share;
+        if self.mean > budget {
+            // By its area, a little more than it takes; what doesn't go by the size makes up the rest next time.
+            let to = was * (budget * 0.92 / self.mean).sqrt();
+            self.share = ((to * 20.0).floor() / 20.0).clamp(0.5, (was - 0.05).max(0.5));
+        } else if self.timed >= 60 && self.mean * ((was + 0.05) / was).powi(2) < budget * 0.88 {
+            self.share = (was + 0.05).min(1.0);
+        }
+        if self.share != was {
+            self.timed = 0;
+        }
+    }
+}
+
+/// Which way and how far a plant that stands at `at` is pressed over, 0 to 1.
+fn pressed(at: &Mat4, trodden: &[(Vec3, f32, f32)]) -> Vec2 {
+    let foot = at.w_axis.truncate();
+    let mut sum = Vec2::ZERO;
+    let mut most = 0.0f32;
+    for &(p, radius, left) in trodden {
+        let off = Vec2::new(foot.x - p.x, foot.z - p.z);
+        let far = off.length();
+        if far >= radius * 1.5 || (foot.y - p.y).abs() > radius.max(0.5) * 2.0 {
+            continue;
+        }
+        let near = 1.0 - ((far / radius - 0.5) / 1.0).clamp(0.0, 1.0);
+        let by = near * near * (3.0 - 2.0 * near) * left * left * (3.0 - 2.0 * left);
+        // Right underfoot it goes over the way it happens to face.
+        let own = Vec2::new(at.x_axis.x, at.x_axis.z).normalize_or(Vec2::X) * radius * 0.05;
+        sum += (off + own).normalize_or(Vec2::X) * by;
+        most = most.max(by);
+    }
+    sum.normalize_or_zero() * most
+}
 
 /// A fingerprint of some bytes.
 fn print_of(bytes: &[u8]) -> u64 {
@@ -1180,6 +1266,8 @@ pub struct Renderer {
     ids: Option<ids::IdPass>,
     /// Timestamps around every pass (off on devices without timestamp queries).
     timer: crate::timing::GpuTimer,
+    /// How much smaller the scene is drawn to keep up (`Environment::frame_ms`).
+    pace: Pace,
     pub stats: FrameStats,
     /// Set for the length of [`Renderer::render_stereo`].
     stereo: Option<StereoFrame>,
@@ -1703,6 +1791,7 @@ impl Renderer {
             trace: ray_tracing.then(|| TracePass::new(device)),
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
+            pace: Pace::default(),
         }
     }
 
@@ -2083,6 +2172,18 @@ impl Renderer {
         let mut air = world.view::<Environment>().values().first().map(|e| e.wind.clone()).unwrap_or_default();
         air.strength *=
             1.0 + world.view::<velay_core::Weather>().values().first().map_or(0.0, |w| w.now.gusts.max(0.0));
+        // Where something treads on what sways, or lately did: how wide, and how much of it is left.
+        let trodden: Vec<(Vec3, f32, f32)> = world
+            .view::<velay_core::Treads>()
+            .iter()
+            .filter(|(_, t)| t.radius > 0.0)
+            .flat_map(|(e, t)| {
+                let at = global_matrix(e, &transforms, &parents, &mut s.parent_cache).w_axis.truncate();
+                let left = |ago: f32| (1.0 - ago / t.recover.max(1e-3)).clamp(0.0, 1.0);
+                let was = t.trail.iter().map(move |p| (Vec3::new(p[0], p[1], p[2]), left(p[3])));
+                std::iter::once((at, 1.0)).chain(was).map(|(p, left)| (p, t.radius, left)).collect::<Vec<_>>()
+            })
+            .collect();
         let geometry = world.view::<MeshGeometry>();
         // The spaces solid patterns are laid in, each with its matrix's place in `joints`.
         let pattern_spaces: Vec<(EntityId, u32)> = world
@@ -2453,9 +2554,14 @@ impl Renderer {
                     }
                     // The wind goes with the instance, so every pass bends the plant alike and a still
                     // one costs nothing. A hand's or a glass's outline doesn't blow about.
-                    let sway = if air.strength > 0.0 && r.material.silhouette.is_none() { sways.get(e) } else { None };
+                    let sway = if (air.strength > 0.0 || !trodden.is_empty()) && r.material.silhouette.is_none() {
+                        sways.get(e)
+                    } else {
+                        None
+                    };
                     let wind = match sway {
                         Some(w) if w.amount > 0.0 => {
+                            let under = if trodden.is_empty() { Vec2::ZERO } else { pressed(&world_m, &trodden) };
                             // The furthest any of it stands above or below the entity's origin.
                             let foot = world_m.w_axis.y;
                             let tall = (0..8)
@@ -2474,7 +2580,20 @@ impl Renderer {
                             // Never quite zero: the pair would then be too small a float to survive.
                             let tremble = crate::ibl::f16(w.flutter.clamp(0.001, 1.0));
                             let shape = f32::from_bits((tremble as u32) << 16 | crate::ibl::f16(1.0 / height) as u32);
-                            [x * lean, z * lean, air.clock, shape]
+                            if under == Vec2::ZERO {
+                                [x * lean, z * lean, air.clock, shape]
+                            } else {
+                                // Two pairs of half floats then, which a clock below 0 tells.
+                                let lean = Vec2::new(x, z) * lean * (1.0 - under.length() * 0.8);
+                                let push = under * height * 0.85;
+                                radius += push.length() * 1.5;
+                                let pair = |lean: f32, push: f32| {
+                                    let push = if push.abs() < 1e-3 { 1e-3 } else { push };
+                                    let [lean, push] = [lean, push].map(|v| crate::ibl::f16(v) as u32);
+                                    f32::from_bits(push << 16 | lean)
+                                };
+                                [pair(lean.x, push.x), pair(lean.y, push.y), -1.0 - air.clock.max(0.0), shape]
+                            }
                         }
                         _ => [0.0; 4],
                     };
@@ -3057,7 +3176,16 @@ impl Renderer {
         // scaled up by the tone-mapping pass; sprites and the screen UI are drawn after that, at
         // the target's own size. Channel views are always drawn in full.
         let (out_width, out_height) = (width.max(1), height.max(1));
-        let scale = if self.debug == DebugView::Lit { env.render_scale.clamp(0.25, 1.0) } else { 1.0 };
+        let mut scale = if self.debug == DebugView::Lit { env.render_scale.clamp(0.25, 1.0) } else { 1.0 };
+        if env.frame_ms > 0.0
+            && self.debug == DebugView::Lit
+            && !self.capturing
+            && !self.headset
+            && self.stereo.is_none()
+        {
+            self.pace.follow(env.frame_ms, self.timer.latest().map(|t| t.frame_ms));
+            scale = (scale * self.pace.share).max(0.25);
+        }
         let width = ((out_width as f32 * scale).round() as u32).max(1);
         let height = ((out_height as f32 * scale).round() as u32).max(1);
         let exposure = env.exposure * view.exposure;
@@ -6703,6 +6831,36 @@ fn split_brightest<T: Copy>(lamps: &mut Vec<(f32, T)>, max: usize) -> Vec<(f32, 
 #[cfg(test)]
 mod variant_tests {
     use super::*;
+
+    /// A GPU that takes `full` ms for the whole picture, `fixed` of them whatever its size.
+    fn paced(budget: f32, full: f32, fixed: f32, from: Pace) -> (Pace, usize) {
+        let mut p = from;
+        let mut turns = 0;
+        // (Each comes back two frames late, and no two take quite the same time.)
+        let mut late = [p.share; 2];
+        for k in 0..2000 {
+            let was = p.share;
+            let ms = fixed + (full - fixed) * late[k % 2] * late[k % 2] + (k % 7) as f32 * 0.02;
+            late[k % 2] = p.share;
+            p.follow(budget, Some(ms));
+            // The same time read again is no new frame.
+            p.follow(budget, Some(ms));
+            turns += (p.share != was) as usize;
+        }
+        (p, turns)
+    }
+
+    #[test]
+    fn a_frame_is_drawn_as_large_as_its_time_allows() {
+        let (fast, turns) = paced(13.0, 8.0, 2.0, Pace::default());
+        assert_eq!((fast.share, turns), (1.0, 0));
+        let (slow, turns) = paced(13.0, 24.0, 3.0, Pace::default());
+        let ms = 3.0 + 21.0 * slow.share * slow.share;
+        assert!(ms <= 13.0 && ms > 9.0 && turns < 6, "{} takes {ms} ms after {turns} changes", slow.share);
+        assert_eq!(paced(13.0, 200.0, 50.0, Pace::default()).0.share, 0.5);
+        // And back once there is time.
+        assert_eq!(paced(13.0, 8.0, 2.0, slow).0.share, 1.0);
+    }
 
     /// Every variant of the scene shader is a whole shader: whatever the marks leave out, what
     /// is left parses and validates, with and without ray tracing.

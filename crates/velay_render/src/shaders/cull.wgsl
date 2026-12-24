@@ -93,7 +93,7 @@ fn seen(at: u32) -> bool {
     let d = draws[owners[at]];
     let inst = instances[i];
     // What bends in the wind or takes another shape has only its sphere.
-    if (d.lo.x > d.hi.x || inst.params.z < 0.0 || any(inst.wind.xy != vec2f(0.0))) {
+    if (d.lo.x > d.hi.x || inst.params.z < 0.0 || any(inst.wind.xy != vec2f(0.0)) || inst.wind.z < 0.0) {
         let s = spheres[i];
         return in_sight(s.xyz - s.w, s.xyz + s.w, mat3x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0));
     }

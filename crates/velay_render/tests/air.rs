@@ -287,3 +287,68 @@ fn mist_lies_level_in_the_space_it_is_given() {
         plain.pixels().zip(swung.pixels()).map(|(a, b)| (luma(&a.0) - luma(&b.0)).abs()).sum::<f32>() / (W * H) as f32;
     assert!(off < 1.0, "{off}");
 }
+
+/// Tufts bend away from whoever stands among them, wind or none, and those further off don't.
+#[test]
+fn grass_gives_where_someone_treads() {
+    let Some(gpu) = gpu() else { return };
+    let mut ops = vec![
+        json!({"op": "spawn", "name": "env", "components": {"Environment": {"bloom": 0, "wind": {"strength": 0}}}}),
+        json!({"op": "spawn", "components": {"Transform": {"rotation": [-60, 30, 0]}, "Light": {"intensity": 4}}}),
+        thing("ground", [0.0, 0.0, 0.0], json!({"shape": "plane", "size": [20, 20]}), [0.3, 0.25, 0.2], json!({})),
+        json!({"op": "spawn", "name": "hero", "components": {"Transform": {}}}),
+    ];
+    let (mut positions, mut indices) = (Vec::new(), Vec::new());
+    for b in 0..7u32 {
+        let (x, z) = ((b as f32 * 2.4).cos() * 0.07, (b as f32 * 2.4).sin() * 0.07);
+        for k in 0..=8u32 {
+            let y = k as f32 * 0.6 / 8.0;
+            let w = 0.012 * (1.0 - k as f32 / 9.0);
+            positions.extend([[x * (1.0 + y) - w, y, z * (1.0 + y)], [x * (1.0 + y) + w, y, z * (1.0 + y)]]);
+            if k > 0 {
+                let a = b * 18 + k * 2 - 2;
+                indices.extend([a, a + 1, a + 3, a, a + 3, a + 2]);
+            }
+        }
+    }
+    let normals = vec![[0.0, 0.3, 1.0]; positions.len()];
+    for i in 0..19 {
+        for j in 0..9 {
+            let at = [(i as f32 - 9.0) * 0.2, 0.0, (j as f32 - 4.0) * 0.2];
+            let own = json!({"Sway": {"amount": 0.2, "flutter": 0},
+                "MeshGeometry": {"positions": positions, "normals": normals, "indices": indices, "version": 1}});
+            ops.push(thing(&format!("tuft {i} {j}"), at, json!({"shape": "cube"}), [0.15, 0.45, 0.08], own));
+        }
+    }
+    let mut w = world(Value::Array(ops));
+    let v = View::look_at(Vec3::new(0.0, 2.2, 3.4), Vec3::new(0.0, 0.2, 0.0), 45.0);
+    let mut r = Renderer::new(&gpu);
+    let stands = r.capture(&gpu, &w, &v, W, H).unwrap();
+    let hero = w.find("hero").unwrap();
+    w.insert(hero, velay_core::Treads { radius: 0.5, ..Default::default() });
+    let trodden = r.capture(&gpu, &w, &v, W, H).unwrap();
+    trodden.save(out_dir().join("treads.png")).unwrap();
+    let moved = |a: &RgbaImage, b: &RgbaImage, x: std::ops::Range<u32>| {
+        let n = x.len() as f32 * H as f32;
+        x.flat_map(|x| (0..H).map(move |y| (x, y)))
+            .map(|(x, y)| (luma(&a.get_pixel(x, y).0) - luma(&b.get_pixel(x, y).0)).abs())
+            .sum::<f32>()
+            / n
+    };
+    assert!(moved(&stands, &trodden, W * 2 / 5..W * 3 / 5) > 4.0);
+    assert_eq!(moved(&stands, &trodden, 0..W / 6), 0.0, "far from it all stands as it did");
+    // Gone on, it has left a track, which rises again.
+    w.insert(hero, velay_core::Transform::from_xyz(0.0, 0.0, 30.0));
+    let mut left = |ago: f32| {
+        w.insert(hero, velay_core::Treads { radius: 0.5, recover: 2.0, trail: vec![[0.0, 0.0, 0.0, ago]] });
+        moved(&stands, &r.capture(&gpu, &w, &v, W, H).unwrap(), W * 2 / 5..W * 3 / 5)
+    };
+    let (soon, later, last) = (left(0.2), left(1.5), left(2.0));
+    assert!(soon > later && later > 0.0 && last == 0.0, "{soon} {later} {last}");
+    // In a wind both at once, and nothing breaks.
+    change(&mut w, |e| (e.wind.strength, e.wind.clock) = (1.0, 2.0));
+    w.insert(hero, velay_core::Transform::default());
+    let both = r.capture(&gpu, &w, &v, W, H).unwrap();
+    both.save(out_dir().join("treads_wind.png")).unwrap();
+    assert!(moved(&both, &trodden, 0..W / 6) > 1.0);
+}

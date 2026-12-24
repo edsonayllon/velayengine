@@ -107,3 +107,26 @@ fn a_passenger_takes_no_steps_and_a_body_is_not_its_own_ground() {
     assert!((1..=3).contains(&steps.len()));
     assert!(steps.iter().all(|x| x["surface"] == json!("wood")));
 }
+
+/// A track follows whoever treads, ends as long ago as it takes to rise, and stays put once they stand.
+#[test]
+fn a_tread_leaves_a_track() {
+    use velay_core::Treads;
+    let mut s = Stage::new();
+    let e = s.world.spawn();
+    s.world.insert(e, Transform::default());
+    s.world.insert(e, Treads { radius: 0.5, recover: 2.0, trail: vec![] });
+    s.walk(e, [1.5, 0.0, 0.0], 4.0);
+    let t = s.world.get::<Treads>(e).unwrap();
+    assert!((5..=7).contains(&t.trail.len()), "{:?}", t.trail);
+    assert!(t.trail.windows(2).all(|p| p[0][0] < p[1][0] && p[0][3] > p[1][3]));
+    assert!(t.trail[0][0] > 2.4 && t.trail.last().unwrap()[0] > 5.0, "{:?}", t.trail);
+    s.walk(e, [0.0; 3], 3.0);
+    let rest = s.world.get::<Treads>(e).unwrap();
+    assert_eq!(rest.trail.len(), 1);
+    let before = s.world.hash();
+    s.world.insert(e, rest.clone());
+    assert_eq!(before, s.world.hash());
+    s.walk(e, [0.0; 3], 1.0);
+    assert_eq!(s.world.get::<Treads>(e).unwrap(), rest);
+}

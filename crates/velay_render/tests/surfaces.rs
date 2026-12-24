@@ -268,3 +268,109 @@ fn relief_and_grain_run_the_same_way_on_every_side_of_a_cube() {
         assert!(moved(&front, side) < depth * 0.1, "and deep: {} of {depth}", moved(&front, side));
     }
 }
+
+/// Eyes look where their ball is turned, and their pupils open.
+#[test]
+fn a_ball_can_be_an_eye() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut take = |eye: Value, turn: [f32; 3]| {
+        let mut w =
+            stage(ball(), json!({"base_color": [0.8, 0.77, 0.74, 1], "roughness": 0.3, "surface": {"eye": eye}}));
+        let e = w.find("thing").unwrap();
+        let mut t = w.get::<velay_core::Transform>(e).unwrap();
+        t.rotation = glam::Quat::from_euler(glam::EulerRot::YXZ, turn[1].to_radians(), turn[0].to_radians(), 0.0);
+        w.insert(e, t);
+        shot(&mut r, &gpu, &w)
+    };
+    let shots = [
+        take(json!({}), [-14.0, 0.0, 0.0]),
+        take(json!({"pupil": 0.8, "color": [0.25, 0.12, 0.04]}), [-14.0, 0.0, 0.0]),
+        take(json!({"red": 1.0, "color": [0.1, 0.25, 0.08]}), [-14.0, 40.0, 0.0]),
+        take(json!({"slit": 1.0, "iris": 0.8, "color": [0.4, 0.35, 0.05]}), [-14.0, -15.0, 0.0]),
+    ];
+    for (i, img) in shots.iter().enumerate() {
+        img.save(out_dir().join(format!("eye_{i}.png"))).unwrap();
+    }
+    // The middle of the picture is the pupil, the iris lies about it, and the white beyond.
+    let mid = [112, 112, 128, 128];
+    assert!(bright(&shots[0], mid) < 60.0, "{}", bright(&shots[0], mid));
+    assert!(bright(&shots[0], [40, 100, 60, 130]) > 90.0);
+    let ring = [92, 112, 98, 128];
+    assert!(bright(&shots[1], ring) < bright(&shots[0], ring) * 0.8, "a wide pupil covers more of the iris");
+    assert!(bright(&shots[2], mid) > bright(&shots[0], mid) + 20.0, "turned, its white is in the middle");
+}
+
+/// Snow fills the hollows of cobbles before it covers their tops, and comes to the same in the end.
+#[test]
+fn what_lies_on_a_surface_goes_by_its_height_map() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_hollows_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Round stones, white high, on black joints.
+    RgbaImage::from_fn(64, 64, |x, y| {
+        let d = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt() / 32.0;
+        let v = ((1.0 - d.powi(4)).clamp(0.0, 1.0) * 255.0) as u8;
+        Rgba([v, v, v, 255])
+    })
+    .save(dir.join("stones.png"))
+    .unwrap();
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir.clone());
+    let mut take = |amount: f32, hollows: f32| {
+        let m = json!({"base_color": [0.12, 0.1, 0.09, 1], "roughness": 0.9, "surface": {
+            "relief": {"map": "stones.png", "tiles": 4}, "cover": {"amount": amount, "breadth": 4, "hollows": hollows}}});
+        shot(&mut r, &gpu, &stage(json!({"shape": "cube", "size": [2, 0.4, 2]}), m))
+    };
+    let [even, low, high, all, all_low] =
+        [take(0.5, 0.0), take(0.5, 1.0), take(0.5, -1.0), take(1.0, 0.0), take(1.0, 1.0)];
+    assert!(r.asset_errors().is_empty(), "{:?}", r.asset_errors());
+    for (n, i) in [("even", &even), ("low", &low), ("high", &high)] {
+        i.save(out_dir().join(format!("hollows_{n}.png"))).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    let top = [70, 85, 170, 125];
+    assert!(busy(&low, top) > busy(&even, top) * 1.5, "{} {}", busy(&low, top), busy(&even, top));
+    assert!(busy(&high, top) > busy(&even, top) * 1.5);
+    assert!(moved(&all, &all_low) < 0.5, "all of it is covered whichever way");
+}
+
+/// A low sun leaves the hollows of the occlusion map dark, and one overhead reaches them.
+#[test]
+fn fine_hollows_keep_a_low_sun_out() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_micro_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut g = Glb::default();
+    let p = g.f32s(&[-1.5, 0.0, -1.5, 1.5, 0.0, -1.5, 1.5, 0.0, 1.5, -1.5, 0.0, 1.5], "VEC3", 3, true);
+    let n = g.f32s(&[0.0, 1.0, 0.0].repeat(4), "VEC3", 3, false);
+    let uv = g.f32s(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], "VEC2", 2, false);
+    let i = g.u32s(&[0, 2, 1, 0, 3, 2]);
+    // One half open, one in hollows: occlusion is the red channel, roughness the green.
+    let img = RgbaImage::from_fn(16, 16, |x, _| Rgba([if x < 8 { 255 } else { 150 }, 255, 0, 255]));
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let view = g.image_view(&png);
+    let glb = g.finish(json!({
+        "images": [{"bufferView": view, "mimeType": "image/png"}],
+        "textures": [{"source": 0}],
+        "materials": [{"pbrMetallicRoughness": {"metallicFactor": 0, "metallicRoughnessTexture": {"index": 0}}, "occlusionTexture": {"index": 0}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": p, "NORMAL": n, "TEXCOORD_0": uv}, "indices": i, "material": 0}]}],
+        "nodes": [{"mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0,
+    }));
+    std::fs::write(dir.join("slab.glb"), glb).unwrap();
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir.clone());
+    // How dark the hollow half is beside the open one.
+    let mut ratio = |sun: f32, micro: f32| {
+        let m = json!({"surface": {"micro_shadow": micro}});
+        let img = shot(&mut r, &gpu, &lit_from(json!({"asset": "slab.glb"}), m, [sun, 0.0, 0.0]));
+        assert!(r.asset_errors().is_empty(), "{:?}", r.asset_errors());
+        bright(&img, [150, 110, 180, 130]) / bright(&img, [60, 110, 90, 130])
+    };
+    let (low, low_plain) = (ratio(-20.0, 1.0), ratio(-20.0, 0.0));
+    let (high, high_plain) = (ratio(-88.0, 1.0), ratio(-88.0, 0.0));
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(low < low_plain - 0.12, "{low} {low_plain}");
+    assert!(high_plain - high < (low_plain - low) * 0.7, "{high} {high_plain} against {low} {low_plain}");
+}

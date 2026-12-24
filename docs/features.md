@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 153 |
-| Partly | Some of it works; the note says what doesn't | 25 |
+| **New** | Just added | 158 |
+| Partly | Some of it works; the note says what doesn't | 24 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 50 |
+| Not yet | Not built | 46 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -86,7 +86,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Distance Field AO | Not yet |  |
 | Baked AO | Yes | The forge bakes it into a model's maps |
 | Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light; in a `ReflectionProbe` room the open sky no longer shows at all |
-| Micro-Shadowing | Not yet |  |
+| Micro-Shadowing | **New** | `surface.micro_shadow`, by the occlusion map |
 | Horizon-Based Occlusion | **New** | `near_light` |
 
 ## Reflections
@@ -146,7 +146,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Layered Materials | Yes | Forge material `layers`; `surface` lays more over any model |
 | Material Blending | Yes | Forge `layers`, with masks |
 | Vertex Color Blending | Not yet |  |
-| Height-Based Blending | Not yet |  |
+| Height-Based Blending | **New** | `surface.cover {hollows}`: what lies on it settles by its height map |
 | Clear Coat | **New** | `surface.coat` |
 | Anisotropy | **New** | `surface.anisotropy` |
 | Sheen | **New** | `surface.sheen` |
@@ -258,7 +258,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Vertex Wind | Yes | `Sway` |
 | Pivot Painter | Not yet |  |
 | Grass Instancing | Yes | Same mesh, one draw |
-| Grass Interaction | Not yet |  |
+| Grass Interaction | **New** | `Treads` on whoever walks: tufts with a `Sway` bend away, lie down and rise again |
 | Tree Impostors | Partly | As impostors: a `Scatter` of `Billboard` cards past the trees' own range |
 | Foliage Translucency | **New** | `surface.translucent` |
 | Leaf Backlighting | **New** | `surface.translucent` |
@@ -318,7 +318,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Temporal Reprojection | **New** | In `temporal` |
 | Jitter | **New** | In `temporal` |
 | Motion Vectors | **New** | For meshes, limbs, blend shapes, wind and the camera; not particles or splats |
-| Dynamic Resolution | Partly | `render_scale` is set by the game, not by load |
+| Dynamic Resolution | **New** | `Environment.frame_ms`: drawn smaller while the GPU takes longer than that |
 | Frame Generation | Not from the cloud | Vendor SDKs and their cards |
 
 ## Animation & Characters
@@ -345,7 +345,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Strand Hair | Not yet |  |
 | Facial Animation | Yes | `Expression` |
 | Blend Shapes / Morph Targets | Yes | `MorphWeights` |
-| Eye Shading | Not yet | Eyes are plain glossy surfaces |
+| Eye Shading | **New** | `surface.eye`: a bent-in iris under a bulging cornea, pupil, slit, reddened white |
 | Skin Shading | Yes |  |
 | Secondary Motion | **New** | `BoneSprings` for tails, ears and braids; `Sway` and `Squash` |
 | Retargeting | **New** | `Animator {clips}` plays another file's clips; bones are matched by name |

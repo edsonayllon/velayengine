@@ -161,7 +161,8 @@ pub fn setup(world: &mut World) {
 /// 7. `physics.step` — rapier step, write-back, trigger events (then `physics.soft_write` the soft things and
 ///    `sim.impacts` breaks each `Breakable` and shows each `Impact`)
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
-///    (then `sim.squash` springs each `Squash` and `sim.footsteps` counts strides)
+///    (then `sim.squash` springs each `Squash` and `sim.footsteps` counts strides,
+///    `sim.treads` keeps the track of each `Treads`)
 /// 9. `sim.cameras` — `FollowCamera`, then `sim.shake` — `CameraShake`
 /// 10. `audio` — start and position sounds (no-op headless); runs after the game's own systems
 pub fn add_systems(schedule: &mut Schedule) {
@@ -196,6 +197,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("sim.follow", feel::unless_held(behaviours::follow))
         .add("sim.squash", feel::unless_held(feel::squash))
         .add("sim.footsteps", feel::unless_held(steps::footsteps))
+        .add("sim.treads", feel::unless_held(steps::treads))
         .add("sim.cameras", feel::unless_held(camera::follow_cameras))
         .add("sim.shake", feel::camera_shake)
         // Last of all, after whatever the game adds: a sound asked for by an event this tick

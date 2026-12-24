@@ -60,6 +60,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::Road>();
     w.register::<crate::Scatter>();
     w.register::<Sway>();
+    w.register::<Treads>();
     w.register::<CameraShake>();
     w.register::<HitStop>();
     w.register::<crate::TimeOfDay>();
@@ -1115,6 +1116,12 @@ pub struct Environment {
     /// the pixels and is hard to tell from 1 on a phone held at arm's length.
     #[serde(skip_serializing_if = "is_one")]
     pub render_scale: f32,
+    /// The time a frame may take on the GPU, in milliseconds (13 leaves some to spare at 60 a second). When
+    /// frames take longer the scene is drawn smaller, step by step down to half of `render_scale`, and larger
+    /// again once there is time. 0 (default) leaves the size alone. Captures and headsets are always drawn at
+    /// `render_scale`, and so is everything on a device that can't time its frames.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub frame_ms: f32,
     /// The sun's shadow edges filtered wide and smooth (16 reads of the shadow map per pixel).
     /// Off, they are filtered with 4: a little harder at the edge and much cheaper, for devices
     /// where every pixel counts. No effect on shadows that are ray traced.
@@ -1424,6 +1431,28 @@ impl Default for Sway {
 }
 component!(Sway, "Sway");
 
+/// Presses aside what has a [`Sway`] as it goes through: put it on a character, a beast or a cart, and grass
+/// and ferns bend away from it, lie down along its track, and rise again. Each plant leans as one, so give
+/// tufts their own entity or set them out with a `Scatter`; one mesh for a whole lawn hardly moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Treads {
+    /// Metres about the entity's origin (its feet) that it presses down.
+    pub radius: f32,
+    /// Seconds until what it trod on stands again.
+    pub recover: f32,
+    /// Where it went lately: x, y, z and how many seconds ago. The engine keeps it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trail: Vec<[f32; 4]>,
+}
+
+impl Default for Treads {
+    fn default() -> Self {
+        Treads { radius: 0.45, recover: 3.0, trail: Vec::new() }
+    }
+}
+component!(Treads, "Treads");
+
 /// Shakes the picture of the camera it is on: a blow landing, a heavy door, a distant quake. The
 /// game adds to `trauma` when something happens (0.3 a knock, 0.6 a hit, 1 an explosion) and the
 /// simulation lets it die away; the shaking goes as its square, so it ends softly. Only the
@@ -1704,6 +1733,7 @@ impl Default for Environment {
             passthrough: false,
             ray_tracing: RayTracing::default(),
             render_scale: 1.0,
+            frame_ms: 0.0,
             soft_shadows: true,
             lamp_shadows: 4,
             edge_samples: 4,
