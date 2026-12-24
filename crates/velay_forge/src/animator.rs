@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use velay_core::mesh::Skeleton;
-use velay_core::{Component, EntityId, MeshRenderer, MeshSource, MorphWeights, Pose, Schedule, Time, World};
+use velay_core::{Component, EntityId, MeshRenderer, MeshSource, MorphWeights, Pose, Schedule, Time, World, exact};
 
 fn one() -> f32 {
     1.0
@@ -210,7 +210,7 @@ const EYES_ABOVE_HEAD: f32 = 0.047;
 
 /// Yaw (left positive, about +Y) and pitch (up positive) of a direction, from -Z forward.
 fn yaw_pitch(d: Vec3) -> (f32, f32) {
-    ((-d.x).atan2(-d.z), d.y.atan2(d.x.hypot(d.z)))
+    (exact::atan2(-d.x, -d.z), exact::atan2(d.y, (d.x * d.x + d.z * d.z).sqrt()))
 }
 
 /// Turns the neck and head of `pose` toward `target` (a point in the figure's own space; `None`
@@ -239,7 +239,7 @@ fn turn_head(look: &mut HeadLook, target: Option<Vec3>, skel: &Skeleton, pose: &
                 Vec3::new(yaw.clamp(-my, my) - yaw0, pitch.clamp(-mp, mp) - pitch0, 0.0) * look.weight.clamp(0.0, 1.0);
         }
     }
-    let a = if look.ease_time <= 1e-3 { 1.0 } else { 1.0 - (-3.0 * dt / look.ease_time).exp() };
+    let a = if look.ease_time <= 1e-3 { 1.0 } else { 1.0 - exact::exp(-3.0 * dt / look.ease_time) };
     let from = Vec3::new(look.turned[0].to_radians(), look.turned[1].to_radians(), 0.0);
     let mut now = from + (want - from) * a;
     if want == Vec3::ZERO && now.abs().max_element() < 1e-3 {
@@ -274,7 +274,7 @@ fn face_weights(
     let n = names.len();
     let mut base: Vec<f32> = prev.filter(|p| p.base.len() == n).map(|p| p.base.clone()).unwrap_or_else(|| vec![0.0; n]);
     // Exponential ease: about 95% of the way in `blend_time`.
-    let a = if x.blend_time <= 1e-3 { 1.0 } else { 1.0 - (-3.0 * dt / x.blend_time).exp() };
+    let a = if x.blend_time <= 1e-3 { 1.0 } else { 1.0 - exact::exp(-3.0 * dt / x.blend_time) };
     for (i, name) in names.iter().enumerate() {
         let target = x.weights.get(name).copied().unwrap_or(0.0).clamp(0.0, 1.0);
         base[i] += (target - base[i]) * a;

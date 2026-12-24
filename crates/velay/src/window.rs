@@ -39,7 +39,8 @@ pub enum Mode {
         input: Option<velay_server::Client>,
     },
     /// Run the game from a saved world.
-    Play { schedule: Schedule, initial: Box<World> },
+    /// `meet` hosts or joins a match as soon as the game runs (`velay play --host`, `--join`).
+    Play { schedule: Schedule, initial: Box<World>, meet: Option<Meet> },
 }
 
 /// The most simulation steps one frame runs to catch up; past this the game slows down instead
@@ -447,6 +448,8 @@ struct App {
     sent: (Vec<serde_json::Value>, Vec<String>),
     /// The game's network (play mode): replies land between ticks (see `velay_net`).
     net: velay_net::LiveNet,
+    /// Runs the ticks, alone or in a match with others.
+    netplay: velay_netplay::Netplay,
     /// The game's `LocalSave` on disk: the project's `.velay/save.json` while developing.
     save: velay_net::SaveFile,
     error: Option<anyhow::Error>,
@@ -464,6 +467,7 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
     .then(velay_platform::splash::Splash::new)
     .and_then(|s| s.map_err(|e| log::warn!("splash unavailable: {e:#}")).ok())
     .map(|s| (s, None));
+    let netplay = velay_netplay::Netplay::new(&title, &world);
     let mut app = App {
         splash,
         title,
@@ -489,11 +493,16 @@ pub fn run(game: Game, title: String, asset_root: Option<std::path::PathBuf>, wo
         typed: String::new(),
         sent: Default::default(),
         net: Default::default(),
+        netplay,
         save: velay_net::SaveFile::at(None),
         error: None,
     };
     app.save = velay_net::SaveFile::at(app.asset_root.as_ref().map(|r| r.join(".velay/save.json")));
+    if let Mode::Play { meet: Some(meet), .. } = &app.mode {
+        meet.start(&mut app.netplay)?;
+    }
     event_loop.run_app(&mut app)?;
+    app.netplay.leave(&mut app.world);
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -556,11 +565,14 @@ impl App {
                     input.screen = [screen.0 as f32, screen.1 as f32];
                     input.text = std::mem::take(&mut self.typed);
                     input.host = host;
-                    self.world.insert_resource(input);
-                    velay_net::pump(&mut self.world, &mut self.net);
-                    self.save.pump(&mut self.world);
-                    schedule.step(&mut self.world);
-                    for request in host_requests(&self.world) {
+                    // What happens on this machine alone stays out of a match.
+                    if !self.netplay.in_match() {
+                        self.world.insert_resource(input.clone());
+                        velay_net::pump(&mut self.world, &mut self.net);
+                        self.save.pump(&mut self.world);
+                    }
+                    let moved = self.netplay.tick(&mut self.world, schedule, input);
+                    for request in moved.then(|| host_requests(&self.world)).into_iter().flatten() {
                         answer(request, window);
                     }
                     self.sim_accum += dt;
@@ -607,7 +619,14 @@ impl App {
         if let Some(fps) = self.pacer.fps(now) {
             let what = match &self.mode {
                 Mode::Watch { target, .. } => format!("watching {target}"),
-                Mode::Play { .. } => "playing".to_string(),
+                Mode::Play { .. } => {
+                    let s = self.netplay.status();
+                    match s.stage {
+                        "off" => "playing".to_string(),
+                        "playing" => format!("player {} — {:.0} ms ping", s.seat + 1, s.ping_ms),
+                        stage => format!("match: {stage}"),
+                    }
+                }
             };
             let s = g.renderer.stats;
             g.window.set_title(&format!(
@@ -790,8 +809,9 @@ impl ApplicationHandler for App {
                                         && (self.mods.super_key() || self.mods.control_key()) =>
                                 {
                                     // Restart: back to the saved world with a fresh schedule.
-                                    if let Mode::Play { schedule, initial } = &mut self.mode {
+                                    if let Mode::Play { schedule, initial, .. } = &mut self.mode {
                                         *schedule = (self.game.schedule)();
+                                        self.netplay.leave(&mut self.world);
                                         self.world = start_world(self.game, initial, self.asset_root.as_deref());
                                     }
                                     // A fresh network too: the old world's sockets close.
@@ -914,6 +934,24 @@ impl ApplicationHandler for App {
         if let Some(g) = &self.gfx {
             self.pacer.schedule(el, &g.window);
         }
+    }
+}
+
+/// A match to host or join from the command line.
+pub struct Meet {
+    /// The host's address, to join; without one, this machine hosts.
+    pub join: Option<String>,
+    pub port: u16,
+    pub rules: velay_netplay::Rules,
+}
+
+impl Meet {
+    fn start(&self, netplay: &mut velay_netplay::Netplay) -> Result<()> {
+        let done = match &self.join {
+            Some(address) => netplay.join(address, self.rules.clone()),
+            None => netplay.host(self.port, self.rules.clone()),
+        };
+        done.map_err(anyhow::Error::msg)
     }
 }
 
