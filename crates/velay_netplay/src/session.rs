@@ -48,9 +48,9 @@ impl Default for Rules {
     }
 }
 
-/// How often a waiting machine says it is there.
 /// The most ticks one call runs to catch up with the clock.
 const MOST_AT_ONCE: u32 = 4;
+/// How often a waiting machine says it is there.
 const NUDGE: Duration = Duration::from_millis(200);
 /// How long to go on asking a host that doesn't answer.
 const ASK_FOR: Duration = Duration::from_secs(10);

@@ -3,6 +3,7 @@
 
 use crate::link::{PretendNet, Weather};
 use crate::session::{Netplay, Rules, Status};
+use crate::wire::MAX_SEATS;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -73,6 +74,9 @@ pub fn run(
     trial: &Trial,
     mut press: impl FnMut(u8, u32) -> Input,
 ) -> Result<Report, String> {
+    if !(2..=MAX_SEATS as u8).contains(&trial.players) || trial.ticks > 1_000_000 || trial.delay > 60 {
+        return Err(format!("a trial takes 2 to {MAX_SEATS} players, up to 1000000 ticks and a delay of up to 60"));
+    }
     let address = |p: u8| SocketAddr::from(([10, 0, 0, p + 1], crate::PORT));
     let air = PretendNet::new(trial.network, trial.seed);
     let rules = Rules { seats: trial.players, delay: trial.delay, check_every: 10, ..Default::default() };

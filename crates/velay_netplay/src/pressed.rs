@@ -109,7 +109,7 @@ impl Pressed {
     pub(crate) fn after(mut self, before: Pressed) -> Pressed {
         self.held.extend(before.held);
         let mut text = before.text;
-        text.extend(self.text.chars());
+        text.push_str(&self.text);
         while text.len() > MAX_TEXT {
             text.pop();
         }

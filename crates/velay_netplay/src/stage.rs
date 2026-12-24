@@ -1,5 +1,6 @@
 //! Setting a world up for a match, sending it, and showing it to one of its players.
 
+use crate::wire::MAX_SEATS;
 use serde::{Deserialize, Serialize};
 use velay_core::{Camera, EntityId, Parent, Time, UiImage, UiPanel, UiText, World, WorldSnapshot};
 use velay_sim::{AudioListener, FollowCamera, PlayerSlot, Pointers};
@@ -33,7 +34,10 @@ impl Start {
     pub fn unpack(bytes: &[u8]) -> Result<Start, String> {
         let json = miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, MOST).map_err(|e| e.to_string())?;
         let start: Start = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
-        if start.players == 0 || start.gone.len() != start.players as usize || !(1.0..=1000.0).contains(&start.hz) {
+        // Clocks and ids are counted on from here, so they need room to.
+        let counts = start.tick.max(start.world.next_id) < 1 << 60 && start.elapsed.is_finite();
+        let seats = (2..=MAX_SEATS).contains(&(start.players as usize)) && start.gone.len() == start.players as usize;
+        if !counts || !seats || !(1.0..=1000.0).contains(&start.hz) {
             return Err("the match it describes makes no sense".into());
         }
         Ok(start)

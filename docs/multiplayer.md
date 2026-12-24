@@ -68,8 +68,12 @@ everywhere, and going back has to restore everything a tick depends on.
 The machines compare their worlds six times a second. If they differ, the host's world is sent again
 and the match goes on; after five of those in a minute it ends as `out_of_sync`.
 
+A match plays at 60 ticks a second on every machine, whatever rate its screen draws at.
+
 ## Limits
 
+- Between different systems, a loose body whose collider is the triangles of a generated mesh
+  (from the forge) may still differ in the last digit. Give such bodies a box, sphere or capsule.
 - Players have to be able to reach the host: the same local network, or a UDP port forwarded on the
   host's router. There is no relay server and no matchmaking.
 - Browsers can't open UDP connections, so web exports can't host or join.

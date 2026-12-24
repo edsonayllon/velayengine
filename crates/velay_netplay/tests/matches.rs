@@ -419,3 +419,29 @@ fn a_start_with_nobody_there_keeps_the_lobby_open() {
     let (kind, data) = m.heard.last().unwrap();
     assert_eq!((kind.as_str(), &data["joined"]), ("netplay_waiting", &json!(1)));
 }
+
+#[test]
+fn a_player_who_leaves_around_a_repair_is_missed_once() {
+    let mut mended = 0;
+    // The last player falls silent, and the worlds come apart at about the time they count as gone.
+    for later in (296..328).step_by(2) {
+        let mut room = Room::new(GAME, 3, 3);
+        room.frames(90, idle);
+        assert_eq!(room.stages(), ["playing"; 3]);
+        room.air.cut(address(2));
+        room.frames(later, idle);
+        let guest = &mut room.machines[1].world;
+        let ball = guest.find("ball").unwrap();
+        guest.insert(ball, Transform::from_xyz(9.0, 6.0, 9.0));
+        room.frames(200, idle);
+        for m in &room.machines[..2] {
+            assert_eq!(m.net.status().stage, "playing");
+            assert_eq!(m.world.resource::<PlayerInputs>().unwrap().present, [true, true, false], "{later}");
+            let told = m.world.resource::<Events>().unwrap().events.iter().filter(|e| e.kind == "player_left").count();
+            // A repair starts a new record of events, so one told before it isn't in this one.
+            assert!(told == 1 || (told == 0 && m.net.status().repairs > 0), "{later}: told {told} times");
+            mended += m.net.status().repairs;
+        }
+    }
+    assert!(mended > 10, "some of these were repaired: {mended}");
+}
