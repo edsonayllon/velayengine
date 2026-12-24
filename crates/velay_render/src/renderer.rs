@@ -322,6 +322,8 @@ struct Bucket {
     laid: u32,
     /// Its vertices have colours that count (`MeshData::colors`).
     tinted: bool,
+    /// Those say where things lie on it, and don't colour it (`Surface::corners_place`).
+    placed: bool,
     /// Its surfaces are clear (`Surface::glass`), and drawn after the scene (glass.rs).
     glass: bool,
     /// Indices into the frame's instance list.
@@ -2349,6 +2351,8 @@ impl Renderer {
             let pictured = if impostors.is_empty() { None } else { impostors.get(e) };
             // The pieces a terrain or a road is drawn in, and the places a scatter stands.
             let land = if any_land { s.lands.models_of(res, (&gpu.device, &gpu.queue), world, e) } else { None };
+            // (A mesh shaped by a height map comes the same way, and is a thing like any other.)
+            let on_land = land.is_some() && (world.has::<velay_core::Terrain>(e) || world.has::<velay_core::Road>(e));
             let scatter = if scatters.is_empty() { None } else { scatters.get(e) };
             let places = scatter.and_then(|_| velay_core::scattered(world, e));
             let mut nth = 0;
@@ -2586,7 +2590,7 @@ impl Renderer {
                             continue;
                         }
                     }
-                    if let Some(b) = faces.filter(|_| land.is_none()) {
+                    if let Some(b) = faces.filter(|_| !on_land) {
                         let own = transforms.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
                         world_m = viewer.turned(world_m, own, b);
                     }
@@ -2697,7 +2701,7 @@ impl Renderer {
                     };
                     let swaying = wind[0] != 0.0 || wind[1] != 0.0;
                     let mut stands = 0;
-                    if let Some(up) = finer.map(|f| f.into_ground).filter(|up| *up > 0.0 && land.is_none()) {
+                    if let Some(up) = finer.map(|f| f.into_ground).filter(|up| *up > 0.0 && !on_land) {
                         // Out where its foot is a few pixels it isn't worth the looking up.
                         let near = 60.0 + up * 100.0;
                         let share = 1.0 - ((viewer.distance(center) - radius) / near * 4.0 - 3.0).clamp(0.0, 1.0);
@@ -2889,12 +2893,13 @@ impl Renderer {
                         // (A material put in place of a file's own brings its own colour, all over.)
                         let tinted =
                             pm.colored && (use_asset || !model.from_asset || finer.is_some_and(|f| f.corners_place));
-                        let key = (
-                            model_id,
-                            drawn,
-                            set,
-                            cut as u8 | ((surface > 0) as u8) << 1 | (glass as u8) << 3 | (tinted as u8) << 4,
-                        );
+                        let placed = tinted && finer.is_some_and(|f| f.corners_place);
+                        let made = cut as u8
+                            | ((surface > 0) as u8) << 1
+                            | (glass as u8) << 3
+                            | (tinted as u8) << 4
+                            | (placed as u8) << 5;
+                        let key = (model_id, drawn, set, made);
                         let b = if last_bucket.0 == key {
                             last_bucket.1
                         } else if let Some(&b) = s.bucket_of.get(&key) {
@@ -2912,6 +2917,7 @@ impl Renderer {
                                 laid: 0,
                                 glass,
                                 tinted,
+                                placed,
                                 items: Vec::new(),
                             });
                             let b = (s.buckets.len() - 1) as u32;
@@ -3062,6 +3068,7 @@ impl Renderer {
                         laid: 0,
                         glass: false,
                         tinted: false,
+                        placed: false,
                         items: Vec::new(),
                     });
                     let b = (s.buckets.len() - 1) as u32;
@@ -3178,6 +3185,7 @@ impl Renderer {
                     laid: 0,
                     glass: false,
                     tinted: false,
+                    placed: false,
                     items: Vec::new(),
                 });
                 (s.buckets.len() - 1) as u32
@@ -4747,9 +4755,10 @@ impl Renderer {
                     let (mut skinned, mut maps) = (None, None);
                     for d in &live_draws.1 {
                         let b = &s.buckets[d.bucket as usize];
-                        if skinned != Some((b.skinned, b.tinted)) {
-                            pass.set_pipeline(&pipes[b.skinned as usize][b.tinted as usize]);
-                            skinned = Some((b.skinned, b.tinted));
+                        let own = (b.skinned, b.tinted && !b.placed);
+                        if skinned != Some(own) {
+                            pass.set_pipeline(&pipes[own.0 as usize][own.1 as usize]);
+                            skinned = Some(own);
                         }
                         if maps != Some(b.set) {
                             pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
@@ -6853,6 +6862,7 @@ fn empty_bucket() -> Bucket {
         laid: 0,
         glass: false,
         tinted: false,
+        placed: false,
         items: Vec::new(),
     }
 }

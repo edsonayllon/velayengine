@@ -250,6 +250,10 @@ fn lay_over(into: &mut MeshData, world: &World, u: &Under, half: Vec3, most: f32
         );
         return;
     }
+    if let Some(m) = crate::land::raised_triangles(world, u.entity, res) {
+        clip(into, &m, u.place, half, most);
+        return;
+    }
     let mesh = match world.view::<MeshRenderer>().get(u.entity).map(|r| r.mesh.clone()) {
         Some(MeshSource::Primitive(p)) => Arc::new(MeshData::from_primitive(&p)),
         // (One that can't be read isn't drawn either, and that is told of there.)

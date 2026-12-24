@@ -326,7 +326,8 @@ impl Solid {
     }
 
     /// The mesh of its faces for which `want` holds, about `middle`, one unit of its picture a metre.
-    fn mesh(&self, middle: Vec3, want: impl Fn(&Face) -> bool) -> MeshGeometry {
+    /// `colors` are those of the whole, by where they were.
+    fn mesh(&self, middle: Vec3, colors: &[(Vec3, [f32; 3])], want: impl Fn(&Face) -> bool) -> MeshGeometry {
         let mut m = MeshGeometry { version: 1, ..Default::default() };
         for f in self.faces.iter().filter(|f| want(f)) {
             let first = m.positions.len() as u32;
@@ -334,6 +335,8 @@ impl Solid {
             for p in &f.ring {
                 m.positions.push((*p - middle).to_array());
                 m.normals.push(f.normal.to_array());
+                let near = colors.iter().min_by(|a, b| a.0.distance_squared(*p).total_cmp(&b.0.distance_squared(*p)));
+                m.colors.extend(near.map(|c| c.1));
                 m.uvs.push(if flat.y > flat.x && flat.y > flat.z {
                     [p.x, p.z]
                 } else if flat.x > flat.z {
@@ -426,6 +429,29 @@ fn points_of(world: &World, e: EntityId, scale: Vec3) -> Vec<Vec3> {
     at
 }
 
+/// The colours at the vertices of what an entity shows, with its scale: some two thousand at the most.
+fn colors_of(world: &World, e: EntityId, scale: Vec3) -> Vec<(Vec3, [f32; 3])> {
+    let (positions, colors) = match (world.get::<MeshGeometry>(e), world.get::<MeshRenderer>(e)) {
+        (Some(g), _) if !g.positions.is_empty() => (g.positions, g.colors),
+        // (A material in place of the file's own covers them.)
+        (_, Some(MeshRenderer { mesh: MeshSource::Asset { asset }, material, .. }))
+            if material.keeps_asset_materials() =>
+        {
+            let root = world.resource::<AssetRoot>().map(|r| r.0.clone());
+            match velay_assets::load_mesh(&velay_assets::resolve(root.as_deref(), &asset)) {
+                Ok(m) => (m.positions.clone(), m.colors.clone()),
+                Err(_) => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    if colors.len() != positions.len() {
+        return Vec::new();
+    }
+    let every = positions.len().div_ceil(2000).max(1);
+    (positions.iter().zip(colors).step_by(every)).map(|(p, c)| (Vec3::from_array(*p) * scale, c)).collect()
+}
+
 fn shatter(world: &mut World, e: EntityId, own: &Breakable, hit: Option<Hit>) {
     let (scale, turned, at) = place_of(world, e).to_scale_rotation_translation();
     let place = Mat4::from_rotation_translation(turned, at);
@@ -435,6 +461,7 @@ fn shatter(world: &mut World, e: EntityId, own: &Breakable, hit: Option<Hit>) {
         world.insert(e, Breakable { broken: false, strength: 0.0, ..own.clone() });
         return;
     };
+    let colors = colors_of(world, e, scale);
     let struck = hit.map(|h| place.inverse().transform_point3(h.at));
     let mut chance = Chance::new(own.seed ^ e.0 as u32, 0x6272_6b6e);
     let (lo, hi) = whole.points().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(p), b.max(p)));
@@ -517,14 +544,15 @@ fn shatter(world: &mut World, e: EntityId, own: &Breakable, hit: Option<Hit>) {
             world.insert(piece, Lifetime { seconds: own.lasts * chance.between(0.8, 1.2), elapsed: 0.0 });
         }
         if let Some(look) = &shown {
-            let show = |world: &mut World, on: EntityId, look: MeshRenderer, want: &dyn Fn(&Face) -> bool| {
-                world.insert(on, solid.mesh(middle, want));
-                world.insert(on, look);
-            };
+            let show =
+                |world: &mut World, on: EntityId, look: MeshRenderer, colors: &[_], want: &dyn Fn(&Face) -> bool| {
+                    world.insert(on, solid.mesh(middle, colors, want));
+                    world.insert(on, look);
+                };
             match own.inside {
-                None => show(world, piece, look.clone(), &|_| true),
+                None => show(world, piece, look.clone(), &colors, &|_| true),
                 Some([r, g, b]) => {
-                    show(world, piece, look.clone(), &|f| !f.broken);
+                    show(world, piece, look.clone(), &colors, &|f| !f.broken);
                     let core = world.spawn();
                     if let Some(l) = level {
                         world.insert(core, l);
@@ -534,7 +562,7 @@ fn shatter(world: &mut World, e: EntityId, own: &Breakable, hit: Option<Hit>) {
                     let mut within = look.clone();
                     within.material =
                         velay_core::Material { base_color: [r, g, b, 1.0], roughness: 0.9, ..Default::default() };
-                    show(world, core, within, &|f| f.broken);
+                    show(world, core, within, &[], &|f| f.broken);
                     if own.lasts > 0.0 {
                         let life = world.get::<Lifetime>(piece).unwrap();
                         world.insert(core, life);

@@ -566,16 +566,24 @@ impl Scene {
             }
             let own = geometry.get(e);
             // A terrain or a road is a model or several of its own.
-            let land = crate::land::models(world, e, root);
-            let from_land = land.is_some();
+            // (One mesh shaped alike by one height map is the same wherever it stands.)
+            let shaped = crate::land::shaped(world, e);
+            let alike = shaped.as_ref().map(|(d, m)| format!("raised {d:?} {m:?}"));
+            let land = match &alike {
+                Some(k) if loaded.contains_key(k) => Some(Vec::new()),
+                _ => crate::land::models(world, e, root),
+            };
+            // One that a renderer's plain shape was made into has no material of its own.
+            let plain = matches!(shaped, Some((_, MeshSource::Primitive(_))));
+            let (made, from_land) = (land.is_some(), land.is_some() && !plain);
             let (key, from_file) = match (&own, &r.mesh) {
                 (Some(_), _) => (format!("entity {}", e.0), false),
                 (None, MeshSource::Asset { asset }) => (asset.clone(), true),
                 (None, MeshSource::Primitive(p)) => (format!("{p:?}"), false),
             };
-            let key = if from_land { format!("land {}", e.0) } else { key };
+            let key = if made { alike.unwrap_or_else(|| format!("land {}", e.0)) } else { key };
             // What an eye sees of a figure is the pose it is in.
-            let posed = viewer.is_some() && !from_land && (poses.contains(e) || morphs.contains(e));
+            let posed = viewer.is_some() && !made && (poses.contains(e) || morphs.contains(e));
             let file = key.clone();
             let key = if posed { format!("posed {} {key}", e.0) } else { key };
             if !loaded.contains_key(&key) {
@@ -848,6 +856,13 @@ impl Scene {
         }
         let [a, b, c] = std::array::from_fn(|k| Vec3::from(mesh.colors[mesh.indices[t as usize * 3 + k] as usize]));
         (a * (1.0 - u - v) + b * u + c * v).clamp(Vec3::ZERO, Vec3::ONE)
+    }
+
+    /// The colour its vertices give a surface where a ray met it.
+    pub fn tint_at(&self, h: &Hit) -> Vec3 {
+        let inst = &self.instances[h.instance];
+        let part = &self.parts[inst.part];
+        self.tint(inst, &self.models[part.model].parts[part.part].mesh, h.triangle, h.u, h.v)
     }
 
     /// One of the model's own pictures.

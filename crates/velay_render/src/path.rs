@@ -226,7 +226,7 @@ impl Scene {
             let inst = &self.instances[h.instance];
             let (l, f) = (&inst.look, &inst.finish);
             if let Some(g) = f.glass {
-                left *= l.color.max(Vec3::ZERO).powf(f.each) * g.clear.clamp(0.0, 1.0);
+                left *= (l.color * self.tint_at(&h)).max(Vec3::ZERO).powf(f.each) * g.clear.clamp(0.0, 1.0);
             } else if f.casts && f.opacity >= 1.0 {
                 let own = |l: &Lamp| l.entity == f.entity || f.shell.is_some_and(|(c, r)| l.pos.distance(c) < r);
                 if !lamp.is_some_and(own) {
@@ -384,10 +384,11 @@ impl Scene {
                 }
                 let bend = g.bend.clamp(1.0001, 4.0);
                 let a = (g.frost * g.frost).clamp(0.0, 1.0);
+                let color = inst.look.color * self.tint_at(&h);
                 // (What shows through frost has no edges to keep.)
                 if !told && g.frost > 0.15 {
                     told = true;
-                    (seen.base, seen.n) = ((through * inst.look.color).max(Vec3::splat(0.05)), m.n);
+                    (seen.base, seen.n) = ((through * color).max(Vec3::splat(0.05)), m.n);
                 }
                 // Lamps and the sun aren't there for a ray to meet: what the glass mirrors of them is worked out.
                 if !h.back {
@@ -413,7 +414,7 @@ impl Scene {
                     direct = false;
                     continue;
                 }
-                through *= inst.look.color.max(Vec3::ZERO).powf(f.each);
+                through *= color.max(Vec3::ZERO).powf(f.each);
                 if pane {
                     if a > 1e-4 {
                         let (t, b) = d.any_orthonormal_pair();

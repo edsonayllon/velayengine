@@ -432,6 +432,12 @@ pub fn mesh_from_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<MeshDat
                 None => Vec::new(),
             };
             let base = out.positions.len() as u32;
+            // (A primitive without colours is white.)
+            let colors: Vec<[f32; 3]> = r.read_colors(0).map(|c| c.into_rgb_f32().collect()).unwrap_or_default();
+            if colors.len() == n || !out.colors.is_empty() {
+                out.colors.resize(out.positions.len(), [1.0; 3]);
+                out.colors.extend(if colors.len() == n { colors } else { vec![[1.0; 3]; n] });
+            }
             let had_normals = out.normals.len() == out.positions.len();
             out.positions.extend_from_slice(&positions);
             if had_normals && normals.len() == n {

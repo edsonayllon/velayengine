@@ -34,13 +34,23 @@ struct Drawn {
     /// When those were last looked at.
     looked: Instant,
     keys: Arc<[String]>,
+    /// The key of one that couldn't be made, which is told of under it.
+    failed: Option<String>,
     seen: bool,
+}
+
+impl Drawn {
+    /// Its models: none for a mesh that couldn't be shaped, which is then drawn as it is.
+    fn models(&self) -> Option<Arc<[String]>> {
+        (!self.keys.is_empty() || !matches!(self.of, Of::Raised(..))).then(|| self.keys.clone())
+    }
 }
 
 enum Of {
     Ground(Arc<Ground>),
     Road(Arc<Laid>, Road),
-    Raised(Displace, MeshSource),
+    /// (The last is the mesh itself, where a game registered it.)
+    Raised(Displace, MeshSource, Option<Arc<MeshData>>),
 }
 
 /// The models of every terrain and road in the world.
@@ -80,7 +90,7 @@ pub(crate) fn models(world: &World, e: EntityId, root: Option<&std::path::Path>)
     }
     let Some(own) = world.get::<Road>(e) else {
         let (d, mesh) = shaped(world, e)?;
-        return raised(&d, &mesh, root).ok().map(|m| vec![m]);
+        return raised(&d, &mesh, None, root).ok().map(|m| vec![m]);
     };
     if !own.visible {
         return Some(Vec::new());
@@ -89,38 +99,38 @@ pub(crate) fn models(world: &World, e: EntityId, root: Option<&std::path::Path>)
 }
 
 /// What a `Displace` on entity `e` is there for: the mesh its renderer draws, unless something else shapes it.
-fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource)> {
+pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource)> {
     let d = world.get::<Displace>(e)?;
-    if world.get::<velay_core::MeshGeometry>(e).is_some() || world.get::<velay_core::Cloth>(e).is_some() {
+    let own = world.has::<velay_core::MeshGeometry>(e) || world.has::<velay_core::Cloth>(e);
+    if own || world.has::<Terrain>(e) || world.has::<Road>(e) {
         return None;
     }
     Some((d, world.get::<MeshRenderer>(e)?.mesh))
 }
 
-/// `mesh` as `d` shapes it.
-fn raised(d: &Displace, mesh: &MeshSource, root: Option<&std::path::Path>) -> anyhow::Result<ModelData> {
-    let mut model = match mesh {
-        MeshSource::Asset { asset } => crate::resources::load_model_file(&velay_assets::resolve(root, asset))?,
-        MeshSource::Primitive(p) => {
-            let mut m = ModelData::from_mesh(&MeshData::from_primitive(p));
-            // (Drawn as a file's is, whose own material counts where the renderer's says nothing.)
-            let plain = velay_core::Material::default();
-            m.parts[0].material.base_color = plain.base_color;
-            m.parts[0].material.roughness = plain.roughness;
-            m
-        }
+/// `mesh` as `d` shapes it. `own` is the mesh itself where a game registered it.
+fn raised(
+    d: &Displace,
+    mesh: &MeshSource,
+    own: Option<&MeshData>,
+    root: Option<&std::path::Path>,
+) -> anyhow::Result<ModelData> {
+    let mut model = match (own, mesh) {
+        (Some(m), _) => ModelData::from_mesh(m),
+        (_, MeshSource::Asset { asset }) => crate::resources::load_model_file(&velay_assets::resolve(root, asset))?,
+        (_, MeshSource::Primitive(p)) => ModelData::from_mesh(&MeshData::from_primitive(p)),
     };
     let map = match d.map.as_str() {
         "" => None,
         map => Some(load_image(&velay_assets::resolve(root, map))?),
     };
     let high = |uv: Vec2| map.as_ref().map_or(d.level, |m| crate::path::read(m, uv)[0]);
-    for part in &mut model.parts {
-        if part.mesh.is_skinned() || !part.morph_positions.is_empty() {
-            continue;
-        }
-        let bumps = !part.mesh.tangents.is_empty();
-        part.mesh = part.mesh.raised(d, map.is_some().then_some(&high as &dyn Fn(Vec2) -> f32));
+    let mut stiff: Vec<&mut ModelPart> =
+        model.parts.iter_mut().filter(|p| !p.mesh.is_skinned() && p.morph_positions.is_empty()).collect();
+    let bumps: Vec<bool> = stiff.iter().map(|p| !p.mesh.tangents.is_empty()).collect();
+    let mut meshes: Vec<&mut MeshData> = stiff.iter_mut().map(|p| &mut p.mesh).collect();
+    d.shape(&mut meshes, map.is_some().then_some(&high as &dyn Fn(Vec2) -> f32));
+    for (part, bumps) in stiff.into_iter().zip(bumps) {
         if bumps {
             part.mesh.tangents = velay_assets::generate_tangents(&part.mesh);
         }
@@ -128,6 +138,59 @@ fn raised(d: &Displace, mesh: &MeshSource, root: Option<&std::path::Path>) -> an
         part.fixed.clear();
     }
     Ok(model)
+}
+
+/// When the files a shaped mesh is made of were last written.
+fn written(d: &Displace, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<Option<SystemTime>> {
+    let stamp = |key: &str| velay_assets::file_stamp(&res.resolve(key));
+    let map = (!d.map.is_empty()).then(|| stamp(&d.map));
+    let file = match mesh {
+        MeshSource::Asset { asset } if !own => Some(stamp(asset)),
+        _ => None,
+    };
+    map.into_iter().chain(file).collect()
+}
+
+fn raised_key(d: &Displace, mesh: &MeshSource, own: Option<&MeshData>, stamps: &[Option<SystemTime>]) -> String {
+    let mut h = FxHasher::default();
+    h.write(format!("{d:?}{mesh:?}{stamps:?}").as_bytes());
+    if let Some(m) = own {
+        h.write(bytemuck::cast_slice(&m.positions));
+        h.write(bytemuck::cast_slice(&m.indices));
+        h.write(bytemuck::cast_slice(&m.normals));
+        h.write(bytemuck::cast_slice(&m.uvs));
+        h.write(bytemuck::cast_slice(&m.colors));
+    }
+    format!("land:raised:{:016x}", h.finish())
+}
+
+/// The triangles entity `e` is drawn with, where a height map shapes it, for what lies on them.
+pub(crate) fn raised_triangles(world: &World, e: EntityId, res: &Resources) -> Option<Arc<MeshData>> {
+    let (d, mesh) = shaped(world, e)?;
+    let own = registered(&mesh, res);
+    let key = raised_key(&d, &mesh, own.as_deref(), &written(&d, &mesh, own.is_some(), res));
+    let mut kept = res.raised.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, m)) = kept.iter().find(|(k, _)| *k == key) {
+        return Some(m.clone());
+    }
+    let model = raised(&d, &mesh, own.as_deref(), Some(&res.resolve(""))).ok()?;
+    let mut all = MeshData::default();
+    for p in model.parts.iter().filter(|p| !p.mesh.is_skinned()) {
+        all.append(&p.mesh);
+    }
+    let all = Arc::new(all);
+    if kept.len() >= 8 {
+        kept.remove(0);
+    }
+    kept.push((key, all.clone()));
+    Some(all)
+}
+
+fn registered(mesh: &MeshSource, res: &Resources) -> Option<Arc<MeshData>> {
+    match mesh {
+        MeshSource::Asset { asset } => res.registered(asset).cloned(),
+        _ => None,
+    }
 }
 
 impl Lands {
@@ -152,7 +215,8 @@ impl Lands {
             }
             Of::Ground(velay_core::ground(world, e)?)
         } else if let Some((d, mesh)) = shaped(world, e) {
-            Of::Raised(d, mesh)
+            let own = registered(&mesh, res);
+            Of::Raised(d, mesh, own)
         } else {
             let own = world.get::<Road>(e)?;
             if !own.visible {
@@ -167,8 +231,8 @@ impl Lands {
         let textures: Vec<&str> = match &of {
             Of::Ground(g) => g.covers.iter().map(|c| c.texture.as_str()).collect(),
             Of::Road(_, r) => vec![&r.texture],
-            Of::Raised(d, MeshSource::Asset { asset }) => vec![&d.map, asset],
-            Of::Raised(d, _) => vec![&d.map],
+            Of::Raised(d, MeshSource::Asset { asset }, None) => vec![&d.map, asset],
+            Of::Raised(d, ..) => vec![&d.map],
         };
         let textures: Vec<&str> = textures.into_iter().filter(|t| !t.is_empty()).collect();
         let stamps = || -> Vec<Option<SystemTime>> {
@@ -180,17 +244,17 @@ impl Lands {
                 // On the web a picture arrives after the land it is for; anywhere it may be painted over.
                 let wait = !velay_assets::watching_files() && d.pictures.iter().all(Option::is_some);
                 if textures.is_empty() || wait || d.looked.elapsed() < LOOK {
-                    return Some(d.keys.clone());
+                    return d.models();
                 }
                 d.looked = Instant::now();
                 if d.pictures == stamps() {
-                    return Some(d.keys.clone());
+                    return d.models();
                 }
             }
         }
         // Pictures are read as any other is, so that one that isn't there is told of.
         match &of {
-            Of::Raised(d, mesh) => {
+            Of::Raised(d, mesh, _) => {
                 if !d.map.is_empty() {
                     res.material_texture_for(gpu.0, gpu.1, &d.map);
                 }
@@ -204,20 +268,43 @@ impl Lands {
             }),
         }
         let pictures = stamps();
-        let made = of.make(&|key| res.has_asset(key), Some(&root), &pictures);
+        let (made, failed) = match &of {
+            Of::Raised(d, mesh, own) => {
+                let key = raised_key(d, mesh, own.as_deref(), &pictures);
+                let data = (!res.has_model(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
+                match data.transpose() {
+                    Ok(data) => (vec![(key, data)], None),
+                    Err(why) => {
+                        res.tell(&key, format!("Displace: {why:#}"));
+                        // The last one that could be made stays; without one it is drawn plain.
+                        let old = self.drawn.get(&e).map_or(Vec::new(), |d| d.keys.to_vec());
+                        (old.into_iter().map(|k| (k, None)).collect(), Some(key))
+                    }
+                }
+            }
+            _ => (of.make(&|key| res.has_asset(key), Some(&root), &pictures), None),
+        };
+        // A file's materials count as they do in the file; what has none is as its renderer says.
+        let (file, own) = match &of {
+            Of::Raised(_, MeshSource::Asset { asset }, None) => (Some(res.resolve(asset)), true),
+            Of::Raised(..) => (None, false),
+            _ => (None, true),
+        };
         let keys: Arc<[String]> = made.iter().map(|(k, _)| k.clone()).collect();
         for (key, data) in made {
             *self.users.entry(key.clone()).or_insert(0) += 1;
-            if let Some(data) = data.filter(|_| !res.has_asset(&key)) {
-                res.register_model(gpu.0, gpu.1, &key, &data);
+            if let Some(data) = data.filter(|_| !res.has_model(&key)) {
+                res.register_model(gpu.0, gpu.1, &key, &data, file.as_deref(), own);
             }
         }
-        if let Some(old) =
-            self.drawn.insert(e, Drawn { of, pictures, looked: Instant::now(), keys: keys.clone(), seen: true })
-        {
-            self.release(res, &old.keys);
+        if let Some(k) = &failed {
+            *self.users.entry(k.clone()).or_insert(0) += 1;
         }
-        Some(keys)
+        let new = Drawn { of, pictures, looked: Instant::now(), keys: keys.clone(), failed, seen: true };
+        if let Some(old) = self.drawn.insert(e, new) {
+            self.release(res, &old);
+        }
+        self.drawn[&e].models()
     }
 
     /// Lets go of what no entity drew this frame.
@@ -225,13 +312,13 @@ impl Lands {
         let gone: Vec<EntityId> = self.drawn.iter().filter(|(_, d)| !d.seen).map(|(e, _)| *e).collect();
         for e in gone {
             if let Some(d) = self.drawn.remove(&e) {
-                self.release(res, &d.keys);
+                self.release(res, &d);
             }
         }
     }
 
-    fn release(&mut self, res: &mut Resources, keys: &[String]) {
-        for k in keys {
+    fn release(&mut self, res: &mut Resources, was: &Drawn) {
+        for k in was.keys.iter().chain(&was.failed) {
             if let Some(n) = self.users.get_mut(k) {
                 *n -= 1;
                 if *n == 0 {
@@ -248,7 +335,14 @@ impl Of {
         match (self, other) {
             (Of::Ground(a), Of::Ground(b)) => Arc::ptr_eq(a, b),
             (Of::Road(a, x), Of::Road(b, y)) => Arc::ptr_eq(a, b) && x == y,
-            (Of::Raised(d, m), Of::Raised(e, n)) => d == e && m == n,
+            (Of::Raised(d, m, own), Of::Raised(e, n, other)) => {
+                let same = match (own, other) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                same && d == e && m == n
+            }
             _ => false,
         }
     }
@@ -261,14 +355,7 @@ impl Of {
         stamps: &[Option<SystemTime>],
     ) -> Vec<(String, Option<ModelData>)> {
         match self {
-            Of::Raised(d, mesh) => {
-                let mut h = FxHasher::default();
-                h.write(format!("{d:?}{mesh:?}{stamps:?}").as_bytes());
-                let key = format!("land:raised:{:016x}", h.finish());
-                let data = (!has(&key)).then(|| raised(d, mesh, root));
-                let data = data.and_then(|d| d.map_err(|e| log::warn!("Displace: {e:#}")).ok());
-                vec![(key, data)]
-            }
+            Of::Raised(..) => Vec::new(),
             Of::Road(laid, own) => {
                 let mut h = FxHasher::default();
                 h.write(bytemuck::cast_slice(&laid.mesh.positions));
