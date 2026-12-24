@@ -44,12 +44,14 @@ pub mod pick;
 pub mod players;
 pub mod pointer;
 mod sky;
+pub mod steps;
 pub mod store;
 mod util;
 pub mod weather;
 
 pub use audio::{
-    AudioEnabled, AudioListener, AudioSource, allow_audio, audio_output, enable_audio_output, pause_audio,
+    Ambience, AudioBus, AudioEnabled, AudioListener, AudioMix, AudioSource, AudioSpace, MusicLayer, MusicScore, Synth,
+    Wave, allow_audio, audio_output, enable_audio_output, pause_audio,
 };
 pub use behaviours::{
     Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, SpriteAnimation, Timer, Tween, TweenStart, Waypoints,
@@ -67,6 +69,7 @@ pub use pick::{
 pub use players::{PlayerInputs, PlayerSlot, camera_yaw, player_input};
 pub use pointer::{FocusRequest, PointerTarget, Pointers, request_focus, ui_layout};
 pub use rapier3d;
+pub use steps::{Footsteps, Underfoot};
 
 use velay_core::{Schedule, World};
 
@@ -97,6 +100,12 @@ pub fn setup(world: &mut World) {
     world.register::<Waypoints>();
     world.register::<AudioSource>();
     world.register::<AudioListener>();
+    world.register::<AudioSpace>();
+    world.register::<AudioMix>();
+    world.register::<MusicScore>();
+    world.register::<Ambience>();
+    world.register::<Footsteps>();
+    world.register::<Underfoot>();
     world.resource_or_default::<Events>();
     if world.resource::<AudioEnabled>().is_none()
         && let Some(a) = audio::process_audio()
@@ -124,7 +133,7 @@ pub fn setup(world: &mut World) {
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
 /// 7. `physics.step` — rapier step, write-back, trigger events
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
-///    (then `sim.squash` springs each `Squash`)
+///    (then `sim.squash` springs each `Squash` and `sim.footsteps` counts strides)
 /// 9. `sim.cameras` — `FollowCamera`, then `sim.shake` — `CameraShake`
 /// 10. `audio` — start and position sounds (no-op headless); runs after the game's own systems
 pub fn add_systems(schedule: &mut Schedule) {
@@ -152,6 +161,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("physics.step", feel::unless_held(physics::physics_step))
         .add("sim.follow", feel::unless_held(behaviours::follow))
         .add("sim.squash", feel::unless_held(feel::squash))
+        .add("sim.footsteps", feel::unless_held(steps::footsteps))
         .add("sim.cameras", feel::unless_held(camera::follow_cameras))
         .add("sim.shake", feel::camera_shake)
         // Last of all, after whatever the game adds: a sound asked for by an event this tick

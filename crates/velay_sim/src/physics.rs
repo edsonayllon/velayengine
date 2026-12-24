@@ -374,6 +374,22 @@ impl PhysicsState {
         let (h, toi) = qp.cast_ray(&ray, max_dist, true)?;
         Some((self.collider_entity(h)?, toi))
     }
+
+    /// The first solid collider a ray meets whose entity `counts`, within `max_dist`. `dir` is a
+    /// unit vector.
+    pub(crate) fn first_hit(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        counts: &dyn Fn(EntityId) -> bool,
+    ) -> Option<EntityId> {
+        let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| counts(EntityId(c.user_data as u64));
+        let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
+        let ray = rapier3d::prelude::Ray::new(rv(origin), rv(dir));
+        let (h, _) = self.rapier.query_pipeline_with_filter(filter).cast_ray(&ray, max_dist, true)?;
+        self.collider_entity(h)
+    }
 }
 
 /// Runs `f` with the physics state taken out of the world, so `f` can borrow both.

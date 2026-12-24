@@ -1,0 +1,83 @@
+//! Steps are counted by the ground covered, and know what they are on.
+use serde_json::json;
+use velay_core::{Parent, Schedule, Time, Transform, World};
+use velay_sim::{Collider, Footsteps, Underfoot, drain_events};
+
+struct Stage {
+    world: World,
+    schedule: Schedule,
+}
+
+impl Stage {
+    fn new() -> Stage {
+        let mut world = World::new();
+        velay_sim::setup(&mut world);
+        world.insert_resource(Time::default());
+        Stage { world, schedule: velay_sim::schedule() }
+    }
+
+    /// Moves `e` by `v` m/s for `seconds` and gives the footsteps heard.
+    fn walk(&mut self, e: velay_core::EntityId, v: [f32; 3], seconds: f32) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for _ in 0..(seconds * 60.0) as usize {
+            let mut t = self.world.get::<Transform>(e).unwrap();
+            for i in 0..3 {
+                t.translation[i] += v[i] / 60.0;
+            }
+            self.world.insert(e, t);
+            self.schedule.step(&mut self.world);
+            out.extend(drain_events(&mut self.world).into_iter().filter(|x| x.kind == "footstep").map(|x| x.data));
+        }
+        out
+    }
+}
+
+#[test]
+fn a_walker_steps_on_what_is_under_it() {
+    let mut s = Stage::new();
+    let slab = |x: f32| Transform { translation: [x, -0.5, 0.0].into(), ..Default::default() };
+    let shape = velay_sim::ColliderShape::Box { half_extents: [5.0, 0.5, 5.0] };
+    let wood = s.world.spawn();
+    s.world.insert(wood, slab(0.0));
+    s.world.insert(wood, Collider { shape: shape.clone(), ..Default::default() });
+    s.world.insert(wood, Underfoot { surface: "wood".into() });
+    // This one is named by the entity above it.
+    let yard = s.world.spawn();
+    s.world.insert(yard, Transform::default());
+    s.world.insert(yard, Underfoot { surface: "gravel".into() });
+    let gravel = s.world.spawn();
+    s.world.insert(gravel, slab(10.0));
+    s.world.insert(gravel, Collider { shape, ..Default::default() });
+    s.world.insert(gravel, Parent { entity: yard });
+
+    let e = s.world.spawn();
+    s.world.insert(e, Transform::default());
+    s.world.insert(e, Footsteps::default());
+    let steps = s.walk(e, [1.5, 0.0, 0.0], 3.0);
+    assert!((5..=7).contains(&steps.len()), "4.5 m in steps of about 0.78: {}", steps.len());
+    assert!(steps.iter().all(|x| x["surface"] == json!("wood") && x["landing"] == json!(false)));
+    assert_ne!(steps[0]["foot"], steps[1]["foot"]);
+    let steps = s.walk(e, [3.0, 0.0, 0.0], 2.0);
+    assert_eq!(steps.last().unwrap()["surface"], json!("gravel"));
+    // Standing still, and in the air, no foot comes down; landing is a step of its own.
+    assert!(s.walk(e, [0.0; 3], 1.0).is_empty());
+    assert!(s.walk(e, [0.0, 4.0, 0.0], 0.5).is_empty());
+    let landing = s.walk(e, [0.0, -4.0, 0.0], 0.5);
+    assert_eq!(landing.len(), 1);
+    assert_eq!(landing[0]["landing"], json!(true));
+}
+
+#[test]
+fn a_teleport_is_not_a_walk() {
+    let mut s = Stage::new();
+    let floor = s.world.spawn();
+    s.world.insert(floor, Transform { translation: [0.0, -0.5, 0.0].into(), ..Default::default() });
+    let shape = velay_sim::ColliderShape::Box { half_extents: [500.0, 0.5, 500.0] };
+    s.world.insert(floor, Collider { shape, ..Default::default() });
+    let e = s.world.spawn();
+    s.world.insert(e, Transform::default());
+    s.world.insert(e, Footsteps::default());
+    s.walk(e, [0.0; 3], 0.1);
+    s.world.insert(e, Transform { translation: [200.0, 0.0, 0.0].into(), ..Default::default() });
+    assert!(s.walk(e, [0.0; 3], 0.2).is_empty());
+}
