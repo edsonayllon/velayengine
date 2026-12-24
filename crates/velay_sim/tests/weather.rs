@@ -74,3 +74,15 @@ fn lightning_is_heard_as_long_after_as_it_is_far_and_strikes_the_same_again() {
     }
     assert_eq!((seen, heard, end), run());
 }
+
+#[test]
+fn lightning_strikes_round_where_the_weather_is_in_the_world() {
+    let (mut w, mut s, e) = world(json!({"now": {"lightning": 600}}));
+    let far = w.spawn();
+    w.set_json(far, "Transform", json!({"translation": [100000, 0, 0]})).unwrap();
+    w.set_json(e, "Transform", json!({})).unwrap();
+    w.insert(e, velay_core::Parent { entity: far });
+    s.run_ticks(&mut w, 120);
+    let at = of(&w, e).strike;
+    assert!((at[0] - 100000.0).hypot(at[1]) < 4100.0 && at != [0.0; 2], "{at:?}");
+}

@@ -31,15 +31,26 @@ const FOG_DEPTH: f32 = 60.0;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub(crate) struct WeatherUniform {
-    /// x how wet it has made things, y how much snow lies, z how hard it rains, w the layer of the
-    /// lamps' shadow maps that looks straight down + 1 (0 = none)
+    /// x how wet it has made things, y how much snow lies, z how hard it rains, w the first layer of the
+    /// lamps' shadow maps that looks straight down + 1 (0 = none; the next sees farther)
     pub weather: [f32; 4],
     pub clouds: [f32; 4],
     pub cloud_drift: [f32; 4],
     /// x how high clouds are, y how dark their shade, z how closed the sky, w lightning
     pub cloud_shade: [f32; 4],
-    /// x the weather's clock
+    /// x the weather's clock, y how many `pools` there are
     pub rainfall: [f32; 4],
+    /// The water in the world (`WaterPass::footprints`), whose bottom nothing falls on.
+    pools: [[[f32; 4]; 2]; crate::water::MAX_BODIES],
+}
+
+impl WeatherUniform {
+    pub fn under(&mut self, pools: impl Iterator<Item = [[f32; 4]; 2]>) {
+        for (slot, p) in self.pools.iter_mut().zip(pools) {
+            *slot = p;
+            self.rainfall[1] += 1.0;
+        }
+    }
 }
 
 /// What a pass over the lit scene needs (`Sky` in weather.wgsl).
@@ -146,11 +157,12 @@ impl Now {
             cloud_drift,
             cloud_shade: [
                 w.cloud_base + w.cloud_depth * 0.3,
-                (0.92 + 0.08 * self.overcast) * (1.0 - (-6.0 * w.cloud_density.max(0.0)).exp()),
+                (0.92 + 0.08 * self.overcast) * w.opacity(),
                 self.overcast,
                 w.flash,
             ],
             rainfall: [self.clock(), 0.0, 0.0, 0.0],
+            pools: Default::default(),
         }
     }
 

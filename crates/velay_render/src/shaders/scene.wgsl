@@ -4,7 +4,7 @@
 
 const PI: f32 = 3.14159265;
 const MAX_LIGHTS: u32 = 24u;
-const LAMP_FACES: u32 = 24u;
+const LAMP_LAYERS: u32 = 26u;
 
 struct Light {
     pos_range: vec4f,       // xyz position, w range
@@ -75,18 +75,22 @@ struct Frame {
     sky_image: vec4f,
     sky_sh: array<vec4f, 9>, // its light on a surface facing each way (sky_image.rs)
     sun_cookie: vec4f, // x its layer of `light_masks` + 1 (0 = none), y metres a repeat, zw its drift
-    lamp_vp: array<mat4x4f, LAMP_FACES>, // each lamp shadow map's view and projection
+    lamp_vp: array<mat4x4f, LAMP_LAYERS>, // each lamp shadow map's view and projection
     // x how many baked reflections there are, y the first instance of the planar mirror's own mesh
     // and z how many it has
     mirror_count: vec4u,
     mirrors: array<Mirror, MAX_MIRRORS>, // smallest box first
     // The weather (`Weather`): x how wet it has made things, y how much snow lies, z how hard it
-    // rains, w the layer of `lamp_map` that looks straight down + 1 (0 = nothing gives shelter)
+    // rains, w the layer of `lamp_map` that looks straight down + 1 (0 = nothing gives shelter); the next
+    // one sees farther
     weather: vec4f,
     clouds: vec4f,      // the sky and drift of `cloud_over` (cloud_map.wgsl)
     cloud_drift: vec4f,
     cloud_shade: vec4f, // x how high clouds are, y how dark their shade, z how closed the sky, w lightning
-    rainfall: vec4f,    // x the weather's clock
+    rainfall: vec4f,    // x the weather's clock, y how many pools there are
+    // Water: where its middle is and how deep it goes (0 = to the bottom), its x axis on the ground and
+    // half its size
+    pools: array<vec4f, 8>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -200,12 +204,16 @@ fn open_to_sky(p: vec3f) -> f32 {
     if (frame.weather.w < 0.5) {
         return 1.0;
     }
-    let layer = i32(frame.weather.w) - 1;
-    let q = frame.lamp_vp[layer] * vec4f(p + vec3f(0.0, 0.25, 0.0), 1.0);
-    let uv = vec2f(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
-    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || q.z > 1.0) {
-        return 1.0;
+    var layer = i32(frame.weather.w) - 1;
+    var q = frame.lamp_vp[layer] * vec4f(p + vec3f(0.0, 0.25, 0.0), 1.0);
+    if (any(abs(q.xy) > vec2f(0.98)) || q.z < 0.0 || q.z > 1.0) {
+        layer += 1;
+        q = frame.lamp_vp[layer] * vec4f(p + vec3f(0.0, 0.6, 0.0), 1.0);
+        if (any(abs(q.xy) > vec2f(0.98)) || q.z < 0.0 || q.z > 1.0) {
+            return 1.0;
+        }
     }
+    let uv = vec2f(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
     // A soft edge: the wind drives some of it in.
     var open = 0.0;
     for (var k = 0; k < 9; k++) {
@@ -213,6 +221,20 @@ fn open_to_sky(p: vec3f) -> f32 {
         open += textureSampleCompareLevel(lamp_map, shadow_sampler, uv + to, layer, q.z);
     }
     return open / 9.0;
+}
+
+// Whether `p` lies under water.
+fn in_pool(p: vec3f) -> bool {
+    for (var k = 0u; k < u32(frame.rainfall.y); k++) {
+        let at = frame.pools[k * 2u];
+        let turn = frame.pools[k * 2u + 1u];
+        let off = p.xz - at.xz;
+        let own = abs(vec2f(dot(off, turn.xy), dot(off, vec2f(-turn.y, turn.x))));
+        if (p.y < at.y - 0.02 && (at.w <= 0.0 || p.y > at.y - at.w - 0.05) && all(own < turn.zw)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // The slope of the rings drops make on standing water.
@@ -322,7 +344,10 @@ fn through_air(color: vec3f, world_pos: vec3f) -> vec3f {
     let dir = way / max(len, 1e-4);
     // The sky low in that direction, softly.
     let behind = normalize(vec3f(dir.x, max(dir.y, 0.03), dir.z));
-    let air = textureSampleLevel(env_cube, env_sampler, behind, 1.0).rgb;
+    var air = textureSampleLevel(env_cube, env_sampler, behind, 1.0).rgb;
+    // <if weather>
+    air = clouded(air);
+    // </if weather>
     return mix(air, color, seen);
 }
 // </if sky>
@@ -1461,7 +1486,8 @@ fn fs_main(i: VsOut) -> Gathered {
     // What the weather has done to it: wet, in puddles, under snow. (Not to what glows or isn't lit,
     // nor to people and beasts, who would carry their snow about.)
     var under_snow = 0.0;
-    if (max(frame.weather.x, frame.weather.y) > 0.0 && (mode_of(i.inst) < 0.5 || abs(mode_of(i.inst) - 2.0) < 0.5)) {
+    if (max(frame.weather.x, frame.weather.y) > 0.0 && (mode_of(i.inst) < 0.5 || abs(mode_of(i.inst) - 2.0) < 0.5)
+        && !in_pool(i.world_pos)) {
         let flat_n = select(geo_n, -geo_n, dot(geo_n, v) < 0.0);
         let open = open_to_sky(i.world_pos + flat_n * 0.05);
         let field = textureSampleLevel(vein_noise, vein_sampler, vec3f(i.world_pos.x, i.world_pos.y * 0.5, i.world_pos.z) * 0.13, 0.0);
@@ -1488,7 +1514,12 @@ fn fs_main(i: VsOut) -> Gathered {
                 }
             }
         }
-        if (frame.weather.y > 0.0 && inst.params.z <= 0.0) {
+        // (With blend shapes the first joint is in their header.)
+        var bones = inst.params.z;
+        if (bones < 0.0) {
+            bones = joints[u32(-bones)][0].x;
+        }
+        if (frame.weather.y > 0.0 && bones <= 0.0) {
             let lies = smoothstep(0.25, 0.75, n.y * 0.35 + flat_n.y * 0.65);
             let patches = clamp((field.r * 0.6 + field.g * 0.4 - 0.25) * 2.0, 0.0, 1.0);
             under_snow = open * smoothstep(0.0, 0.2, lies * (frame.weather.y * 1.3 - patches * (1.0 - frame.weather.y * 0.6)) - 0.02);
@@ -1604,6 +1635,7 @@ fn fs_main(i: VsOut) -> Gathered {
     let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * (gz2 * gz2 * gz);
     var hemi = ambient_light(n);
     // <if weather>
+    let clear_hemi = hemi;
     hemi = clouded(hemi);
     // </if weather>
     // <unless surface>
@@ -1638,7 +1670,12 @@ fn fs_main(i: VsOut) -> Gathered {
     var diffuse_amb = hemi * amb;
     var spec_amb = spec_env * amb;
     // <if probes>
-    let baked = probe_light(i.world_pos, n);
+    var baked = probe_light(i.world_pos, n);
+    // <if weather>
+    // (Baked under a clear sky: as much less, or more, as the sky's own light has become.)
+    let bright = vec3f(0.2126, 0.7152, 0.0722);
+    baked = vec4f(baked.rgb * dot(hemi, bright) / max(dot(clear_hemi, bright), 1e-4), baked.w);
+    // </if weather>
     if (baked.w > 0.0) {
         diffuse_amb = mix(diffuse_amb, baked.rgb * own_share, baked.w);
         // Where less light reaches than the open sky gives, less of the sky is mirrored too.
@@ -1845,6 +1882,21 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
         let sharp = 1200.0 / (disc * disc);
         c += frame.sun_color.rgb * (pow(s, sharp) * 8.0 + pow(s, 12.0) * 0.08 * min(disc, 1.0));
     }
+    // <if weather>
+    // What a mirror shows of the weather's sky: its clouds as a flat sheet. (Over the picture itself
+    // they are drawn with their depth, weather.wgsl.)
+    if (frame.water.w > 0.5) {
+        c = mix(c, clouded(vec3f(dot(c, vec3f(0.2126, 0.7152, 0.0722)))), frame.cloud_shade.z);
+        let up = frame.cloud_shade.x - frame.camera_pos.y;
+        if (frame.clouds.x > 0.0 && dir.y > 0.02 && up > 0.0) {
+            let far = up / dir.y;
+            let over = cloud_over(frame.camera_pos.xz + dir.xz * far, frame.clouds, frame.cloud_drift);
+            let sunny = frame.sun_color.rgb * frame.sun_dir.w * (0.3 * (1.0 - 0.6 * over) * (1.0 - frame.cloud_shade.z));
+            let lit = clouded(ambient_light(vec3f(0.0, 1.0, 0.0))) * 0.8 + sunny;
+            c = mix(c, lit, smoothstep(0.0, 0.6, over) * frame.cloud_shade.y * exp(-max(far - 9000.0, 0.0) / 12000.0));
+        }
+    }
+    // </if weather>
     // Fog that thins with height ends somewhere, so the sky shows through it overhead.
     if (frame.ground.w > 0.0 && frame.mist.y > 0.0) {
         let eye = frame.camera_pos.xyz;

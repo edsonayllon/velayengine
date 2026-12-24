@@ -214,8 +214,10 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
 }
 
 /// Shadow maps for point and spot lights in one frame: six for a point light, one for a spot.
-/// Matches `LAMP_FACES` in scene.wgsl.
 pub(crate) const LAMP_FACES: usize = 24;
+/// Those and the two the weather looks straight down with ([`overhead`]). Matches `LAMP_LAYERS` in
+/// scene.wgsl.
+pub(crate) const LAMP_LAYERS: usize = LAMP_FACES + 2;
 pub(crate) const LAMP_SIZE: u32 = 512;
 
 /// One shadow map of a point or spot light: where it looks from, and what it can see.

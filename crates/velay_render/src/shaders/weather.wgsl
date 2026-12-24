@@ -60,7 +60,7 @@ fn depth_at(px: vec2f) -> f32 {
 // From the eye to what stands at a pixel; where nothing does, w is 0 and it is a way to look.
 fn reach(uv: vec2f) -> vec4f {
     let z = depth_at(uv * u.size.xy);
-    let p = u.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, min(z, 0.99999), 1.0);
+    let p = u.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, select(0.99999, z, z < 1.0), 1.0);
     return vec4f(p.xyz / p.w - u.eye.xyz, select(0.0, 1.0, z < 1.0));
 }
 
@@ -228,15 +228,22 @@ fn fs_clouds(i: Out) -> @location(0) vec4f {
     let to = reach(i.uv);
     let far = select(1e9, length(to.xyz), to.w > 0.5);
     let d = normalize(to.xyz);
-    // The mean of the 4x4 block about this pixel, of those that show the sky as it does.
+    // The mean of the 4x4 block about this pixel, of those that show the sky as it does, or something as
+    // far off: clouds don't run over the edge of what stands before them.
     let size = vec2i(textureDimensions(picture));
     let at = vec2i(floor(i.uv * vec2f(size) - 1.5));
     var sum = vec4f(0.0);
     var count = 0.0;
     for (var y = 0; y < 4; y++) {
         for (var x = 0; x < 4; x++) {
-            let a = textureLoad(picture, clamp(at + vec2i(x, y), vec2i(0), size - vec2i(1)), 0);
-            if (a.w < 1.5) {
+            let from_px = clamp(at + vec2i(x, y), vec2i(0), size - vec2i(1));
+            let a = textureLoad(picture, from_px, 0);
+            var alike = a.w < 1.5;
+            if (alike) {
+                let there = reach((vec2f(from_px) + 0.5) / vec2f(size));
+                alike = there.w == to.w && (to.w < 0.5 || abs(length(there.xyz) - far) < far * 0.1);
+            }
+            if (alike) {
                 sum += a;
                 count += 1.0;
             }

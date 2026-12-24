@@ -184,3 +184,87 @@ fn what_is_flat_to_the_eye_has_no_weather() {
     let storm = r.capture(&gpu, &plain(json!({"now": {"clouds": 1, "rain": 1}, "wet": 1})), &v, W, H).unwrap();
     assert_eq!(clear.as_raw(), storm.as_raw());
 }
+
+/// A plate on the ground, seen from above through `over` it.
+fn plate(weather: Value, over: Value) -> [f32; 3] {
+    let gpu = gpu().unwrap();
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(-6.0, 6.0, 1.0), Vec3::new(-6.0, 0.0, 0.0), 50.0);
+    at(&r.capture(&gpu, &yard(weather, json!({}), over), &v, W, H).unwrap(), (W / 2, H / 2))
+}
+
+#[test]
+fn no_snow_lies_under_water_and_rain_rings_on_glass() {
+    if gpu().is_none() {
+        return;
+    }
+    let pond = |ripples: f32| json!([{"op": "spawn", "components": {"Transform": {"translation": [-6, 1, 0]}, "WaterBody": {"size": [8, 8], "waves": {"height": 0}, "ripples": ripples, "caustics": 0, "foam": 0, "clarity": 30}}}]);
+    let (bare, snowy) = (plate(json!({"now": {}}), pond(0.0)), plate(json!({"now": {}, "lying": 1}), pond(0.0)));
+    assert!((0..3).all(|k| (bare[k] - snowy[k]).abs() < 3.0), "{bare:?} and {snowy:?}");
+    assert!(plate(json!({"now": {}, "lying": 1}), json!([]))[2] > bare[2] + 60.0);
+    let gpu = gpu().unwrap();
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(-6.0, 2.5, 3.0), Vec3::new(-6.0, 1.0, 0.0), 40.0);
+    let mut shot = |rain: f32, clock: f32| {
+        let w = yard(json!({"now": {"rain": rain}, "clock": clock}), json!({}), pond(0.0));
+        r.capture(&gpu, &w, &v, W, H).unwrap()
+    };
+    // Only the rings are there: the mist of the rain itself is the same everywhere, and its streaks few.
+    let (dry, wet) = (shot(0.0, 9.0), shot(1.0, 9.0));
+    wet.save(out_dir().join("weather_rings.png")).unwrap();
+    let rough = |i: &RgbaImage| {
+        (0..H - 1)
+            .flat_map(|y| (0..W).map(move |x| (x, y)))
+            .filter(|&(x, y)| i.get_pixel(x, y)[2].abs_diff(i.get_pixel(x, y + 1)[2]) > 6)
+            .count()
+    };
+    assert!(rough(&wet) > rough(&dry) + 300, "{} and {}", rough(&wet), rough(&dry));
+}
+
+#[test]
+fn the_weather_takes_no_lamp_its_shadow_and_far_roofs_still_shelter() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let lamps: Vec<Value> = (0..4)
+        .map(|i| json!({"op": "spawn", "components": {"Transform": {"translation": [i as f32 * 2.0 - 6.0, 2, -3]}, "Light": {"kind": "point", "intensity": 5, "range": 8}}}))
+        .collect();
+    let v = view();
+    r.capture(&gpu, &yard(json!({"now": {"clouds": 0}}), json!({}), json!(lamps)), &v, W, H).unwrap();
+    let clear = r.stats.lamp_shadow_passes;
+    let mut r = Renderer::new(&gpu);
+    r.capture(&gpu, &yard(json!({"now": {}, "lying": 1}), json!({}), json!(lamps)), &v, W, H).unwrap();
+    assert_eq!(r.stats.lamp_shadow_passes, clear + 2, "all of theirs, and the weather's two");
+
+    let hall = json!([{"op": "spawn", "components": {"Transform": {"translation": [0, 9, -100]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [60, 0.5, 100]}, "material": {"base_color": [0.3, 0.3, 0.3, 1]}}}}]);
+    let v = View::look_at(Vec3::new(0.0, 6.0, -20.0), Vec3::new(0.0, 0.0, -100.0), 30.0);
+    let mut shot = |lying: f32| {
+        let w = yard(json!({"now": {"clouds": 0}, "lying": lying}), json!({}), hall.clone());
+        at(&r.capture(&gpu, &w, &v, W, H).unwrap(), (W / 2, H / 2))
+    };
+    let (bare, snowy) = (shot(0.0), shot(1.0));
+    assert!((bare[0] - snowy[0]).abs() < 6.0, "{bare:?} and {snowy:?} eighty metres into the hall");
+}
+
+#[test]
+fn a_veil_of_cloud_doesnt_close_the_sky() {
+    let thick =
+        velay_core::Weather { now: velay_core::Conditions { clouds: 1.0, ..Default::default() }, ..Default::default() };
+    let thin = velay_core::Weather { cloud_density: 0.05, ..thick.clone() };
+    assert!(thick.overcast() > 0.98 && thin.overcast() < 0.5);
+}
+
+#[test]
+fn a_mirror_shows_the_weathers_sky() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(-6.0, 3.0, 6.0), Vec3::new(-6.0, 0.5, 0.0), 50.0);
+    let lake = json!([{"op": "spawn", "components": {"Transform": {"translation": [-6, 0.5, 0]}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [8, 8]}, "material": {"base_color": [0, 0, 0, 1]}}, "Reflection": {"strength": 1}}}]);
+    let mut shot = |clouds: f32| {
+        at(
+            &r.capture(&gpu, &yard(json!({"now": {"clouds": clouds}}), json!({}), lake.clone()), &v, W, H).unwrap(),
+            (W / 2, H / 2),
+        )
+    };
+    let (blue, grey) = (shot(0.0), shot(1.0));
+    assert!(blue[2] - blue[0] > 40.0 && grey[2] - grey[0] < 20.0, "{blue:?} and {grey:?}");
+}

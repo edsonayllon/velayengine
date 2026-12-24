@@ -6,7 +6,7 @@ use crate::motion::{Asked, Motion};
 use crate::post::{PostFx, PostParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
 use crate::rt::{SceneTlas, TraceParams, TracePass};
-use crate::shadow::{self, CASCADES, Cascades, LAMP_FACES, LAMP_SIZE, LampCaster, LampFace, SHADOW_SIZE};
+use crate::shadow::{self, CASCADES, Cascades, LAMP_FACES, LAMP_LAYERS, LAMP_SIZE, LampCaster, LampFace, SHADOW_SIZE};
 use crate::sky_image::{Sky, SkyMap};
 use crate::splat::Splats;
 use crate::ui::UiPass;
@@ -47,7 +47,7 @@ const RECT_SHADOW_DEG: f32 = 75.0;
 const MAX_FIGURES: usize = 8;
 /// Draw lists: the camera, one per shadow cascade, the mirrored view, the mirror surface, and
 /// the shadow catchers, then one per lamp shadow map.
-const PASSES: usize = LAMP_PASS + LAMP_FACES;
+const PASSES: usize = LAMP_PASS + LAMP_LAYERS;
 /// The draw list of the first lamp shadow map (`Scratch::lamp_faces`).
 const LAMP_PASS: usize = 4 + CASCADES;
 /// The draw list of the mirrored (planar reflection) view.
@@ -60,8 +60,9 @@ const CATCHER_PASS: usize = 3 + CASCADES;
 const CASCADE_STRIDE: u64 = 256;
 /// Below this many instances, culling on one thread beats spawning workers.
 const PARALLEL_CULL: usize = 16_384;
-/// How far off, in metres, a roof still keeps rain and snow from what is under it.
-const SHELTER_REACH: f32 = 40.0;
+/// How far off, in metres, a roof still keeps rain and snow from what is under it: in a fine map, and
+/// past that in a coarse one.
+const SHELTER_REACH: [f32; 2] = [40.0, 320.0];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -145,7 +146,7 @@ struct FrameUniform {
     /// far it has drifted
     sun_cookie: [f32; 4],
     /// Each lamp shadow map's view and projection.
-    lamp_vp: [[[f32; 4]; 4]; LAMP_FACES],
+    lamp_vp: [[[f32; 4]; 4]; LAMP_LAYERS],
     /// x how many baked reflections there are, y the first instance of the planar mirror's own
     /// mesh and z how many it has
     mirror_count: [u32; 4],
@@ -416,8 +417,9 @@ struct Scratch {
     /// This frame's lamp shadow maps, in the order of their layers.
     lamp_faces: Vec<LampFace>,
     joints: Vec<[f32; 16]>,
-    pass_indices: [Vec<u32>; PASSES],
-    pass_draws: [Vec<Draw>; PASSES],
+    /// The draw lists, `PASSES` of each.
+    pass_indices: Vec<Vec<u32>>,
+    pass_draws: Vec<Vec<Draw>>,
     parent_cache: FxHashMap<EntityId, Mat4>,
     /// This frame's figure lights, by slot (see [`MAX_FIGURES`]).
     figures: Vec<FigureLight>,
@@ -781,7 +783,7 @@ impl LeanKey {
     /// The world has weather (`velay_core::Weather`): wet, snow, the shade of clouds.
     const WEATHER: u16 = 8192;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
-    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 4079, out: None };
+    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 12271, out: None };
 
     /// The shader this is made from: samples, skinning and the target don't change its text.
     fn shader(self) -> LeanKey {
@@ -1443,7 +1445,7 @@ impl Renderer {
         });
         // One slot per cascade, one for the camera's view (the trace pass's depth), then one per
         // lamp shadow map.
-        let cascade_buf = uniform("cascades", CASCADE_STRIDE * (CASCADES + 1 + LAMP_FACES) as u64);
+        let cascade_buf = uniform("cascades", CASCADE_STRIDE * (CASCADES + 1 + LAMP_LAYERS) as u64);
 
         // Full size once a sun casts (`render`); until then a texel each, to bind.
         let (shadow_layers, shadow_array) = shadow_maps(device, 1);
@@ -1518,7 +1520,11 @@ impl Renderer {
             shadow_array,
             shadow_sampler,
             targets: None,
-            scratch: Scratch::default(),
+            scratch: Scratch {
+                pass_indices: std::iter::repeat_with(Vec::new).take(PASSES).collect(),
+                pass_draws: std::iter::repeat_with(Vec::new).take(PASSES).collect(),
+                ..Default::default()
+            },
             belt: wgpu::util::StagingBelt::new(device.clone(), 1 << 20),
             splats: Splats::new(device, HDR_FORMAT, DEPTH_FORMAT, DEFAULT_SAMPLES),
             stats: FrameStats::default(),
@@ -2676,7 +2682,7 @@ impl Renderer {
             sky_image: [0.0; 4],
             sun_cookie: [0.0; 4],
             sky_sh: [[0.0; 4]; 9],
-            lamp_vp: [Mat4::IDENTITY.to_cols_array_2d(); LAMP_FACES],
+            lamp_vp: [Mat4::IDENTITY.to_cols_array_2d(); LAMP_LAYERS],
             mirror_count: [0; 4],
             mirrors: [GpuMirror::default(); MAX_MIRRORS],
             weather: WeatherUniform::default(),
@@ -2711,7 +2717,7 @@ impl Renderer {
             frame.mirror_count[0] = mirrors.len() as u32;
             frame.mirrors[..mirrors.len()].copy_from_slice(&mirrors);
         }
-        // Whether a lamp casts shadows, and which of the lamps' maps is the weather's.
+        // Whether a lamp casts shadows, and which of the lamps' maps is the first of the weather's two.
         let lamp_shadows;
         let mut shelter: Option<usize> = None;
         let mut cascades: Option<Cascades> = None;
@@ -2866,9 +2872,6 @@ impl Renderer {
             let mut casting: Vec<usize> = (0..n).filter(|&i| lamps[i].1.1).collect();
             casting.sort_by(|&a, &b| lamps[b].0.total_cmp(&lamps[a].0).then(a.cmp(&b)));
             casting.truncate(env.lamp_shadows as usize);
-            // One is kept for what the sky lets fall.
-            let falls = weather.as_ref().is_some_and(|w| w.falls());
-            let room = LAMP_FACES - falls as usize;
             // Handed out in the lamps' own order, so a map keeps its light while the view turns.
             casting.sort_unstable();
             for i in casting {
@@ -2878,7 +2881,7 @@ impl Renderer {
                     (Vec3::new(g.dir_cos[0], g.dir_cos[1], g.dir_cos[2]), g.dir_cos[3].clamp(-1.0, 1.0).acos())
                 });
                 let first = self.scratch.lamp_faces.len();
-                if first + if spot.is_some() { 1 } else { 6 } > room {
+                if first + if spot.is_some() { 1 } else { 6 } > LAMP_FACES {
                     continue;
                 }
                 let (faces, texel) = shadow::lamp_faces(pos, g.pos_range[3], spot, lamps[i].1.2);
@@ -2889,12 +2892,13 @@ impl Renderer {
                 self.scratch.lamp_faces.extend(faces);
             }
             lamp_shadows = !self.scratch.lamp_faces.is_empty();
-            if falls {
-                let k = self.scratch.lamp_faces.len();
-                let face = shadow::overhead(eye, SHELTER_REACH);
-                frame.lamp_vp[k] = face.view_proj.to_cols_array_2d();
-                self.scratch.lamp_faces.push(face);
-                shelter = Some(k);
+            if weather.as_ref().is_some_and(|w| w.falls()) {
+                shelter = Some(self.scratch.lamp_faces.len());
+                for reach in SHELTER_REACH {
+                    let face = shadow::overhead(eye, reach);
+                    frame.lamp_vp[self.scratch.lamp_faces.len()] = face.view_proj.to_cols_array_2d();
+                    self.scratch.lamp_faces.push(face);
+                }
             }
             frame.counts[0] = n as u32;
             // Which point and spot lights reach each instance, as bits: a surface is lit only by
@@ -3231,6 +3235,13 @@ impl Renderer {
             let pass = self.water.insert(pass);
             let seen = crate::water::WaterView { eye: view.eye, near: view.near, far: view.far };
             pass.take(device, &gpu.queue, &waters, &seen);
+            if weather.is_some() {
+                // (No snow lies on the bottom of a lake.)
+                frame.weather.under(pass.footprints());
+                if let Some((mf, _)) = &mut mirror_frame {
+                    mf.weather = frame.weather;
+                }
+            }
             pass.prepare(device, wet_parts, &self.frame_layout, |own| water_shader(&self.kit, wet_parts, own));
             if !self.splats.is_empty() {
                 self.splats.prepare_over_water(device);
@@ -3312,7 +3323,7 @@ impl Renderer {
             }
         }
         if self.scratch.lamp_faces.len() > self.lamp_maps.layers.len() {
-            self.lamp_maps = LampMaps::new(device, self.scratch.lamp_faces.len().next_multiple_of(6).min(LAMP_FACES));
+            self.lamp_maps = LampMaps::new(device, self.scratch.lamp_faces.len().next_multiple_of(6).min(LAMP_LAYERS));
             self.frame_bg = None;
         }
         self.reserve_buffers(device, index_total);

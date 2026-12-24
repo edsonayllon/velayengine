@@ -44,7 +44,8 @@ pub struct Weather {
     pub cloud_depth: f32,
     /// How wide a cloud and the gap beside it are, in metres.
     pub cloud_breadth: f32,
-    /// How thick they are to light: 1 (default) is a white heap with a grey underside, 0.2 a veil.
+    /// How thick they are to light: 1 (default) is a white heap with a grey underside, 0.05 a veil the
+    /// sun shines through.
     #[serde(skip_serializing_if = "is_one")]
     pub cloud_density: f32,
     /// How many seconds a downpour takes to soak the ground, or heavy snow to cover it. Drying, and
@@ -149,7 +150,12 @@ impl Weather {
     /// How closed the sky is, 0 (open: the sun is only hidden by one cloud at a time) to 1 (all grey).
     pub fn overcast(&self) -> f32 {
         let c = ((self.now.clouds - 0.55) / 0.4).clamp(0.0, 1.0);
-        c * c * (3.0 - 2.0 * c)
+        c * c * (3.0 - 2.0 * c) * self.opacity()
+    }
+
+    /// How much light a cloud keeps back, 0 to 1: by how thick and how tall it is.
+    pub fn opacity(&self) -> f32 {
+        1.0 - (-0.011 * self.cloud_density.max(0.0) * self.cloud_depth.max(0.0)).exp()
     }
 
     /// How fast the wind near the ground carries rain, snow and clouds, in metres a second along x

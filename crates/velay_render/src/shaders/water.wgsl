@@ -330,15 +330,16 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
         // The waves between the shortest of the square's and the ripples.
         small += vec3f(ripple_field(i.rest * 0.19 + 3.1, b.at.w).xy * 2.0 * clamp(1.5 - cell * 0.75, 0.0, 1.0), 0.0);
     }
+    var rings = vec2f(0.0);
     // <if weather>
     if (frame.weather.z > 0.0) {
         let near = 1.0 - smoothstep(10.0, 30.0, distance(i.world_pos, frame.camera_pos.xyz));
-        small += vec3f(rain_rings(i.world_pos.xz, frame.weather.z) * near * open_to_sky(i.world_pos) * 0.6 / max(b.sea.z, 0.1), 0.0);
+        rings = rain_rings(i.world_pos.xz, frame.weather.z) * near * open_to_sky(i.world_pos) * 0.4;
     }
     // </if weather>
     // Ripples finer than a pixel are felt as roughness.
     let fine = clamp(1.0 - cell * 4.0, 0.0, 1.0);
-    let slope = w.slope / max(w.fold, 0.35) + small.xy * b.sea.z * fine;
+    let slope = w.slope / max(w.fold, 0.35) + small.xy * b.sea.z * fine + rings;
     var n = normalize(vec3f(-slope.x, 1.0, -slope.y));
     let rough = 0.05 + (0.06 + 0.1 * b.sea.z) * (1.0 - fine);
     let sunny = sunny_at(p + vec3f(0.0, 0.02, 0.0), px);

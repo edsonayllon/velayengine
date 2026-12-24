@@ -2,9 +2,9 @@
 //! lightning strikes.
 
 use crate::events::emit;
-use crate::util::sorted;
+use crate::util::{sorted, world_pose};
 use serde_json::json;
-use velay_core::{Environment, Time, Transform, Weather, World};
+use velay_core::{Environment, Parent, Time, Transform, Weather, World};
 
 /// Metres sound goes in a second.
 const SOUND: f32 = 340.0;
@@ -60,7 +60,11 @@ pub fn weather(world: &mut World) {
         if w.now.lightning > 0.0 && roll.at(0) < w.now.lightning / 60.0 * dt {
             let distance = STRIKES.0 + (STRIKES.1 - STRIKES.0) * roll.at(1);
             let (z, x) = (roll.at(2) * std::f32::consts::TAU).sin_cos();
-            let from = world.get::<Transform>(e).map_or([0.0; 2], |t| [t.translation.x, t.translation.z]);
+            let from = {
+                let (transforms, parents) = (world.view::<Transform>(), world.view::<Parent>());
+                let at = world_pose(&transforms, &parents, e).translation;
+                [at.x, at.z]
+            };
             w.strike = [from[0] + x * distance, from[1] + z * distance];
             w.flash = 1.0;
             w.thunder.push(distance / SOUND);
