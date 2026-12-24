@@ -262,6 +262,23 @@ fn reflection_bake_writes_what_each_probe_sees() {
         ("assets/reflections/hall.mirror", "assets/reflections/attic.mirror")
     );
     assert!(dir.join("assets/reflections/hall.mirror").exists());
+    // Names that lose their letters on the way to a file still get a file each.
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            {"op": "spawn", "name": "厨房", "components": probe(20.0)},
+            {"op": "spawn", "name": "客厅", "components": probe(30.0)}
+        ]}),
+    )
+    .unwrap();
+    e.call("reflection.bake", json!({})).unwrap();
+    assert_ne!(asset("厨房"), asset("客厅"));
+    // A room with a part missing isn't baked as if it had none.
+    let lost = json!({"Transform": {}, "MeshRenderer": {"mesh": {"asset": "assets/lost.glb"}}});
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "lost", "components": lost}]})).unwrap();
+    let err = e.call("reflection.bake", json!({"entity": "attic"})).unwrap_err();
+    assert!(format!("{err:#}").contains("assets/lost.glb"), "{err:#}");
+    e.call("world.apply_ops", json!({"ops": [{"op": "despawn", "entity": "lost"}]})).unwrap();
     let bad = e.call("world.apply_ops", json!({"ops": [{"op": "patch", "entity": "hall", "component": "ReflectionProbe", "value": {"size": [4, 0, 4]}}]}));
     bad.unwrap();
     let err = e.call("reflection.bake", json!({"entity": "hall"})).unwrap_err();

@@ -1003,6 +1003,8 @@ pub struct Renderer {
     probes: crate::probes::ProbeMaps,
     /// Reflections of what is on the screen, made with the first frame that has them.
     glance: Option<crate::glance::Glance>,
+    /// Shadow catchers and silhouettes, over what that gathers ([`cover_pipeline`]).
+    glance_covers: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     /// The baked reflections in use (`ReflectionProbe`).
     pub(crate) mirrors: crate::mirrors::Mirrors,
     /// The lit scene of a still view, kept for the frames that would draw it again.
@@ -1198,6 +1200,14 @@ impl Renderer {
         // With ray queries the scene shader traces (rt.wgsl, which needs the extension enabled
         // at the top of the module); without, the same calls resolve to stubs.
         let ray_tracing = gpu.ray_tracing();
+        // A simulator's GPU has no cube array textures: there every part of the shader for baked
+        // reflections is left out, or none of it would build.
+        let cube_arrays =
+            gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES);
+        let mut all = LeanKey::ALL;
+        if !cube_arrays {
+            all.frame &= !LeanKey::MIRRORS;
+        }
         let (enable, rt_source) = if ray_tracing {
             ("enable wgpu_ray_query;\n", concat!(include_str!("shaders/rt_core.wgsl"), include_str!("shaders/rt.wgsl")))
         } else {
@@ -1206,7 +1216,7 @@ impl Renderer {
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{enable}{common}\n{}\n{rt_source}", scene_variant(scene_source, LeanKey::ALL)).into(),
+                format!("{enable}{common}\n{}\n{rt_source}", scene_variant(scene_source, all)).into(),
             ),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1338,7 +1348,7 @@ impl Renderer {
             });
         }
         // Rooms as their polished surfaces mirror them.
-        frame_entries.push(wgpu::BindGroupLayoutEntry {
+        let mirror_entry = wgpu::BindGroupLayoutEntry {
             binding: 20,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
@@ -1347,7 +1357,8 @@ impl Renderer {
                 multisampled: false,
             },
             count: None,
-        });
+        };
+        frame_entries.extend(cube_arrays.then_some(mirror_entry));
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
             entries: &frame_entries,
@@ -1478,8 +1489,9 @@ impl Renderer {
             lamp_maps: LampMaps::new(device, 0),
             scene_only: false,
             probes: crate::probes::ProbeMaps::new(device, &gpu.queue),
-            mirrors: crate::mirrors::Mirrors::new(device),
+            mirrors: crate::mirrors::Mirrors::new(device, cube_arrays),
             glance: None,
+            glance_covers: None,
             still: Still::default(),
             mist: None,
             still_on: true,
@@ -1790,6 +1802,13 @@ impl Renderer {
             let glance =
                 self.glance.get_or_insert_with(|| crate::glance::Glance::new(device, HDR_FORMAT, DEPTH_FORMAT));
             glance.resize(device, (w, h));
+            let kit = &self.kit;
+            self.glance_covers.get_or_insert_with(|| {
+                (
+                    cover_pipeline(device, kit, "fs_catcher_over", None),
+                    cover_pipeline(device, kit, "fs_silhouette_over", Some(wgpu::Face::Back)),
+                )
+            });
         }
         if wants.shafts {
             let shafts = self.shafts.get_or_insert_with(|| crate::shafts::Shafts::new(device, HDR_FORMAT, samples > 1));
@@ -3119,8 +3138,9 @@ impl Renderer {
                 0
             });
         // What the gathering pass has no use for: lights, and how the finished colour is written.
-        let gathering =
-            features & (LeanKey::PROBES | LeanKey::MIRRORS | LeanKey::PAINTED | LeanKey::SKY) | LeanKey::GATHER;
+        let gathering = features
+            & (LeanKey::PROBES | LeanKey::FIGURES | LeanKey::MIRRORS | LeanKey::PAINTED | LeanKey::SKY)
+            | LeanKey::GATHER;
         let passes = [
             (0, self.samples, out, features),
             (REFLECT_PASS, mirror_samples, None, features & !LeanKey::DIRECT),
@@ -3886,32 +3906,12 @@ impl Renderer {
             }
         }
 
-        // ----- contact shadows between assets -----
-        if ssao_on
-            && !reuse
-            && let Some(ssao) = &self.ssao
-        {
-            let proj = view.proj_matrix(aspect);
-            ssao.run(
-                &gpu.queue,
-                &mut enc,
-                &targets.hdr_resolve,
-                &crate::ssao::SsaoParams {
-                    p00: proj.x_axis.x,
-                    p11: proj.y_axis.y,
-                    near: view.near,
-                    far: view.far,
-                    radius: env.ssao_radius,
-                    strength: env.ssao,
-                },
-                &self.timer,
-            );
-        }
-
         // ----- polished surfaces mirror what is on the screen -----
+        // (Before the contact shadows, which darken a reflection as they do the light it takes the
+        // place of.)
         if glancing
             && !reuse
-            && let Some(glance) = &self.glance
+            && let (Some(glance), Some(covers)) = (&self.glance, &self.glance_covers)
         {
             let at = crate::glance::GlanceView {
                 view_proj,
@@ -3941,7 +3941,46 @@ impl Renderer {
                     }
                     draw_bucket(pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
                 }
+                // What the main pass lays over them hides their reflections by as much.
+                let laid = [(&covers.0, &s.catcher_parts), (&covers.1, &s.silhouette_parts)];
+                let mut at = pass_base[CATCHER_PASS];
+                for (pipeline, parts) in laid {
+                    if !parts.is_empty() {
+                        pass.set_pipeline(pipeline);
+                    }
+                    for &(model, part, _) in parts {
+                        let model = res.model(model);
+                        let part = &model.parts[part as usize];
+                        pass.set_vertex_buffer(0, model.vertices.slice(..));
+                        pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        let indices = part.first_index..part.first_index + part.index_count;
+                        pass.draw_indexed(indices, part.base_vertex, at..at + 1);
+                        at += 1;
+                    }
+                }
             });
+        }
+
+        // ----- contact shadows between assets -----
+        if ssao_on
+            && !reuse
+            && let Some(ssao) = &self.ssao
+        {
+            let proj = view.proj_matrix(aspect);
+            ssao.run(
+                &gpu.queue,
+                &mut enc,
+                &targets.hdr_resolve,
+                &crate::ssao::SsaoParams {
+                    p00: proj.x_axis.x,
+                    p11: proj.y_axis.y,
+                    near: view.near,
+                    far: view.far,
+                    radius: env.ssao_radius,
+                    strength: env.ssao,
+                },
+                &self.timer,
+            );
         }
 
         // ----- the sun in the air -----
@@ -4456,10 +4495,9 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(view),
                 });
             }
-            entries.push(wgpu::BindGroupEntry {
-                binding: 20,
-                resource: wgpu::BindingResource::TextureView(&self.mirrors.view),
-            });
+            if let Some(view) = &self.mirrors.view {
+                entries.push(wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(view) });
+            }
             for (binding, view) in [(18, &self.masks.view), (19, &self.area_tables)] {
                 entries.push(wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) });
             }
@@ -4656,6 +4694,12 @@ impl Renderer {
         if let Some(m) = &mut self.motion {
             m.cut();
         }
+    }
+
+    /// Whether bones bend any part of a mesh.
+    pub(crate) fn is_skinned(&mut self, gpu: &Gpu, mesh: &MeshSource) -> bool {
+        let id = self.res.model_for(&gpu.device, &gpu.queue, mesh);
+        id.is_some_and(|id| self.res.model(id).parts.iter().any(|p| p.skinned))
     }
 
     /// The light of `world` as seen from `view`, before any lens, exposure or tone curve, on a
@@ -5070,6 +5114,59 @@ fn lean_pipeline(
     })
 }
 
+/// Draws what lies over a polished surface (a shadow catcher, a silhouette) into the gathered
+/// reflections, whose weights it lowers by as much as it covers.
+fn cover_pipeline(
+    device: &wgpu::Device,
+    kit: &PipelineKit,
+    entry: &str,
+    cull_mode: Option<wgpu::Face>,
+) -> wgpu::RenderPipeline {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+    };
+    let under = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    let mut targets = crate::glance::GATHERED
+        .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }));
+    if let Some(weight) = &mut targets[1] {
+        weight.blend = Some(wgpu::BlendState { color: under, alpha: under });
+        weight.write_mask = wgpu::ColorWrites::ALL;
+    }
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&kit.frame_pl),
+        vertex: wgpu::VertexState {
+            module: &kit.scene_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(vertex_layout)],
+            compilation_options: Default::default(),
+        },
+        primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &kit.scene_shader,
+            entry_point: Some(entry),
+            targets: &targets,
+            compilation_options: Default::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// The scene shader for one variant: of each part named in the source's marks, either what is
 /// between its `// <if name>` and `// </if name>` (a variant that has the part) or what is
 /// between its `// <unless name>` and `// </unless name>` (one that doesn't) is left out.
@@ -5420,7 +5517,7 @@ mod variant_tests {
         for (enable, tail) in &tails {
             for bits in 0..256u16 {
                 let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
-                let made = on(1, LeanKey::GATHER) | on(2, LeanKey::SURFACE) | on(4, LeanKey::PROBES);
+                let made = on(1, LeanKey::GATHER | LeanKey::FIGURES) | on(2, LeanKey::SURFACE) | on(4, LeanKey::PROBES);
                 let mirrors = if bits & 129 == 0 { LeanKey::MIRRORS } else { on(128, LeanKey::MIRRORS) };
                 let frame = made | mirrors | on(8, LeanKey::PAINTED) | on(16, LeanKey::SKY);
                 let key = LeanKey { cut: bits & 32 != 0, maps: bits & 64 != 0, frame, ..LeanKey::ALL };

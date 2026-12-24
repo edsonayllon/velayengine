@@ -204,3 +204,71 @@ fn every_other_way_of_drawing_still_works_with_it() {
     };
     assert_eq!(r.capture(&gpu, &pool(1.0), &v, W, H).unwrap(), r.capture(&gpu, &pool(0.0), &v, W, H).unwrap());
 }
+
+/// Whatever darkens or covers a reflection does so to the one that takes its place as well.
+#[test]
+fn what_dims_or_covers_a_reflection_goes_for_the_screens_too() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = view();
+    // A black block, whose reflection takes light away: none may go further than none left.
+    let shot = |r: &mut Renderer, on: f32, extra: Value, change: &dyn Fn(&mut Environment)| {
+        let mut w = floor(on, steel(0.03));
+        let ops: Vec<Op> = serde_json::from_value(extra).unwrap();
+        apply_batch(&mut w, &ops).unwrap();
+        let e = w.find("env").unwrap();
+        let mut n = w.get::<Environment>(e).unwrap();
+        change(&mut n);
+        w.insert(e, n);
+        r.capture(&gpu, &w, &v, W, H).unwrap()
+    };
+    let light = |img: &RgbaImage, x: u32, y: u32| (img.get_pixel(x, y)[2] as f32 / 255.0).powf(2.2);
+    let grey = json!([{"op": "patch", "entity": "block", "component": "MeshRenderer", "value": {"material": {"base_color": [0, 0, 0, 1], "emissive": [0.02, 0.02, 0.04]}}}]);
+    // Contact shadows: as much of the light goes with it as without.
+    let ao = |e: &mut Environment| (e.ssao, e.ssao_radius) = (1.0, 0.6);
+    let (plain, dimmed) = (shot(&mut r, 1.0, grey.clone(), &|_| ()), shot(&mut r, 1.0, grey.clone(), &ao));
+    let (bare, bare_dimmed) = (shot(&mut r, 0.0, grey.clone(), &|_| ()), shot(&mut r, 0.0, grey.clone(), &ao));
+    let (px, _) = mirrored(&v, Vec3::new(0.0, 0.1, -0.5));
+    let mut darkened = 0;
+    for y in mirrored(&v, Vec3::new(0.0, 0.05, -0.5)).1..mirrored(&v, Vec3::new(0.0, 0.5, -0.5)).1 {
+        let kept = light(&bare_dimmed, px, y) / light(&bare, px, y);
+        darkened += (kept < 0.93) as u32;
+        let want = light(&plain, px, y) * kept;
+        assert!((light(&dimmed, px, y) - want).abs() < 0.004, "row {y}: {} for {want}", light(&dimmed, px, y));
+    }
+    assert!(darkened >= 2, "the block has a contact shadow");
+    // An opaque hand held up in front of the reflection hides it.
+    let hand = |on: &mut Renderer, k: f32| {
+        shot(
+            on,
+            k,
+            json!([{"op": "spawn", "components": {"Transform": {"translation": [0, 0.3, 1.5]},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [0.6, 0.6, 0.1]}, "material": {"base_color": [0, 1, 0, 1], "silhouette": {"fill": [0, 0.5, 0, 1]}}}}}]),
+            &|_| (),
+        )
+    };
+    let (with, without) = (hand(&mut r, 1.0), hand(&mut r, 0.0));
+    with.save(out_dir().join("glance_hand.png")).unwrap();
+    let (hx, hy) = on_screen(&v, Vec3::new(0.0, 0.3, 1.55));
+    assert_eq!(with.get_pixel(hx, hy), without.get_pixel(hx, hy));
+    // So does the air, where there is enough of it.
+    let thick = |e: &mut Environment| {
+        e.atmosphere = Some(serde_json::from_value(json!({"aerial": 1000000.0})).unwrap());
+    };
+    let (with, without) = (shot(&mut r, 1.0, json!([]), &thick), shot(&mut r, 0.0, json!([]), &thick));
+    let (px, py) = mirrored(&v, Vec3::new(0.0, 0.5, -0.5));
+    assert!((red(&with, px, py) - red(&without, px, py)).abs() < 4);
+    // A figure under its own lights mirrors less of the sky, and has less of it to give up.
+    let figure = |r: &mut Renderer, k: f32| {
+        shot(
+            r,
+            k,
+            json!([{"op": "set", "entity": "floor", "component": "FigureLight", "value": {"key": 0, "rim": 0, "fill": 0.2}},
+            {"op": "patch", "entity": "block", "component": "MeshRenderer", "value": {"material": {"base_color": [0, 0, 0, 1], "emissive": [0, 0, 0.1]}}}]),
+            &|_| (),
+        )
+    };
+    let (px, py) = mirrored(&v, Vec3::new(0.0, 0.5, -0.5));
+    let c = *figure(&mut r, 1.0).get_pixel(px, py);
+    assert!(c[2] > 40, "the block's dim blue, not black: {c:?}");
+}

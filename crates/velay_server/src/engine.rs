@@ -1383,7 +1383,13 @@ impl Engine {
         if let Some(b) = t.session.as_ref().or(t.branch.as_ref()) {
             name = format!("{name}-{b}");
         }
-        let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let mut file: String =
+            name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' }).collect();
+        if file != name {
+            // Another's name may come out the same once its spaces or its letters are gone.
+            file = format!("{file}-{}", entity.0);
+        }
+        let name = file;
         let asset = format!("assets/{folder}/{name}.{ending}");
         let file = root.join(&asset);
         std::fs::create_dir_all(file.parent().unwrap())?;
@@ -1446,7 +1452,13 @@ impl Engine {
         for (e, probe) in probes {
             let t0 = Instant::now();
             let at = places.get(&e).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
-            let bytes = gpu.bake_reflection(world.clone(), probe, at)?.to_bytes();
+            let (cube, skipped) = gpu.bake_reflection(world.clone(), probe, at)?;
+            let bytes = cube.to_bytes();
+            for name in skipped.into_iter().map(|e| world.name(e).map_or_else(|| e.0.to_string(), String::from)) {
+                if !left_out.contains(&name) {
+                    left_out.push(name);
+                }
+            }
             let asset = self.keep_bake(&p, &t, &world, e, ("reflections", "mirror"), "ReflectionProbe", &bytes)?;
             baked.push(json!({
                 "entity": world.name(e).map_or_else(|| json!(e.0), |n| json!(n)), "asset": asset, "bytes": bytes.len(),

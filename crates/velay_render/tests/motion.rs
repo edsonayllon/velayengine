@@ -436,7 +436,7 @@ fn a_body_swapped_for_another_and_a_cut_out_laid_from_three_sides_keep_their_sha
 fn light_too_bright_to_store_leaves_nothing_behind() {
     let Some(gpu) = gpu() else { return };
     let mut r = Renderer::new(&gpu);
-    let (screen, v) = (Screen::new(&gpu), camera());
+    let (screen, v) = (Screen::new(&gpu, W, H), camera());
     let mut w = fence(json!({"temporal": {}, "motion_blur": 0.5}));
     let ball = w.find("ball").unwrap();
     // Past what a half float holds, the ball's colour is stored as infinity.

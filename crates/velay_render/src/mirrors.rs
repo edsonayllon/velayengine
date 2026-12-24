@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Quat, Vec3};
 use std::path::Path;
-use velay_core::{EntityId, Environment, ParticleEmitter, ReflectionProbe, Transform, World};
+use velay_core::{EntityId, Environment, MeshRenderer, ParticleEmitter, ReflectionProbe, World, global_transforms};
 
 const MAGIC: &[u8; 8] = b"VMIRROR1";
 /// Face size of the sharpest level, in texels.
@@ -49,8 +49,15 @@ fn from_half(h: u16) -> f32 {
     let (e, m) = (((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     match e {
         0 => sign * m * 5.960_464_5e-8,
-        // Not a number, or endless: a broken pixel would spread over every blurred level.
-        31 => 0.0,
+        // Too bright for a half (the sun in polished metal) is as bright as one goes. A pixel that is
+        // no number would spread over every blurred level.
+        31 => {
+            if m == 0.0 {
+                sign * 65504.0
+            } else {
+                0.0
+            }
+        }
         _ => sign * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
     }
 }
@@ -180,16 +187,29 @@ fn box_of(probe: &ReflectionProbe, at: Vec3) -> Result<(Vec3, Vec3)> {
 impl Renderer {
     /// Bakes what `probe`, standing at `at`, sees of `world`: its meshes, lights and sky. What
     /// shouldn't be mirrored where it stands now (things that move) is for the caller to take
-    /// out of `world` first. What is baked already plays no part, so baking again gives the same.
+    /// out of `world` first; skinned meshes, silhouettes and shadow catchers are left out here, and
+    /// the meshes among them returned. What is baked already plays no part, so baking again gives the same.
     pub fn bake_reflection(
         &mut self,
         gpu: &Gpu,
         world: &World,
         probe: &ReflectionProbe,
         at: Vec3,
-    ) -> Result<MirrorCube> {
+    ) -> Result<(MirrorCube, Vec<EntityId>)> {
         let (min, max) = box_of(probe, at)?;
+        if !self.mirrors.can_draw() {
+            bail!("this GPU has no cube array textures, which baked reflections need");
+        }
         let mut world = world.clone();
+        let mut left_out = Vec::new();
+        for (e, r) in world.view::<MeshRenderer>().iter() {
+            if r.material.shadow_catcher > 0.0 || r.material.silhouette.is_some() || self.is_skinned(gpu, &r.mesh) {
+                left_out.push(e);
+            }
+        }
+        for &e in &left_out {
+            world.remove::<MeshRenderer>(e);
+        }
         let all = |w: &World| -> Vec<EntityId> { w.view::<ReflectionProbe>().iter().map(|(e, _)| e).collect() };
         for e in all(&world) {
             world.remove::<ReflectionProbe>(e);
@@ -210,6 +230,8 @@ impl Renderer {
                 screen_reflections: 0.0,
                 light_shafts: 0.0,
                 passthrough: false,
+                // It drifts, and lies over the mirroring surface as it is.
+                mist: None,
                 ..v
             };
             world.insert(e, plain);
@@ -220,7 +242,7 @@ impl Renderer {
         self.mirrors.show(&gpu.device, &gpu.queue, Some(&first));
         let second = self.six_sides(gpu, &world, at);
         self.mirrors.show(&gpu.device, &gpu.queue, None);
-        Ok(MirrorCube { at, min, max, texels: blurred(second?) })
+        Ok((MirrorCube { at, min, max, texels: blurred(second?) }, left_out))
     }
 
     /// `world`'s light on each face of a cube around `at`.
@@ -240,6 +262,10 @@ impl Renderer {
             view.near = 0.02;
             let n = SIZE * FINER;
             let lit = self.scene_light(gpu, world, &view, n)?;
+            if self.stats.missing_meshes > 0 {
+                let missing = self.stats.missing_meshes;
+                bail!("{missing} meshes of the room can't be read: {}", self.asset_errors().join("; "));
+            }
             out.extend((0..SIZE * SIZE).map(|i| {
                 let (x, y) = (SIZE - 1 - i % SIZE, i / SIZE);
                 let mut sum = Vec3::ZERO;
@@ -281,7 +307,8 @@ struct Slot {
 
 /// The baked reflections in use, on the GPU.
 pub(crate) struct Mirrors {
-    pub view: wgpu::TextureView,
+    /// `None` on a GPU without cube array textures (a simulator's), which goes without them.
+    pub view: Option<wgpu::TextureView>,
     /// `None` until a world has one: `view` is then a stand-in of one texel a face.
     texture: Option<wgpu::Texture>,
     slots: [Slot; MAX_MIRRORS],
@@ -313,15 +340,19 @@ fn cubes(device: &wgpu::Device, size: u32, count: u32, levels: u32) -> (wgpu::Te
 }
 
 impl Mirrors {
-    pub fn new(device: &wgpu::Device) -> Mirrors {
+    pub fn new(device: &wgpu::Device, can_draw: bool) -> Mirrors {
         Mirrors {
-            view: cubes(device, 1, 1, 1).1,
+            view: can_draw.then(|| cubes(device, 1, 1, 1).1),
             texture: None,
             slots: Default::default(),
             only: None,
             remade: false,
             epoch: 0,
         }
+    }
+
+    pub fn can_draw(&self) -> bool {
+        self.view.is_some()
     }
 
     pub fn errors(&self) -> impl Iterator<Item = String> + '_ {
@@ -338,12 +369,17 @@ impl Mirrors {
         world: &World,
         eye: Vec3,
     ) -> (Vec<GpuMirror>, bool) {
+        if !self.can_draw() {
+            return (Vec::new(), false);
+        }
         let probes = world.view::<ReflectionProbe>();
+        // (Most worlds have none, and needn't pay for this.)
+        let places = if probes.is_empty() { Default::default() } else { global_transforms(world) };
         let mut near: Vec<(f32, EntityId, &ReflectionProbe)> = probes
             .iter()
             .filter(|(_, p)| !p.asset.is_empty() && p.intensity > 0.0)
             .map(|(e, p)| {
-                let c = world.get::<Transform>(e).map_or(Vec3::ZERO, |t| t.translation);
+                let c = places.get(&e).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
                 let past = ((eye - c).abs() - Vec3::from_array(p.size) * 0.5).max(Vec3::ZERO);
                 (past.length_squared(), e, p)
             })
@@ -378,7 +414,7 @@ impl Mirrors {
     fn make(&mut self, device: &wgpu::Device) {
         if self.texture.is_none() {
             let (texture, view) = cubes(device, SIZE, MAX_MIRRORS as u32, LEVELS);
-            (self.texture, self.view, self.remade) = (Some(texture), view, true);
+            (self.texture, self.view, self.remade) = (Some(texture), Some(view), true);
         }
     }
 
@@ -451,6 +487,11 @@ pub(crate) fn read_halves(gpu: &Gpu, tex: &wgpu::Texture, size: u32) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_brightest_light_is_kept_and_a_broken_pixel_is_not() {
+        assert_eq!((from_half(0x7c00), from_half(0x7e00)), (65504.0, 0.0));
+    }
 
     #[test]
     fn faces_and_directions_agree() {

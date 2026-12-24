@@ -104,7 +104,9 @@ struct Frame {
 @group(0) @binding(19) var area_tables: texture_2d_array<f32>;
 const ENV_LEVELS: f32 = 6.0;
 // Material maps (glTF conventions). The water pass binds only 0 and 1 (the mirrored view).
+// <if mirrors>
 @group(0) @binding(20) var mirror_cubes: texture_cube_array<f32>;
+// </if mirrors>
 
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
@@ -240,11 +242,16 @@ fn sky_light(n: vec3f) -> vec3f {
 }
 
 // `color` seen from the eye through the air between: what is far away pales into the sky behind it.
+// The share of a colour that comes through `len` metres of air and haze, at sea level (as `Air` in
+// velay_core has them).
+fn air_share(len: f32) -> vec3f {
+    return exp(-vec3f(1.02e-5, 1.8e-5, 3.75e-5) * len * frame.sky_image.w);
+}
+
 fn through_air(color: vec3f, world_pos: vec3f) -> vec3f {
     let way = world_pos - frame.camera_pos.xyz;
     let len = length(way);
-    // Air and haze a metre at sea level, as `Air` in velay_core has them.
-    let seen = exp(-vec3f(1.02e-5, 1.8e-5, 3.75e-5) * len * frame.sky_image.w);
+    let seen = air_share(len);
     let dir = way / max(len, 1e-4);
     // The sky low in that direction, softly.
     let behind = normalize(vec3f(dir.x, max(dir.y, 0.03), dir.z));
@@ -1546,6 +1553,12 @@ fn fs_main(i: VsOut) -> Gathered {
     if (i.inst - frame.mirror_count.y < frame.mirror_count.z) {
         g.weight = vec4f(0.0);
     }
+    // As much of it as the air between lets through (`through_air`, the fog).
+    // <if sky>
+    if (frame.sky_image.w > 0.0) {
+        g.weight = vec4f(g.weight.rgb * air_share(distance(i.world_pos, frame.camera_pos.xyz)), 1.0);
+    }
+    // </if sky>
     if (frame.ground.w > 0.0) {
         g.weight = vec4f(g.weight.rgb * exp(-frame.ground.w * fog_to(i.world_pos)), 1.0);
     }
@@ -1715,6 +1728,16 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
 // outline (veins, width in veins_shape.x) where the surface turns away. Premultiplied.
 @fragment
 fn fs_silhouette(i: VsOut) -> @location(0) vec4f {
+    return silhouette(i);
+}
+
+// The same laid over the gathered weights (glance.rs): what it covers sends less of its reflection on.
+@fragment
+fn fs_silhouette_over(i: VsOut) -> @location(1) vec4f {
+    return silhouette(i);
+}
+
+fn silhouette(i: VsOut) -> vec4f {
     let inst = instances[i.inst];
     let v = normalize(frame.camera_pos.xyz - i.world_pos);
     let facing = abs(dot(normalize(i.normal), v));
@@ -1731,6 +1754,15 @@ fn fs_silhouette(i: VsOut) -> @location(0) vec4f {
 // are left alone: the picture under them (a splat world) already paints its own shade there.
 @fragment
 fn fs_catcher(i: VsOut) -> @location(0) vec4f {
+    return caught_shadow(i);
+}
+
+@fragment
+fn fs_catcher_over(i: VsOut) -> @location(1) vec4f {
+    return caught_shadow(i);
+}
+
+fn caught_shadow(i: VsOut) -> vec4f {
     if (frame.sun_dir.w < 0.5 || frame.sky_params.z > 0.5 || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
         discard;
     }

@@ -19,8 +19,11 @@ pub(crate) struct Rendered {
     /// For an inspect job: the first view's ID buffer, then one solo buffer per requested set.
     pub ids: Option<(IdBuffer, Vec<IdBuffer>)>,
     /// For a reflection bake: what the probe saw.
-    pub mirror: Option<MirrorCube>,
+    pub mirror: Option<Baked>,
 }
+
+/// What a reflection probe saw, and the meshes it left out itself.
+pub(crate) type Baked = (MirrorCube, Vec<EntityId>);
 
 struct Job {
     world: World,
@@ -191,7 +194,7 @@ impl GpuWorker {
     }
 
     /// What `probe` sees of `world` from `at`. Blocks until the GPU thread has done it.
-    pub fn bake_reflection(&self, world: World, probe: ReflectionProbe, at: Vec3) -> Result<MirrorCube> {
+    pub fn bake_reflection(&self, world: World, probe: ReflectionProbe, at: Vec3) -> Result<Baked> {
         let (reply, rx) = mpsc::channel();
         self.tx
             .send(Job {

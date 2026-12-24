@@ -49,7 +49,7 @@ fn room() -> World {
 fn baked(gpu: &Gpu, r: &mut Renderer, w: &World) -> MirrorCube {
     let e = w.find("mirror").unwrap();
     let at = w.get::<velay_core::Transform>(e).unwrap().translation;
-    r.bake_reflection(gpu, w, &w.get::<ReflectionProbe>(e).unwrap(), at).unwrap()
+    r.bake_reflection(gpu, w, &w.get::<ReflectionProbe>(e).unwrap(), at).unwrap().0
 }
 
 /// Bakes the room's reflections into a file of its own and points the probe at it.
@@ -161,4 +161,32 @@ fn a_missing_or_broken_file_is_reported_and_the_sky_is_mirrored() {
     let missing = r.capture(&gpu, &w, &v, 160, 100).unwrap();
     assert!(r.asset_errors().iter().any(|e| e.contains("none.mirror")), "{:?}", r.asset_errors());
     assert_eq!(plain, missing);
+}
+
+/// Of more rooms than a frame can use, the ones about the camera are used, wherever their probes'
+/// parents have put them.
+#[test]
+fn the_nearest_rooms_are_found_through_their_parents() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = room();
+    let probe = |r: &mut Renderer, at: Vec3, name: &str| {
+        let file = out_dir().join(format!("{name}.mirror"));
+        let size = ReflectionProbe { size: [6.0, 3.0, 4.0], ..Default::default() };
+        std::fs::write(&file, r.bake_reflection(&gpu, &room(), &size, at).unwrap().0.to_bytes()).unwrap();
+        json!({"size": [6, 3, 4], "asset": file.to_string_lossy()})
+    };
+    let mut ops = Vec::new();
+    for i in 1..=5 {
+        // The last is the room's own.
+        let x = if i == 5 { 0.0 } else { 40.0 * i as f32 };
+        let parent = format!("house {i}");
+        ops.push(json!({"op": "spawn", "name": parent, "components": {"Transform": {"translation": [x, 0, 0]}}}));
+        ops.push(json!({"op": "spawn", "components": {"Transform": {"translation": [0, 1.5, 0]}, "Parent": {"entity": parent},
+            "ReflectionProbe": probe(&mut r, Vec3::new(x, 1.5, 0.0), &format!("house{i}"))}}));
+    }
+    apply_batch(&mut w, &serde_json::from_value::<Vec<Op>>(Value::Array(ops)).unwrap()).unwrap();
+    let v = View::look_at(Vec3::new(0.0, 1.6, 1.8), Vec3::new(0.0, 0.0, -0.6), 80.0);
+    let c = patch(&r.capture(&gpu, &w, &v, 160, 100).unwrap(), 70, 60, 20, 20);
+    assert!(c[2] < 80.0, "the room's floor, not the sky's blue: {c:?}");
 }
