@@ -649,9 +649,15 @@ impl Engine {
         }
         self.changes.notify();
         let mut frames = Vec::new();
+        let mut run = Vec::new();
+        let mut ticks_seen = Vec::new();
         for (tick, world) in worlds {
-            let (mut imgs, _) = self.render_world(world, &specs, w, h)?;
-            frames.push((imgs.remove(0).0, format!("t={tick}")));
+            let view = Engine::views(&world, &specs)?.into_iter().next().context("no camera to record from")?;
+            run.push((world, view));
+            ticks_seen.push(tick);
+        }
+        for ((img, _), tick) in self.gpu()?.run(run, w, h)?.images.into_iter().zip(ticks_seen) {
+            frames.push((img, format!("t={tick}")));
         }
         let ticks_list: Vec<String> = frames.iter().map(|f| f.1.clone()).collect();
         let columns = p.get("columns").and_then(Value::as_u64).map(|c| c as u32);

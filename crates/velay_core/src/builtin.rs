@@ -1113,9 +1113,46 @@ pub struct Environment {
     /// A photographed sky, in place of the sky colours and of `atmosphere` ([`crate::Hdri`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hdri: Option<crate::Hdri>,
+    /// Frames laid over the ones before them, for smooth edges and a steady picture, and for
+    /// drawing a small scene large ([`Temporal`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<Temporal>,
+    /// Blurs what moves across the picture, and the whole of it as the camera turns, as a camera's
+    /// open shutter does: the share of each frame the shutter is open for. 0 is off, 0.5 is what
+    /// films use, 1 smears each frame into the next. Particles and splats blur only as the camera
+    /// moves. Left out in a headset, where it sickens. (`view.record` shows it, each picture
+    /// blurred by a tick's worth of what moved since the one before; a single capture stands alone,
+    /// and is sharp.)
+    #[serde(skip_serializing_if = "is_nothing")]
+    pub motion_blur: f32,
     /// The tone curve, colour table, adapting exposure, grain and lens ([`crate::Film`]).
     #[serde(skip_serializing_if = "crate::Film::is_default")]
     pub film: crate::Film,
+}
+
+/// Temporal anti-aliasing ([`Environment::temporal`]): each frame is drawn from a slightly
+/// different place within the pixel and laid over the ones before it, which follow what they show
+/// as it moves. Edges come out smooth, and fine glints, thin wires and distant leaves stop
+/// crawling, which `edge_samples` alone can't do. It goes well with `edge_samples` 1, which makes
+/// it cheaper than the default 4.
+///
+/// With [`Environment::render_scale`] below 1 it also builds the picture back up to full size from
+/// the frames' different places: 0.67 draws under half the pixels and looks close to all of them.
+///
+/// Very quick things may leave a faint trail. Left out in a headset, in passthrough and behind a
+/// UI backdrop. A capture draws its picture 8 times or more, so it shows the finished edges.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Temporal {
+    /// How much of the frames before is kept while things move, 0 to 0.98: higher is smoother and
+    /// steadier, lower follows change sooner.
+    pub keep: f32,
+}
+
+impl Default for Temporal {
+    fn default() -> Self {
+        Temporal { keep: 0.9 }
+    }
 }
 
 /// The room out of focus ([`Environment::room_blur`]): sharp around `focus`, blurred further out.
@@ -1502,6 +1539,8 @@ impl Default for Environment {
             room_blur: None,
             atmosphere: None,
             hdri: None,
+            temporal: None,
+            motion_blur: 0.0,
             film: crate::Film::default(),
         }
     }
@@ -1513,6 +1552,9 @@ fn is_lod_default(v: &f32) -> bool {
     *v == DEFAULT_LOD_PIXELS
 }
 
+fn is_nothing(v: &f32) -> bool {
+    *v == 0.0
+}
 fn is_true(v: &bool) -> bool {
     *v
 }

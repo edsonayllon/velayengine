@@ -1,15 +1,15 @@
 # What the engine supports
 
 A checklist of rendering, animation, audio and world-building techniques, and where Velay stands on
-each. "New" came with the film, sky, light and surface work of December 2026.
+each. "New" came with the film, sky, light, surface and motion work of December 2026.
 
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 103 |
-| **New** | Just added | 63 |
+| **New** | Just added | 70 |
 | Partly | Some of it works; the note says what doesn't | 31 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 133 |
+| Not yet | Not built | 126 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -122,7 +122,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | RT Caustics | Not yet |  |
 | Path Tracing | Not yet |  |
 | Denoising | Yes | A spatial filter over ray-traced shadow and occlusion |
-| SVGF / Temporal Denoiser | Not yet | Needs motion vectors |
+| SVGF / Temporal Denoiser | Not yet |  |
 | NRD-style Denoising | Not yet |  |
 | Importance Sampling | Yes | In the sky's blurred reflections |
 | Blue Noise Sampling | Partly | Interleaved gradient noise, a close stand-in |
@@ -290,14 +290,14 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Anamorphic Flare | **New** | `film.streak` |
 | Depth of Field (DoF) | Yes | `Camera.depth_of_field`, or `cine` |
 | Bokeh | Yes |  |
-| Motion Blur | Not yet | Needs motion vectors |
-| Per-Object Motion Blur | Not yet | Needs motion vectors |
+| Motion Blur | **New** | `Environment.motion_blur` |
+| Per-Object Motion Blur | **New** | `Environment.motion_blur`, characters' limbs included |
 | Chromatic Aberration | **New** | `film.fringe` |
 | Vignette | Yes |  |
 | Film Grain | **New** | `film.grain` |
 | Lens Distortion | **New** | `film.distortion` |
 | Sharpening | **New** | `film.sharpen` |
-| Physical Camera (Aperture, Shutter, ISO) | **New** | `Camera.cine`. The shutter sets exposure; it doesn't blur motion yet |
+| Physical Camera (Aperture, Shutter, ISO) | **New** | `Camera.cine`. The shutter sets exposure; `motion_blur` sets the smear |
 | Cine Camera | **New** | `Camera.cine` |
 | Focal Length / Sensor Size | **New** | `cine.focal_mm`, `cine.sensor_mm` |
 | Camera Shake | Yes | `CameraShake` |
@@ -307,17 +307,17 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| TAA (Temporal Anti-Aliasing) | Not yet | Needs motion vectors |
-| TSR (Temporal Super Resolution) | Not yet | Needs motion vectors |
+| TAA (Temporal Anti-Aliasing) | **New** | `Environment.temporal` |
+| TSR (Temporal Super Resolution) | **New** | Velay's own: `temporal` with a `render_scale` below 1 |
 | DLSS | Not from the cloud | NVIDIA's SDK and an RTX card to test on |
-| FSR | Not yet | Its shaders are open; the temporal versions need motion vectors first |
+| FSR | Not yet | `temporal` with `render_scale` does its job |
 | XeSS | Not from the cloud | Intel's SDK, on Windows |
 | MSAA | Yes |  |
 | FXAA | Yes | A filter of its kind |
 | SMAA | Not yet |  |
-| Temporal Reprojection | Not yet |  |
-| Jitter | Not yet |  |
-| Motion Vectors | Not yet | The next foundation: TAA, upscaling and motion blur stand on it |
+| Temporal Reprojection | **New** | In `temporal` |
+| Jitter | **New** | In `temporal` |
+| Motion Vectors | **New** | For meshes, limbs, blend shapes, wind and the camera; not particles or splats |
 | Dynamic Resolution | Partly | `render_scale` is set by the game, not by load |
 | Frame Generation | Not from the cloud | Vendor SDKs and their cards |
 

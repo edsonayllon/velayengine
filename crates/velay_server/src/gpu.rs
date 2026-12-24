@@ -2,7 +2,7 @@
 //! queue on it. Callers clone the world they want under its lock and hand the clone over, so
 //! rendering never holds an engine lock and never blocks commits, queries or sim steps.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use velay_core::EntityId;
@@ -34,6 +34,9 @@ struct Job {
     /// Above zero: draw the first view this many times back to back and return only the frames'
     /// GPU times (`Renderer::bench`), no images.
     bench: u32,
+    /// The frames of the same run that come after the first view of `world`: each is blurred by
+    /// what moved since the one before it. (Every other picture stands alone.)
+    then: Vec<(World, View)>,
     reply: mpsc::Sender<Result<Rendered>>,
 }
 
@@ -74,6 +77,7 @@ impl GpuWorker {
                         renderer.refresh_asset(key);
                     }
                     renderer.debug_scale = job.scale;
+                    renderer.cut();
                     if let (true, Some((view, debug))) = (job.bench > 0, job.views.first()) {
                         renderer.debug = *debug;
                         let times = renderer.bench(&gpu, &job.world, view, job.width, job.height, job.bench);
@@ -106,6 +110,15 @@ impl GpuWorker {
                         renderer.debug = DebugView::Lit;
                         images.push((img?, t0.elapsed().as_secs_f64() * 1000.0));
                         gpu_times.push(renderer.gpu_times().cloned());
+                        if job.then.is_empty() {
+                            renderer.cut();
+                        }
+                    }
+                    for (world, view) in &job.then {
+                        let t0 = std::time::Instant::now();
+                        let img = renderer.capture(&gpu, world, view, job.width, job.height)?;
+                        images.push((img, t0.elapsed().as_secs_f64() * 1000.0));
+                        gpu_times.push(renderer.gpu_times().cloned());
                     }
                     if let Ok(mut e) = errors_out.lock() {
                         *e = renderer.asset_errors();
@@ -126,6 +139,20 @@ impl GpuWorker {
         self.render_channels(world, views, Vec::new(), 1.0, width, height)
     }
 
+    /// Renders the frames of one run in order, each blurred by what moved since the one before it
+    /// (`Environment::motion_blur`). Blocks until the GPU thread has done it.
+    pub fn run(&self, frames: Vec<(World, View)>, width: u32, height: u32) -> Result<Rendered> {
+        let mut frames = frames.into_iter();
+        let (world, view) = frames.next().context("a run has at least one frame")?;
+        let (reply, rx) = mpsc::channel();
+        let views = vec![(view, DebugView::Lit)];
+        let (refresh, then) = (Vec::new(), frames.collect());
+        self.tx
+            .send(Job { world, views, refresh, scale: 1.0, width, height, inspect: None, bench: 0, then, reply })
+            .map_err(|_| anyhow!("the GPU thread has stopped"))?;
+        rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
+    }
+
     /// Renders `world` from each view showing its channel, after re-checking the `refresh`
     /// assets' files; `scale` is the subject's size in metres (the curvature channel's range).
     /// Blocks until the GPU thread has done it.
@@ -140,7 +167,7 @@ impl GpuWorker {
     ) -> Result<Rendered> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(Job { world, views, refresh, scale, width, height, inspect: None, bench: 0, reply })
+            .send(Job { world, views, refresh, scale, width, height, inspect: None, bench: 0, then: Vec::new(), reply })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
         rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
     }
@@ -168,6 +195,7 @@ impl GpuWorker {
                 height,
                 inspect: None,
                 bench: frames.max(1),
+                then: Vec::new(),
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
@@ -196,6 +224,7 @@ impl GpuWorker {
                 height,
                 inspect: Some(solo),
                 bench: 0,
+                then: Vec::new(),
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
