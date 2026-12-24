@@ -56,24 +56,32 @@ struct Place {
 }
 
 impl Place {
-    fn of(l: &LiveLight, eye: Vec3, forward: Vec3, scene: (Vec3, Vec3)) -> Place {
+    fn of(l: &LiveLight, eye: Vec3, forward: Vec3, scene: (Vec3, Vec3), before: Option<Place>) -> Place {
         let gap = if l.spacing.is_finite() { l.spacing.clamp(0.25, 64.0) } else { 2.0 };
         let reach = if l.reach.is_finite() { l.reach.clamp(gap, gap * MOST as f32 * 0.5) } else { gap };
         let half = ((reach / gap).ceil() as u32).clamp(2, MOST / 2);
         let probes = UVec3::new(half * 2, (half + 1).next_multiple_of(2).max(4), half * 2);
         let center = match l.center {
             Some(c) => Vec3::from_array(c),
-            // About the camera, a little ahead of it; or where it looks into the scene, from afar.
+            // About the camera; or where it looks into the scene, from afar.
             None => {
                 let inv = 1.0 / Vec3::select(forward.abs().cmplt(Vec3::splat(1e-6)), Vec3::splat(1e-6), forward);
                 let (a, b) = ((scene.0 - eye) * inv, (scene.1 - eye) * inv);
                 let (enter, leave) = (a.min(b).max_element(), a.max(b).min_element());
                 let off = if enter < leave { enter.max(0.0) } else { 0.0 };
-                eye + forward * (off + reach * 0.4)
+                eye + forward * (off + off.min(reach * 0.4))
             }
         };
         let center = if center.is_finite() { center } else { Vec3::ZERO };
-        Place { corner: (center / gap).round().as_ivec3() - probes.as_ivec3() / 2, probes, gap }
+        let at = center / gap;
+        let mut middle = at.round();
+        // It stays where it lies until the camera is well past half-way to the next step, so that a head's sway
+        // doesn't have it go to and fro.
+        if let Some(o) = before.filter(|o| o.probes == probes && o.gap == gap) {
+            let old = (o.corner + probes.as_ivec3() / 2).as_vec3();
+            middle = Vec3::select((at - old).abs().cmple(Vec3::splat(0.7)), old, middle);
+        }
+        Place { corner: middle.as_ivec3() - probes.as_ivec3() / 2, probes, gap }
     }
 
     fn block(&self) -> f32 {
@@ -143,9 +151,9 @@ pub(crate) struct LivePass {
     held: Option<Held>,
     /// The grid in use, and the one being drawn with how far that has come.
     place: Option<Place>,
-    building: Option<(Place, u32, u64)>,
+    building: Option<(Place, u32, Option<u64>)>,
     /// What the surfaces in use were drawn from, and what the light was last worked out from.
-    shape: u64,
+    shape: Option<u64>,
     lit_by: u64,
     /// Frames since something changed.
     quiet: u32,
@@ -280,6 +288,16 @@ impl LivePass {
                 storage(3, c, true),
                 storage(4, c, true),
                 storage(5, c, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: c,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ]),
             layout(&[
                 uniform(c),
@@ -361,7 +379,7 @@ impl LivePass {
             held: None,
             place: None,
             building: None,
-            shape: 0,
+            shape: None,
             lit_by: 0,
             quiet: 0,
             quarter: 0,
@@ -391,7 +409,7 @@ impl LivePass {
         lights: u64,
         whole: bool,
     ) -> bool {
-        let want = Place::of(l, eye, forward, scene);
+        let want = Place::of(l, eye, forward, scene, self.building.map(|b| b.0).or(self.place).filter(|_| !whole));
         self.work = Work::default();
         let made = self.held.as_ref().is_none_or(|h| !h.like.like(&want));
         if made {
@@ -427,7 +445,7 @@ impl LivePass {
                         })
                         .collect(),
                 };
-                (self.building, self.place, self.shape) = (None, Some(want), shape);
+                (self.building, self.place, self.shape) = (None, Some(want), Some(shape));
                 self.whole = Some((shape, lights, want));
                 self.quiet = 0;
                 self.epoch += 1;
@@ -436,13 +454,15 @@ impl LivePass {
         } else {
             let was = self.place;
             // The blocks are drawn along one axis a frame, and used once all three are in.
-            if self.building.is_none() && (was != Some(want) || self.shape != shape) {
-                self.building = Some((want, 0, shape));
+            if self.building.is_none() && (was != Some(want) || self.shape != Some(shape)) {
+                self.building = Some((want, 0, Some(shape)));
             }
             if let Some((place, done, of)) = self.building {
                 self.work.drawn = Some(place);
                 self.work.axes = if was.is_none() { vec![0, 1, 2] } else { vec![done] };
                 self.work.turn = was.is_none() || done == 2;
+                // (Were things elsewhere while one of them was drawn, they are drawn anew after this.)
+                let of = of.filter(|&of| of == shape);
                 self.building = Some((place, done + 1, of));
                 if self.work.turn {
                     (self.building, self.place, self.shape) = (None, Some(place), of);
@@ -489,7 +509,9 @@ impl LivePass {
             return;
         }
         let made = |own: &str, layout: usize, entry: &str| {
-            let module = module(device, scene(&format!("{COMMON}\n{WALK}\n{own}")));
+            // (The sky's picture isn't among what the air reads: it comes with the pass's own.)
+            let text = scene(&format!("{COMMON}\n{WALK}\n{own}"));
+            let module = module(device, text.replace("@group(0) @binding(7)", "@group(1) @binding(10)"));
             compute(device, &module, &[Some(air_layout), Some(&self.layouts[layout])], entry)
         };
         let light = [
@@ -509,7 +531,7 @@ impl LivePass {
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
         parts: u32,
-        air: &wgpu::BindGroup,
+        (air, sky): (&wgpu::BindGroup, &wgpu::TextureView),
         scene: [&wgpu::Buffer; 4],
         timer: &GpuTimer,
         draw: impl Fn(&mut wgpu::RenderPass<'_>, &[wgpu::RenderPipeline; 2]),
@@ -623,6 +645,7 @@ impl LivePass {
                     entry(3, &held.shine),
                     entry(4, &held.probes[last]),
                     entry(5, &held.probes[1 - last]),
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(sky) },
                 ],
             );
             let out = |k: usize| wgpu::BindGroupEntry {
@@ -658,7 +681,8 @@ impl LivePass {
                 let n = groups(place.blocks() / UVec3::new(4, 4, 2));
                 pass.dispatch_workgroups(n.x, n.y, n.z);
             }
-            let all = u.probes[3] == 1;
+            // (As cs_shine takes its part.)
+            let all = u.probes[3] == 1 || u.cells_from[3] == 1;
             pass.set_pipeline(&light[0]);
             pass.set_bind_group(0, air, &[]);
             pass.set_bind_group(1, &shine, &at);

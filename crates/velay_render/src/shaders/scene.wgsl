@@ -425,7 +425,8 @@ fn probe_light(world_pos: vec3f, n: vec3f) -> vec4f {
     if (frame.probe_size.w < 0.0) {
         // Live light goes finer than walls are thick, and in a corner that leads out past the other wall:
         // nothing stands between here and the eye.
-        p += view_dir(world_pos) * gap * 0.35;
+        let clear = select(1e6, distance(frame.camera_pos.xyz, world_pos) * 0.7, frame.camera_pos.w > 0.5);
+        p += view_dir(world_pos) * min(gap * 0.35, clear);
     }
     return probes_read(world_pos, p, n);
 }
@@ -1898,13 +1899,16 @@ fn fs_main(i: VsOut) -> Gathered {
     var baked = probe_light(i.world_pos, n);
     // <if weather>
     // (Baked under a clear sky: as much less, or more, as the sky's own light has become.
-    // Lightning comes in by as much as the sky does, and not where lamps outshine it.)
+    // Lightning comes in by as much as the sky does, and not where lamps outshine it. Live light knows of
+    // both by itself.)
     let bright = vec3f(0.2126, 0.7152, 0.0722);
     let was = max(dot(clear_hemi, bright), 1e-4);
     let flash = LIGHTNING * frame.cloud_shade.w;
     var let_in = dot(baked.rgb, bright) / was;
     let_in = min(let_in, 1.0) * smoothstep(3.0, 1.5, let_in);
-    baked = vec4f(baked.rgb * max(dot(hemi - flash, bright), 0.0) / was + flash * let_in, baked.w);
+    if (frame.probe_size.w >= 0.0) {
+        baked = vec4f(baked.rgb * max(dot(hemi - flash, bright), 0.0) / was + flash * let_in, baked.w);
+    }
     // </if weather>
     if (baked.w > 0.0) {
         diffuse_amb = mix(diffuse_amb, baked.rgb * own_share, baked.w);

@@ -1139,6 +1139,8 @@ pub struct Renderer {
     live: Option<crate::live::LivePass>,
     live_works: bool,
     lively: bool,
+    /// Goes up when a light's picture is another.
+    masks_epoch: u64,
     cull_works: bool,
     /// The last frame used it.
     hid: bool,
@@ -1614,6 +1616,7 @@ impl Renderer {
             live: None,
             live_works: crate::live::LivePass::works(gpu),
             lively: false,
+            masks_epoch: 0,
             hid: false,
             glass_layout,
             fog: None,
@@ -3403,6 +3406,7 @@ impl Renderer {
                 self.frame_bg = None;
                 // The frame's inputs name a mask only by its layer.
                 self.still.forget();
+                self.masks_epoch += 1;
             }
             self.lights_skipped = keep_brightest(&mut lamps, MAX_LIGHTS + crowd::MOST) as u32;
             // (In whatever order they matter from here.)
@@ -3821,11 +3825,22 @@ impl Renderer {
                     shape.write(bytemuck::bytes_of(&i));
                 }
                 shape.write(bytemuck::cast_slice(&s.joints));
+                for b in s.buckets.iter().filter(|b| !b.items.is_empty()) {
+                    shape.write(bytemuck::cast_slice(&[b.model, b.part as u32, b.set]));
+                    shape.write(bytemuck::cast_slice(&b.items));
+                }
                 let mut lights = rustc_hash::FxHasher::default();
                 lights.write_u64(lamps_print);
+                lights.write_u64(self.masks_epoch);
+                lights.write_u64(self.sky.epoch.into());
                 let c = |v: [f32; 4]| [v[0], v[1], v[2]];
                 let f = &frame;
-                for v in [f.sky_zenith, f.ambient, f.sky_band, f.sun_dir, f.sun_cookie, f.sky_image] {
+                let w = &f.weather;
+                let clouds = [w.clouds, w.cloud_drift, w.cloud_shade, [0.0, 0.0, w.weather[2], 0.0]];
+                for v in [f.sky_zenith, f.ambient, f.sky_band, f.sun_dir, f.sun_cookie, f.sky_image]
+                    .into_iter()
+                    .chain(clouds)
+                {
                     lights.write(bytemuck::bytes_of(&v));
                 }
                 for v in [c(f.sky_horizon), c(f.ground), c(f.sun_color), [f.sky_params[0], l.intensity, 0.0]] {
@@ -3939,7 +3954,7 @@ impl Renderer {
             pass.prepare(device, near_parts, &self.frame_layout, |own| water_shader(&self.kit, near_parts, own));
         }
         // (Its sun and lamps find their own way through the blocks.)
-        let live_parts = near_parts & !(LeanKey::AREA | LeanKey::LAMP_SHADOWS | LeanKey::WEATHER) | LeanKey::PROBES;
+        let live_parts = near_parts & !(LeanKey::AREA | LeanKey::LAMP_SHADOWS) | LeanKey::PROBES;
         if lively.is_some()
             && let Some(live) = &mut self.live
         {
@@ -4382,21 +4397,30 @@ impl Renderer {
             && let (Some(live), Some(air)) = (&mut self.live, &self.air_bg)
         {
             let scene = [&self.instance_buf.buf, &self.index_buf.buf, &self.joint_buf.buf, &res.morph_buf];
-            live.run(device, &gpu.queue, &mut enc, live_parts, air, scene, &self.timer, |pass, pipes| {
-                let (mut skinned, mut maps) = (None, None);
-                for d in &live_draws.1 {
-                    let b = &s.buckets[d.bucket as usize];
-                    if skinned != Some(b.skinned) {
-                        pass.set_pipeline(&pipes[b.skinned as usize]);
-                        skinned = Some(b.skinned);
+            live.run(
+                device,
+                &gpu.queue,
+                &mut enc,
+                live_parts,
+                (air, &self.env_cube.view),
+                scene,
+                &self.timer,
+                |pass, pipes| {
+                    let (mut skinned, mut maps) = (None, None);
+                    for d in &live_draws.1 {
+                        let b = &s.buckets[d.bucket as usize];
+                        if skinned != Some(b.skinned) {
+                            pass.set_pipeline(&pipes[b.skinned as usize]);
+                            skinned = Some(b.skinned);
+                        }
+                        if maps != Some(b.set) {
+                            pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
+                            maps = Some(b.set);
+                        }
+                        draw_bucket(pass, res.model(b.model), b, live_from as u32 + d.first, d.count);
                     }
-                    if maps != Some(b.set) {
-                        pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
-                        maps = Some(b.set);
-                    }
-                    draw_bucket(pass, res.model(b.model), b, live_from as u32 + d.first, d.count);
-                }
-            });
+                },
+            );
         }
 
         // ----- what stands behind something else -----
@@ -5907,7 +5931,9 @@ impl Renderer {
         };
         let (left, right) = (eye(), eye());
         let (l, r) = (left.create_view(&Default::default()), right.create_view(&Default::default()));
+        self.capturing = true;
         self.render_stereo(gpu, world, views, [&l, &r], format, width, height);
+        self.capturing = false;
         let eyes = [readback(gpu, &left, width, height)?, readback(gpu, &right, width, height)?];
         self.finish_timing(&gpu.device);
         Ok(eyes)

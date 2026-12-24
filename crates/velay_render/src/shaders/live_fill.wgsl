@@ -68,13 +68,10 @@ fn fs_fill(i: FillOut) {
     let glow_tex = textureSample(emissive_tex, base_sampler, i.uv).rgb;
     let inst = instances[i.inst];
     let square = abs(across);
-    var axis = 2u;
-    if (square.x >= square.y && square.x >= square.z) {
-        axis = 0u;
-    } else if (square.y >= square.z) {
-        axis = 1u;
-    }
-    if (axis != fill.axis.x || inst.base_color.a * tex.a < inst.params.w || hardly_there(inst.veins_shape.y)) {
+    let axis = fill.axis.x;
+    // Along the axis it faces most; or either, where that is a close thing, for each would leave it to the other.
+    let aside = square[axis] < max(square.x, max(square.y, square.z)) * 0.97;
+    if (aside || inst.base_color.a * tex.a < inst.params.w || hardly_there(inst.veins_shape.y)) {
         discard;
     }
     // The triangle's own plane says where the solid is, its vertices which side is the outside.

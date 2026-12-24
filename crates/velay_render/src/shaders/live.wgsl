@@ -32,10 +32,21 @@ fn live_lamp(lt: Light, p: vec3f, n: vec3f) -> vec3f {
     // <if masks>
     light *= light_mask(lt, -l);
     // </if masks>
-    // Past the surface itself, and short of the globe the lamp may stand in.
+    // Past the surface itself, and short of what the lamp is set in or hangs from.
     let a = (p - live.origin.xyz) / live.origin.w + n;
-    if (!open_between(a, (lt.pos_range.xyz - live.origin.xyz) / live.origin.w, 0.75, 2.5)) {
-        return vec3f(0.0);
+    let lamp = (lt.pos_range.xyz - live.origin.xyz) / live.origin.w;
+    let far = length(lamp - a);
+    if (far > 1.65) {
+        let b = walk(a, (lamp - a) / far, 0.75, far - 0.9);
+        if (b.x >= 0) {
+            // The globe a lamp stands in glows, and lets its light out.
+            let one = u32(b.x) + live.blocks.x * (u32(b.y) + live.blocks.y * u32(b.z));
+            let other = one + live.blocks.x * live.blocks.y * live.blocks.z;
+            let glows = (faces[one * 2u + 1u] | faces[other * 2u + 1u]) != 0u;
+            if (!glows || distance(vec3f(b) + 0.5, lamp) > 3.0) {
+                return vec3f(0.0);
+            }
+        }
     }
     return light;
 }
@@ -72,6 +83,9 @@ fn cs_shine(@builtin(global_invocation_id) id: vec3u) {
                 // <if masks>
                 sun *= sun_mask(p);
                 // </if masks>
+                // <if weather>
+                sun *= cloud_sun(p);
+                // </if weather>
                 light += sun;
             }
         }

@@ -5,7 +5,8 @@
 @group(1) @binding(4) var<storage, read> before: array<vec4f>;
 @group(1) @binding(5) var<storage, read_write> after: array<vec4f>;
 
-// Per probe: how far it was moved out of a wall, in blocks, w 1 if it sees anything; then for each quarter
+// Per probe: how far it was moved out of a wall, in blocks, w how many of each quarter's rays met the backs of
+// things (6 bits each; -1 if it stands in the middle of something); then for each quarter
 // of its rays the light from +x, +y, +z and the even part, of red, green and blue.
 const PROBE = 13u;
 const RAYS = 32u;
@@ -22,6 +23,9 @@ fn live_sky(d: vec3f) -> vec3f {
     if (frame.ambient.w < 1.0) {
         c = mix(frame.ambient.rgb * mix(0.55, 1.0, d.y * 0.5 + 0.5), c, frame.ambient.w);
     }
+    // <if weather>
+    c = clouded(c);
+    // </if weather>
     return c * frame.sky_zenith.w;
 }
 
@@ -55,9 +59,8 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3u) {
     let place = vec3f(id) * 8.0 + 4.5;
     let moved = live_open_place(place);
     let o = place + moved.xyz;
-    let whole = live.probes.w == 1u || !known || before[was].w == 0.0;
-    var backs = 0u;
-    var seen = 0u;
+    let whole = live.probes.w == 1u || !known || before[was].w < 0.0 || any(before[was].xyz != moved.xyz);
+    var backs = select(u32(max(before[was].w, 0.0)), 0u, whole);
     for (var quarter = 0u; quarter < 4u; quarter++) {
         if (!whole && quarter != live.blocks.w) {
             for (var c = 0u; c < 3u; c++) {
@@ -65,6 +68,7 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3u) {
             }
             continue;
         }
+        backs &= ~(63u << (quarter * 6u));
         var even = vec3f(0.0);
         var along = mat3x3f();
         for (var k = 0u; k < select(0u, RAYS, moved.w > 0.0); k++) {
@@ -75,7 +79,6 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3u) {
             let turn = i * 2.3999631;
             let d = vec3f(round * cos(turn), up, round * sin(turn));
             let b = walk(o, d, 0.0, 1e6);
-            seen++;
             var light = vec3f(0.0);
             if (b.x < 0) {
                 light = live_sky(d);
@@ -91,7 +94,7 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3u) {
                 if (min(to.x, to.y) < 0.0) {
                     light = glow_unpack(shine[select(other, one, to.x < to.y)]);
                 } else if (min(to.x, to.y) > 0.2) {
-                    backs++;
+                    backs += 1u << (quarter * 6u);
                 }
             }
             // (One small bright thing seen by one ray in many would flash as it moved.)
@@ -105,6 +108,5 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3u) {
             after[at + 1u + quarter * 3u + c] = vec4f(2.0 * along[0][c], 2.0 * along[1][c], 2.0 * along[2][c], even[c]) / f32(RAYS);
         }
     }
-    // Inside something: it sees the backs of things.
-    after[at] = vec4f(moved.xyz, select(moved.w, 0.0, backs * 4u > seen));
+    after[at] = vec4f(moved.xyz, select(-1.0, f32(backs), moved.w > 0.0));
 }

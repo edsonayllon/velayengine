@@ -237,6 +237,8 @@ impl Renderer {
                 render_scale: 1.0,
                 ssao: 0.0,
                 near_light: None,
+                // (All six sides by one light, from about the probe.)
+                live_light: v.live_light.map(|l| velay_core::LiveLight { center: l.center.or(Some(at.into())), ..l }),
                 lit_fog: None,
                 screen_reflections: 0.0,
                 light_shafts: 0.0,
