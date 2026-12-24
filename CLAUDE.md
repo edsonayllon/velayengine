@@ -58,6 +58,7 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
 | `velay_std` | the standard game (sim + forge animation + locomotion) used by `velay` and exported players |
 | `velay_server` | `Engine` (JSON methods), project files, TCP server and `Client` |
 | `velay_mcp` | MCP stdio adapter: tool list → `Engine` methods |
+| `velay_pad` | gamepads (gilrs) into a tick's `Input`, and rumble; shared by `velay` and exported players |
 | `velay_xr` | OpenXR / visionOS |
 | `velay_export` | packaging per platform |
 | `velay_platform` | credits, keys, splash |
