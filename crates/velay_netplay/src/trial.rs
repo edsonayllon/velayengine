@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
 use velay_core::history::diff_ops;
-use velay_core::{Game, Input, Op, Schedule, World};
+use velay_core::{AssetRoot, Game, Input, Op, Schedule, World};
 
 /// What to try.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,7 +82,12 @@ pub fn run(
     let rules = Rules { seats: trial.players, delay: trial.delay, check_every: 10, ..Default::default() };
     let mut players = Vec::new();
     for p in 0..trial.players {
-        let world = world.save_state();
+        // (A copy leaves the world's resources behind, and models and words are found by this one.)
+        let root = world.resource::<AssetRoot>().cloned();
+        let mut world = world.save_state();
+        if let Some(root) = root {
+            world.insert_resource(root);
+        }
         let mut net = Netplay::new(game.name, &world);
         net.keep_checked = true;
         let link = Box::new(air.link(address(p)));

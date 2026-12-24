@@ -427,8 +427,8 @@ impl Tree {
 }
 
 /// Trees made ready, by the entity whose `Brain` they are in and the stamp it had.
-#[derive(Clone, Default)]
-pub(crate) struct Trees(BTreeMap<EntityId, (u64, Arc<Tree>)>);
+#[derive(Default)]
+struct Trees(BTreeMap<EntityId, (u64, Arc<Tree>)>);
 
 /// The tree an entity thinks by.
 fn tree_of(world: &World, trees: &mut Trees, e: EntityId) -> Option<Arc<Tree>> {

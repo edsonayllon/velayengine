@@ -502,3 +502,35 @@ fn guards_who_think_for_themselves_stay_in_step() {
     assert!(r.in_sync && r.stopped.is_none(), "{r:#?}");
     assert!(r.checks > 60 && r.players.iter().all(|p| p.rollback.rollbacks > 50), "{r:#?}");
 }
+
+/// Counts jumps into the words on screen.
+fn counts_in_words() -> Schedule {
+    let mut s = velay_std::schedule();
+    s.add("game.count", |w: &mut World| {
+        let up = w.view::<CharacterState>().values().iter().filter(|s| s.vertical_speed > 1.0).count();
+        let e = w.find("words").unwrap();
+        w.set_json(e, "UiTranslate", json!({"key": "up", "values": {"count": up}})).unwrap();
+    });
+    s
+}
+
+#[test]
+fn translated_words_stay_in_step() {
+    let root = std::env::temp_dir().join(format!("velay-netplay-words-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("assets/lang")).unwrap();
+    std::fs::write(root.join("assets/lang/en.json"), r#"{"@name": "English", "up": "{count} in the air"}"#).unwrap();
+    let game = Game { schedule: counts_in_words, ..GAME };
+    let mut w = arena(game, 2);
+    w.insert_resource(velay_core::AssetRoot(root.clone()));
+    let ops = json!([{"op": "spawn", "name": "lang", "components": {"Language": {}}},
+        {"op": "spawn", "name": "words", "components": {"UiText": {}, "UiTranslate": {"key": "up"}}}]);
+    velay_core::ops::apply_batch(&mut w, &serde_json::from_value::<Vec<Op>>(ops).unwrap()).unwrap();
+    let mut alone = w.save_state();
+    alone.insert_resource(velay_core::AssetRoot(root.clone()));
+    counts_in_words().run_ticks(&mut alone, 3);
+    assert_eq!(alone.get::<velay_core::UiText>(alone.find("words").unwrap()).unwrap().text, "0 in the air");
+    let trial = Trial { players: 2, ticks: 900, network: Weather::default(), ..Default::default() };
+    let r = run(game, &w, &trial, wander(5)).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(r.in_sync && r.stopped.is_none(), "{r:#?}");
+}

@@ -46,9 +46,6 @@ pub fn setup(world: &mut World) {
     world.register::<Awareness>();
     world.register::<Brain>();
     world.register::<BrainState>();
-    // Known by the stamps of a world, which count on from another point when it goes back. (The
-    // `NavMap` compares what it was made from, and mends itself.)
-    world.keep_on_rollback::<brain::Trees>();
 }
 
 /// Adds the AI's systems to a schedule that has `velay_sim`'s:
