@@ -232,13 +232,18 @@ impl Fourier {
     }
 }
 
+/// The echo of a place, ready to ring in: its pieces, transformed.
+pub(crate) struct Recorded {
+    fourier: Fourier,
+    pieces: Vec<Vec<Complex>>,
+}
+
 /// Rings a sound in a recorded place: every moment of it sets off the whole recorded echo
 /// (convolution, in pieces, each in the frequency domain). The sound goes in as one channel and
 /// the echo's two channels travel together as one complex number, so it costs one transform each
 /// way.
 pub(crate) struct Echo {
-    fourier: Fourier,
-    echo: Vec<Vec<Complex>>,
+    of: Arc<Recorded>,
     /// The latest pieces of the sound, transformed, newest at `newest`.
     heard: Vec<Vec<Complex>>,
     newest: usize,
@@ -249,10 +254,10 @@ pub(crate) struct Echo {
     at: usize,
 }
 
-impl Echo {
+impl Recorded {
     /// Makes ready the echo recorded in `frames` at `from` samples a second for a device that
     /// plays `rate`. `None` when there is nothing in it.
-    pub fn new(frames: &[Frame], from: u32, rate: u32) -> Option<Echo> {
+    pub fn new(frames: &[Frame], from: u32, rate: u32) -> Option<Recorded> {
         let ratio = from as f64 / rate.max(1) as f64;
         let n = ((frames.len() as f64 / ratio) as usize).min((LONGEST_ECHO * rate as f32) as usize);
         let mut taps: Vec<Complex> = (0..n)
@@ -273,7 +278,7 @@ impl Echo {
             *t = t.map(|v| v / power.sqrt());
         }
         let fourier = Fourier::new();
-        let echo: Vec<_> = taps
+        let pieces = taps
             .chunks(PIECE)
             .map(|c| {
                 let mut v = c.to_vec();
@@ -282,16 +287,21 @@ impl Echo {
                 v
             })
             .collect();
-        Some(Echo {
-            heard: vec![vec![[0.0; 2]; Fourier::N]; echo.len()],
-            echo,
-            fourier,
+        Some(Recorded { fourier, pieces })
+    }
+}
+
+impl Echo {
+    pub fn new(of: Arc<Recorded>) -> Echo {
+        Echo {
+            heard: vec![vec![[0.0; 2]; Fourier::N]; of.pieces.len()],
+            of,
             newest: 0,
             coming: vec![0.0; Fourier::N],
             going: vec![[0.0; 2]; PIECE],
             work: vec![[0.0; 2]; Fourier::N],
             at: 0,
-        })
+        }
     }
 
     fn next(&mut self, v: f32) -> Frame {
@@ -311,10 +321,10 @@ impl Echo {
         for (h, v) in h.iter_mut().zip(&self.coming) {
             *h = [*v, 0.0];
         }
-        self.fourier.run(h, false);
+        self.of.fourier.run(h, false);
         self.coming.copy_within(PIECE.., 0);
         self.work.fill([0.0; 2]);
-        for (i, e) in self.echo.iter().enumerate() {
+        for (i, e) in self.of.pieces.iter().enumerate() {
             let h = &self.heard[(self.newest + self.heard.len() - i) % self.heard.len()];
             for ((w, h), e) in self.work.iter_mut().zip(h).zip(e) {
                 let p = times(*h, *e);
@@ -322,7 +332,7 @@ impl Echo {
                 w[1] += p[1];
             }
         }
-        self.fourier.run(&mut self.work, true);
+        self.of.fourier.run(&mut self.work, true);
         for (g, w) in self.going.iter_mut().zip(&self.work[PIECE..]) {
             *g = w.map(|v| v / Fourier::N as f32);
         }
@@ -336,7 +346,8 @@ pub(crate) struct RoomDials {
     pub recorded: Dial,
     /// The device's samples a second, once it is known.
     pub rate: AtomicU32,
-    /// An echo to take up. The old one comes back here, so it is freed on the game's thread.
+    /// An echo to take up (`true`), or one that is done with (`false`), so it is freed on the
+    /// game's thread.
     pub swap: Mutex<(bool, Option<Box<Echo>>)>,
 }
 
@@ -346,6 +357,9 @@ pub(crate) struct Room {
     dials: Arc<RoomDials>,
     made: Box<dyn Effect>,
     echo: Option<Box<Echo>>,
+    /// The echo before, dying away, and how much of it is left.
+    leaving: Option<Box<Echo>>,
+    left: f32,
     recorded: f32,
     rate: f32,
     dry: Vec<Frame>,
@@ -359,7 +373,17 @@ const NOTHING: f32 = 1e-5;
 impl Room {
     pub fn new(dials: Arc<RoomDials>, made: ReverbBuilder) -> (Room, kira::effect::reverb::ReverbHandle) {
         let (made, handle) = made.build();
-        let room = Room { dials, made, echo: None, recorded: 0.0, rate: 48_000.0, dry: Vec::new(), quiet: f32::MAX };
+        let room = Room {
+            dials,
+            made,
+            echo: None,
+            leaving: None,
+            left: 0.0,
+            recorded: 0.0,
+            rate: 48_000.0,
+            dry: Vec::new(),
+            quiet: f32::MAX,
+        };
         (room, handle)
     }
 }
@@ -380,11 +404,15 @@ impl Effect for Room {
 
     fn on_start_processing(&mut self) {
         self.made.on_start_processing();
-        if let Ok(mut s) = self.dials.swap.try_lock()
-            && s.0
-        {
-            s.0 = false;
-            std::mem::swap(&mut s.1, &mut self.echo);
+        if let Ok(mut s) = self.dials.swap.try_lock() {
+            if s.0 && self.leaving.is_none() {
+                self.leaving = self.echo.take();
+                self.left = 1.0;
+                self.echo = s.1.take();
+                s.0 = false;
+            } else if !s.0 && s.1.is_none() && self.left <= 0.0 {
+                s.1 = self.leaving.take();
+            }
         }
     }
 
@@ -394,6 +422,7 @@ impl Effect for Room {
             self.quiet = 0.0;
         } else if self.quiet > LONGEST_ECHO + 1.0 {
             input.fill(Frame::ZERO);
+            self.left = 0.0;
             return;
         }
         self.dry[..input.len()].copy_from_slice(input);
@@ -402,7 +431,14 @@ impl Effect for Room {
         let ease = follow(3.0, self.rate);
         for (f, dry) in input.iter_mut().zip(&self.dry) {
             self.recorded += (want - self.recorded) * ease;
-            let ring = self.echo.as_mut().map(|e| e.next((dry.left + dry.right) * 0.5)).unwrap_or(Frame::ZERO);
+            let mut ring = self.echo.as_mut().map(|e| e.next((dry.left + dry.right) * 0.5)).unwrap_or(Frame::ZERO);
+            if self.left > 0.0
+                && let Some(old) = &mut self.leaving
+            {
+                // Nothing new rings in the old place; what already does dies away over half a second.
+                ring += old.next(0.0) * self.left;
+                self.left -= 2.0 / self.rate;
+            }
             *f = *f * (1.0 - self.recorded) + ring * self.recorded;
         }
         // Counted only while nothing comes out either: a cave rings longer than the wait. (A
@@ -422,7 +458,7 @@ mod tests {
         ir[0] = Frame::new(0.6, 0.0);
         ir[700] = Frame::new(0.0, 0.5);
         ir[1999] = Frame::new(-0.3, 0.2);
-        let mut echo = Echo::new(&ir, 48_000, 48_000).unwrap();
+        let mut echo = Echo::new(Arc::new(Recorded::new(&ir, 48_000, 48_000).unwrap()));
         let sound: Vec<f32> = (0..6000).map(|i| crate::audio::random(i, 1) - 0.5).collect();
         let heard: Vec<Frame> = sound.iter().map(|v| echo.next(*v)).collect();
         let power: f32 = ir.iter().map(|f| (f.left * f.left + f.right * f.right) * 0.5).sum();
@@ -438,8 +474,8 @@ mod tests {
 
     #[test]
     fn a_recording_of_nothing_is_no_echo() {
-        assert!(Echo::new(&[Frame::ZERO; 100], 48_000, 48_000).is_none());
-        assert!(Echo::new(&[], 48_000, 48_000).is_none());
+        assert!(Recorded::new(&[Frame::ZERO; 100], 48_000, 48_000).is_none());
+        assert!(Recorded::new(&[], 48_000, 48_000).is_none());
     }
 
     #[test]

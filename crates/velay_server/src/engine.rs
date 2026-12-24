@@ -1574,14 +1574,18 @@ impl Engine {
             s.last_step = Some((secs * 1000.0, speed));
             stepped.with_context(|| format!("session {name:?} stopped at tick {}", time.tick))?;
             let events = velay_sim::drain_events(&mut s.world);
+            let (told, left_out) = events_to_tell(&events);
             let mut r = json!({
                 "session": name,
                 "tick": time.tick,
-                "events": events.iter().rev().take(50).rev().collect::<Vec<_>>(),
+                "events": told,
                 "elapsed_sim_s": round3(time.elapsed),
                 "wall_ms": round3(secs * 1000.0),
                 "speed_x_realtime": round3(speed.min(1e9)),
             });
+            if !left_out.is_empty() {
+                r["events_left_out"] = json!(left_out);
+            }
             if p.get("hash").and_then(Value::as_bool).unwrap_or(false) {
                 r["hash"] = json!(s.world.hash());
             }
@@ -2111,4 +2115,53 @@ fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
         false
     };
     world.view::<velay_core::MeshRenderer>().iter().map(|(e, _)| e).filter(|e| moves(*e)).collect()
+}
+
+/// The events of a step that fit in its answer, and how many of each kind don't. The last 50 are
+/// told, but a walk's footsteps go first: there are several a second, and they would push out the
+/// one trigger that matters.
+fn events_to_tell(events: &[velay_sim::Event]) -> (Vec<&velay_sim::Event>, BTreeMap<&str, usize>) {
+    const TOLD: usize = 50;
+    let step = |e: &velay_sim::Event| e.kind == "footstep";
+    let over = events.len().saturating_sub(TOLD);
+    let steps = events.iter().filter(|e| step(e)).count().min(over);
+    let (mut steps, mut others) = (steps, over - steps);
+    let mut left_out = BTreeMap::new();
+    let told = events
+        .iter()
+        .filter(|e| {
+            let left = if step(e) { &mut steps } else { &mut others };
+            if *left == 0 {
+                return true;
+            }
+            *left -= 1;
+            *left_out.entry(e.kind.as_str()).or_insert(0) += 1;
+            false
+        })
+        .collect();
+    (told, left_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footsteps_do_not_push_out_the_event_that_matters() {
+        let at = |tick, kind: &str| velay_sim::Event {
+            tick,
+            kind: kind.into(),
+            entity: None,
+            name: None,
+            data: Value::Null,
+        };
+        let mut all = vec![at(0, "trigger_enter")];
+        all.extend((1..80).map(|t| at(t, "footstep")));
+        let (told, left_out) = events_to_tell(&all);
+        assert_eq!((told.len(), told[0].kind.as_str()), (50, "trigger_enter"));
+        assert_eq!((told[49].tick, left_out["footstep"]), (79, 30));
+        let few: Vec<_> = (0..70).map(|t| at(t, "timer")).collect();
+        assert_eq!(events_to_tell(&few).0[0].tick, 20);
+        assert!(events_to_tell(&few[..50]).1.is_empty());
+    }
 }

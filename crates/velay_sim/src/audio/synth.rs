@@ -156,6 +156,25 @@ impl Synth {
 
         let mut out = vec![0.0f32; n];
         let (mut turn, mut low, mut low2, mut under) = (0.0f64, 0.0f32, 0.0f32, 0.0f32);
+        // The pitch at each moment, in turns a sample. Pitch is heard in ratios, so it slides by them.
+        let step_at = |i: usize| {
+            let along = i as f32 / n as f32;
+            let note = if self.notes.is_empty() {
+                0.0
+            } else {
+                finite(self.notes[(along * self.notes.len() as f32) as usize % self.notes.len()], 0.0)
+            };
+            let waver = vibrato * (TAU * vibrato_hz * i as f32 / rate).sin();
+            hz * (to_hz / hz).powf(along) * 2f32.powf((note + waver) / 12.0) / rate
+        };
+        // A loop's tone makes whole turns from its start to its start, whatever notes it plays: all
+        // of it is tuned by the little that takes (under half a turn in the whole length).
+        let tune = if looping && mix < 1.0 {
+            let turns: f64 = (0..n).map(|i| step_at(i).min(0.45) as f64).sum();
+            (turns.round().max(1.0) / turns) as f32
+        } else {
+            1.0
+        };
         // A loop goes round twice and keeps the second time: by then the filters have forgotten
         // that there was a beginning, and the end meets the start.
         for lap in 0..if looping { 2 } else { 1 } {
@@ -163,15 +182,7 @@ impl Synth {
             for (i, o) in out.iter_mut().enumerate() {
                 let t = i as f32 / rate;
                 let along = i as f32 / n as f32;
-                let note = if self.notes.is_empty() {
-                    0.0
-                } else {
-                    finite(self.notes[(along * self.notes.len() as f32) as usize % self.notes.len()], 0.0)
-                };
-                let waver = vibrato * (TAU * vibrato_hz * t).sin();
-                // Pitch is heard in ratios, so it slides by them.
-                let at = hz * (to_hz / hz).powf(along) * 2f32.powf((note + waver) / 12.0);
-                let step = (if looping && vibrato == 0.0 { whole(at) } else { at } / rate).min(0.45);
+                let step = step_at(i).min(0.45) * tune;
                 let mut v = 0.0;
                 if mix < 1.0 {
                     v += (1.0 - mix) * tone(self.wave, turn as f32, step);
@@ -263,6 +274,8 @@ mod tests {
     fn a_loop_has_no_seam() {
         for s in [
             Synth { hz: 333.3, seconds: 0.5, ..Default::default() },
+            Synth { hz: 440.0, seconds: 1.0, notes: vec![0.0, 4.0, 7.0, 12.0], ..Default::default() },
+            Synth { hz: 440.0, seconds: 1.0, vibrato: 0.5, ..Default::default() },
             Synth { noise: 1.0, lowpass: 400.0, seconds: 0.5, swell: 0.5, swell_hz: 1.3, ..Default::default() },
         ] {
             let v = s.samples(true);

@@ -47,9 +47,13 @@ pub struct Footsteps {
     pub taken: u32,
     /// Seconds off the ground. Kept by the engine.
     pub air: f32,
-    /// Where the entity was last tick. Kept by the engine.
+    /// Where the entity was last tick, seen from the ground it stood on (`ground`), so a passenger
+    /// who stands still on a moving deck takes no steps. Kept by the engine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<[f32; 3]>,
+    /// The entity it stood on last tick. Kept by the engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground: Option<EntityId>,
 }
 impl Component for Footsteps {
     const NAME: &'static str = "Footsteps";
@@ -68,6 +72,7 @@ impl Default for Footsteps {
             taken: 0,
             air: 0.0,
             last: None,
+            ground: None,
         }
     }
 }
@@ -121,18 +126,27 @@ pub fn footsteps(world: &mut World) {
     };
     for (e, mut f) in all {
         let at = world_pose(&world.view::<Transform>(), &world.view::<Parent>(), e).translation;
-        let Some(last) = f.last.replace(at.to_array()) else {
-            world.insert(e, f);
-            continue;
-        };
-        let moved = at - Vec3::from_array(last);
-        let speed = moved.with_y(0.0).length() / dt;
         // The ground straight below, however the entity comes to be standing on it.
         let ground = world.resource::<PhysicsState>().and_then(|p| {
             p.first_hit(at + Vec3::Y * 0.4, Vec3::NEG_Y, 0.8, &|h| {
                 !within(world, h, e) && !world.has::<crate::CharacterController>(h)
             })
         });
+        let ground = ground.map(|(g, _)| g);
+        let place = ground.map(|g| {
+            let p = world_pose(&world.view::<Transform>(), &world.view::<Parent>(), g);
+            (p.rotation, p.rotation.inverse() * (at - p.translation))
+        });
+        let last = std::mem::replace(&mut f.last, place.map(|(_, p)| p.to_array()));
+        let same = std::mem::replace(&mut f.ground, ground) == ground;
+        // The tick it comes onto other ground there is nothing to measure from, and it goes on as
+        // fast as it went.
+        let speed = match (place, last) {
+            (Some((turned, now)), Some(last)) if same => {
+                (turned * (now - Vec3::from_array(last))).with_y(0.0).length() / dt
+            }
+            _ => 0.0,
+        };
         let standing = ground.is_some() && world.get::<crate::CharacterState>(e).is_none_or(|s| s.grounded);
         if !standing {
             f.air += dt;
@@ -153,7 +167,7 @@ pub fn footsteps(world: &mut World) {
                 e,
                 serde_json::json!({"surface": surface_of(world, ground.unwrap()), "foot": foot, "speed": speed, "landing": landing}),
             ));
-        } else if speed < 0.05 {
+        } else if same && speed < 0.05 {
             // Standing still, the next walk starts with half a stride, not with what was left.
             f.along = 0.5;
         }

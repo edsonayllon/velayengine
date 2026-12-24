@@ -375,20 +375,34 @@ impl PhysicsState {
         Some((self.collider_entity(h)?, toi))
     }
 
-    /// The first solid collider a ray meets whose entity `counts`, within `max_dist`. `dir` is a
-    /// unit vector.
+    /// The first solid collider a ray meets whose entity `counts`, within `max_dist`, and how far
+    /// off it is. A collider the ray starts inside is what the ray's owner is made of, not
+    /// something in its way, and is passed over. `dir` is a unit vector.
     pub(crate) fn first_hit(
         &self,
         origin: Vec3,
         dir: Vec3,
         max_dist: f32,
         counts: &dyn Fn(EntityId) -> bool,
-    ) -> Option<EntityId> {
-        let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| counts(EntityId(c.user_data as u64));
-        let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
+    ) -> Option<(EntityId, f32)> {
         let ray = rapier3d::prelude::Ray::new(rv(origin), rv(dir));
-        let (h, _) = self.rapier.query_pipeline_with_filter(filter).cast_ray(&ray, max_dist, true)?;
-        self.collider_entity(h)
+        let mut around: Vec<ColliderHandle> = Vec::new();
+        loop {
+            let wanted = |h: ColliderHandle, c: &rapier3d::prelude::Collider| {
+                !around.contains(&h) && counts(EntityId(c.user_data as u64))
+            };
+            let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
+            let (h, far) = self.rapier.query_pipeline_with_filter(filter).cast_ray(&ray, max_dist, true)?;
+            if far > 0.0 {
+                return Some((self.collider_entity(h)?, far));
+            }
+            around.push(h);
+        }
+    }
+
+    /// Whether `e` has a body that moves.
+    pub(crate) fn moves(&self, e: EntityId) -> bool {
+        self.bodies.get(&e).is_some_and(|b| b.kind != BodyKind::Fixed)
     }
 }
 

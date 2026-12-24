@@ -21,9 +21,7 @@ impl Stage {
         let mut out = Vec::new();
         for _ in 0..(seconds * 60.0) as usize {
             let mut t = self.world.get::<Transform>(e).unwrap();
-            for i in 0..3 {
-                t.translation[i] += v[i] / 60.0;
-            }
+            t.translation += glam::Vec3::from(v) / 60.0;
             self.world.insert(e, t);
             self.schedule.step(&mut self.world);
             out.extend(drain_events(&mut self.world).into_iter().filter(|x| x.kind == "footstep").map(|x| x.data));
@@ -80,4 +78,32 @@ fn a_teleport_is_not_a_walk() {
     s.walk(e, [0.0; 3], 0.1);
     s.world.insert(e, Transform { translation: [200.0, 0.0, 0.0].into(), ..Default::default() });
     assert!(s.walk(e, [0.0; 3], 0.2).is_empty());
+}
+
+#[test]
+fn a_passenger_takes_no_steps_and_a_body_is_not_its_own_ground() {
+    let mut s = Stage::new();
+    let body = |kind| velay_sim::RigidBody { kind, ..Default::default() };
+    let deck = s.world.spawn();
+    s.world.insert(deck, Transform { translation: [0.0, -0.5, 0.0].into(), ..Default::default() });
+    let shape = velay_sim::ColliderShape::Box { half_extents: [5.0, 0.5, 5.0] };
+    s.world.insert(deck, Collider { shape, ..Default::default() });
+    s.world.insert(deck, body(velay_sim::BodyKind::Kinematic));
+    s.world.insert(deck, Underfoot { surface: "wood".into() });
+    // A walker whose body has its middle at its middle, with the feet a child of it.
+    let walker = s.world.spawn();
+    s.world.insert(walker, Transform { translation: [0.0, 0.95, 0.0].into(), ..Default::default() });
+    let shape = velay_sim::ColliderShape::Capsule { radius: 0.3, height: 1.8 };
+    s.world.insert(walker, Collider { shape, ..Default::default() });
+    s.world.insert(walker, body(velay_sim::BodyKind::Kinematic));
+    s.world.insert(walker, Parent { entity: deck });
+    s.world.insert(walker, Transform { translation: [0.0, 1.45, 0.0].into(), ..Default::default() });
+    let feet = s.world.spawn();
+    s.world.insert(feet, Transform { translation: [0.0, -0.9, 0.0].into(), ..Default::default() });
+    s.world.insert(feet, Parent { entity: walker });
+    s.world.insert(feet, Footsteps::default());
+    assert!(s.walk(deck, [10.0, 0.0, 0.0], 1.0).is_empty(), "the deck moves, not the feet");
+    let steps = s.walk(walker, [2.0, 0.0, 0.0], 1.0);
+    assert!((1..=3).contains(&steps.len()));
+    assert!(steps.iter().all(|x| x["surface"] == json!("wood")));
 }

@@ -74,15 +74,17 @@ fn ease(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Blends `spaces`, each with how much of it is around the listener.
-pub(crate) fn blend<'a>(spaces: impl Iterator<Item = (&'a AudioSpace, f32)> + Clone) -> Echoing {
+/// Blends `spaces`, each with how much of it is around the listener. Only one recording rings at a
+/// time; the one that does already, `ringing`, stays until another is clearly stronger, so standing
+/// in a doorway doesn't switch them back and forth.
+pub(crate) fn blend<'a>(spaces: impl Iterator<Item = (&'a AudioSpace, f32)> + Clone, ringing: &str) -> Echoing {
     let inside: f32 = spaces.clone().filter(|(s, _)| !s.everywhere()).map(|(_, w)| w).sum();
     // The space that is everywhere fills what the boxes leave.
     let weight = move |s: &AudioSpace, w: f32| {
         if s.everywhere() { (1.0 - inside).max(0.0) } else { w / inside.max(1.0) }
     };
     let mut out = Echoing::default();
-    let (mut made, mut total, mut most) = (0.0, 0.0, 0.0);
+    let (mut made, mut total, mut most, mut stand_in) = (0.0, 0.0, 0.0, 0.0);
     let mut open = false;
     for (s, w) in spaces {
         if s.everywhere() && std::mem::replace(&mut open, true) {
@@ -93,19 +95,23 @@ pub(crate) fn blend<'a>(spaces: impl Iterator<Item = (&'a AudioSpace, f32)> + Cl
             continue;
         }
         total += share;
+        stand_in += share * s.seconds.clamp(0.05, 30.0);
         if s.impulse.is_empty() {
             made += share;
             out.seconds += share * s.seconds.clamp(0.05, 30.0);
             out.damping += share * s.damping.clamp(0.0, 1.0);
-        } else if share > most {
-            (most, out.impulse) = (share, s.impulse.clone());
+        } else {
+            let pull = if s.impulse == ringing { share * 1.3 } else { share };
+            if pull > most {
+                (most, out.impulse) = (pull, s.impulse.clone());
+            }
         }
     }
     if made > 0.0 {
         out.seconds /= made;
         out.damping /= made;
-    } else {
-        out.seconds = 1.0;
+    } else if total > 0.0 {
+        out.seconds = stand_in / total;
     }
     if total > 0.0 {
         out.wet = total;
@@ -162,7 +168,8 @@ impl Default for AudioBus {
 
 /// Music in layers that start together and stay in time while the game brings them in and out:
 /// strings always, drums when danger is near, brass in the fight. Set `intensity` as the game
-/// goes. The files should be equally long loops.
+/// goes. The files should be equally long loops. Giving it other files starts it again from the
+/// top, the old ones fading out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct MusicScore {
@@ -308,22 +315,28 @@ mod tests {
     #[test]
     fn spaces_blend_and_the_open_fills_what_they_leave() {
         let (open, cave) = (AudioSpace { wet: 0.1, seconds: 0.5, ..Default::default() }, room(4.0, 4.0));
-        let out = blend([(&open, 1.0), (&cave, 0.0)].into_iter());
+        let out = blend([(&open, 1.0), (&cave, 0.0)].into_iter(), "");
         assert_eq!((out.wet, out.seconds), (0.1, 0.5));
-        let within = blend([(&open, 1.0), (&cave, 1.0)].into_iter());
+        let within = blend([(&open, 1.0), (&cave, 1.0)].into_iter(), "");
         assert_eq!((within.wet, within.seconds), (0.3, 4.0));
-        let door = blend([(&open, 1.0), (&cave, 0.5)].into_iter());
+        let door = blend([(&open, 1.0), (&cave, 0.5)].into_iter(), "");
         assert!(door.wet > 0.1 && door.wet < 0.3 && door.seconds > 0.5 && door.seconds < 4.0);
-        assert_eq!(blend([].into_iter()).wet, 0.0);
+        assert_eq!(blend([].into_iter(), "").wet, 0.0);
     }
 
     #[test]
     fn a_recorded_echo_shares_with_a_made_one() {
         let hall = AudioSpace { impulse: "assets/hall.wav".into(), ..room(4.0, 1.0) };
         let cave = room(4.0, 3.0);
-        let b = blend([(&hall, 1.0), (&cave, 1.0)].into_iter());
+        let b = blend([(&hall, 1.0), (&cave, 1.0)].into_iter(), "");
         assert_eq!((b.impulse.as_str(), b.recorded), ("assets/hall.wav", 0.5));
         assert_eq!(b.seconds, 3.0);
+        // The one that rings stays until another is clearly stronger.
+        let yard = AudioSpace { impulse: "assets/yard.wav".into(), ..room(4.0, 1.0) };
+        let door = |yards: f32, ringing: &str| {
+            blend([(&hall, 0.5), (&yard, yards)].into_iter(), ringing).impulse.contains("yard")
+        };
+        assert!(!door(0.55, "assets/hall.wav") && door(0.55, "assets/yard.wav") && door(0.8, "assets/hall.wav"));
     }
 
     #[test]

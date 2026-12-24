@@ -13,7 +13,7 @@ use crate::events::Events;
 use crate::physics::PhysicsState;
 use crate::steps::{Footsteps, within};
 use crate::util::{sorted, world_pose};
-use effects::{Echo, Room, RoomDials, Way, WayDials};
+use effects::{Echo, Recorded, Room, RoomDials, Way, WayDials};
 use glam::Vec3;
 use kira::backend::Backend;
 use kira::clock::{ClockHandle, ClockSpeed, ClockTime};
@@ -181,6 +181,15 @@ pub fn allow_audio(world: &mut World) {
 pub fn pause_audio(world: &mut World, paused: bool) {
     let Some(st) = world.resource_mut::<AudioState>() else { return };
     for p in st.playing.values_mut().flatten() {
+        hold(p, paused);
+    }
+}
+
+fn hold(p: &mut Playing, paused: bool) {
+    if p.ending {
+        // Taken up again it would come back in full: a fade that is interrupted just ends.
+        p.sound.stop(0.02);
+    } else {
         p.sound.pause(paused);
     }
 }
@@ -260,6 +269,8 @@ struct Playing {
     /// How far the listener was last tick, and how fast that grows (m/s, smoothed).
     distance: Option<f32>,
     speed: f32,
+    /// The same measured over the last tick alone.
+    rushed: f32,
     /// Told to fade out; it ends by itself.
     ending: bool,
 }
@@ -281,7 +292,7 @@ enum Loaded {
     #[cfg(not(target_arch = "wasm32"))]
     Streamed(StreamingSoundData<FromFileError>),
     /// A room's recorded echo.
-    Echo(Option<Box<Echo>>),
+    Echo(Arc<Recorded>),
 }
 
 /// Something for the [`Loader`] to make ready.
@@ -396,8 +407,8 @@ fn load(job: Job) -> Result<Loaded, String> {
         }
         Job::Echo(path, rate) => {
             let d = load_sound(&path)?;
-            match Echo::new(&d.frames, d.sample_rate, rate) {
-                Some(e) => Ok(Loaded::Echo(Some(Box::new(e)))),
+            match Recorded::new(&d.frames, d.sample_rate, rate) {
+                Some(e) => Ok(Loaded::Echo(Arc::new(e))),
                 None => Err("there is nothing in it".into()),
             }
         }
@@ -437,16 +448,18 @@ struct AudioState<B: Backend = DefaultBackend> {
     seen_on_last_tick: usize,
     /// How far each bus has sunk to make way for another, 1 = not at all.
     ducked: BTreeMap<String, f32>,
-    /// The pieces that have been started (or are waiting for their files).
-    scores: std::collections::BTreeSet<EntityId>,
+    /// The pieces that have been started (or are waiting for their files), each with what its
+    /// layers play.
+    scores: BTreeMap<EntityId, Vec<String>>,
     /// For each `Ambience`: seconds until its next sound, how many it has had, and the last one.
     scattered: BTreeMap<EntityId, (f32, u64, usize)>,
-    /// The recorded echo in the room, or on its way there, with the rate it was made for, and the
-    /// job making it.
+    /// The recorded echo in the room, with the rate it was made for.
     echo: Option<(String, u32)>,
-    echo_job: Option<u64>,
-    /// Whether that echo has arrived.
-    echo_ready: bool,
+    /// Every recorded echo made so far (`None` if it can't be), and the job making another.
+    echoes: HashMap<(String, u32), Option<Arc<Recorded>>>,
+    echo_job: Option<(u64, (String, u32))>,
+    /// Made sounds in `cache`, the one asked for longest ago first.
+    made: Vec<String>,
     /// The echo last asked of kira.
     echoing: scene::Echoing,
 }
@@ -474,8 +487,9 @@ impl<B: Backend> Default for AudioState<B> {
             scores: Default::default(),
             scattered: BTreeMap::new(),
             echo: None,
+            echoes: HashMap::new(),
             echo_job: None,
-            echo_ready: false,
+            made: Vec::new(),
             echoing: Default::default(),
         }
     }
@@ -578,7 +592,7 @@ fn run<B: Backend>(world: &World, st: &mut AudioState<B>, enabled: &AudioEnabled
 }
 
 fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>, enabled: &AudioEnabled) {
-    take_finished(st, dev);
+    take_finished(st);
     let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0);
     let transforms = world.view::<Transform>();
     let parents = world.view::<Parent>();
@@ -629,18 +643,35 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
     // The layers of a piece are asked for together, and start together once all are ready.
     for e in sorted(&scores) {
         let m = scores.get(e).unwrap();
-        if m.playing && st.scores.insert(e) {
-            for (i, l) in m.layers.iter().enumerate() {
-                let s = AudioSource {
-                    asset: l.asset.clone(),
-                    synth: l.synth.clone(),
-                    looping: true,
-                    stream: m.stream && !l.asset.is_empty(),
-                    bus: m.bus.clone(),
-                    ..Default::default()
-                };
-                asks.push(Ask { entity: e, of: Of::Layer(i), made: Some(Box::new(s)) });
+        if !m.playing {
+            continue;
+        }
+        let layer = |l: &MusicLayer| AudioSource {
+            asset: l.asset.clone(),
+            synth: l.synth.clone(),
+            looping: true,
+            stream: m.stream && !l.asset.is_empty(),
+            bus: m.bus.clone(),
+            ..Default::default()
+        };
+        let layers: Vec<_> = m.layers.iter().map(layer).collect();
+        let keys: Vec<_> = layers.iter().map(key_of).collect();
+        let had = st.scores.insert(e, keys.clone());
+        if had.as_ref() == Some(&keys) {
+            continue;
+        }
+        // Other recordings are another piece: what plays goes out as they come in.
+        for p in st.playing.get_mut(&e).into_iter().flatten().filter(|p| matches!(p.of, Of::Layer(_)) && !p.ending) {
+            p.ending = true;
+            p.sound.stop(m.fade.max(0.02));
+        }
+        for w in st.waiting.extract_if(.., |w| w.entity == e && matches!(w.of, Of::Layer(_))) {
+            if let Some(job) = w.job {
+                st.opened.get_mut().unwrap_or_else(|e| e.into_inner()).remove(&job);
             }
+        }
+        for (i, s) in layers.into_iter().enumerate() {
+            asks.push(Ask { entity: e, of: Of::Layer(i), made: Some(Box::new(s)) });
         }
     }
     st.last_event_tick = tick;
@@ -662,7 +693,7 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
     // Start what is ready; drop what can't load or whose source has gone.
     let waiting = std::mem::take(&mut st.waiting);
     let mut together: BTreeMap<EntityId, Option<ClockTime>> = BTreeMap::new();
-    for e in st.scores.iter() {
+    for e in st.scores.keys() {
         // A piece whose files aren't all here yet waits, whole.
         let mine = waiting.iter().filter(|w| w.entity == *e && matches!(w.of, Of::Layer(_)));
         let ready = mine.clone().all(|w| st.unloadable.contains(&w.key) || ready(st, w));
@@ -778,9 +809,11 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
                 if !held {
                     let before = p.distance.replace(far).unwrap_or(far);
                     let speed = (far - before) / dt.max(1e-6);
-                    // A jump across the map is a cut, not a flight.
-                    let speed = if speed.abs() < 200.0 { speed } else { 0.0 };
-                    p.speed += (speed - p.speed) * (1.0 - (-dt / 0.05).exp());
+                    // A camera that cuts, or a sound that is put elsewhere, is fast for one tick only
+                    // and unlike the ticks around it; what really moves was about as fast before.
+                    if (speed - std::mem::replace(&mut p.rushed, speed)).abs() < 40.0 {
+                        p.speed += (speed - p.speed) * (1.0 - (-dt / 0.05).exp());
+                    }
                 }
                 if p.source.doppler > 0.0 {
                     rate *= scene::doppler(p.speed, p.source.doppler) as f64;
@@ -807,37 +840,33 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
         !list.is_empty()
     });
     st.autoplayed.retain(|e| sources.contains(*e));
-    st.scores.retain(|e| scores.get(*e).is_some_and(|m| m.playing));
+    st.scores.retain(|e, _| scores.get(*e).is_some_and(|m| m.playing));
 }
 
 /// Files finished since the last tick: decoded ones are kept for every play, opened streams wait
-/// for the play that asked for them, a recorded echo goes to the room.
-fn take_finished<B: Backend>(st: &mut AudioState<B>, dev: &mut Device<B>) {
+/// for the play that asked for them, recorded echoes for the listener to come by.
+fn take_finished<B: Backend>(st: &mut AudioState<B>) {
     let Some(loader) = &mut st.loader else { return };
     let finished = loader.get_mut().map(|l| l.finished()).unwrap_or_default();
     for (job, result) in finished {
-        if st.echo_job == Some(job) {
-            st.echo_job = None;
-            match result {
-                Ok(Loaded::Echo(e)) => {
-                    // The one it replaces comes back in its place and is dropped here next time.
-                    *dev.dials.swap.lock().unwrap_or_else(|e| e.into_inner()) = (true, e);
-                    st.echo_ready = true;
-                }
-                Ok(_) => {}
+        if let Some((_, of)) = st.echo_job.take_if(|(id, _)| *id == job) {
+            let made = match result {
+                Ok(Loaded::Echo(e)) => Some(e),
+                Ok(_) => None,
                 Err(err) => {
-                    let asset = st.echo.as_ref().map_or("", |e| e.0.as_str());
-                    log::warn!("audio: can't use {asset} as an echo: {err}");
+                    log::warn!("audio: can't use {} as an echo: {err}", of.0);
+                    None
                 }
-            }
+            };
+            st.echoes.insert(of, made);
             continue;
         }
         let key = st.decoding.remove(&job);
         match (result, key) {
             (Ok(Loaded::Whole(d)), Some(key)) => {
                 st.cache.insert(key, d);
+                forget(st);
             }
-            // An echo nobody waits for any more: the listener has left that room.
             (Ok(Loaded::Echo(_)), _) => {}
             #[cfg(not(target_arch = "wasm32"))]
             (Ok(Loaded::Streamed(_)), Some(_)) => {}
@@ -853,6 +882,23 @@ fn take_finished<B: Backend>(st: &mut AudioState<B>, dev: &mut Device<B>) {
             }
         }
     }
+}
+
+/// Lets go of the made sounds asked for longest ago once there are two minutes of them: a game may
+/// make every shot a little different, and each is kept to be played again. What still plays or
+/// waits keeps its own.
+fn forget<B: Backend>(st: &mut AudioState<B>) {
+    const KEPT: usize = synth::RATE as usize * 120;
+    let mut frames: usize = st.made.iter().filter_map(|k| st.cache.get(k)).map(|d| d.frames.len()).sum();
+    st.made.retain(|k| {
+        let Some(d) = st.cache.get(k) else { return true };
+        if frames <= KEPT || st.waiting.iter().any(|w| w.key == *k) {
+            return true;
+        }
+        frames -= d.frames.len();
+        st.cache.remove(k);
+        false
+    });
 }
 
 /// Whether what `w` waits for has come.
@@ -878,6 +924,10 @@ fn queue<B: Backend>(
         return;
     }
     let made = s.asset.is_empty().then(|| s.synth.clone()).flatten();
+    if made.is_some() {
+        st.made.retain(|k| *k != key);
+        st.made.push(key.clone());
+    }
     let file = |stream| Job::File(velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset), stream);
     let streamed = cfg!(not(target_arch = "wasm32")) && s.stream && made.is_none();
     let job = if streamed {
@@ -1010,18 +1060,31 @@ fn ring<B: Backend>(
             (s, s.around(p.rotation.inverse() * (head - p.translation)))
         })
         .collect();
-    let mut now = scene::blend(around.iter().copied());
+    let in_room = st.echo.as_ref().map_or("", |e| e.0.as_str());
+    let mut now = scene::blend(around.iter().copied(), in_room);
     let rate = dev.dials.rate.load(std::sync::atomic::Ordering::Relaxed);
     if !now.impulse.is_empty() && rate > 0 {
         let want = (now.impulse.clone(), rate);
         if st.echo.as_ref() != Some(&want) {
-            let path = velay_assets::resolve(enabled.asset_root.as_deref(), &want.0);
-            st.echo_job = Some(loader.submit(Job::Echo(path, rate)));
-            (st.echo, st.echo_ready) = (Some(want), false);
+            match st.echoes.get(&want) {
+                Some(Some(e)) => {
+                    // Whatever is there comes from the sound thread, done with, and is freed here.
+                    let mut slot = dev.dials.swap.lock().unwrap_or_else(|e| e.into_inner());
+                    *slot = (true, Some(Box::new(Echo::new(e.clone()))));
+                    st.echo = Some(want);
+                }
+                Some(None) => {}
+                None if st.echo_job.is_none() => {
+                    let path = velay_assets::resolve(enabled.asset_root.as_deref(), &want.0);
+                    st.echo_job = Some((loader.submit(Job::Echo(path, rate)), want));
+                }
+                None => {}
+            }
         }
     }
-    if !st.echo_ready {
-        // Until the recording is here (or if it can't be read) the made room stands in for it.
+    // Until its recording is here (or if it can't be read) a place keeps the echo the listener
+    // brought along, and without one a made room stands in.
+    if st.echo.is_none() {
         now.recorded = 0.0;
     }
     if now.wet == 0.0 {
@@ -1095,14 +1158,20 @@ fn in_the_way(
     let from = head.translation;
     let Some(way) = (pos - from).try_normalize() else { return 0.0 };
     let (side, up) = way.any_orthonormal_pair();
+    // Neither end is muffled by what it is part of: itself, what hangs from it, and the moving body
+    // it rides on (a driver's own car). A house that holds a radio is still all walls.
+    let part = |h: EntityId, of: EntityId| within(world, h, of) || (physics.moves(h) && within(world, of, h));
     let counts = |h: EntityId| {
-        !within(world, h, source)
-            && !listener.is_some_and(|l| within(world, h, l))
-            && !world.has::<crate::CharacterController>(h)
+        !part(h, source) && !listener.is_some_and(|l| part(h, l)) && !world.has::<crate::CharacterController>(h)
     };
     let mut blocked = 0;
     for off in [Vec3::ZERO, side, -side, up, -up] {
-        let to = pos + off * ROUND - from;
+        // Only places the sound itself reaches: those under the floor it stands on say nothing.
+        let open = match physics.first_hit(pos - way * 0.05, off, ROUND, &counts) {
+            Some((_, far)) if off != Vec3::ZERO => (far - 0.05).max(0.0),
+            _ => ROUND,
+        };
+        let to = pos + off * open - from;
         let far = to.length() - NEAR;
         if far > 0.0 && physics.first_hit(from, to.normalize(), far, &counts).is_some() {
             blocked += 1;
@@ -1208,6 +1277,7 @@ fn begin<B: Backend>(dev: &mut Device<B>, s: &AudioSource, hear: Hear, data: Loa
         muffle: hear.muffle,
         distance: None,
         speed: 0.0,
+        rushed: 0.0,
         ending: false,
     })
 }

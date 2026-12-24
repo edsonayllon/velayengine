@@ -348,3 +348,138 @@ fn a_pick_hardly_ever_repeats() {
         assert!((0..200).all(|n| pick(len, n, 9) < len));
     }
 }
+
+fn block(s: &mut Stage, at: [f32; 3], half_extents: [f32; 3]) -> EntityId {
+    let e = s.put(at);
+    let shape = crate::ColliderShape::Box { half_extents };
+    s.world.insert(e, crate::Collider { shape, ..Default::default() });
+    e
+}
+
+/// How much is in the way of the one sound that plays.
+fn muffle(s: &mut Stage) -> f32 {
+    crate::physics::physics_sync(&mut s.world);
+    crate::physics::physics_step(&mut s.world);
+    s.hear(0.1);
+    s.st.playing.values().flatten().next().unwrap().muffle
+}
+
+#[test]
+fn nothing_is_muffled_by_what_it_stands_on_or_rides_in() {
+    let radio = AudioSource { spatial: true, occlusion: 1.0, ..hum() };
+    let mut s = Stage::new();
+    // On the floor, in plain view.
+    block(&mut s, [0.0, -2.0, 0.0], [20.0, 0.5, 20.0]);
+    let e = s.put([0.0, -1.5, -8.0]);
+    s.world.insert(e, radio.clone());
+    assert_eq!(muffle(&mut s), 0.0);
+
+    // The ears of a body whose capsule or shell is around them.
+    let mut s = Stage::new();
+    let car = block(&mut s, [0.0; 3], [1.0; 3]);
+    s.world.insert(car, crate::RigidBody { kind: crate::BodyKind::Kinematic, ..Default::default() });
+    let ears = s.ears();
+    s.world.insert(ears, Parent { entity: car });
+    let e = s.put([0.0, 0.0, -8.0]);
+    s.world.insert(e, radio.clone());
+    assert_eq!(muffle(&mut s), 0.0);
+
+    // A house muffles the radio it holds: walls are walls.
+    let mut s = Stage::new();
+    let house = block(&mut s, [0.0, 0.0, -8.0], [2.0; 3]);
+    let e = s.put([0.0; 3]);
+    s.world.insert(e, Parent { entity: house });
+    s.world.insert(e, radio);
+    assert_eq!(muffle(&mut s), 1.0);
+}
+
+#[test]
+fn a_cut_is_not_a_flight() {
+    let mut s = Stage::new();
+    let e = s.put([0.0, 0.0, -10.0]);
+    s.world.insert(e, AudioSource { doppler: 1.0, spatial: true, ..hum() });
+    s.hear(0.2);
+    s.world.insert(e, Transform { translation: [0.0, 0.0, -7.5].into(), ..Default::default() });
+    for _ in 0..5 {
+        s.tick();
+        assert_eq!(s.st.playing[&e][0].speed, 0.0);
+    }
+}
+
+#[test]
+fn a_piece_takes_up_the_layers_it_is_given_and_ends_when_told() {
+    let mut s = Stage::new();
+    let e = s.put([0.0; 3]);
+    s.world.insert(e, MusicScore::default());
+    s.run(0.1);
+    let tone =
+        |hz: f32| MusicLayer { synth: Some(Synth { hz, seconds: 1.0, ..Default::default() }), ..Default::default() };
+    let piece = |hz: f32| MusicScore { layers: vec![tone(hz)], fade: 0.5, ..Default::default() };
+    s.world.insert(e, piece(300.0));
+    s.hear(0.2); // the layers start together, a tenth of a second on
+    let h = s.run(0.3);
+    assert!((pitch(&h) - 300.0).abs() < 5.0);
+    s.world.insert(e, piece(500.0));
+    s.hear(0.6);
+    assert!((pitch(&s.run(0.3)) - 500.0).abs() < 5.0);
+    assert_eq!(s.st.playing[&e].len(), 1);
+    // Left and taken up again while it fades: it must not come back.
+    s.world.insert(e, MusicScore { playing: false, fade: 5.0, ..piece(500.0) });
+    s.run(0.1);
+    for paused in [true, false] {
+        for p in s.st.playing.values_mut().flatten() {
+            hold(p, paused);
+        }
+        s.run(0.2);
+    }
+    assert_eq!(loud(&s.run(0.1)), 0.0);
+    assert!(s.st.playing.is_empty());
+}
+
+#[test]
+fn one_recorded_echo_hands_over_to_another_without_being_read_twice() {
+    let mut ir = vec![[0.0; 2]; 4000];
+    ir[0] = [0.9, 0.0];
+    let left = wav("left", &ir);
+    ir[0] = [0.0, 0.9];
+    let right = wav("right", &ir);
+    let mut s = Stage::new();
+    let ears = s.ears();
+    for (x, impulse) in [(0.0, &left), (10.0, &right)] {
+        let e = s.put([x, 0.0, 0.0]);
+        s.world.insert(e, AudioSpace { size: [8.0; 3], impulse: impulse.clone(), wet: 1.0, ..Default::default() });
+    }
+    let e = s.put([5.0, 0.0, -300.0]);
+    s.world.insert(e, AudioSource { synth: Some(hiss()), spatial: true, looping: true, max_distance: 1e6, ..hum() });
+    s.hear(1.5);
+    let side = |s: &mut Stage| {
+        let h = s.run(0.2);
+        h.iter().map(|f| f[0] * f[0]).sum::<f32>() / h.iter().map(|f| f[1] * f[1]).sum::<f32>()
+    };
+    assert!(side(&mut s) > 1.5);
+    let go = |s: &mut Stage, x: f32| {
+        s.world.insert(ears, Transform { translation: [x, 0.0, 0.0].into(), ..Default::default() });
+        s.hear(1.0);
+    };
+    go(&mut s, 10.0);
+    assert!(side(&mut s) < 0.7);
+    // Both are kept now, so the way back needs no file.
+    let _ = (std::fs::remove_file(&left), std::fs::remove_file(&right));
+    go(&mut s, 0.0);
+    assert!(side(&mut s) > 1.5);
+    go(&mut s, 10.0);
+    assert!(side(&mut s) < 0.7);
+}
+
+#[test]
+fn made_sounds_are_not_kept_for_ever() {
+    let mut s = Stage::new();
+    for seed in 0..12 {
+        let e = s.put([0.0; 3]);
+        let long = Synth { seconds: 20.0, seed, ..hiss() };
+        s.world.insert(e, AudioSource { synth: Some(long), ..Default::default() });
+        s.hear(0.0);
+    }
+    assert!((5..=7).contains(&s.st.cache.len()), "{}", s.st.cache.len());
+    assert_eq!(s.st.cache.len(), s.st.made.len());
+}
