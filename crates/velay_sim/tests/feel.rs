@@ -287,3 +287,44 @@ fn the_day_goes_round_and_moves_its_light() {
     let down = w.get::<Transform>(sun).unwrap().rotation * glam::Vec3::NEG_Z;
     assert!(down.y < -0.3, "from above at noon: {down}");
 }
+
+#[test]
+fn a_respawn_is_no_landing() {
+    let (mut w, mut s) = new_world();
+    let body = spawn(&mut w, json!({"Transform": {"translation": [0, 40, 0]}}));
+    let look = spawn(&mut w, json!({"Transform": {}, "Squash": {}}));
+    w.insert(look, velay_core::Parent { entity: body });
+    let mut lowest = f32::MAX;
+    for i in 0..90 {
+        // Falls at 12 m/s, and half way is put back where it was.
+        let y = 40.0 - (i % 45) as f32 * 0.2;
+        w.view_mut::<Transform>().get_mut(body).unwrap().translation.y = y;
+        s.run_ticks(&mut w, 1);
+        // (Falling again from a stop does stretch it, a little.)
+        if (45..50).contains(&i) {
+            lowest = lowest.min(w.get::<Transform>(look).unwrap().scale.y);
+        }
+    }
+    assert!(lowest > 0.99, "{lowest}");
+}
+
+#[test]
+fn a_leading_camera_stays_on_the_runners_side_of_a_wall() {
+    let (mut w, mut s) = new_world();
+    spawn(
+        &mut w,
+        json!({"Transform": {"translation": [10.75, 2, 0]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [0.5, 8, 20]}}, "Collider": {}}),
+    );
+    let t = spawn(&mut w, json!({"Transform": {}}));
+    w.set_name(t, Some("hero".into())).unwrap();
+    let cam = spawn(
+        &mut w,
+        json!({"Transform": {}, "FollowCamera": {"target": "hero", "auto_behind": false, "smoothing": 0, "look_ahead": 0.6}}),
+    );
+    for i in 0..118 {
+        w.view_mut::<Transform>().get_mut(t).unwrap().translation.x = i as f32 / 12.0;
+        s.run_ticks(&mut w, 1);
+        let x = w.get::<Transform>(cam).unwrap().translation.x;
+        assert!(x < 10.5, "through the wall at tick {i}: {x}");
+    }
+}

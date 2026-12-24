@@ -171,3 +171,34 @@ fn profiles_and_cookies_shape_the_light() {
     assert!(lost(json!({"kind": "point", "profile": "gone.ies"})).contains("gone.ies"));
     assert!(lost(json!({"cookie": "gone.png"})).contains("gone.png"));
 }
+
+#[test]
+fn a_broken_mask_stays_named_and_a_changed_one_is_read_again() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("masks_project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paint = |c: [u8; 3]| {
+        RgbaImage::from_pixel(8, 8, image::Rgba([c[0], c[1], c[2], 255])).save(dir.join("pane.png")).unwrap()
+    };
+    paint([255, 255, 255]);
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir.clone());
+    let lamp = |x: f32, cookie: &str| json!({"Transform": {"translation": [x, 2, 2]}, "Light": {"kind": "point", "intensity": 20, "range": 20, "cookie": cookie}});
+    let env = || json!({});
+    shot(&mut r, &gpu, &room(&[lamp(-1.0, "typo.png")], env()));
+    assert!(r.asset_errors().join("\n").contains("typo.png"));
+    // Another light's mask comes, and goes: the broken one is still broken.
+    let both = room(&[lamp(-1.0, "typo.png"), lamp(1.0, "pane.png")], env());
+    let white = shot(&mut r, &gpu, &both);
+    assert!(r.asset_errors().join("\n").contains("typo.png"), "{:?}", r.asset_errors());
+    assert_eq!(shot(&mut r, &gpu, &both), white);
+    // The file is saved again.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    paint([255, 0, 0]);
+    let red = shot(&mut r, &gpu, &both);
+    let floor = [0, 180, 360, 240];
+    assert!(mean(&red, floor)[2] < mean(&white, floor)[2] - 5.0);
+    // No light names the broken one any more.
+    shot(&mut r, &gpu, &room(&[lamp(1.0, "pane.png")], env()));
+    assert!(r.asset_errors().is_empty(), "{:?}", r.asset_errors());
+}

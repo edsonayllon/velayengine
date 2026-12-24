@@ -378,3 +378,27 @@ fn glass_over_a_kept_scene_never_shows_an_old_picture() {
         assert!(screen.read(&gpu).as_raw() == fresh(&w).as_raw(), "an old picture shows");
     }
 }
+
+#[test]
+fn a_cookie_saved_again_shows_in_a_still_view() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("still_cookie");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paint = |v: u8| RgbaImage::from_pixel(8, 8, image::Rgba([v, v, v, 255])).save(dir.join("pane.png")).unwrap();
+    paint(255);
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir.clone());
+    let mut w = garden();
+    patch(&mut w, json!({"op": "patch", "entity": "sun", "component": "Light", "value": {"cookie": "pane.png"}}));
+    let (view, screen) = (camera(), Screen::new(&gpu));
+    for _ in 0..3 {
+        screen.frame(&mut r, &gpu, &w, &view);
+    }
+    assert!(r.stats.still, "{:?}", r.stats);
+    let lit = screen.read(&gpu);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    paint(0);
+    screen.frame(&mut r, &gpu, &w, &view);
+    assert!(!r.stats.still, "{:?}", r.stats);
+    assert_ne!(screen.read(&gpu), lit);
+}

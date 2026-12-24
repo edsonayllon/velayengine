@@ -1573,8 +1573,9 @@ pub struct Splat {
     pub visible: bool,
     /// Show the splats' own colours (default). A captured or generated splat world is a finished
     /// picture, so its colours are undone through the frame's exposure and tone curve and come
-    /// out as they were painted; bloom, vignette and the painterly pass still apply. Off: the
-    /// colours are scene light like a mesh's, and exposure and tone mapping change them.
+    /// out as they were painted; bloom, vignette, the painterly pass and what `Environment::film`
+    /// lays over the picture (its colour table, `auto_exposure`) still apply. Off: the colours are
+    /// scene light like a mesh's, and exposure and tone mapping change them.
     pub true_color: bool,
 }
 component!(Splat, "Splat");

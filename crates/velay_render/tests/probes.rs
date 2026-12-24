@@ -136,3 +136,44 @@ fn a_picture_shows_the_bounce() {
     assert_eq!(gone.as_raw(), flat.as_raw());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A lamp over a floor in a closed box, as its probes have it at the box's middle, from below.
+fn boxed(light: Value) -> Vec3 {
+    let grey = [0.7, 0.7, 0.7];
+    let mut lamp = json!({"range": 12, "intensity": 20});
+    lamp.as_object_mut().unwrap().extend(light.as_object().unwrap().clone());
+    let w = world(json!([
+        {"op": "spawn", "components": {"Environment": {"ambient_intensity": 0.0}}},
+        {"op": "spawn", "components": {"Transform": {"translation": [0, 3.5, 0], "rotation": [-90, 0, 0]}, "Light": lamp}},
+        {"op": "spawn", "components": {"Transform": {"translation": [0, 2, 0]}, "LightProbes": {"size": [2, 2, 2], "spacing": 1}}},
+        cube([0.0, -0.1, 0.0], [6.0, 0.2, 6.0], grey),
+        cube([0.0, 4.1, 0.0], [6.0, 0.2, 6.0], grey),
+        cube([-3.0, 2.0, 0.0], [0.2, 4.0, 6.0], grey),
+        cube([3.0, 2.0, 0.0], [0.2, 4.0, 6.0], grey),
+        cube([0.0, 2.0, -3.0], [6.0, 4.0, 0.2], grey),
+        cube([0.0, 2.0, 3.0], [6.0, 4.0, 0.2], grey),
+    ]));
+    let (e, p) = w.view::<LightProbes>().iter().next().map(|(e, p)| (e, p.clone())).unwrap();
+    let at = w.get::<velay_core::Transform>(e).unwrap().translation;
+    let settings = BakeSettings { rays: 256, ..Default::default() };
+    let dir = out_dir().join("bake_masks");
+    bake_probes(&w, Some(&dir), &p, at, settings, &|_| false).unwrap().at(at, Vec3::NEG_Y)
+}
+
+#[test]
+fn a_lamps_mask_shapes_its_bounce_light_and_one_below_nothing_is_off() {
+    let dir = out_dir().join("bake_masks");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Red on the left half, black on the right.
+    image::RgbaImage::from_fn(64, 64, |x, _| image::Rgba([if x < 32 { 255 } else { 0 }, 0, 0, 255]))
+        .save(dir.join("half.png"))
+        .unwrap();
+    for kind in ["spot", "point"] {
+        let open = boxed(json!({"kind": kind}));
+        let half = boxed(json!({"kind": kind, "cookie": "half.png"}));
+        assert!(open.min_element() > 0.05, "{open}");
+        assert!(half.y < open.y * 0.01 && half.x > open.x * 0.2 && half.x < open.x * 0.8, "{kind}: {half} of {open}");
+    }
+    let sun = boxed(json!({"kind": "point", "intensity": -5}));
+    assert_eq!(sun, Vec3::ZERO);
+}

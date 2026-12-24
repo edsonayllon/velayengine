@@ -457,8 +457,7 @@ fn sectors(w: vec4f, r: vec4f, g: vec4f, b: vec4f, s: vec4f) -> vec4f {
 
 // The painting's surface, at the target's full resolution over the filtered colour (tex_a) and
 // the structure tensor (tex_b): the fine marks that a scaled-up filter result can't carry.
-@fragment
-fn fs_finish(i: Out) -> @location(0) vec4f {
+fn finished(i: Out) -> vec3f {
     let pix = i.clip.xy;
     var c = textureSampleLevel(tex_a, samp, i.uv, 0.0).rgb;
     let fl = flow_at(textureSampleLevel(tex_b, samp, i.uv, 0.0));
@@ -499,5 +498,10 @@ fn fs_finish(i: Out) -> @location(0) vec4f {
     let shade = (h0 - h1) * 0.035 + (hash(pix) - 0.5) * 0.02;
     c *= 1.0 + shade * post.painterly * detail;
 
-    return display(vignette(c, i.uv));
+    return vignette(c, i.uv);
+}
+
+@fragment
+fn fs_finish(i: Out) -> @location(0) vec4f {
+    return display(finished(i));
 }

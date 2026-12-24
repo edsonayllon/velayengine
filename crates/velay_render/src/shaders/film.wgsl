@@ -179,11 +179,43 @@ fn bent(uv: vec2f, aspect: f32) -> vec2f {
     return 0.5 + (uv - 0.5) * (1.0 + k * dot(p, p)) / full;
 }
 
-fn scene_at(uv: vec2f) -> vec3f {
-    if (post.edge_filter > 0.5) {
-        return smoothed(uv);
+// The scene at `uv`; where a painting is smaller than the frame, the mean of what one of its
+// pixels covers.
+fn seen_at(uv: vec2f) -> vec3f {
+    if (post.source_taps > 0.0) {
+        let t = post.source_taps / vec2f(textureDimensions(tex_a));
+        return (textureSampleLevel(tex_a, samp, uv + vec2f(-t.x, -t.y), 0.0).rgb
+            + textureSampleLevel(tex_a, samp, uv + vec2f(t.x, -t.y), 0.0).rgb
+            + textureSampleLevel(tex_a, samp, uv + vec2f(-t.x, t.y), 0.0).rgb
+            + textureSampleLevel(tex_a, samp, uv + vec2f(t.x, t.y), 0.0).rgb) * 0.25;
     }
     return textureSampleLevel(tex_a, samp, uv, 0.0).rgb;
+}
+
+fn scene_at(uv: vec2f) -> vec3f {
+    if (post.edge_filter > 0.5 && post.source_taps <= 0.0) {
+        return smoothed(uv);
+    }
+    return seen_at(uv);
+}
+
+// Film grain on the display colour `p` of the pixel at `pix`, in a frame `lines` tall.
+fn grained(p: vec3f, pix: vec2f, lines: f32) -> vec3f {
+    if (film.grain <= 0.0) {
+        return p;
+    }
+    // Grains about a pixel wide at 1080 lines, two at 2160: the same on every screen.
+    let at = pix / max(lines / 1080.0, 1.0);
+    let n = noise(at + film.seed * vec2f(37.7, 91.3)) + noise(at * 1.9 - film.seed * vec2f(53.1, 17.9)) - 1.0;
+    let l = clamp(dot(p, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    return p + n * film.grain * 0.22 * sqrt(l * (1.0 - l) + 0.02);
+}
+
+// `fs_finish` with the film's grain over the painting.
+@fragment
+fn fs_finish_film(i: Out) -> @location(0) vec4f {
+    let lines = f32(textureDimensions(tex_a).y) * max(post.source_taps * 4.0, 1.0);
+    return display(grained(finished(i), i.clip.xy, lines));
 }
 
 // As `fs_composite`, with the film's parts in their places.
@@ -200,21 +232,15 @@ fn fs_composite_film(i: Out) -> @location(0) vec4f {
         let p = (uv - 0.5) * vec2f(aspect, 1.0);
         let r2 = dot(p, p) / (0.25 * (aspect * aspect + 1.0));
         let apart = normalize(p + vec2f(1e-6)) * r2 * film.fringe / vec2f(aspect, 1.0);
-        hdr.r = textureSampleLevel(tex_a, samp, clamp(uv + apart * 0.5, vec2f(0.0), vec2f(1.0)), 0.0).r;
-        hdr.b = textureSampleLevel(tex_a, samp, clamp(uv - apart * 0.5, vec2f(0.0), vec2f(1.0)), 0.0).b;
+        hdr.r = seen_at(clamp(uv + apart * 0.5, vec2f(0.0), vec2f(1.0))).r;
+        hdr.b = seen_at(clamp(uv - apart * 0.5, vec2f(0.0), vec2f(1.0))).b;
     }
-    if (post.source_taps > 0.0) {
-        let t = post.source_taps / size;
-        hdr = (textureSampleLevel(tex_a, samp, uv + vec2f(-t.x, -t.y), 0.0).rgb
-            + textureSampleLevel(tex_a, samp, uv + vec2f(t.x, -t.y), 0.0).rgb
-            + textureSampleLevel(tex_a, samp, uv + vec2f(-t.x, t.y), 0.0).rgb
-            + textureSampleLevel(tex_a, samp, uv + vec2f(t.x, t.y), 0.0).rgb) * 0.25;
-    } else if (film.sharpen > 0.0) {
-        let t = 1.0 / size;
-        let a = textureSampleLevel(tex_a, samp, uv + vec2f(t.x, 0.0), 0.0).rgb;
-        let b = textureSampleLevel(tex_a, samp, uv - vec2f(t.x, 0.0), 0.0).rgb;
-        let c = textureSampleLevel(tex_a, samp, uv + vec2f(0.0, t.y), 0.0).rgb;
-        let d = textureSampleLevel(tex_a, samp, uv - vec2f(0.0, t.y), 0.0).rgb;
+    if (film.sharpen > 0.0) {
+        let t = max(post.source_taps * 4.0, 1.0) / size;
+        let a = seen_at(uv + vec2f(t.x, 0.0));
+        let b = seen_at(uv - vec2f(t.x, 0.0));
+        let c = seen_at(uv + vec2f(0.0, t.y));
+        let d = seen_at(uv - vec2f(0.0, t.y));
         // Never past what its neighbours already are, so an edge gets no bright line beside it.
         let lo = min(hdr, min(min(a, b), min(c, d)));
         let hi = max(hdr, max(max(a, b), max(c, d)));
@@ -245,13 +271,7 @@ fn fs_composite_film(i: Out) -> @location(0) vec4f {
         return vec4f(p, 1.0);
     }
     p = vignette(grade(p, dot(p, vec3f(0.2126, 0.7152, 0.0722))), i.uv);
-    if (film.grain > 0.0) {
-        // Grains about a pixel wide at 1080 lines, two at 2160: the same on every screen.
-        let at = i.clip.xy / max(size.y / 1080.0, 1.0);
-        let n = noise(at + film.seed * vec2f(37.7, 91.3)) + noise(at * 1.9 - film.seed * vec2f(53.1, 17.9)) - 1.0;
-        let l = clamp(dot(p, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-        p += n * film.grain * 0.22 * sqrt(l * (1.0 - l) + 0.02);
-    }
+    p = grained(p, i.clip.xy, size.y);
     let out = display(p);
     if (post.keep_alpha > 0.5) {
         return vec4f(out.rgb, textureSampleLevel(tex_a, samp, uv, 0.0).a);

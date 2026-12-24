@@ -232,3 +232,39 @@ fn maps_can_be_laid_from_three_sides_untiled_and_given_depth() {
     shot(&mut r, &gpu, &stage(ball(), json!({"surface": {"relief": {"map": "gone.png"}}})));
     assert!(r.asset_errors().join("\n").contains("gone.png"));
 }
+
+/// A cube's side faces, whose texture runs along other axes than the front's, sink as the front does.
+#[test]
+fn relief_and_grain_run_the_same_way_on_every_side_of_a_cube() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("sides_project");
+    std::fs::create_dir_all(&dir).unwrap();
+    RgbaImage::from_fn(64, 64, |x, y| {
+        let h = if (x / 16 + y / 8) % 2 == 0 { 255 } else { 60 };
+        Rgba([h, h / 2, 90, 255])
+    })
+    .save(dir.join("tiles.png"))
+    .unwrap();
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir);
+    let mut take = |turn: f32, surface: Value| {
+        // Light alike from every side, so only the texture tells the faces apart.
+        let w = world_of(json!([
+            {"op": "spawn", "name": "env", "components": {"Environment": {"bloom": 0.0, "fog_density": 0.0, "sky_zenith": [1, 1, 1], "sky_horizon": [1, 1, 1], "ground": [1, 1, 1]}}},
+            {"op": "spawn", "name": "thing", "components": {"Transform": {"translation": [0, 0.75, 0], "rotation": [0, turn, 0]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [1.5, 1.5, 1.5]}, "material": {"base_color": [1, 1, 1, 1], "roughness": 0.8, "texture": "tiles.png", "surface": surface}}}},
+        ]));
+        shot(&mut r, &gpu, &w)
+    };
+    let deep = json!({"relief": {"map": "tiles.png", "bump": 0.0, "depth": 0.08}});
+    let (flat, front) = (take(0.0, json!({})), take(0.0, deep.clone()));
+    let sides = [90.0, 180.0, 270.0].map(|turn| (take(turn, json!({})), take(turn, deep.clone())));
+    sheet(&[flat.clone(), front.clone(), sides[0].0.clone(), sides[0].1.clone()], 2)
+        .save(out_dir().join("surfaces_sides.png"))
+        .unwrap();
+    let depth = moved(&flat, &front);
+    assert!(depth > 1.0, "{depth}");
+    for (flat_side, side) in &sides {
+        assert!(moved(&flat, flat_side) < 0.2, "the faces are alike flat: {}", moved(&flat, flat_side));
+        assert!(moved(&front, side) < depth * 0.1, "and deep: {} of {depth}", moved(&front, side));
+    }
+}

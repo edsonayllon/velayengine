@@ -20,6 +20,11 @@ const LIGHT_SIZE: (usize, usize) = (512, 256);
 const MOONLIGHT: Vec3 = Vec3::new(0.78, 0.88, 1.0);
 /// The widest backdrop kept.
 const MAX_WIDTH: u32 = 8192;
+/// The most memory reading a panorama may take: one 16384 wide, which is then made smaller, needs
+/// 1.6 GB.
+const DECODE_BYTES: u64 = 4 << 30;
+/// The most light a texel holds, short of what a half float can.
+const BRIGHTEST: f32 = 65000.0;
 
 /// A sky as a panorama: left to right a full turn, top to bottom from overhead to underfoot.
 pub(crate) struct SkyImage {
@@ -220,7 +225,8 @@ impl Sky {
     /// from it): for work off the GPU.
     pub fn of(env: &Environment, sun: Option<(Vec3, f32)>, root: Option<&Path>) -> Result<Sky> {
         if let Some(h) = env.hdri.as_ref().filter(|h| !h.asset.is_empty()) {
-            return Ok(Sky::Image(Arc::new(read_hdri(h, root)?.1)));
+            let light = read_hdri(&velay_assets::resolve(root, &h.asset), &h.asset)?.1;
+            return Ok(Sky::Image(Arc::new(light.sky(h))));
         }
         if let Some(a) = &env.atmosphere {
             let to_sun = sun_toward(a, sun);
@@ -246,32 +252,60 @@ fn sun_toward(a: &Atmosphere, light: Option<(Vec3, f32)>) -> Vec3 {
     }
 }
 
-/// A panorama: the picture for the backdrop (linear, its light worked in), and a smaller one to
-/// light by.
-fn read_hdri(h: &Hdri, root: Option<&Path>) -> Result<(image::Rgb32FImage, SkyImage)> {
-    let path = velay_assets::resolve(root, &h.asset);
-    let bytes = velay_assets::read(&path).with_context(|| format!("cannot read {}", h.asset))?;
-    let mut img = image::load_from_memory(&bytes)
-        .with_context(|| format!("cannot decode {} (hdri.asset takes a .hdr panorama)", h.asset))?
+/// A panorama made small, to light by: as it was photographed, not yet turned or made brighter.
+struct Panorama {
+    w: usize,
+    h: usize,
+    texels: Vec<Vec3>,
+}
+
+impl Panorama {
+    /// The sky it is at `h`'s turn and intensity.
+    fn sky(&self, h: &Hdri) -> SkyImage {
+        let k = h.intensity.max(0.0);
+        let texels = self.texels.iter().map(|c| (*c * k).min(Vec3::splat(BRIGHTEST))).collect();
+        SkyImage::new(self.w, self.h, texels, false, h.turn_deg / 360.0)
+    }
+}
+
+/// Reads a panorama (`name` is what the world calls it): the picture for the backdrop, linear, and
+/// the smaller one to light by.
+fn read_hdri(path: &Path, name: &str) -> Result<(image::Rgb32FImage, Panorama)> {
+    let bytes = velay_assets::read(path).with_context(|| format!("cannot read {name}"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(DECODE_BYTES);
+    reader.limits(limits);
+    let mut img = (reader.decode())
+        .with_context(|| format!("cannot decode {name} (hdri.asset takes a .hdr panorama)"))?
         .into_rgb32f();
     if img.width() > MAX_WIDTH {
         let height = (img.height() as u64 * MAX_WIDTH as u64 / img.width() as u64) as u32;
         img = image::imageops::thumbnail(&img, MAX_WIDTH, height.max(1));
     }
     for p in img.pixels_mut() {
-        p.0 = p.0.map(|c| if c.is_finite() { (c * h.intensity.max(0.0)).clamp(0.0, 65000.0) } else { 0.0 });
+        p.0 = p.0.map(|c| if c.is_finite() { c.clamp(0.0, BRIGHTEST) } else { 0.0 });
     }
     let (w, hh) = (LIGHT_SIZE.0.min(img.width() as usize), LIGHT_SIZE.1.min(img.height() as usize));
     let small = image::imageops::thumbnail(&img, w as u32, hh as u32);
     let texels = small.pixels().map(|p| Vec3::from_array(p.0)).collect();
-    Ok((img, SkyImage::new(w, hh, texels, false, h.turn_deg / 360.0)))
+    Ok((img, Panorama { w, h: hh, texels }))
 }
 
 /// What the sky on the GPU was made from.
 #[derive(PartialEq)]
 enum Key {
     Air([i32; 11]),
-    Hdri(Hdri, Option<SystemTime>),
+    /// A photograph, by its turn and intensity.
+    Photo([u32; 2]),
+}
+
+/// The photographed sky last asked for, read once.
+struct Photo {
+    path: PathBuf,
+    stamp: Option<SystemTime>,
+    /// What to light by, or why the file can't be used.
+    read: Result<Arc<Panorama>, String>,
 }
 
 /// A sky worked out, with its reflections (`EnvCube`).
@@ -300,7 +334,8 @@ pub(crate) struct SkyMap {
     /// A sky being worked out on another thread, while the last one is still shown.
     coming: Option<std::sync::mpsc::Receiver<Made>>,
     air: Option<(Atmosphere, Arc<Air>)>,
-    path: Option<PathBuf>,
+    /// While it can be used, the backdrop's texture holds it.
+    photo: Option<Photo>,
     pub error: Option<String>,
     /// Goes up with every new sky.
     pub epoch: u32,
@@ -325,7 +360,7 @@ impl SkyMap {
             made: None,
             coming: None,
             air: None,
-            path: None,
+            photo: None,
             error: None,
             epoch: 0,
         }
@@ -360,28 +395,34 @@ impl SkyMap {
         self.error = None;
         if let Some(h) = env.hdri.as_ref().filter(|h| !h.asset.is_empty()) {
             let path = velay_assets::resolve(root, &h.asset);
-            let key = Key::Hdri(h.clone(), velay_assets::file_stamp(&path));
-            if self.key.as_ref() != Some(&key) || self.path.as_ref() != Some(&path) {
-                self.key = Some(key);
-                self.path = Some(path);
-                self.coming = None;
-                match read_hdri(h, root) {
-                    Ok((img, light)) => {
-                        let halves: Vec<u16> =
-                            img.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2], 1.0]).map(crate::ibl::f16).collect();
-                        self.upload(device, queue, layout, img.dimensions(), &halves);
-                        self.made = Some(Made::new(light));
-                    }
-                    Err(e) => {
-                        self.made = None;
-                        self.error = Some(format!("hdri: {e:#}"));
-                    }
-                }
-            } else if self.made.is_none() {
-                self.error = Some(format!("hdri: cannot use {}", h.asset));
+            let stamp = velay_assets::file_stamp(&path);
+            if self.photo.as_ref().is_none_or(|p| p.path != path || p.stamp != stamp) {
+                let read = read_hdri(&path, &h.asset).map_err(|e| format!("hdri: {e:#}")).map(|(img, light)| {
+                    let halves: Vec<u16> =
+                        img.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2], 1.0]).map(crate::ibl::f16).collect();
+                    self.upload(device, queue, layout, img.dimensions(), &halves);
+                    (self.key, self.coming) = (None, None);
+                    Arc::new(light)
+                });
+                self.photo = Some(Photo { path, stamp, read });
             }
-            if self.made.is_some() {
-                return self.made.clone();
+            match &self.photo.as_ref().unwrap().read {
+                Ok(light) => {
+                    // The backdrop turns and dims with the frame (`Frame::sky_image`); its light and
+                    // reflections are worked out again, as a passing day's are.
+                    let key = Key::Photo([h.turn_deg.to_bits(), h.intensity.to_bits()]);
+                    if self.key.as_ref() != Some(&key) || self.made.is_none() {
+                        let first = !matches!(self.key, Some(Key::Photo(_))) || self.made.is_none();
+                        let (light, h) = (light.clone(), h.clone());
+                        self.work_out(key, now || first, move || Made::new(light.sky(&h)));
+                    }
+                    if let Some(made) = self.arrived(now) {
+                        self.made = Some(made);
+                        self.epoch += 1;
+                    }
+                    return self.made.clone();
+                }
+                Err(e) => self.error = Some(e.clone()),
             }
         }
         let a = env.atmosphere.as_ref()?;
@@ -412,25 +453,43 @@ impl SkyMap {
             };
             let (a, air, ground) = (*a, self.air(a).clone(), Vec3::from(env.ground));
             let make = move || Made::new(SkyImage::of_air(&a, &air, ground, to_sun, moon));
-            if now || !turned_only || cfg!(target_arch = "wasm32") {
-                self.key = Some(key);
-                self.coming = None;
-                self.show(device, queue, layout, make());
-            } else if self.coming.is_none() {
-                self.key = Some(key);
-                let (send, coming) = std::sync::mpsc::channel();
-                self.coming = Some(coming);
-                std::thread::spawn(move || drop(send.send(make())));
-            }
+            self.work_out(key, now || !turned_only, make);
         }
-        if let Some(made) = self.coming.as_ref().and_then(|c| if now { c.recv().ok() } else { c.try_recv().ok() }) {
-            self.coming = None;
+        if let Some(made) = self.arrived(now) {
             self.show(device, queue, layout, made);
         }
         self.made.clone()
     }
 
+    /// Works out the sky of `key`: at once, or on another thread, one at a time.
+    fn work_out(&mut self, key: Key, at_once: bool, make: impl FnOnce() -> Made + Send + 'static) {
+        let at_once = at_once || cfg!(target_arch = "wasm32");
+        if !at_once && self.coming.is_some() {
+            return;
+        }
+        self.key = Some(key);
+        let (send, coming) = std::sync::mpsc::channel();
+        self.coming = Some(coming);
+        if at_once {
+            drop(send.send(make()));
+        } else {
+            std::thread::spawn(move || drop(send.send(make())));
+        }
+    }
+
+    /// The sky being worked out, once it is there; with `now`, waited for.
+    fn arrived(&mut self, now: bool) -> Option<Made> {
+        let coming = self.coming.as_ref()?;
+        let made = if now { coming.recv().ok() } else { coming.try_recv().ok() }?;
+        self.coming = None;
+        Some(made)
+    }
+
+    /// Shows a sky of the atmosphere's, whose picture takes the backdrop's texture.
     fn show(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, made: Made) {
+        if self.photo.as_ref().is_some_and(|p| p.read.is_ok()) {
+            self.photo = None;
+        }
         let i = &made.image;
         self.upload(device, queue, layout, (i.w as u32, i.h as u32), &i.halves());
         self.made = Some(made);

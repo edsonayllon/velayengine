@@ -1078,14 +1078,22 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     } else if (s1[3].w > 0.5) {
         laid.how = 2u;
     }
+    // Along the texture's u and up against its v. Only a part with a normal map has tangents of its
+    // own; for any other, the way the coordinates run across the picture says.
+    var along_u = i.tangent.xyz;
+    var against_v = cross(i.normal, i.tangent.xyz) * i.tangent.w;
+    if (instances[i.inst].figure.z <= 0.0) {
+        let way = sign(uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x);
+        along_u = (p_dx * uv_dy.y - p_dy * uv_dx.y) * way;
+        against_v = (p_dx * uv_dy.x - p_dy * uv_dx.x) * way;
+    }
     let tiles = s2[0].w;
     if (tiles > 0.0 && s2[1].y > 0.0 && sides <= 0.0) {
         // Parallax: the maps are read where the eye's way in meets the hollows.
-        let bt = cross(i.normal, i.tangent.xyz) * i.tangent.w;
         let e = view_dir(i.world_pos);
         let down = abs(dot(e, flat_n));
         // A step across the texture's u and v, for a step into the surface.
-        let way = -vec2f(dot(e, normalize(i.tangent.xyz + vec3f(1e-6))), dot(e, normalize(bt + vec3f(1e-6)))) / max(down, 0.2);
+        let way = -vec2f(dot(e, normalize(along_u + vec3f(1e-12))), dot(e, normalize(against_v + vec3f(1e-12)))) / max(down, 0.2);
         // (glTF's v runs down the picture, against the bitangent.)
         let shift = into_relief(laid.uv * tiles, vec2f(way.x, -way.y) * s2[1].y, uv_dx * tiles, uv_dy * tiles, down);
         laid.uv += shift / tiles;
@@ -1315,8 +1323,8 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         made.stretch = 0.0;
         if (s0[2].x != 0.0) {
             // Along the texture's u, or along the model's own x where it has no coordinates.
-            var along = i.tangent.xyz;
-            if (dot(along, along) < 1e-8) {
+            var along = along_u;
+            if (dot(along, along) < 1e-20) {
                 along = ax;
             }
             let t = normalize(along - n * dot(n, along) + vec3f(1e-6));
@@ -1516,7 +1524,9 @@ fn sky_picture(dir: vec3f) -> vec3f {
     let up = select(e, sign(e) * sqrt(abs(e)), frame.sky_image.x < 1.5);
     let u = atan2(dir.x, -dir.z) / (2.0 * PI) + 0.5 - frame.sky_image.y;
     // Half a texel in from the top and bottom, whose far sides would wrap or clamp.
-    return textureSampleLevel(base_tex, base_sampler, vec2f(u, 0.5 - 0.5 * up), 0.0).rgb;
+    let c = textureSampleLevel(base_tex, base_sampler, vec2f(u, 0.5 - 0.5 * up), 0.0).rgb;
+    // A photograph is kept as it was taken, and shown at its intensity.
+    return select(c, min(c * frame.sky_image.z, vec3f(65000.0)), frame.sky_image.x > 1.5);
 }
 
 fn hash3(p: vec3f) -> vec3f {
@@ -1580,7 +1590,7 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
             let edge = max(fwidth(away), 0.05);
             c += frame.sun_color.rgb * 8.0 * (1.0 - smoothstep(1.0 - edge, 1.0 + edge, away)) * smoothstep(-0.001, 0.001, dir.y);
         }
-        if (frame.sky_image.z > 0.0) {
+        if (frame.sky_image.z > 0.0 && frame.sky_image.x < 1.5) {
             c += stars(dir) * frame.sky_image.z * exp(-dot(c, vec3f(0.2126, 0.7152, 0.0722)) * 80.0) * smoothstep(0.0, 0.25, dir.y);
         }
     } else {

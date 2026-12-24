@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use velay_core::mesh::MeshData;
 use velay_core::{
     EntityId, Environment, FigureLight, Light, LightKind, LightProbes, LightUnit, MeshGeometry, MeshRenderer,
-    MeshSource, MorphWeights, Parent, PatternSpace, Pose, Reflection, Splat, Sway, Time, Transform, World,
+    MeshSource, MorphWeights, Parent, PatternSpace, Pose, Reflection, Splat, Sway, Time, ToneCurve, Transform, World,
     global_transforms, storage::SparseSet,
 };
 
@@ -2674,6 +2674,8 @@ impl Renderer {
             }
             if self.masks.finish(device, &gpu.queue) {
                 self.frame_bg = None;
+                // The frame's inputs name a mask only by its layer.
+                self.still.forget();
             }
             let skipped = keep_brightest(&mut lamps, MAX_LIGHTS);
             self.lights_skipped = skipped as u32;
@@ -2752,6 +2754,9 @@ impl Renderer {
         if let Some(i) = image {
             frame.sky_image[0] = if i.warped { 1.0 } else { 2.0 };
             frame.sky_image[1] = i.turn;
+            if let Some(h) = env.hdri.as_ref().filter(|_| !i.warped) {
+                (frame.sky_image[1], frame.sky_image[2]) = (h.turn_deg / 360.0, h.intensity.max(0.0));
+            }
             if let Some(a) = env.atmosphere.filter(|_| i.warped) {
                 frame.sky_image[2] = a.stars.max(0.0);
                 frame.sky_image[3] = if view.is_ortho() { 0.0 } else { a.aerial.max(0.0) };
@@ -2801,8 +2806,8 @@ impl Renderer {
                 &clouds,
                 view.view_matrix(),
                 view.proj_matrix(aspect),
-                width,
-                height,
+                (width, height),
+                film.map_or(ToneCurve::Neutral, |f| f.tone),
             )
         };
 

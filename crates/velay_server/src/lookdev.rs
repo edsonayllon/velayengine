@@ -140,8 +140,8 @@ fn grid_line(img: &mut RgbaImage, y: u32) {
             continue;
         }
         let p = img.get_pixel_mut(x, y);
-        for c in 0..3 {
-            p.0[c] = ((p.0[c] as u32 * 3 + 220) / 4) as u8;
+        for c in p.0.iter_mut().take(3) {
+            *c = ((*c as u32 * 3 + 220) / 4) as u8;
         }
     }
 }

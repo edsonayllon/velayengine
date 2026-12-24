@@ -295,6 +295,8 @@ struct CloudUniform {
     viewport: [f32; 4],
     /// opacity multiplier, tan half fov x, tan half fov y, exposure to undo for true colour (0: off)
     params: [f32; 4],
+    /// x the tone curve to undo for true colour (`film::tone_number`)
+    film: [f32; 4],
 }
 
 struct Asset {
@@ -510,8 +512,8 @@ impl Splats {
         clouds: &[(EntityId, Mat4, String, f32, f32)],
         view: Mat4,
         proj: Mat4,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        tone: velay_core::ToneCurve,
     ) -> u32 {
         self.draws.clear();
         if !clouds.is_empty() && self.pipeline.is_none() {
@@ -601,6 +603,7 @@ impl Splats {
                 proj: proj.to_cols_array_2d(),
                 viewport: [width as f32, height as f32, fx, fy],
                 params: [opacity.clamp(0.0, 1.0), 1.0 / proj.x_axis.x, 1.0 / proj.y_axis.y, *true_exposure],
+                film: [crate::film::tone_number(tone), 0.0, 0.0, 0.0],
             };
             queue.write_buffer(&cloud.uniform, 0, bytemuck::bytes_of(&u));
             total += cloud.count;

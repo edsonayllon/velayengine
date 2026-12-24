@@ -157,7 +157,15 @@ pub fn follow_cameras(world: &mut World) {
         fc.yaw_deg = Some(yaw.to_degrees());
 
         let pitch = (fc.pitch_deg + fc.look_pitch_deg).clamp(-80.0, 85.0).to_radians();
-        let pivot = watched(&mut fc, tp.translation, dt) + Vec3::Y * fc.height;
+        let over = tp.translation + Vec3::Y * fc.height;
+        let mut pivot = watched(&mut fc, tp.translation, dt) + Vec3::Y * fc.height;
+        // What it watches may lead the target, or trail it, but never through a wall.
+        if fc.collide
+            && let Some(ps) = world.resource::<PhysicsState>()
+            && let Some((_, hit)) = ps.ray_cast(over, pivot - over, over.distance(pivot) + 0.2, Some(target))
+        {
+            pivot = over + (pivot - over).normalize_or_zero() * (hit - 0.2).max(0.0);
+        }
         let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
         let mut dist = fc.distance.max(0.1);
         if fc.collide

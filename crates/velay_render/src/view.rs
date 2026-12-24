@@ -43,6 +43,13 @@ impl View {
         }
     }
 
+    /// What the world's own camera multiplies the light by ([`Camera::exposure`]; 1 with none). A
+    /// view of the world from anywhere else needs it too, or a scene lit in real units is shown
+    /// many times too bright.
+    pub fn exposure_of(world: &World) -> f32 {
+        world.view::<Camera>().values().iter().find(|c| c.active).map_or(1.0, |c| c.exposure())
+    }
+
     /// The first active [`Camera`] in the world, if any.
     pub fn from_world(world: &World) -> Option<View> {
         let cams = world.view::<Camera>();
@@ -153,6 +160,20 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_from_elsewhere_can_take_the_worlds_own_exposure() {
+        let mut w = World::new();
+        assert_eq!(View::exposure_of(&w), 1.0);
+        let cine = velay_core::Cine { expose: true, ..Default::default() };
+        let camera = Camera { cine: Some(cine), ..Default::default() };
+        let want = camera.exposure();
+        let e = w.spawn();
+        w.insert(e, camera);
+        assert!(want != 1.0 && View::exposure_of(&w) == want);
+        w.view_mut::<Camera>().get_mut(e).unwrap().active = false;
+        assert_eq!(View::exposure_of(&w), 1.0);
+    }
 
     /// An orthographic view 720 units tall on a 1280x720 target is one unit per pixel, +Y up,
     /// at any depth; a framed one centres on its frame and spans the frame's shorter side.
