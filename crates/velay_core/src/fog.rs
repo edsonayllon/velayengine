@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// the camera, so its cost hardly depends on the size of the picture. Lamps are kept back only by the
 /// shadows they cast (`Light::cast_shadows`, `Environment::lamp_shadows`): one without shines through
 /// walls. Particles are drawn over it. Not in orthographic views, over passthrough, on a planar
-/// mirror's picture or from under water.
+/// mirror's picture, from under water or in a world with splats.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct LitFog {

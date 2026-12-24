@@ -150,9 +150,22 @@ fn fog_hides_by_how_much_of_it_there_is() {
     assert!((left - (-1.0f32).exp()).abs() < 0.04, "four metres at 0.25 leave {left}");
     assert_eq!(cloud.get_pixel(10, 100), clear.get_pixel(10, 100), "nothing beside it");
     // And one that thins the fog that is there.
-    let ops = [dark(json!({"lit_fog": {"density": 0.1}})), wall, volume(-0.1, json!({}))];
+    let ops = [dark(json!({"lit_fog": {"density": 0.1}})), wall.clone(), volume(-0.1, json!({}))];
     let left = mid(&shoot(&gpu, &ops, &view)) / mid(&clear);
     assert!((left - (-0.6f32).exp()).abs() < 0.04, "four of ten metres cleared leave {left}");
+    // One much thinner than the cells are deep, wherever it stands among them.
+    for k in 0..6 {
+        let z = -30.0 - k as f32 * 0.4;
+        let thin = spawn(
+            "cloud",
+            json!({"Transform": {"translation": [0, 0, z]}, "FogVolume": {"size": [20, 20, 0.5], "density": 2.0, "soft": 0.0}}),
+        );
+        let mut far = wall.clone();
+        far["components"]["Transform"]["translation"] = json!([0, 0, -60]);
+        far["components"]["MeshRenderer"]["mesh"]["size"] = json!([90, 90, 1]);
+        let left = mid(&shoot(&gpu, &[dark(json!({})), far, thin], &view)) / mid(&clear);
+        assert!((left - (-1.0f32).exp()).abs() < 0.04, "half a metre at 2 leaves {left} at {z}");
+    }
     // One that glows shows in the dark.
     let glow = shoot(&gpu, &[dark(json!({})), volume(0.5, json!({"glow": [0.0, 1.0, 0.2]}))], &view);
     let p = glow.get_pixel(160, 100);
@@ -225,7 +238,7 @@ fn patches_of_fog_drift() {
     let view = View::look_at(Vec3::new(0.0, 2.0, 8.0), Vec3::new(0.0, 1.0, 0.0), 60.0);
     let look = |patches: f32, seconds: f64| {
         let mut w = world(&[
-            dark(json!({"ambient_color": [0.5, 0.5, 0.5], "ambient_intensity": 1.0,
+            dark(json!({"ambient_color": [0.8, 0.2, 0.1], "ambient_intensity": 1.0,
                 "lit_fog": {"density": 0.1, "patches": patches, "breadth": 3.0, "drift": [1.0, 0.0]}})),
             floor(),
         ]);
@@ -235,4 +248,95 @@ fn patches_of_fog_drift() {
     assert_eq!(look(0.0, 0.0), look(0.0, 5.0));
     assert_eq!(look(1.0, 5.0), look(1.0, 5.0));
     assert!(worst(&look(1.0, 0.0), &look(1.0, 5.0)) > 8);
+}
+
+/// The mirrored view finds the lamps of a crowd as the camera does.
+#[test]
+fn a_crowd_of_lamps_shines_in_a_planar_mirror() {
+    let Some(gpu) = gpu() else { return };
+    let view = View::look_at(Vec3::new(0.0, 1.0, 5.0), Vec3::new(0.0, 0.0, -1.0), 50.0);
+    let look = |crowd: usize| {
+        let mut ops = vec![
+            dark(json!({})),
+            spawn(
+                "pool",
+                json!({"MeshRenderer": {"mesh": {"shape": "plane", "size": [8, 8]}, "material": {"base_color": [0.02, 0.02, 0.02, 1.0]}},
+                    "Reflection": {"strength": 1.0, "ripple": 0.0}}),
+            ),
+            spawn(
+                "wall",
+                json!({"Transform": {"translation": [0, 2, -5]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [8, 4, 1]}}}),
+            ),
+            lamp("own", [0.0, 1.5, -3.5], json!({})),
+        ];
+        for i in 0..crowd {
+            ops.push(lamp(&format!("far{i}"), [i as f32 - 20.0, 1.0, 60.0], json!({"intensity": 1e6})));
+        }
+        shoot(&gpu, &ops, &view)
+    };
+    let (alone, crowd) = (look(0), look(50));
+    let below = |img: &image::RgbaImage| (0..320).map(|x| img.get_pixel(x, 120)[0]).max().unwrap();
+    assert!(below(&alone) > 40, "the pool shows the lit wall: {}", below(&alone));
+    assert!(worst(&alone, &crowd) <= 1, "differs by {}", worst(&alone, &crowd));
+}
+
+/// Fog takes the baked light where there is some.
+#[test]
+fn baked_light_fills_fog() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_fog_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bulb = spawn(
+        "bulb",
+        json!({"Transform": {"translation": [0, 3, 0]}, "Light": {"kind": "point", "intensity": 30.0, "range": 20.0, "color": [1.0, 0.1, 0.1]}}),
+    );
+    let probes = spawn(
+        "probes",
+        json!({"Transform": {"translation": [0, 2, 0]}, "LightProbes": {"size": [8, 4, 8], "spacing": 2.0}}),
+    );
+    let mut w = world(&[dark(json!({"lit_fog": {"density": 0.1, "lamps": 0.0}})), floor(), bulb, probes]);
+    let e = w.find("probes").unwrap();
+    let baked = {
+        let p = w.get::<velay_core::LightProbes>(e).unwrap();
+        let at = Vec3::new(0.0, 2.0, 0.0);
+        velay_render::bake_probes(&w, None, &p, at, velay_render::BakeSettings::default(), &|_| false).unwrap()
+    };
+    std::fs::write(dir.join("fog.probes"), baked.to_bytes()).unwrap();
+    let view = View::look_at(Vec3::new(0.0, 2.0, 4.0), Vec3::new(0.0, 2.0, 0.0), 40.0);
+    let look = |w: &World| {
+        let mut r = Renderer::new(&gpu);
+        r.set_asset_root(dir.clone());
+        let img = r.capture(&gpu, w, &view, 160, 100).unwrap();
+        assert!(r.asset_errors().is_empty(), "{:?}", r.asset_errors());
+        *img.get_pixel(80, 20)
+    };
+    let without = look(&w);
+    let p = w.get::<velay_core::LightProbes>(e).unwrap();
+    w.insert(e, velay_core::LightProbes { asset: "fog.probes".into(), ..p });
+    let with = look(&w);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(with[0] > without[0] + 10 && with[0] > with[2] * 2, "{without:?} then {with:?}");
+}
+
+/// Where the sun's shadows are traced, so are its shafts.
+#[test]
+fn traced_shadows_cut_the_sun_out_of_fog() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.ray_tracing() {
+        return;
+    }
+    let view = View::look_at(Vec3::new(0.0, 2.0, 8.0), Vec3::new(0.0, 2.0, 0.0), 40.0);
+    let sun = spawn(
+        "sun",
+        json!({"Transform": {"rotation": [-0.70710677, 0.0, 0.0, 0.70710677]}, "Light": {"kind": "directional", "intensity": 8.0}}),
+    );
+    let roof = spawn(
+        "roof",
+        json!({"Transform": {"translation": [0, 5, 0]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [60, 0.2, 60]}}}),
+    );
+    let env =
+        dark(json!({"ray_tracing": {"shadows": true}, "lit_fog": {"density": 0.05, "ambient": 0.0, "reach": 25}}));
+    let open = shoot(&gpu, &[env.clone(), sun.clone()], &view).get_pixel(160, 100)[1];
+    let shut = shoot(&gpu, &[env, sun, roof], &view).get_pixel(160, 100)[1];
+    assert!(open > 60 && shut < 5, "{open} in the open, {shut} under a roof");
 }

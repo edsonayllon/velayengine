@@ -8,6 +8,10 @@ fn rt_sun_at(p: vec3f, pixel: vec2f) -> f32 {
     return 1.0;
 }
 
+fn rt_sun_in_air(p: vec3f) -> f32 {
+    return 1.0;
+}
+
 fn rt_sun_only(world_pos: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     return 1.0;
 }

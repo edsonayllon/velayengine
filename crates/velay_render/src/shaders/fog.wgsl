@@ -110,6 +110,46 @@ fn fog_place(id: vec3u, k: u32, count: u32) -> vec3f {
     return fog.eye.xyz + fog_ray((vec2f(id.xy) + off) / vec2f(textureDimensions(fog_made).xy)) * ahead;
 }
 
+// How much of a volume's density the way through a cell meets, on the whole. A far cell is deeper than a
+// small volume, which it would else miss, or be filled with.
+fn fog_share_of(v: FogVolume, ray: vec3f, start: f32, end: f32) -> f32 {
+    let eye = vec4f(fog.eye.xyz, 1.0);
+    let o = vec3f(dot(v.into[0], eye), dot(v.into[1], eye), dot(v.into[2], eye));
+    let d = vec3f(dot(v.into[0].xyz, ray), dot(v.into[1].xyz, ray), dot(v.into[2].xyz, ray));
+    let round = v.glow.w < 0.0;
+    var near = start;
+    var far = end;
+    if (round) {
+        let a = max(dot(d, d), 1e-20);
+        let b = dot(o, d) / a;
+        let c = b * b - (dot(o, o) - 1.0) / a;
+        if (c <= 0.0) {
+            return 0.0;
+        }
+        near = max(near, -b - sqrt(c));
+        far = min(far, -b + sqrt(c));
+    } else {
+        let flat_d = select(d, vec3f(1e-9), abs(d) < vec3f(1e-9));
+        let t0 = (-1.0 - o) / flat_d;
+        let t1 = (1.0 - o) / flat_d;
+        let enters = min(t0, t1);
+        let leaves = max(t0, t1);
+        near = max(near, max(enters.x, max(enters.y, enters.z)));
+        far = min(far, min(leaves.x, min(leaves.y, leaves.z)));
+    }
+    if (far <= near) {
+        return 0.0;
+    }
+    var sum = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let q = o + d * mix(near, far, (f32(k) + 0.5) / 4.0);
+        let a = abs(q);
+        let out = select(max(a.x, max(a.y, a.z)), length(q), round);
+        sum += smoothstep(0.0, 1.0, (1.0 - out) / abs(v.glow.w)) * 0.25;
+    }
+    return sum * (far - near) / (end - start);
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn cs_fill(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(fog_made);
@@ -140,14 +180,10 @@ fn cs_fill(@builtin(global_invocation_id) id: vec3u) {
     var cleared = 0.0;
     for (var k = 0u; k < u32(fog.eye.w); k++) {
         let v = fog.volumes[k];
-        let at = vec4f(p, 1.0);
-        let q = vec3f(dot(v.into[0], at), dot(v.into[1], at), dot(v.into[2], at));
-        let a = abs(q);
-        let out = select(max(a.x, max(a.y, a.z)), length(q), v.glow.w < 0.0);
-        if (out >= 1.0) {
+        let part = v.color.w * fog_share_of(v, ray, start, end);
+        if (part == 0.0) {
             continue;
         }
-        let part = v.color.w * smoothstep(0.0, 1.0, (1.0 - out) / abs(v.glow.w));
         if (part < 0.0) {
             cleared -= part;
             continue;
@@ -172,7 +208,9 @@ fn cs_fill(@builtin(global_invocation_id) id: vec3u) {
         // Its shadow from four places in the cell, so that an edge falls softly across it.
         var open = 0.0;
         for (var k = 0u; k < 4u; k++) {
-            open += far_shadow(fog_place(id, k, 4u), vec3f(0.0), 1.0) * 0.25;
+            let at = fog_place(id, k, 4u);
+            // (What moves is in the shadow maps even where the rest is traced.)
+            open += far_shadow(at, vec3f(0.0), 1.0) * rt_sun_in_air(at) * 0.25;
         }
         var sun = frame.sun_color.rgb * open * fog.light.x;
         // <if masks>

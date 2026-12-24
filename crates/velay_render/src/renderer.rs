@@ -696,7 +696,7 @@ impl Still {
 }
 
 /// The bindings of the frame that the air's light is worked out from.
-const AIR_BINDINGS: [u32; 12] = [0, 4, 5, 12, 13, 14, 15, 16, 17, 18, 21, 22];
+const AIR_BINDINGS: [u32; 14] = [0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 21, 22];
 
 /// How far off ground mist is walked to, in metres.
 const MIST_REACH: f32 = 160.0;
@@ -3447,7 +3447,7 @@ impl Renderer {
                 // What the water shows is rippled and faint (and blurred as the water is, not by
                 // its own depth): every surface in it is shaded the cheap way (`soft_far`), one
                 // shadow tap and the sky's diffuse light for its reflection.
-                mf.lens = [1e-3, 0.0, 0.0, 0.0];
+                mf.lens = [1e-3, frame.lens[1], 0.0, 0.0];
                 // Its own size, no traced texture to read, and the frame's choice of shadow filter.
                 mf.viewport = [size.0 as f32, size.1 as f32, 0.0, frame.viewport[3]];
                 // No traced light in the mirrored view. It has no traced texture to look up, so
@@ -3525,7 +3525,8 @@ impl Renderer {
                 crate::fog::FogUniform::new(env.lit_fog.as_ref(), &volumes, view.eye, clock)
             })
             .flatten()
-            .filter(|_| self.debug == DebugView::Lit && !view.is_ortho() && !passthrough);
+            // (Splats leave no depth: they would be as deep in it as what is behind them.)
+            .filter(|_| self.debug == DebugView::Lit && !view.is_ortho() && !passthrough && self.splats.is_empty());
         let direct = passthrough
             && !backdrop
             && self.debug == DebugView::Lit
