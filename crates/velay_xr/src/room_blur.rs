@@ -29,6 +29,7 @@ const H: usize = 256;
 /// The camera stream. The smallest square one, so the lens's intrinsics (given for the full
 /// 1728² sensor) scale without guessing at a crop.
 const CAM_SIZE: i32 = 1280;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const SENSOR_SIZE: f32 = 1728.0;
 /// The room is taken to stand this far from the head: where a texel's ray meets it is what the
 /// camera, a few centimetres off, is asked for. The layer has the same radius.
@@ -351,7 +352,7 @@ fn upload(layer: &mut Layer, gpu: &Gpu, rgba: &[u8]) -> anyhow::Result<()> {
     let texture = &layer.textures[i];
     let swapped;
     let bytes = if layer.format == wgpu::TextureFormat::Bgra8UnormSrgb {
-        swapped = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect::<Vec<u8>>();
+        swapped = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect::<Vec<u8>>();
         &swapped[..]
     } else {
         rgba
@@ -507,6 +508,8 @@ fn work(
         let cam_pos = head_pos + head_rot * frame.lens_translation;
         let cam_rot = head_rot * lens_rot;
         pano.stitch(&frame, cam_pos, cam_rot, head_pos, &tuning);
+        // (Off Android a frame has nothing to give back.)
+        #[cfg_attr(not(target_os = "android"), allow(clippy::drop_non_drop))]
         drop(frame);
         let centre = pano.centre;
         let rgba = pano.finish(focus, &tuning);
@@ -614,6 +617,7 @@ mod permission {
 
     pub fn normal_priority() {}
 
+    #[allow(dead_code)]
     pub struct Android {
         pub vm: *mut c_void,
         pub activity: *mut c_void,

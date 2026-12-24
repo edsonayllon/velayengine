@@ -385,8 +385,13 @@ struct Orbit {
 }
 
 impl Orbit {
-    fn view(&self) -> View {
-        let rot = Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0);
+    fn rotation(&self) -> Quat {
+        Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+
+    /// What it sees of `world`, as brightly as the world's own camera does.
+    fn view(&self, world: &World) -> View {
+        let rot = self.rotation();
         let eye = self.target + rot * Vec3::new(0.0, 0.0, self.distance);
         View {
             eye,
@@ -398,6 +403,7 @@ impl Orbit {
             shift: [0.0; 2],
             frame: [0.0; 4],
             depth_of_field: Default::default(),
+            exposure: View::exposure_of(world),
         }
     }
 
@@ -591,7 +597,7 @@ impl App {
             _ => &self.world,
         };
         let view = match &self.orbit {
-            Some(o) if splash_t.is_none() => o.view(),
+            Some(o) if splash_t.is_none() => o.view(world),
             _ => View::for_world(world),
         };
         let drawn = g.draw(world, &view);
@@ -858,9 +864,9 @@ impl ApplicationHandler for App {
                     let pan = button == MouseButton::Right || self.keys.contains(&KeyCode::ShiftLeft);
                     let o = self.orbit_mut();
                     if pan {
-                        let v = o.view();
+                        let turned = o.rotation();
                         let s = o.distance * 0.0015;
-                        o.target += v.rotation * Vec3::new(-dx * s, dy * s, 0.0);
+                        o.target += turned * Vec3::new(-dx * s, dy * s, 0.0);
                     } else {
                         o.yaw -= dx * 0.006;
                         o.pitch = (o.pitch - dy * 0.006).clamp(-1.55, 1.55);

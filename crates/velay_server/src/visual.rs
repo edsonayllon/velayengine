@@ -62,8 +62,8 @@ pub fn draw_label(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32) {
     for py in y..(y + bh).min(img.height()) {
         for px in x..(x + bw).min(img.width()) {
             let p = img.get_pixel_mut(px, py);
-            for c in 0..3 {
-                p.0[c] = (p.0[c] as u32 * 3 / 10) as u8;
+            for c in p.0.iter_mut().take(3) {
+                *c = (*c as u32 * 3 / 10) as u8;
             }
         }
     }

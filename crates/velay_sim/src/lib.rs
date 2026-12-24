@@ -15,6 +15,7 @@
 //! | [`CharacterState`] | grounded flag and velocity, written by the controller |
 //! | [`FollowCamera`] | third-person orbit camera with wall collision |
 //! | [`Spin`], [`Bob`], [`Waypoints`] | transform animation (spinning, floating, patrols) |
+//! | [`Tween`], [`Squash`] | eased moves / squash and stretch |
 //! | [`Follow`], [`LookAt`] | track another entity's position / face it |
 //! | [`Timer`], [`Lifetime`] | timed events / timed despawn |
 //! | `Sprite` (in `velay_core`), [`SpriteAnimation`] | 2D pictures in the world, and their frame animation |
@@ -38,6 +39,7 @@ pub mod particles;
 pub mod physics;
 pub mod pick;
 pub mod pointer;
+mod sky;
 pub mod store;
 mod util;
 
@@ -51,6 +53,7 @@ pub use camera::FollowCamera;
 pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};
 pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
+pub use feel::Squash;
 pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity};
 pub use pick::{
     Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray, screen_ray_ortho, sprite_at,
@@ -72,6 +75,7 @@ pub fn setup(world: &mut World) {
     world.register::<FollowCamera>();
     world.register::<Spin>();
     world.register::<Tween>();
+    world.register::<Squash>();
     world.register::<Bob>();
     world.register::<Follow>();
     world.register::<LookAt>();
@@ -97,12 +101,14 @@ pub fn setup(world: &mut World) {
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
 ///    (then `sim.particles` advances each `ParticleEmitter`'s clock and `sim.sprites` shows
-///    each `SpriteAnimation`'s frame; `sim.wind` runs the wind's clock)
+///    each `SpriteAnimation`'s frame; `sim.wind` runs the wind's clock and `sim.sky` the
+///    day's, `TimeOfDay`)
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
 /// 7. `physics.step` — rapier step, write-back, trigger events
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
+///    (then `sim.squash` springs each `Squash`)
 /// 9. `sim.cameras` — `FollowCamera`, then `sim.shake` — `CameraShake`
 /// 10. `audio` — start and position sounds (no-op headless); runs after the game's own systems
 pub fn add_systems(schedule: &mut Schedule) {
@@ -116,12 +122,14 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("sim.timers", feel::unless_held(behaviours::timers))
         .add("sim.particles", feel::unless_held(particles::particles))
         .add("sim.wind", feel::unless_held(feel::wind))
+        .add("sim.sky", feel::unless_held(sky::time_of_day))
         .add("sim.sprites", feel::unless_held(behaviours::sprite_animations))
         .add("sim.animate", feel::unless_held(behaviours::animate))
         .add("physics.sync", feel::unless_held(physics::physics_sync))
         .add("physics.characters", character::character_move)
         .add("physics.step", feel::unless_held(physics::physics_step))
         .add("sim.follow", feel::unless_held(behaviours::follow))
+        .add("sim.squash", feel::unless_held(feel::squash))
         .add("sim.cameras", feel::unless_held(camera::follow_cameras))
         .add("sim.shake", feel::camera_shake)
         // Last of all, after whatever the game adds: a sound asked for by an event this tick

@@ -166,3 +166,42 @@ fn ply_and_spz_splats_composite_with_meshes() {
     r.capture(&gpu, &w, &View::for_world(&w), 160, 100).unwrap();
     assert!(r.asset_errors().iter().any(|e| e.contains("splats/missing.ply")));
 }
+
+#[test]
+fn true_colours_come_out_as_painted_through_every_tone_curve() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("splat_tones");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A wall of opaque splats in three colours.
+    let colors = [[0.7, 0.3, 0.2], [0.25, 0.5, 0.35], [0.5, 0.5, 0.5]];
+    let wall: Vec<TestSplat> = (0..900)
+        .map(|i| TestSplat {
+            pos: Vec3::new((i % 30) as f32 * 0.1 - 1.45, (i / 30) as f32 * 0.1 - 1.45, 0.0),
+            rgb: colors[i % 30 / 10],
+            opacity: 0.999,
+            scale: Vec3::splat(0.08),
+            rot: Quat::IDENTITY,
+        })
+        .collect();
+    write_ply(&dir.join("wall.ply"), &wall);
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir);
+    let v = View::look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 45.0);
+    let mut take = |tone: &str, exposure: f32| {
+        let w = world_of(json!([
+            {"op": "spawn", "name": "env", "components": {"Environment": {"bloom": 0.0, "fog_density": 0.0, "exposure": exposure, "film": {"tone": tone}}}},
+            {"op": "spawn", "name": "wall", "components": {"Splat": {"asset": "wall.ply"}}},
+        ]));
+        let img = r.capture(&gpu, &w, &v, 240, 240).unwrap();
+        [40, 118, 196].map(|x| mean(&img, [x, 100, x + 6, 140]))
+    };
+    let want = take("neutral", 1.0);
+    assert!(want[0][0] > want[0][2] + 50.0, "{want:?}");
+    for tone in ["neutral", "aces", "agx", "filmic", "linear"] {
+        for exposure in [1.0, 2.5] {
+            let got = take(tone, exposure);
+            let off = got.iter().flatten().zip(want.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 4.0, "{tone} at {exposure}: {got:?} for {want:?}");
+        }
+    }
+}

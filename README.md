@@ -71,6 +71,9 @@ one by path. They're made entirely through engine methods: forged characters and
 systems in Rust on top of the standard game, and recorded playtests. Whatever was hard in them
 becomes engine work.
 
+The [feature list](docs/features.md) says which rendering, animation, audio and world-building
+techniques the engine supports, and which it does not yet.
+
 ## Layout
 
 | Crate | What it does |

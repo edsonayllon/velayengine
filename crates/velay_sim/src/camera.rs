@@ -31,12 +31,40 @@ pub struct FollowCamera {
     pub orbit_speed_deg: f32,
     /// Ease back behind the target while it moves away from the camera.
     pub auto_behind: bool,
+    /// Leads the view the way the target is moving, by this many seconds of its movement (0 off;
+    /// 0.2 to 0.5 shows a runner what is coming).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub look_ahead: f32,
+    /// How far the target may move before the camera follows, in metres: along the ground, then
+    /// up and down. `[0, 1.5]` holds the view level through small jumps; `[0.5, 0]` stops it
+    /// twitching with every step.
+    #[serde(skip_serializing_if = "is_still")]
+    pub dead_zone: [f32; 2],
+    /// Where the camera thinks the target is, inside the dead zone (written by the sim).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_at: Option<[f32; 3]>,
+    /// Where the target was last tick, while looking ahead (written by the sim).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<[f32; 3]>,
+    /// How far the view leads now, in metres (written by the sim).
+    #[serde(skip_serializing_if = "is_nowhere")]
+    pub lead: [f32; 3],
     /// Current orbit yaw in degrees (written by the sim; unset = start behind the target).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yaw_deg: Option<f32>,
     /// Pitch added by `look_y` input (written by the sim).
     pub look_pitch_deg: f32,
 }
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_still(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
+}
+fn is_nowhere(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
 impl Component for FollowCamera {
     const NAME: &'static str = "FollowCamera";
 }
@@ -52,6 +80,11 @@ impl Default for FollowCamera {
             collide: true,
             orbit_speed_deg: 120.0,
             auto_behind: true,
+            look_ahead: 0.0,
+            dead_zone: [0.0; 2],
+            held_at: None,
+            seen_at: None,
+            lead: [0.0; 3],
             yaw_deg: None,
             look_pitch_deg: 0.0,
         }
@@ -68,6 +101,32 @@ fn facing_yaw(rotation: glam::Quat) -> f32 {
 fn angle_diff(a: f32, b: f32) -> f32 {
     let d = (b - a).rem_euclid(std::f32::consts::TAU);
     if d > std::f32::consts::PI { d - std::f32::consts::TAU } else { d }
+}
+
+/// The point the camera watches for a target at `at`: inside the dead zone it stays where it was,
+/// and it leads the way the target moves.
+fn watched(fc: &mut FollowCamera, at: Vec3, dt: f32) -> Vec3 {
+    let mut p = at;
+    let [across, up] = fc.dead_zone.map(|d| d.max(0.0));
+    if across > 0.0 || up > 0.0 {
+        let off = fc.held_at.map_or(Vec3::ZERO, |h| Vec3::from_array(h) - at);
+        let ground = Vec3::new(off.x, 0.0, off.z).clamp_length_max(across);
+        p = at + ground + Vec3::Y * off.y.clamp(-up, up);
+        fc.held_at = Some(p.to_array());
+    } else {
+        fc.held_at = None;
+    }
+    if fc.look_ahead > 0.0 && dt > 0.0 {
+        let step = fc.seen_at.map_or(Vec3::ZERO, |s| at - Vec3::from_array(s));
+        // A leap no one could run is the target being put somewhere else: nothing to lead.
+        let speed = if step.length() / dt > 60.0 { Vec3::ZERO } else { step / dt };
+        let lead = Vec3::from_array(fc.lead);
+        fc.lead = lead.lerp(Vec3::new(speed.x, 0.0, speed.z) * fc.look_ahead, smooth_factor(3.0, dt)).to_array();
+        fc.seen_at = Some(at.to_array());
+    } else {
+        (fc.lead, fc.seen_at) = ([0.0; 3], None);
+    }
+    p + Vec3::from_array(fc.lead)
 }
 
 /// System: places every `FollowCamera`. Runs after physics and the character controller.
@@ -98,7 +157,15 @@ pub fn follow_cameras(world: &mut World) {
         fc.yaw_deg = Some(yaw.to_degrees());
 
         let pitch = (fc.pitch_deg + fc.look_pitch_deg).clamp(-80.0, 85.0).to_radians();
-        let pivot = tp.translation + Vec3::Y * fc.height;
+        let over = tp.translation + Vec3::Y * fc.height;
+        let mut pivot = watched(&mut fc, tp.translation, dt) + Vec3::Y * fc.height;
+        // What it watches may lead the target, or trail it, but never through a wall.
+        if fc.collide
+            && let Some(ps) = world.resource::<PhysicsState>()
+            && let Some((_, hit)) = ps.ray_cast(over, pivot - over, over.distance(pivot) + 0.2, Some(target))
+        {
+            pivot = over + (pivot - over).normalize_or_zero() * (hit - 0.2).max(0.0);
+        }
         let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
         let mut dist = fc.distance.max(0.1);
         if fc.collide

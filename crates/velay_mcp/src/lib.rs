@@ -36,15 +36,23 @@ through ops. Workflow: engine_status -> world_apply_ops to build -> view_capture
 iterate. Every op batch is atomic and undoable (world_undo). Address entities by unique name. \
 Built-in components: Transform {translation:[x,y,z], rotation:[pitch,yaw,roll] degrees or quat, \
 scale}, MeshRenderer {mesh:{shape:cube|sphere|plane|capsule|cylinder|cone|torus,...} or \
-{asset:path}, material:{base_color:[r,g,b,a], metallic, roughness, emissive:[r,g,b], unlit, tint (on an asset, tint and emissive alone keep its own part materials and textures, multiplying by tint and adding emissive; any other field replaces them)}}, \
-Light {kind:directional|point|spot, color, intensity, range, spot_angle_deg, disc (sun disc size, 0 hides)}, \
+{asset:path}, material:{base_color:[r,g,b,a], metallic, roughness, emissive:[r,g,b], unlit, tint (on an asset, tint and emissive alone keep its own part materials and textures, multiplying by tint and adding emissive; any other field replaces them), \
+surface:{coat, coat_roughness (lacquer), sheen:[r,g,b] (cloth), anisotropy, grain_deg (brushed metal), film, film_nm (soap, oil), translucent:[r,g,b] (leaves, paper lit from behind), \
+wet, puddles, cover:{amount, color, slope, breadth} (snow by default; moss, dust), wear:{amount, color, metallic} (rubbed edges; needs rounded ones), grime, \
+relief:{map, tiles, bump, depth} (height map: detail bumps, parallax), triplanar (metres a repeat), untile} (all off by default; on an asset it is laid over its own materials)}}, \
+Light {kind:directional|point|spot|rect (a glowing panel of size:[w,h] m), color, kelvin (e.g. 2700 warm, 6500 white; 0 off), intensity, unit:scene|lux|lumen|candela|nit, range, spot_angle_deg, disc (sun disc size, 0 hides), \
+profile (.ies path), cookie (picture the light shines through), cookie_size, cookie_drift:[x,z] (cloud shadows)}, \
+TimeOfDay {hour 0..24, hours_per_second, latitude_deg, day} (on the sun's entity: places and colours it, and the moon at night; best with atmosphere), \
 FigureLight {} on a character (a painter's warm key and rim that light only that figure; key, rim, fill 0..1 ambient share), Camera {fov_y_deg, ortho_height (above 0: orthographic, the screen's height in world units), \
 depth_of_field {blur (0 off; 0.02 gentle to 0.05 strong), distance (m to the subject), depth (m behind it kept sharp)}: the background behind \
 the subject goes soft and its lights spread into discs (bokeh), the subject and all in front of it stay sharp; \
-particles back there become discs too, so a few small bright additive ones far behind the subject give bokeh where there are no lamps}, \
+particles back there become discs too, so a few small bright additive ones far behind the subject give bokeh where there are no lamps, \
+cine {focal_mm, sensor_mm, aperture, shutter, iso, focus, expose} (a real camera's settings: they set the angle, the blur and, with expose, the exposure)}, \
 Environment {sky_zenith, sky_horizon, ground, ambient_intensity, fog_color, fog_density, \
 exposure, painterly 0..1, bloom, bloom_radius 0..1, bloom_threshold, vignette, ambient_color (else ambient is the sky), \
-ambient_sky_mix, sky_band (a third sky colour), sky_band_height, lod_pixels (how far distant models may simplify, default 0.6 of a pixel; 0 = never), fog_falloff (metres the fog thins over going up from fog_base: ground mist; 0 = even fog), light_shafts 0..1 (the sun in the air: 0.2 to 0.4), mist {density, base (its height), depth, patches 0..1, breadth, drift:[x,z], color, clear:[x,z,from,full]} (drifting banks of ground mist), lamp_shadows (how many point and spot lights cast shadows, default 4), wind {strength, heading_deg, speed}}, \
+ambient_sky_mix, sky_band (a third sky colour), sky_band_height, lod_pixels (how far distant models may simplify, default 0.6 of a pixel; 0 = never), fog_falloff (metres the fog thins over going up from fog_base: ground mist; 0 = even fog), light_shafts 0..1 (the sun in the air: 0.2 to 0.4), mist {density, base (its height), depth, patches 0..1, breadth, drift:[x,z], color, clear:[x,z,from,full]} (drifting banks of ground mist), lamp_shadows (how many point and spot lights cast shadows, default 4), wind {strength, heading_deg, speed}, \
+atmosphere {haze, air, altitude, aerial, stars} (a physical sky from the sun's angle, in place of the sky colours; {} is a clear day), hdri {asset (.hdr), turn_deg, intensity} (a photographed sky that also lights the scene), \
+film {tone:neutral|aces|agx|filmic|linear, lut (.cube), lut_amount, auto_exposure {min, max, speed, key}, grain, sharpen, fringe, distortion, flare, streak}}, \
 LightProbes {size, spacing} (baked bounce light; then call light_bake), Sway {amount, flutter} (the wind moves this plant), Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \
 gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/flat mesh: a mirror or still water). ParticleEmitter {max, lifetime, intensity 0..1 (animate this one), burst, shape:point|disc|ring, radius, inner_radius, velocity:cone|radial, direction, spread_deg, speed:[min,max], lift:[min,max], gravity, drag, wind, size:[start,end], color, color_end, soft, lit, blend:alpha|additive} (soft particles: dust, smoke, spray, sparks; they keep no state, so the cloud moves with its emitter). Screen UI, drawn over the frame (units are 1/720 of screen height, +y down, sRGB \
 colours; a UI child of a panel via Parent sits inside it): UiText {text, font:serif|sans|inter|inter-light|inter-medium|path.ttf, font_size, \
@@ -63,7 +71,7 @@ Input a game reads: Input.held has key_a..key_z, key_0..key_9, key_space, key_en
 and mouse_right, mouse_middle; the left button and touches are Input.pointers. Gameplay components (no code needed): RigidBody {kind:dynamic|fixed|kinematic}, \
 Collider {shape:auto|box|sphere|capsule|cylinder|mesh_from_renderer, sensor}, Velocity, \
 PhysicsSettings, Trigger (emits enter/exit events), CharacterController (WASD/move_x,move_y + jump), \
-FollowCamera {target, distance, height}, Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \
+FollowCamera {target, distance, height, look_ahead (seconds), dead_zone:[across,up] (m)}, Tween {translation, rotation, scale, seconds, ease, event}, Squash {amount, kick} (squash and stretch; on the drawn child of the body that moves), Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \
 AudioSource, AudioListener, CameraShake {trauma} (on the camera; patch trauma to 0.3 a knock, 0.6 a hit, and it dies away), HitStop {seconds} (holds the world still an instant when a blow lands: 0.05 to 0.1), \
 Animator {clip, blend_to, blend_time, mix, mix_weight} (walk and run blend by ground speed on their own), HeadLook {target or point, weight, max_yaw_deg} (turns a character's head and neck to look at something; LookAt turns the whole entity), Expression {weights:{smile|wonder|sorrow|blink|speak_a|speak_o|look_down: 0..1}, talking} (forged faces; written to MorphWeights, blend shape weights the renderer applies); sim_step returns the events they emit. Assets: forge_* tools model \
 meshes, textures, characters and animations into assets/forge/*.glb; forge_model and forge_humanoid return a lookdev \

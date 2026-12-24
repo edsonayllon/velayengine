@@ -1,0 +1,445 @@
+# What the engine supports
+
+A checklist of rendering, animation, audio and world-building techniques, and where Velay stands on
+each. "New" came with the film, sky, light and surface work of December 2026.
+
+| | Means | Items |
+|---|---|---|
+| Yes | It was here already | 103 |
+| **New** | Just added | 63 |
+| Partly | Some of it works; the note says what doesn't | 31 |
+| By hand | A way of working, not a feature; the note names what helps | 12 |
+| Not yet | Not built | 133 |
+| Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
+
+Everything new is off until it is set: a game that names none of it draws the same picture as before.
+
+## Lighting
+
+| Technique | Support | How |
+|---|---|---|
+| Global Illumination (GI) | Partly | Baked, by light probes. Nothing yet follows moving lights |
+| Real-time GI | Not yet |  |
+| Baked GI | Yes | `LightProbes`, then `light.bake` |
+| Lightmaps | Not yet | Probes light still and moving things alike, more coarsely than a lightmap would |
+| Light Probes | Yes | `LightProbes` |
+| Irradiance Volumes | Yes | `LightProbes {size, spacing}` is one |
+| DDGI (Dynamic Diffuse Global Illumination) | Not yet |  |
+| Radiance Cache | Not yet |  |
+| Surfel GI | Not yet |  |
+| Voxel GI (VXGI) | Not yet |  |
+| Screen-Space GI (SSGI) | Not yet |  |
+| Lumen-style Hybrid GI | Not yet |  |
+| Multi-Bounce Indirect Light | Yes | `light.bake` |
+| Color Bleeding | Yes | `light.bake` |
+| Sky Light | Yes | The sky lights everything on its own |
+| Skylight Occlusion | Yes | From the probes, and close up from ambient occlusion |
+| Bent Normals | Not yet |  |
+| Spherical Harmonics (SH) Lighting | **New** | The light of a physical or photographed sky |
+| Image-Based Lighting (IBL) | Yes | Reflections of the sky, blurred by roughness |
+| HDRI Environment Lighting | **New** | `Environment.hdri` (.hdr files) |
+| Physical Sun & Sky | **New** | `Environment.atmosphere` |
+| Directional Light | Yes | `Light {kind: directional}` |
+| Point / Spot / Rect / Area Lights | **New** | Rectangles are new: `Light {kind: rect, size}` |
+| LTC Area Lights | **New** | How `rect` lights are shaded, with soft shadows |
+| IES Light Profiles | **New** | `Light.profile` |
+| Light Functions / Gobos / Cookies | **New** | `Light.cookie` |
+| Emissive Lighting | Partly | Emissive surfaces glow and bloom, but don't light what is near them |
+| Practical Lights | By hand | A lamp model with a `Light` in it, in lumens and kelvin |
+| Motivated Lighting | By hand | Place lights where the scene has a source |
+| Three-Point Lighting | By hand | Three `rect` lights, or `FigureLight` on a character |
+| Rim Light | Yes | `FigureLight {rim}` |
+| Bounce Card / Fill Light | **New** | A large, dim `rect` light |
+| Light Portals | Not yet |  |
+| Clustered Forward / Deferred Lighting | Not yet | At most 24 lights in view, and every pixel considers each |
+| Tiled Lighting | Not yet |  |
+| Many-Light Sampling | Not yet |  |
+| ReSTIR | Not yet |  |
+| MegaLights-style Stochastic Lighting | Not yet |  |
+| Light Leaking Prevention | Partly | Probes inside walls are left out |
+| Physically Based Light Units (Lux, Lumens, Candela) | **New** | `Light.unit` |
+| Kelvin Color Temperature | **New** | `Light.kelvin` |
+| Time-of-Day Lighting | **New** | `TimeOfDay` |
+
+## Shadows & Occlusion
+
+| Technique | Support | How |
+|---|---|---|
+| Shadow Maps | Yes |  |
+| Cascaded Shadow Maps (CSM) | Yes |  |
+| Cascade Blending | Yes |  |
+| Virtual Shadow Maps | Not yet |  |
+| PCF Soft Shadows | Yes |  |
+| PCSS (Percentage-Closer Soft Shadows) | Partly | For `rect` lights. The sun's edges are one softness |
+| Contact Shadows | Not yet |  |
+| Screen-Space Shadows | Not yet |  |
+| Distance Field Shadows | Not yet |  |
+| Capsule Shadows | Not yet |  |
+| Ray-Traced Shadows | Yes | The sun's, on GPUs with ray queries |
+| Cloud Shadows | **New** | A drifting `cookie` on the sun |
+| Shadow Bias / Slope Bias | Yes | Set by the engine |
+| Ambient Occlusion (AO) | Yes |  |
+| SSAO | Yes |  |
+| HBAO+ | Not yet | SSAO or ray-traced instead |
+| GTAO | Not yet | SSAO or ray-traced instead |
+| Ray-Traced AO (RTAO) | Yes |  |
+| Distance Field AO | Not yet |  |
+| Baked AO | Yes | The forge bakes it into a model's maps |
+| Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light |
+| Micro-Shadowing | Not yet |  |
+| Horizon-Based Occlusion | Not yet |  |
+
+## Reflections
+
+| Technique | Support | How |
+|---|---|---|
+| Screen-Space Reflections (SSR) | Not yet |  |
+| Hi-Z SSR | Not yet |  |
+| Reflection Probes | Not yet | Surfaces reflect the sky, not the room |
+| Reflection Captures | Not yet |  |
+| Box-Projected / Parallax-Corrected Cubemaps | Not yet |  |
+| Planar Reflections | Yes | `Reflection` |
+| Ray-Traced Reflections | Not yet |  |
+| Hybrid Reflections (SSR + RT Fallback) | Not yet |  |
+| Stochastic SSR | Not yet |  |
+| Glossy Reflections | Partly | Of the sky and of `rect` lights |
+| Fresnel | Yes |  |
+| Specular Highlights | Yes |  |
+| Specular Anti-Aliasing | **New** | On any material with a `surface` |
+
+## Ray Tracing & Path Tracing
+
+| Technique | Support | How |
+|---|---|---|
+| Hardware Ray Tracing | Yes | Shadows and occlusion, where the GPU has it |
+| Ray Queries / Inline Ray Tracing | Yes |  |
+| BVH (Bounding Volume Hierarchy) | Yes | Built by the driver |
+| TLAS / BLAS | Yes |  |
+| RT Global Illumination (RTGI) | Not yet |  |
+| RT Reflections | Not yet |  |
+| RT Shadows | Yes |  |
+| RT Translucency | Not yet |  |
+| RT Caustics | Not yet |  |
+| Path Tracing | Not yet |  |
+| Denoising | Yes | A spatial filter over ray-traced shadow and occlusion |
+| SVGF / Temporal Denoiser | Not yet | Needs motion vectors |
+| NRD-style Denoising | Not yet |  |
+| Importance Sampling | Yes | In the sky's blurred reflections |
+| Blue Noise Sampling | Partly | Interleaved gradient noise, a close stand-in |
+
+## Materials & Surfaces
+
+| Technique | Support | How |
+|---|---|---|
+| PBR (Physically Based Rendering) | Yes |  |
+| Metallic / Roughness Workflow | Yes |  |
+| Albedo / Base Color | Yes |  |
+| Normal Maps | Yes |  |
+| Detail Normal Maps | **New** | A finely tiled `surface.relief` |
+| Roughness Maps | Yes |  |
+| Height Maps | **New** | `surface.relief` |
+| Parallax Occlusion Mapping (POM) | **New** | `surface.relief.depth` |
+| Displacement | Partly | The forge displaces the mesh when it builds it |
+| Tessellation | Not yet |  |
+| Micro-Displacement | Not yet |  |
+| Triplanar Mapping | **New** | `surface.triplanar` |
+| Layered Materials | Yes | Forge material `layers`; `surface` lays more over any model |
+| Material Blending | Yes | Forge `layers`, with masks |
+| Vertex Color Blending | Not yet |  |
+| Height-Based Blending | Not yet |  |
+| Clear Coat | **New** | `surface.coat` |
+| Anisotropy | **New** | `surface.anisotropy` |
+| Sheen | **New** | `surface.sheen` |
+| Thin-Film Iridescence | **New** | `surface.film` |
+| Subsurface Scattering (SSS) | Yes | Skin, worked out in the material |
+| Screen-Space Subsurface Scattering | Not yet |  |
+| Translucency | **New** | `surface.translucent` |
+| Two-Sided Foliage Shading | **New** | `surface.translucent` |
+| Transmission | Partly | Light through thin things. Clear glass that bends the view isn't here |
+| Multi-Scatter Energy Compensation | **New** | On any material with a `surface` |
+| GGX / Microfacet BRDF | Yes |  |
+| Detail Textures | **New** | `surface.relief`; it adds bumps, not colour |
+| Texture Atlases | Yes | The forge packs one |
+| Trim Sheets | Partly | Any mesh whose coordinates point into one |
+| Tileable Textures | Yes | `forge.texture` makes seamless ones |
+| Texture Bombing / Anti-Tiling | **New** | `surface.untile` |
+| Stochastic Texturing | **New** | `surface.untile` |
+| Decals | Not yet |  |
+| Deferred Decals | Not yet |  |
+| Mesh Decals | Partly | A cut-out card laid just off a surface |
+| Wear & Tear / Edge Wear | **New** | `surface.wear`; forge `layers` can bake it |
+| Weathering | **New** | `surface`: `wear`, `grime`, `wet`, `cover` |
+| Grime / Dirt Masks | **New** | `surface.grime` |
+| Curvature Maps | Yes | The forge bakes them, for `layers` masks |
+| Wetness / Rain Puddles | **New** | `surface.wet`, `surface.puddles` |
+| Snow Accumulation | **New** | `surface.cover`; raise `amount` over time |
+| Moss / Age Layers | **New** | `surface.cover` in moss's colours |
+| Procedural Materials | Yes | Veins, patches, forge textures and layers |
+
+## Geometry & Detail
+
+| Technique | Support | How |
+|---|---|---|
+| Level of Detail (LOD) | Yes | Made and chosen by the engine, by error on screen |
+| HLOD (Hierarchical LOD) | Not yet |  |
+| Virtual Geometry (Nanite-style) | Not yet |  |
+| Meshlets / Cluster Culling | Not yet |  |
+| GPU-Driven Rendering | Not yet |  |
+| Indirect Draw | Not yet |  |
+| Instancing | Yes | Same mesh and maps, one draw |
+| Hierarchical Instanced Meshes | Partly | Instanced, and culled one by one |
+| Impostors | Not yet |  |
+| Octahedral Impostors | Not yet |  |
+| Billboards | Partly | Particles face the camera; meshes don't on their own |
+| Mesh Simplification | Yes |  |
+| Bevel / Chamfer Edges | Yes | Forge: `round_box` and smooth joins |
+| Weighted Normals | Not yet |  |
+| Smoothing Groups | Partly | A forged or imported mesh keeps its own normals |
+| Silhouette Detail | Yes | `forge.model`, checked by its silhouette sheet |
+| Kitbashing | Yes | `forge.def` parts, joined with `{use}` |
+| Modular Assets | Yes | `forge.def` |
+| Frustum Culling | Yes |  |
+| Occlusion Culling | Not yet |  |
+| Hi-Z Occlusion | Not yet |  |
+| Distance Culling | Partly | Distant models simplify; none are dropped |
+| Streaming | Not yet |  |
+| Virtual Texturing | Not yet |  |
+| Runtime Virtual Texturing | Not yet |  |
+| Mipmapping | Yes |  |
+| Texture Streaming | Not yet | Textures out of use are freed, not streamed by size |
+
+## Atmosphere & Sky
+
+| Technique | Support | How |
+|---|---|---|
+| Physical Sky Atmosphere | **New** | `Environment.atmosphere` |
+| Rayleigh Scattering | **New** | `atmosphere.air` |
+| Mie Scattering | **New** | `atmosphere.haze` |
+| Aerial Perspective | **New** | `atmosphere.aerial` |
+| Height Fog | Yes | `fog_falloff`, `fog_base` |
+| Exponential Height Fog | Yes |  |
+| Volumetric Fog | Partly | Banks of ground mist (`mist`) and shafts, not a lit volume |
+| Froxel Fog | Not yet |  |
+| God Rays / Light Shafts | Yes | `light_shafts` |
+| Crepuscular Rays | Yes | `light_shafts` |
+| Volumetric Clouds | Not yet |  |
+| Cloud Shadows | **New** | A drifting `cookie` on the sun |
+| Sky Dome | Yes |  |
+| Star Field / Night Sky | **New** | `atmosphere.stars` |
+| Moonlight | **New** | `TimeOfDay.moonlight` |
+| Weather System | Partly | The parts are here (rain, wet, snow cover, wind, haze); nothing drives them together |
+| Rain / Snow Particles | Yes | `ParticleEmitter` |
+| Wind System | Yes | `Environment.wind` |
+| Dust / Haze | Yes | `atmosphere.haze`, `mist`, particles |
+| Heat Shimmer | Not yet |  |
+
+## Water
+
+| Technique | Support | How |
+|---|---|---|
+| FFT Ocean | Not yet |  |
+| Gerstner Waves | Not yet |  |
+| Water Caustics | Not yet |  |
+| Underwater Fog | Not yet |  |
+| Refraction | Not yet |  |
+| Foam | Not yet |  |
+| Shoreline Waves | Not yet |  |
+| Flow Maps | Not yet |  |
+| Depth-Based Water Color | Not yet |  |
+| Water Reflections | Yes | `Reflection` on still water |
+| Wet Surfaces | **New** | `surface.wet` |
+| Ripples | Yes | `Reflection.ripple` |
+
+## Foliage & Nature
+
+| Technique | Support | How |
+|---|---|---|
+| Foliage Wind Animation | Yes | `Sway` |
+| Vertex Wind | Yes | `Sway` |
+| Pivot Painter | Not yet |  |
+| Grass Instancing | Yes | Same mesh, one draw |
+| Grass Interaction | Not yet |  |
+| Tree Impostors | Not yet |  |
+| Foliage Translucency | **New** | `surface.translucent` |
+| Leaf Backlighting | **New** | `surface.translucent` |
+| Alpha-to-Coverage | Yes |  |
+| Dithered LOD Transition | Not yet | `opacity` can stipple a thing away |
+| Procedural Scattering | Not yet | An agent can place things by ops |
+| Biome Rules | Not yet |  |
+| Ground Cover | Partly | `surface.cover`; no scattered plants |
+| Rocks & Debris Scattering | Not yet |  |
+| Terrain Blending | Not yet |  |
+| Landscape Layers | Not yet |  |
+
+## Post-Processing & Camera
+
+| Technique | Support | How |
+|---|---|---|
+| HDR Rendering | Yes |  |
+| Tone Mapping | Yes |  |
+| ACES | **New** | `film.tone: aces` |
+| Filmic Tone Curve | **New** | `film.tone: filmic` |
+| AgX | **New** | `film.tone: agx` |
+| Color Grading | Yes | `Environment` grade |
+| LUTs | **New** | `film.lut` (.cube files) |
+| Auto-Exposure / Eye Adaptation | **New** | `film.auto_exposure` |
+| EV100 Exposure | **New** | `Camera.cine` with `expose` |
+| Local Exposure | Not yet |  |
+| Bloom | Yes |  |
+| Lens Flare | **New** | `film.flare` |
+| Anamorphic Flare | **New** | `film.streak` |
+| Depth of Field (DoF) | Yes | `Camera.depth_of_field`, or `cine` |
+| Bokeh | Yes |  |
+| Motion Blur | Not yet | Needs motion vectors |
+| Per-Object Motion Blur | Not yet | Needs motion vectors |
+| Chromatic Aberration | **New** | `film.fringe` |
+| Vignette | Yes |  |
+| Film Grain | **New** | `film.grain` |
+| Lens Distortion | **New** | `film.distortion` |
+| Sharpening | **New** | `film.sharpen` |
+| Physical Camera (Aperture, Shutter, ISO) | **New** | `Camera.cine`. The shutter sets exposure; it doesn't blur motion yet |
+| Cine Camera | **New** | `Camera.cine` |
+| Focal Length / Sensor Size | **New** | `cine.focal_mm`, `cine.sensor_mm` |
+| Camera Shake | Yes | `CameraShake` |
+| White Balance | Yes | The grade's temperature and tint |
+
+## Anti-Aliasing & Upscaling
+
+| Technique | Support | How |
+|---|---|---|
+| TAA (Temporal Anti-Aliasing) | Not yet | Needs motion vectors |
+| TSR (Temporal Super Resolution) | Not yet | Needs motion vectors |
+| DLSS | Not from the cloud | NVIDIA's SDK and an RTX card to test on |
+| FSR | Not yet | Its shaders are open; the temporal versions need motion vectors first |
+| XeSS | Not from the cloud | Intel's SDK, on Windows |
+| MSAA | Yes |  |
+| FXAA | Yes | A filter of its kind |
+| SMAA | Not yet |  |
+| Temporal Reprojection | Not yet |  |
+| Jitter | Not yet |  |
+| Motion Vectors | Not yet | The next foundation: TAA, upscaling and motion blur stand on it |
+| Dynamic Resolution | Partly | `render_scale` is set by the game, not by load |
+| Frame Generation | Not from the cloud | Vendor SDKs and their cards |
+
+## Animation & Characters
+
+| Technique | Support | How |
+|---|---|---|
+| Skeletal Animation | Yes | `Animator` |
+| Control Rig | Not yet |  |
+| IK (Inverse Kinematics) | Partly | Legs, when the forge makes a clip; not in play |
+| Full-Body IK | Not yet |  |
+| Foot IK / Foot Placement | Not yet |  |
+| Motion Matching | Not yet |  |
+| Animation Blending | Yes | `Animator.blend_to`, `mix` |
+| Blend Spaces | Partly | Walk and run blend by speed |
+| State Machines | Not yet | A game picks the clip |
+| Root Motion | Not yet |  |
+| Motion Warping | Not yet |  |
+| Procedural Animation | Yes | Forge gaits, `HeadLook`, `Sway`, `Squash` |
+| Additive Animation | Not yet |  |
+| Ragdoll | Not yet |  |
+| Physical Animation | Not yet |  |
+| Cloth Simulation | Not yet |  |
+| Hair / Groom | Yes | The forge grows hair as meshes |
+| Strand Hair | Not yet |  |
+| Facial Animation | Yes | `Expression` |
+| Blend Shapes / Morph Targets | Yes | `MorphWeights` |
+| Eye Shading | Not yet | Eyes are plain glossy surfaces |
+| Skin Shading | Yes |  |
+| Secondary Motion | Partly | `Sway` and `Squash`; no chains of bones |
+| Retargeting | Not yet | `forge.rig` gives a model the standard skeleton, whose clips it then plays |
+
+## VFX & Physics
+
+| Technique | Support | How |
+|---|---|---|
+| Particle Systems | Yes | `ParticleEmitter` |
+| GPU Particles | Yes | Moved on the GPU, with no state kept |
+| Niagara-style VFX | Not yet |  |
+| Flipbook Textures | Yes | `SpriteAnimation`, for sprites |
+| Soft Particles | Yes |  |
+| Fluid Simulation | Not yet |  |
+| Smoke / Fire Simulation | Not yet | Particles can look the part |
+| Destruction | Not yet |  |
+| Fracture | Not yet |  |
+| Rigid Body Physics | Yes | `RigidBody` |
+| Vehicle Physics | Not yet |  |
+| Soft Body | Not yet |  |
+| Debris | Partly | Spawn `RigidBody` pieces with a `Lifetime` |
+| Impact Effects | Partly | Particle `burst`, `HitStop`, `CameraShake`, set off by the game |
+| Screen-Space Effects | Yes | SSAO, light shafts, film |
+
+## Game Feel
+
+| Technique | Support | How |
+|---|---|---|
+| Hit Stop | Yes | `HitStop` |
+| Screen Shake | Yes | `CameraShake` |
+| Camera Lag / Smoothing | Yes | `FollowCamera.smoothing`; `dead_zone` is new |
+| Camera Look-Ahead | **New** | `FollowCamera.look_ahead` |
+| Coyote Time | Yes | `CharacterController` |
+| Input Buffering | Yes | `CharacterController`, for jumps |
+| Animation Canceling | Partly | Setting a new clip takes over at once; no cancel windows |
+| Juice | By hand | `Squash`, `HitStop`, `CameraShake`, particles, rumble |
+| Haptics / Rumble | Yes |  |
+| Responsive Controls | Yes | Late and early jumps count |
+| Easing Curves | **New** | Six more for `Tween`: `back_in`, `back_in_out`, `sine`, `expo_out`, `elastic_out`, `bounce_out` |
+| Squash & Stretch | **New** | `Squash` |
+| Anticipation | **New** | `Tween` with `back_in` |
+| Follow-Through | **New** | `Tween` with `elastic_out`; `Squash` wobbles to rest |
+
+## Audio
+
+| Technique | Support | How |
+|---|---|---|
+| Spatial Audio | Yes | `AudioSource {spatial}` |
+| HRTF | Not yet |  |
+| Occlusion / Obstruction | Not yet |  |
+| Reverb Zones | Not yet |  |
+| Convolution Reverb | Not yet |  |
+| Ambisonics | Not yet |  |
+| Procedural Audio | Not yet |  |
+| Adaptive Music | Not yet |  |
+| Dynamic Mixing | Partly | Each source's volume can be changed as it plays |
+| Footstep Surface Detection | Not yet |  |
+| Doppler Effect | Not yet |  |
+| Ambient Soundscapes | Partly | Looping spatial sources |
+
+## World Building
+
+| Technique | Support | How |
+|---|---|---|
+| World Partition / Streaming | Not yet |  |
+| Open World Streaming | Not yet |  |
+| Procedural Content Generation (PCG) | Partly | An agent builds by ops; there is no rule-based generator |
+| Data Layers | Partly | `Tags`, and branches of the world |
+| Level Instances | Not yet |  |
+| Landscape Sculpting | Not yet |  |
+| Spline Tools | Not yet | `Waypoints` move things along straight legs |
+| Road Generation | Not yet |  |
+| Set Dressing | By hand | `world.apply_ops`, checked with `view.capture` |
+| Environmental Storytelling | By hand |  |
+| Composition | By hand | `view.capture` shows an agent the frame |
+| Leading Lines | By hand |  |
+| Value Hierarchy | By hand | `view.capture` |
+| Color Scripting | By hand | `TimeOfDay`, `film.lut` and the grade, scene by scene |
+| Silhouette Readability | By hand | `forge.model` returns a silhouette sheet |
+| Scale Reference | By hand | Everything is in metres; `forge.humanoid` makes a person |
+| Clutter / Props | Yes | `forge.model` |
+
+## Performance
+
+| Technique | Support | How |
+|---|---|---|
+| Frame Budget | Yes | Reported with the frame's timings |
+| GPU Profiling | Yes | Each stage of a frame is timed |
+| Draw Call Batching | Yes |  |
+| Async Compute | Not yet | wgpu has one queue |
+| Shader Caching | Partly | Variants are kept for the run, not on disk |
+| PSO Precaching | Partly | Compiled several at a time, when first needed |
+| Variable Rate Shading | Not yet |  |
+| Overdraw Reduction | Yes |  |
+| Memory Streaming | Not yet |  |
+| Bindless Rendering | Not yet |  |
+| Render Graph | Not yet |  |

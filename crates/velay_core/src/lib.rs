@@ -13,6 +13,7 @@ pub mod builtin;
 pub mod component;
 pub mod entity;
 pub mod ext;
+pub mod film;
 pub mod game;
 pub mod hand;
 pub mod history;
@@ -20,7 +21,9 @@ pub mod mesh;
 pub mod oplog;
 pub mod ops;
 pub mod schedule;
+pub mod sky;
 pub mod storage;
+pub mod surface;
 pub mod time;
 pub mod world;
 
@@ -29,6 +32,7 @@ pub use builtin::*;
 pub use component::{Component, ComponentInfo};
 pub use entity::{EntityId, EntityRef};
 pub use ext::{ExtContext, Extension, ToolDef};
+pub use film::{AutoExposure, Cine, Film, ToneCurve, UNIT_NITS, exposure_from_ev100, kelvin_rgb};
 pub use game::{
     AssetRoot, Game, HeadPose, HostRequest, HostState, Input, Pointer, PointerKind, PointerPhase, PointerQueue,
     PointerRay, Scenario, XrHand, XrJoint, XrPose, input_runs, is_web_url,
@@ -37,6 +41,8 @@ pub use history::{CodeSnapshot, Step};
 pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};
 pub use ops::{Op, OpError, OpOutcome};
 pub use schedule::{Schedule, Span, System, span};
+pub use sky::{Air, Atmosphere, Daylight, Hdri, TimeOfDay};
+pub use surface::{Cover, Relief, Surface, Wear};
 pub use time::Time;
 pub use world::{World, WorldSnapshot, stderr_line};
 

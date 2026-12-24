@@ -1595,7 +1595,8 @@ impl Engine {
             .map(|spec| {
                 Ok(match spec {
                     CameraSpec::LookAt { eye, target, fov } => {
-                        View::look_at(Vec3::from(*eye), Vec3::from(*target), *fov)
+                        let v = View::look_at(Vec3::from(*eye), Vec3::from(*target), *fov);
+                        View { exposure: View::exposure_of(world), ..v }
                     }
                     CameraSpec::Entity { entity } => {
                         let e = world.resolve(entity)?;
@@ -1605,13 +1606,14 @@ impl Engine {
                         View {
                             eye: pos,
                             rotation: rot,
-                            fov_y_deg: cam.as_ref().map(|c| c.fov_y_deg).unwrap_or(50.0),
+                            fov_y_deg: cam.as_ref().map(|c| c.fov_y()).unwrap_or(50.0),
                             ortho_height: cam.as_ref().map(|c| c.ortho_height).unwrap_or(0.0),
                             near: 0.05,
                             far: 1000.0,
                             shift: [0.0; 2],
                             frame: [0.0; 4],
-                            depth_of_field: cam.as_ref().map(|c| c.depth_of_field).unwrap_or_default(),
+                            depth_of_field: cam.as_ref().map(|c| c.focus()).unwrap_or_default(),
+                            exposure: cam.as_ref().map_or_else(|| View::exposure_of(world), |c| c.exposure()),
                         }
                     }
                 })

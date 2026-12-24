@@ -1,9 +1,121 @@
 //! What makes a blow land: the view shaking ([`CameraShake`]) and the world holding still for an
 //! instant ([`HitStop`]).
 
-use crate::util::sorted;
+use crate::util::{find, sorted, world_pose};
 use glam::Vec3;
-use velay_core::{CameraShake, Environment, HitStop, Sway, Time, World, held_still};
+use serde::{Deserialize, Serialize};
+use velay_core::{CameraShake, Component, Environment, HitStop, Parent, Sway, Time, Transform, World, held_still};
+
+/// Squash and stretch: the entity stretches as it leaps, flattens as it lands, and springs back,
+/// keeping its volume. Put it on what is drawn, as a child of the body that moves (it writes the
+/// entity's scale, which a collider on the same entity would follow), with its origin at the feet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Squash {
+    /// How strongly motion shows: 0 not at all, 1 lively, 2 a cartoon.
+    pub amount: f32,
+    /// Wobbles a second: 3 jelly, 8 a tight rubber ball.
+    pub frequency_hz: f32,
+    /// How soon the wobble dies: 0.1 long, 1 none.
+    pub damping: f32,
+    /// The most it stretches or flattens, as a share of its height.
+    pub limit: f32,
+    /// Name of the entity whose motion drives it ("" for the entity itself, which moves with its
+    /// parent).
+    pub of: String,
+    /// Set this to push it once, whatever it is doing: -0.3 flattens it (a button pressed, a
+    /// hit), 0.3 stretches it. The sim clears it.
+    pub kick: f32,
+    /// How stretched it is now, as a share of its height (written by the sim).
+    pub stretch: f32,
+    /// How fast that changes (written by the sim).
+    pub speed: f32,
+    /// Its scale at rest, captured from the Transform on the first tick. Clear it to re-capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest: Option<[f32; 3]>,
+    /// Its height in the world last tick, and how fast that changed (written by the sim).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<[f32; 2]>,
+}
+impl Component for Squash {
+    const NAME: &'static str = "Squash";
+}
+impl Default for Squash {
+    fn default() -> Self {
+        Squash {
+            amount: 1.0,
+            frequency_hz: 5.0,
+            damping: 0.3,
+            limit: 0.4,
+            of: String::new(),
+            kick: 0.0,
+            stretch: 0.0,
+            speed: 0.0,
+            rest: None,
+            seen: None,
+        }
+    }
+}
+
+/// System: springs every [`Squash`]. Runs after everything has moved.
+pub fn squash(world: &mut World) {
+    if world.view::<Squash>().is_empty() {
+        return;
+    }
+    let dt = world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt);
+    let ids = sorted(&world.view::<Squash>());
+    for e in ids {
+        let mut s = world.get::<Squash>(e).unwrap();
+        let before = s.clone();
+        let from = if s.of.is_empty() { Some(e) } else { find(world, &s.of) };
+        let Some(mut t) = world.get::<Transform>(e) else { continue };
+        let Some(from) = from else { continue };
+        let y = world_pose(&world.view::<Transform>(), &world.view::<Parent>(), from).translation.y;
+        let [old_y, old_rise] = s.seen.unwrap_or([y, 0.0]);
+        let mut rise = (y - old_y) / dt;
+        // Put somewhere else, not moved there: no speed, and no blow either.
+        let put = rise.abs() > 60.0;
+        if put {
+            rise = 0.0;
+        }
+        s.seen = Some([y, rise]);
+        // A sudden change of speed is a blow (gravity's own pull isn't): stopping a fall flattens
+        // it, being thrown up stretches it.
+        let blow = if put { 0.0 } else { rise - old_rise };
+        let amount = s.amount.max(0.0);
+        if blow > 1.0 {
+            s.speed += blow.min(15.0) * amount * if old_rise < -0.5 { -1.0 } else { 0.7 };
+        }
+        s.stretch += std::mem::take(&mut s.kick);
+        let limit = s.limit.clamp(0.0, 0.9);
+        let goal = (rise.abs() * 0.01 * amount).min(0.12);
+        let w = s.frequency_hz.max(0.1) * std::f32::consts::TAU;
+        // Small steps keep a stiff spring steady at any tick rate.
+        let steps = (w * dt * 4.0).ceil().clamp(1.0, 32.0);
+        let h = dt / steps;
+        for _ in 0..steps as u32 {
+            s.speed += ((goal - s.stretch) * w * w - 2.0 * s.damping.max(0.0) * w * s.speed) * h;
+            s.stretch += s.speed * h;
+        }
+        if s.stretch.abs() > limit {
+            (s.stretch, s.speed) = (s.stretch.clamp(-limit, limit), 0.0);
+        }
+        if (s.stretch - goal).abs() < 1e-4 && s.speed.abs() < 1e-3 {
+            (s.stretch, s.speed) = (goal, 0.0);
+        }
+        let rest = *s.rest.get_or_insert(t.scale.to_array());
+        let tall = 1.0 + s.stretch;
+        let wide = 1.0 / tall.sqrt();
+        let scale = Vec3::from_array(rest) * Vec3::new(wide, tall, wide);
+        if scale != t.scale {
+            t.scale = scale;
+            world.insert(e, t);
+        }
+        if s != before {
+            world.insert(e, s);
+        }
+    }
+}
 
 /// Makes `system` stand still while the world is held.
 pub(crate) fn unless_held(system: fn(&mut World)) -> impl FnMut(&mut World) + Send + Sync + 'static {

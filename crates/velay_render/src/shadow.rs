@@ -167,7 +167,7 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
 
     let mut out = Cascades { light_rot, count: CASCADES, ..Default::default() };
     let mut start = near;
-    for i in 0..CASCADES {
+    for (i, slot) in out.list.iter_mut().enumerate().take(CASCADES) {
         let t = (i + 1) as f32 / CASCADES as f32;
         let log = split_near * (far / split_near).powf(t);
         let uni = split_near + (far - split_near) * t;
@@ -207,8 +207,7 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
             d_near,
             d_far,
         );
-        out.list[i] =
-            Cascade { view_proj: proj * light_view, split: end, texel, center: Vec3::new(cx, cy, cd), radius };
+        *slot = Cascade { view_proj: proj * light_view, split: end, texel, center: Vec3::new(cx, cy, cd), radius };
         start = end;
     }
     out

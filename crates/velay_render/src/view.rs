@@ -22,6 +22,9 @@ pub struct View {
     pub frame: [f32; 4],
     /// The lens's focus (`Camera::depth_of_field`); off unless the view is a world's camera.
     pub depth_of_field: DepthOfField,
+    /// What the camera's own settings multiply the light by (`Camera::exposure`), on top of the
+    /// world's `Environment::exposure`; 1 for a camera with none.
+    pub exposure: f32,
 }
 
 impl View {
@@ -36,7 +39,15 @@ impl View {
             shift: [0.0; 2],
             frame: [0.0; 4],
             depth_of_field: DepthOfField::default(),
+            exposure: 1.0,
         }
+    }
+
+    /// What the world's own camera multiplies the light by ([`Camera::exposure`]; 1 with none). A
+    /// view of the world from anywhere else needs it too, or a scene lit in real units is shown
+    /// many times too bright.
+    pub fn exposure_of(world: &World) -> f32 {
+        world.view::<Camera>().values().iter().find(|c| c.active).map_or(1.0, |c| c.exposure())
     }
 
     /// The first active [`Camera`] in the world, if any.
@@ -57,13 +68,14 @@ impl View {
         Some(View {
             eye,
             rotation,
-            fov_y_deg: cam.fov_y_deg,
+            fov_y_deg: cam.fov_y(),
             ortho_height: cam.ortho_height,
             near: cam.near,
             far: cam.far,
             shift: cam.shift,
             frame: cam.frame,
-            depth_of_field: cam.depth_of_field,
+            depth_of_field: cam.focus(),
+            exposure: cam.exposure(),
         })
     }
 
@@ -114,6 +126,7 @@ impl View {
             shift: [-cx / half_w.max(1e-4), -cy / half_h.max(1e-4)],
             frame: [0.0; 4],
             depth_of_field: DepthOfField::default(),
+            exposure: 1.0,
         }
     }
 
@@ -147,6 +160,20 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_from_elsewhere_can_take_the_worlds_own_exposure() {
+        let mut w = World::new();
+        assert_eq!(View::exposure_of(&w), 1.0);
+        let cine = velay_core::Cine { expose: true, ..Default::default() };
+        let camera = Camera { cine: Some(cine), ..Default::default() };
+        let want = camera.exposure();
+        let e = w.spawn();
+        w.insert(e, camera);
+        assert!(want != 1.0 && View::exposure_of(&w) == want);
+        w.view_mut::<Camera>().get_mut(e).unwrap().active = false;
+        assert_eq!(View::exposure_of(&w), 1.0);
+    }
 
     /// An orthographic view 720 units tall on a 1280x720 target is one unit per pixel, +Y up,
     /// at any depth; a framed one centres on its frame and spans the frame's shorter side.

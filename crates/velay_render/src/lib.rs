@@ -5,10 +5,12 @@
 
 mod assets;
 mod dof;
+mod film;
 mod gpu;
 mod ibl;
 mod ktx2;
 mod lod;
+mod masks;
 mod mist;
 mod particles;
 mod post;
@@ -18,6 +20,7 @@ mod resources;
 mod rt;
 mod shadow;
 mod shafts;
+mod sky_image;
 mod splat;
 mod ssao;
 mod timing;

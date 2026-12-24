@@ -58,11 +58,11 @@ impl Models {
                 }
             }
         }
-        for side in 0..2 {
+        for (side, path) in PATHS.into_iter().enumerate() {
             if self.loaded[side] {
                 continue;
             }
-            match load(instance, session, &fns, PATHS[side]) {
+            match load(instance, session, &fns, path) {
                 Ok((name, bytes)) => {
                     log::info!("XR controller model {side}: {name}, {} KB", bytes.len() / 1024);
                     if !self.logged {

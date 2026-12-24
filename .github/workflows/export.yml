@@ -45,7 +45,7 @@ jobs:
         timeout-minutes: 2
       - name: System libraries (+ lavapipe, a CPU Vulkan driver for the smoke test)
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libdbus-1-dev libudev-dev mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 3
       - uses: Swatinem/rust-cache@v2
@@ -74,7 +74,7 @@ jobs:
         timeout-minutes: 2
       - name: System libraries
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libdbus-1-dev libudev-dev
       - uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 3
         with: { targets: wasm32-unknown-unknown }
@@ -110,7 +110,7 @@ jobs:
         timeout-minutes: 2
       - name: System libraries
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libdbus-1-dev libudev-dev
       - uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 3
         with: { targets: aarch64-linux-android }

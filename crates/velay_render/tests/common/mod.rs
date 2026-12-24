@@ -265,3 +265,76 @@ pub fn morph_column_glb(skinned: bool) -> Vec<u8> {
     }]);
     g.finish(doc)
 }
+
+/// Lays images of one size side by side, `across` to a row, for looking at many at once.
+pub fn sheet(images: &[image::RgbaImage], across: u32) -> image::RgbaImage {
+    let (w, h) = images[0].dimensions();
+    let rows = (images.len() as u32).div_ceil(across);
+    let mut out = image::RgbaImage::new(w * across, h * rows);
+    for (i, img) in images.iter().enumerate() {
+        let i = i as u32;
+        image::imageops::replace(&mut out, img, (i % across * w) as i64, (i / across * h) as i64);
+    }
+    out
+}
+
+/// The mean colour of a rectangle of an image (left, top, right, bottom).
+pub fn mean(img: &image::RgbaImage, [x0, y0, x1, y1]: [u32; 4]) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for (s, v) in sum.iter_mut().zip(img.get_pixel(x, y).0) {
+                *s += v as f32;
+            }
+        }
+    }
+    sum.map(|s| s / ((x1 - x0) * (y1 - y0)) as f32)
+}
+
+/// A world made by a batch of ops.
+pub fn world_of(ops: Value) -> velay_core::World {
+    let ops: Vec<velay_core::Op> = serde_json::from_value(ops).unwrap();
+    let mut w = velay_core::World::new();
+    velay_core::ops::apply_batch(&mut w, &ops).unwrap();
+    w
+}
+
+/// A cube with rounded edges, as real things have: `half` its size, `round` the edges' radius.
+pub fn rounded_box_glb(half: f32, round: f32) -> Vec<u8> {
+    let (mut p, mut n, mut idx) = (Vec::new(), Vec::new(), Vec::new());
+    // Grid lines crowd at the edges, where the shape turns.
+    let turn = |k: usize| (k as f32 / 6.0 * std::f32::consts::FRAC_PI_4).tan();
+    let mut lines: Vec<f32> = (0..=6).map(|k| -half + round - round * turn(6 - k)).collect();
+    lines.extend((0..=6).map(|k| half - round + round * turn(k)));
+    let across = lines.len() as u32;
+    for (out, right) in
+        [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)].iter().flat_map(|&(o, r)| [(o, r), (-o, r)])
+    {
+        let up = out.cross(right);
+        let base = (p.len() / 3) as u32;
+        for &v in &lines {
+            for &u in &lines {
+                let flat = out * half + right * u + up * v;
+                let core = flat.clamp(Vec3::splat(round - half), Vec3::splat(half - round));
+                let normal = (flat - core).normalize();
+                p.extend((core + normal * round).to_array());
+                n.extend(normal.to_array());
+            }
+        }
+        for r in 0..across - 1 {
+            for c in 0..across - 1 {
+                let a = base + r * across + c;
+                idx.extend([a, a + 1, a + across + 1, a, a + across + 1, a + across]);
+            }
+        }
+    }
+    let mut g = Glb::default();
+    let (pos, nrm, ind) = (g.f32s(&p, "VEC3", 3, true), g.f32s(&n, "VEC3", 3, false), g.u32s(&idx));
+    g.finish(json!({
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": pos, "NORMAL": nrm}, "indices": ind, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [0.25, 0.32, 0.2, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.7}}],
+    }))
+}

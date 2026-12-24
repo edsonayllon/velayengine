@@ -19,7 +19,7 @@ jobs:
         timeout-minutes: 2
       - name: System libraries (windowing, audio)
         timeout-minutes: 4
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libasound2-dev libdbus-1-dev libudev-dev
       - uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 3
         with:

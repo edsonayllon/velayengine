@@ -15,7 +15,7 @@ wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
-image = { workspace = true, features = ["png", "jpeg", "webp"] }
+image = { workspace = true, features = ["png", "jpeg", "webp", "hdr"] }
 rustc-hash.workspace = true
 log.workspace = true
 serde.workspace = true

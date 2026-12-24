@@ -5,6 +5,9 @@ use rustc_hash::FxHashMap;
 
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MAX_BLOOM_LEVELS: u32 = 6;
+/// The passes of film.wgsl, which bind the film's own group as well.
+const FILM_PASSES: [&str; 6] =
+    ["fs_meter", "fs_flare_from", "fs_streak", "fs_flare", "fs_composite_film", "fs_finish_film"];
 /// The tallest image the painterly filter runs on; a taller target gets the filtered image scaled
 /// up, with the brush marks and canvas added at full resolution (`fs_finish`). The filter's cost
 /// grows with its pixel count times its radius squared, so at a Retina window's full size it took
@@ -66,6 +69,8 @@ pub(crate) struct PostParams {
     pub over: bool,
     /// Smooth the scene's edges in the composite (a frame drawn with one sample a pixel).
     pub edge_filter: bool,
+    /// The film and lens, for a frame that asks for any.
+    pub film: Option<(velay_core::Film, crate::film::FilmClock)>,
 }
 
 /// How a pass meets what its target holds.
@@ -74,6 +79,8 @@ enum Mix {
     Replace,
     Add,
     Over,
+    /// By the source's alpha: the exposure, easing toward its new value.
+    Ease,
 }
 
 /// White-balance gains for a temperature and tint, normalized to keep luminance.
@@ -118,6 +125,17 @@ pub(crate) struct PostFx {
     uniform: wgpu::Buffer,
     pipelines: FxHashMap<(&'static str, wgpu::TextureFormat, Mix), wgpu::RenderPipeline>,
     sized: Option<Sized>,
+    /// Made when a world first asks for a film ([`velay_core::Film`]).
+    pub film: Option<FilmPasses>,
+}
+
+/// The film's own passes: their shader (post.wgsl with film.wgsl after it) and textures.
+pub(crate) struct FilmPasses {
+    pub fx: crate::film::FilmFx,
+    shader: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    /// The bind groups that read the flares' textures, and the frame they were made for.
+    reads: Option<[wgpu::BindGroup; 3]>,
 }
 
 impl PostFx {
@@ -176,7 +194,16 @@ impl PostFx {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        PostFx { layout, pipeline_layout, shader, sampler, uniform, pipelines: FxHashMap::default(), sized: None }
+        PostFx {
+            layout,
+            pipeline_layout,
+            shader,
+            sampler,
+            uniform,
+            pipelines: FxHashMap::default(),
+            sized: None,
+            film: None,
+        }
     }
 
     fn pipeline(
@@ -201,12 +228,17 @@ impl PostFx {
                     }),
                     // The scene was drawn over clear, so its colour is already weighted by its alpha.
                     Mix::Over => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    Mix::Ease => Some(wgpu::BlendState::ALPHA_BLENDING),
+                };
+                let (shader, layout) = match &self.film {
+                    Some(f) if FILM_PASSES.contains(&entry) => (&f.shader, &f.layout),
+                    _ => (&self.shader, &self.pipeline_layout),
                 };
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(entry),
-                    layout: Some(&self.pipeline_layout),
+                    layout: Some(layout),
                     vertex: wgpu::VertexState {
-                        module: &self.shader,
+                        module: shader,
                         entry_point: Some("vs_main"),
                         buffers: &[],
                         compilation_options: Default::default(),
@@ -215,7 +247,7 @@ impl PostFx {
                     depth_stencil: None,
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &self.shader,
+                        module: shader,
                         entry_point: Some(entry),
                         targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                         compilation_options: Default::default(),
@@ -225,6 +257,40 @@ impl PostFx {
                 })
             })
             .clone()
+    }
+
+    /// The group a pass reads images `a` and `b` through.
+    fn reading(&self, device: &wgpu::Device, a: &wgpu::TextureView, b: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.uniform.as_entire_binding() },
+            ],
+        })
+    }
+
+    /// The film's shader and textures, made the first time a world asks for them.
+    fn ensure_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.film.is_some() {
+            return;
+        }
+        let fx = crate::film::FilmFx::new(device, queue);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("film"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("shaders/post.wgsl"), include_str!("shaders/film.wgsl")).into(),
+            ),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("film"),
+            bind_group_layouts: &[Some(&self.layout), Some(&fx.layout)],
+            immediate_size: 0,
+        });
+        self.film = Some(FilmPasses { fx, shader, layout, reads: None });
     }
 
     /// (Re)creates the work textures for a new frame size, reading the scene from `hdr`.
@@ -279,18 +345,7 @@ impl PostFx {
         let ldr = full("painterly source");
         let tensor = [full("structure tensor"), full("structure tensor blur")];
         let filtered = full("painterly filtered");
-        let bg = |a: &wgpu::TextureView, b: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("post"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.uniform.as_entire_binding() },
-                ],
-            })
-        };
+        let bg = |a: &wgpu::TextureView, b: &wgpu::TextureView| self.reading(device, a, b);
         // tex_b is unused by these passes but must be a different texture than the target.
         let down =
             (0..levels as usize).map(|i| if i == 0 { bg(hdr, &ldr) } else { bg(&bloom_mips[i - 1], &ldr) }).collect();
@@ -326,7 +381,23 @@ impl PostFx {
         format: wgpu::TextureFormat,
         p: &PostParams,
         timer: &crate::timing::GpuTimer,
+        root: Option<&std::path::Path>,
     ) {
+        let film = p.film.as_ref().map(|(film, clock)| {
+            self.ensure_film(device, queue);
+            let size = self.sized.as_ref().map_or((1, 1), |s| s.size);
+            let passes = self.film.as_mut().unwrap();
+            let frame = passes.fx.prepare(device, queue, root, film, clock, size);
+            if frame.remade || !frame.flares {
+                let targets = passes.fx.flare_targets().cloned();
+                let reads = targets.map(|[bright, streak, streaks, _]| {
+                    [(&bright, &bright), (&streak, &bright), (&bright, &streaks)]
+                        .map(|(a, b)| self.reading(device, a, b))
+                });
+                self.film.as_mut().unwrap().reads = reads;
+            }
+            frame
+        });
         let sized = self.sized.as_ref().expect("post resized before run");
         let (h, paint_height, all_levels) = (sized.size.1, sized.paint_height, sized.levels);
         // Fewer levels = a tighter glow: small bright things stay small.
@@ -380,6 +451,7 @@ impl PostFx {
                           view: &wgpu::TextureView,
                           pipeline: &wgpu::RenderPipeline,
                           bg: &wgpu::BindGroup,
+                          film: Option<&wgpu::BindGroup>,
                           load: bool,
                           stage: &'static str| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -400,9 +472,36 @@ impl PostFx {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bg, &[]);
+            if let Some(film) = film {
+                pass.set_bind_group(1, film, &[]);
+            }
             pass.draw(0..3, 0..1);
         };
 
+        // The film's own images first: the exposure the frame is to have, and the lens's flares.
+        if let Some(frame) = &film {
+            if frame.meters {
+                let meter = self.pipeline(device, "fs_meter", WORK_FORMAT, Mix::Ease);
+                let (s, f) = (self.sized.as_ref().unwrap(), self.film.as_ref().unwrap());
+                fullscreen(enc, f.fx.metered(), &meter, &s.down[0], Some(&f.fx.inner[0]), true, "tonemap");
+            }
+            if frame.flares {
+                let from = self.pipeline(device, "fs_flare_from", WORK_FORMAT, Mix::Replace);
+                let streak = self.pipeline(device, "fs_streak", WORK_FORMAT, Mix::Replace);
+                let flare = self.pipeline(device, "fs_flare", WORK_FORMAT, Mix::Replace);
+                let (s, f) = (self.sized.as_ref().unwrap(), self.film.as_ref().unwrap());
+                if let (Some(t), Some(reads)) = (f.fx.flare_targets(), &f.reads) {
+                    let [short, long] = &f.fx.inner;
+                    fullscreen(enc, &t[0], &from, &s.down[0], Some(short), false, "bloom");
+                    if frame.streaks {
+                        fullscreen(enc, &t[1], &streak, &reads[0], Some(short), false, "bloom");
+                        fullscreen(enc, &t[2], &streak, &reads[1], Some(long), false, "bloom");
+                    }
+                    fullscreen(enc, &t[3], &flare, &reads[2], Some(short), false, "bloom");
+                }
+            }
+        }
+        let composite = if film.is_some() { "fs_composite_film" } else { "fs_composite" };
         if bloom > 0.0 {
             let first = self.pipeline(
                 device,
@@ -417,33 +516,40 @@ impl PostFx {
             for i in skip..levels as usize {
                 // The first level reads the frame itself (`down[0]`), whichever level it is.
                 let (pipeline, bg) = if i == skip { (&first, &s.down[0]) } else { (&down, &s.down[i]) };
-                fullscreen(enc, &s.bloom_mips[i], pipeline, bg, false, "bloom");
+                fullscreen(enc, &s.bloom_mips[i], pipeline, bg, None, false, "bloom");
             }
             for i in (skip..levels as usize - 1).rev() {
-                fullscreen(enc, &s.bloom_mips[i], &up, &s.up[i], true, "bloom");
+                fullscreen(enc, &s.bloom_mips[i], &up, &s.up[i], None, true, "bloom");
             }
         }
         if painterly > 0.0 {
-            let composite = self.pipeline(device, "fs_composite", WORK_FORMAT, Mix::Replace);
+            let composite = self.pipeline(device, composite, WORK_FORMAT, Mix::Replace);
             let tensor = self.pipeline(device, "fs_tensor", WORK_FORMAT, Mix::Replace);
             let blur_h = self.pipeline(device, "fs_blur_h", WORK_FORMAT, Mix::Replace);
             let blur_v = self.pipeline(device, "fs_blur_v", WORK_FORMAT, Mix::Replace);
             let kuwahara = self.pipeline(device, "fs_kuwahara", WORK_FORMAT, Mix::Replace);
-            let finish = self.pipeline(device, "fs_finish", format, Mix::Replace);
+            let finish = self.pipeline(
+                device,
+                if film.is_some() { "fs_finish_film" } else { "fs_finish" },
+                format,
+                Mix::Replace,
+            );
             let s = self.sized.as_ref().unwrap();
+            let film_bg = film.as_ref().and(self.film.as_ref()).and_then(|f| f.fx.full.as_ref());
             let glow = if skip == 1 { s.composite_quarter.as_ref().unwrap_or(&s.composite) } else { &s.composite };
-            fullscreen(enc, &s.ldr, &composite, glow, false, "tonemap");
-            fullscreen(enc, &s.tensor[0], &tensor, &s.tensor_bg, false, "painterly");
-            fullscreen(enc, &s.tensor[1], &blur_h, &s.blur_h, false, "painterly");
-            fullscreen(enc, &s.tensor[0], &blur_v, &s.blur_v, false, "painterly");
-            fullscreen(enc, &s.filtered, &kuwahara, &s.kuwahara, false, "painterly");
-            fullscreen(enc, target, &finish, &s.finish, false, "painterly");
+            fullscreen(enc, &s.ldr, &composite, glow, film_bg, false, "tonemap");
+            fullscreen(enc, &s.tensor[0], &tensor, &s.tensor_bg, None, false, "painterly");
+            fullscreen(enc, &s.tensor[1], &blur_h, &s.blur_h, None, false, "painterly");
+            fullscreen(enc, &s.tensor[0], &blur_v, &s.blur_v, None, false, "painterly");
+            fullscreen(enc, &s.filtered, &kuwahara, &s.kuwahara, None, false, "painterly");
+            fullscreen(enc, target, &finish, &s.finish, film_bg, false, "painterly");
         } else {
             let over = p.over && p.passthrough;
-            let composite = self.pipeline(device, "fs_composite", format, if over { Mix::Over } else { Mix::Replace });
+            let composite = self.pipeline(device, composite, format, if over { Mix::Over } else { Mix::Replace });
             let s = self.sized.as_ref().unwrap();
+            let film_bg = film.as_ref().and(self.film.as_ref()).and_then(|f| f.fx.full.as_ref());
             let glow = if skip == 1 { s.composite_quarter.as_ref().unwrap_or(&s.composite) } else { &s.composite };
-            fullscreen(enc, target, &composite, glow, over, "tonemap");
+            fullscreen(enc, target, &composite, glow, film_bg, over, "tonemap");
         }
     }
 }

@@ -78,7 +78,6 @@ impl HandMesh {
             let v = f(7)?;
             m.bind.push(([v[0], v[1], v[2]], [v[3], v[4], v[5], v[6]]));
         }
-        drop(f);
         for _ in 0..verts {
             let mut f = |n: usize| -> Option<Vec<f32>> {
                 let b = take(n * 4)?;
@@ -88,7 +87,6 @@ impl HandMesh {
             m.positions.push([p[0], p[1], p[2]]);
             m.normals.push([p[3], p[4], p[5]]);
             m.uvs.push([p[6], p[7]]);
-            drop(f);
             let j = take(8)?;
             m.joints.push(std::array::from_fn(|i| u16::from_le_bytes([j[2 * i], j[2 * i + 1]])));
             let w = take(16)?;
