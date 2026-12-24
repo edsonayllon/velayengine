@@ -114,7 +114,9 @@ pub fn translate(world: &mut World) {
             words.refresh();
         }
         let showing = choose(words, &language, &device);
-        if world.resource::<Seen>() == Some(&seen(world, words.version, &showing)) {
+        // A `Language` set anew has lost what was showing, which the layout goes by.
+        let said = entity.is_none() || language.showing == showing;
+        if said && world.resource::<Seen>() == Some(&seen(world, words.version, &showing)) {
             return;
         }
         if let Some(e) = entity

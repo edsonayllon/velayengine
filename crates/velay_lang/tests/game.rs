@@ -113,6 +113,26 @@ fn a_value_that_changes_changes_the_words_and_nothing_else_is_touched() {
 }
 
 #[test]
+fn a_language_set_anew_says_again_what_is_showing() {
+    let root = project("anew", &files());
+    let (mut w, mut s) = game(&root);
+    // The sim may touch a field in any tick, which has the words looked at again anyway.
+    w.despawn(w.find("field").unwrap());
+    device(&mut w, "fr");
+    s.step(&mut w);
+    s.step(&mut w);
+    assert_eq!(showing(&w), "fr");
+    let ops: Vec<Op> = serde_json::from_value(
+        json!([{"op": "set", "entity": "lang", "component": "Language", "value": {"fonts": {"ja": ["x.ttf"]}}}]),
+    )
+    .unwrap();
+    apply_batch(&mut w, &ops).unwrap();
+    s.step(&mut w);
+    assert_eq!(showing(&w), "fr", "the words are still French, so the layout's rules must be");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn edited_words_show_while_the_game_runs() {
     let root = project("edited", &files());
     let (mut w, mut s) = game(&root);

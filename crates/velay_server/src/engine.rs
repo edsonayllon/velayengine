@@ -929,12 +929,12 @@ impl Engine {
         Ok(s.world.clone())
     }
 
-    /// A copy of the target world, taken under its lock (resources are not copied).
     /// The project's folder, when the engine has one.
     pub(crate) fn project_root(&self) -> Option<std::path::PathBuf> {
         self.project.as_ref().map(|p| p.root.clone())
     }
 
+    /// A copy of the target world, taken under its lock (resources are not copied).
     pub(crate) fn clone_world(&self, t: &Target) -> Result<World> {
         self.with_world(t, |w| Ok(w.clone()))
     }

@@ -144,7 +144,7 @@ impl Words {
 
     /// Whether every file listed has been read (on the web they arrive one by one).
     pub(crate) fn complete(&self) -> bool {
-        self.stamps.len() == self.catalogs.keys().filter(|t| *t != TEST_LANGUAGE).count()
+        self.stamps.keys().all(|t| self.catalogs.contains_key(t))
     }
 
     /// Reads the files that are new or have changed, and lets go of those that are gone.
@@ -233,10 +233,9 @@ impl Words {
         }
         // Another country's: the same language, in the same script.
         let script = |t: &str| self::wider(t).into_iter().rev().find(|t| t.contains('-') && script_of(t).is_some());
-        let language = tag.split('-').next().unwrap_or("").to_ascii_lowercase();
         self.stamps
             .keys()
-            .find(|t| t.split('-').next().unwrap_or("").eq_ignore_ascii_case(&language) && script(t) == script(&tag))
+            .find(|t| language_of(t) == language_of(&tag) && script(t) == script(&tag))
             .map(String::as_str)
     }
 
@@ -252,6 +251,19 @@ impl Words {
             }
         }
         None
+    }
+}
+
+/// The language in a tag, by one name where it goes by several: devices say Bokmål (`nb`) where
+/// files often say Norwegian (`no`), and older systems keep codes since replaced.
+fn language_of(tag: &str) -> String {
+    let language = tag.split('-').next().unwrap_or("").to_ascii_lowercase();
+    match language.as_str() {
+        "nb" | "nn" => "no".into(),
+        "iw" => "he".into(),
+        "in" => "id".into(),
+        "tl" => "fil".into(),
+        _ => language,
     }
 }
 
@@ -325,6 +337,9 @@ mod tests {
         }
         assert_eq!(words(&["en", "zh"]).nearest("zh-TW"), None, "simplified isn't traditional");
         assert_eq!(words(&["en", "zh"]).nearest("zh-SG"), Some("zh"));
+        assert_eq!(words(&["en", "no"]).nearest("nb-NO"), Some("no"), "devices say Bokmål, files often Norwegian");
+        assert_eq!(words(&["en", "nb"]).nearest("no"), Some("nb"));
+        assert_eq!(words(&["en", "he", "id"]).nearest("iw-IL"), Some("he"), "an older code");
     }
 
     #[test]
@@ -336,6 +351,11 @@ mod tests {
         assert_eq!(find("pt-BR", "only_en").as_deref(), Some("x"));
         assert_eq!(find("pt-BR", "nowhere"), None);
         assert_eq!(w.get("pt-BR").unwrap().name, "Npt-BR");
+    }
+
+    #[test]
+    fn a_games_own_test_language_counts_as_read() {
+        assert!(words(&["en", TEST_LANGUAGE]).complete());
     }
 
     #[test]

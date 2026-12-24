@@ -1553,8 +1553,8 @@ fn plain_glyph(id: GlyphId, x: f32) -> Glyph {
     Glyph { id, font: 0, x, y: 0.0, touches: false }
 }
 
-/// Greedy word wrap of plain text (Latin, Greek, Cyrillic): breaks at spaces once a line passes `max_width` pixels (0 = never), and at
-/// every `\n`. Pen positions include kerning.
+/// Greedy word wrap of plain text (Latin, Greek, Cyrillic): breaks at spaces once a line passes
+/// `max_width` pixels (0 = never), and at every `\n`. Pen positions include kerning.
 pub fn layout(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<Line> {
     let sf = f.as_scaled(px_scale(f, px));
     let mut lines = Vec::new();

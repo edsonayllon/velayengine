@@ -10,7 +10,7 @@
 //!
 //! `'{'` is a brace as it stands, and `''` an apostrophe (one alone is an apostrophe too).
 
-use fixed_decimal::{Decimal, SignedRoundingMode, UnsignedRoundingMode};
+use fixed_decimal::{Decimal, Sign, SignedRoundingMode, UnsignedRoundingMode};
 use icu_decimal::DecimalFormatter;
 use icu_locale_core::Locale;
 use icu_plurals::{PluralCategory, PluralRules};
@@ -114,16 +114,25 @@ impl Message {
     }
 
     /// The plural categories each count's cases leave to `other` that `speaker`'s language
-    /// tells apart, as `count: few, many`.
+    /// tells apart, as `count: few, many`. Only what counts up to 200 come to: the `many` that
+    /// French has for whole millions, and Czech for fractions, read well enough as `other`.
     pub(crate) fn plurals_left_out(&self, speaker: &Speaker) -> Vec<String> {
         fn walk(parts: &[Part], s: &Speaker, out: &mut Vec<String>) {
             for p in parts {
                 match p {
-                    Part::Plural { name, ordinal, cases, .. } => {
+                    Part::Plural { name, ordinal, offset, cases } => {
                         let rules = if *ordinal { &s.ordinals } else { &s.plurals };
-                        let has = |c: PluralCategory| cases.iter().any(|(k, _)| *k == Case::Category(c));
-                        let left: Vec<&str> =
-                            rules.iter().flat_map(|r| r.categories()).filter(|c| !has(*c)).map(category_name).collect();
+                        let has = |c: Case| cases.iter().any(|(k, _)| *k == c);
+                        let needed = |r: &PluralRules, c: PluralCategory| {
+                            (0..=200i64).any(|n| {
+                                !has(Case::Exactly(n)) && r.category_for(&Decimal::from(n.saturating_sub(*offset))) == c
+                            })
+                        };
+                        let left: Vec<&str> = rules
+                            .iter()
+                            .flat_map(|r| r.categories().filter(|c| !has(Case::Category(*c)) && needed(r, *c)))
+                            .map(category_name)
+                            .collect();
                         if !left.is_empty() {
                             out.push(format!("{name}: {}", left.join(", ")));
                         }
@@ -201,13 +210,20 @@ pub(crate) fn category_name(c: PluralCategory) -> &'static str {
     }
 }
 
+/// A JSON number that is whole, however it was written: a script's `3` often arrives as `3.0`.
+fn whole(v: &Value) -> Option<i64> {
+    // Past 2^53 a float isn't exact, and is left as one.
+    let exact = |f: &f64| f.fract() == 0.0 && f.abs() < 9.0e15;
+    v.as_i64().or_else(|| v.as_f64().filter(exact).map(|f| f as i64))
+}
+
 /// A JSON number as a decimal, exactly as it is written.
 fn decimal(v: &Value) -> Option<Decimal> {
     let n = match v {
         Value::Number(n) => n,
         _ => return None,
     };
-    if let Some(i) = n.as_i64() {
+    if let Some(i) = whole(v) {
         return Some(Decimal::from(i));
     }
     // `{}` never writes an exponent, which the parser wouldn't read either.
@@ -219,6 +235,9 @@ fn rounded(mut n: Decimal, places: i16) -> Decimal {
     n.round_with_mode(-places, SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand));
     n.absolute.trim_end();
     n.absolute.pad_end(-places);
+    if n.absolute.is_zero() {
+        n.sign = Sign::None;
+    }
     n
 }
 
@@ -250,7 +269,7 @@ fn fill<'v>(
             },
             Part::Plural { name, ordinal, offset, cases } => {
                 let n = value(name).and_then(decimal);
-                let whole = value(name).and_then(Value::as_i64);
+                let whole = value(name).and_then(whole);
                 let left = match (whole, &n) {
                     (Some(w), _) => Some(Decimal::from(w.saturating_sub(*offset))),
                     (None, n) => n.clone(),
@@ -519,6 +538,20 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_number_is_one_however_json_writes_it() {
+        let m = "{n, plural, offset:1 =1 {You} one {You and # other} other {You and # others}}";
+        for n in [1, 2, 3] {
+            assert_eq!(say("en", m, json!({"n": n as f64})), say("en", m, json!({"n": n})), "{n}.0");
+        }
+        assert_eq!(
+            say("en", "{n, number, integer} {n, number, ::.0}", json!({"n": -0.04})),
+            "0 0.0",
+            "no minus nought"
+        );
+        assert_eq!(say("en", "{n}", json!({"n": -0.0})), "0");
+    }
+
+    #[test]
     fn words_are_chosen_and_nested() {
         let m = "{who, select, knight {Sir {name}} other {{name}}} has {n, plural, one {a sword} other {# swords}}";
         assert_eq!(say("en", m, json!({"who": "knight", "name": "Mira", "n": 1})), "Sir Mira has a sword");
@@ -539,6 +572,19 @@ mod tests {
         assert_eq!(say("ar", "مرحبا {name}!", json!({"name": "Mira"})), "مرحبا \u{2068}Mira\u{2069}!");
         assert_eq!(say("ar", "مرحبا {name}!", json!({"name": "ميرا"})), "مرحبا ميرا!");
         assert_eq!(say("en", "Hi {name}!", json!({"name": "Mira"})), "Hi Mira!");
+    }
+
+    #[test]
+    fn only_plurals_a_count_can_need_are_asked_for() {
+        let left = |tag: &str, m: &str| Message::parse(m).unwrap().plurals_left_out(&Speaker::new(tag)).join("; ");
+        assert_eq!(left("en", "{n, plural, one {a} other {b}}"), "");
+        assert_eq!(left("en", "{n, plural, =1 {a} other {b}}"), "", "=1 is all that English has for one");
+        assert_eq!(left("en", "{n, plural, other {b}}"), "n: one");
+        // French has `many` for whole millions alone, and Czech for fractions: `other` does.
+        assert_eq!(left("fr", "{n, plural, one {a} other {b}}"), "");
+        assert_eq!(left("cs", "{n, plural, one {a} few {b} other {c}}"), "");
+        assert_eq!(left("ru", "{n, plural, =1 {a} other {b}}"), "n: one, few, many", "21 is one too");
+        assert_eq!(left("en", "{n, selectordinal, one {a} other {b}}"), "n: two, few");
     }
 
     #[test]

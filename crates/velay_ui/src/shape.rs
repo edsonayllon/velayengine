@@ -94,6 +94,8 @@ struct Paragraph {
     text: String,
     chars: Vec<Char>,
     rtl: bool,
+    /// Something in it runs right to left, so stretches may be drawn in another order.
+    mixed: bool,
     pieces: Vec<Piece>,
 }
 
@@ -238,7 +240,7 @@ impl Paragraph {
         let rtl = has_rtl
             && (velay_core::language::is_rtl(fonts.language())
                 || unicode_bidi::get_base_direction(text.as_str()) == unicode_bidi::Direction::Rtl);
-        let mut para = Paragraph { text, chars, rtl, pieces: Vec::new() };
+        let mut para = Paragraph { text, chars, rtl, mixed: has_rtl, pieces: Vec::new() };
         let mut start = 0;
         let ends: Vec<usize> = segmenter(fonts.language()).segment_str(&para.text).filter(|e| *e > 0).collect();
         for end in ends {
@@ -257,11 +259,16 @@ impl Paragraph {
         if range.is_empty() {
             return line;
         }
-        let base = if self.rtl { Level::rtl() } else { Level::ltr() };
-        let bidi = ParagraphBidiInfo::new(&self.text, Some(base));
-        let (levels, runs) = bidi.visual_runs(range);
-        for run in runs {
-            let rtl = levels[run.start].is_rtl();
+        // Working out directions reads the whole paragraph, and this is asked for each place a line
+        // may break: in Chinese, each character. Only text that mixes them pays for it.
+        let runs: Vec<(Range<usize>, bool)> = if self.mixed {
+            let base = if self.rtl { Level::rtl() } else { Level::ltr() };
+            let (levels, runs) = ParagraphBidiInfo::new(&self.text, Some(base)).visual_runs(range);
+            runs.into_iter().map(|r| (r.clone(), levels[r.start].is_rtl())).collect()
+        } else {
+            vec![(range, false)]
+        };
+        for (run, rtl) in runs {
             // The run's stretches of one font and script, in reading order.
             let from = self.chars.partition_point(|c| c.at < run.start);
             let to = self.chars.partition_point(|c| c.at < run.end);
