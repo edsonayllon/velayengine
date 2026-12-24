@@ -68,6 +68,8 @@ pub(crate) struct ModelPart {
     /// Morph target NORMAL deltas, the same shape as `morph_positions`, or empty if the file has
     /// none.
     pub morph_normals: Vec<Vec<[f32; 3]>>,
+    /// The vertices every level of detail keeps where they are; empty for none.
+    pub fixed: Vec<bool>,
 }
 
 /// A decoded texture image and how its texels are stored.
@@ -96,6 +98,7 @@ impl ModelData {
             material: AssetMaterial::default(),
             morph_positions: Vec::new(),
             morph_normals: Vec::new(),
+            fixed: Vec::new(),
         };
         ModelData { parts: vec![part], skeleton, images: Vec::new() }
     }
@@ -438,7 +441,7 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
                 subsurface: subsurface(&mat),
             };
             let key = (mat.index(), skinned);
-            let piece = ModelPart { mesh: m, material, morph_positions, morph_normals };
+            let piece = ModelPart { mesh: m, material, morph_positions, morph_normals, fixed: Vec::new() };
             match parts.iter_mut().find(|(k, s, _)| (*k, *s) == key) {
                 Some((_, _, part)) => append_part(part, &piece),
                 None => parts.push((key.0, key.1, piece)),

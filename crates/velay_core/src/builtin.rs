@@ -50,6 +50,10 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<ReflectionProbe>();
     w.register::<crate::water::WaterBody>();
     w.register::<crate::weather::Weather>();
+    w.register::<crate::Terrain>();
+    w.register::<crate::Spline>();
+    w.register::<crate::Road>();
+    w.register::<crate::Scatter>();
     w.register::<Sway>();
     w.register::<CameraShake>();
     w.register::<HitStop>();

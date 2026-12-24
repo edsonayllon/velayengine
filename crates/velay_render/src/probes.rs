@@ -444,77 +444,99 @@ impl Scene {
         let mut loaded: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut pictures: FxHashMap<String, usize> = FxHashMap::default();
         let mut boxes = Vec::new();
-        for (e, r) in world.view::<MeshRenderer>().iter() {
+        let bare = crate::land::without_renderer(world);
+        for (e, r) in world.view::<MeshRenderer>().iter().chain(bare.iter().map(|(e, r)| (*e, r))) {
             let m = &r.material;
             if !r.visible || m.shadow_catcher > 0.0 || m.silhouette.is_some() || m.opacity < 1.0 || skip(e) {
                 continue;
             }
             let own = geometry.get(e);
+            // A terrain or a road is a model or several of its own.
+            let land = crate::land::models(world, e, root);
+            let from_land = land.is_some();
             let (key, from_file) = match (&own, &r.mesh) {
                 (Some(_), _) => (format!("entity {}", e.0), false),
                 (None, MeshSource::Asset { asset }) => (asset.clone(), true),
                 (None, MeshSource::Primitive(p)) => (format!("{p:?}"), false),
             };
+            let key = if from_land { format!("land {}", e.0) } else { key };
             if !loaded.contains_key(&key) {
-                let model = match (own, &r.mesh) {
-                    (Some(g), _) => ModelData::from_mesh(&velay_core::mesh::MeshData {
-                        positions: g.positions.clone(),
-                        normals: g.normals.clone(),
-                        uvs: g.uvs.clone(),
-                        indices: g.indices.clone(),
-                        ..Default::default()
-                    }),
-                    (None, MeshSource::Asset { asset }) => assets::load_gltf(&velay_assets::resolve(root, asset))
-                        .with_context(|| format!("the bake can't read {asset}"))?,
-                    (None, MeshSource::Primitive(p)) => {
-                        ModelData::from_mesh(&velay_core::mesh::MeshData::from_primitive(p))
-                    }
+                let one = || -> Result<ModelData> {
+                    Ok(match (own, &r.mesh) {
+                        (Some(g), _) => ModelData::from_mesh(&velay_core::mesh::MeshData {
+                            positions: g.positions.clone(),
+                            normals: g.normals.clone(),
+                            uvs: g.uvs.clone(),
+                            indices: g.indices.clone(),
+                            ..Default::default()
+                        }),
+                        (None, MeshSource::Asset { asset }) => {
+                            assets::load_gltf(&velay_assets::resolve(root, asset))
+                                .with_context(|| format!("the bake can't read {asset}"))?
+                        }
+                        (None, MeshSource::Primitive(p)) => {
+                            ModelData::from_mesh(&velay_core::mesh::MeshData::from_primitive(p))
+                        }
+                    })
                 };
-                let model_id = s.models.len();
+                let models = match land {
+                    Some(l) => l,
+                    None => vec![one()?],
+                };
                 let mut ids = Vec::new();
-                for (pi, part) in model.parts.iter().enumerate() {
-                    // A skinned part moves: it takes this light and doesn't shape it.
-                    if part.mesh.is_skinned() {
-                        continue;
+                for model in models {
+                    let model_id = s.models.len();
+                    for (pi, part) in model.parts.iter().enumerate() {
+                        // A skinned part moves: it takes this light and doesn't shape it.
+                        if part.mesh.is_skinned() {
+                            continue;
+                        }
+                        let tris: Vec<Bounds> = part
+                            .mesh
+                            .indices
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|t| {
+                                t.iter().fold(Bounds::NONE, |b, &i| b.with(part.mesh.positions[i as usize].into()))
+                            })
+                            .collect();
+                        if tris.is_empty() {
+                            continue;
+                        }
+                        ids.push(s.parts.len());
+                        s.parts.push(Part { model: model_id, part: pi, bvh: Bvh::new(&tris) });
                     }
-                    let tris: Vec<Bounds> = part
-                        .mesh
-                        .indices
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|t| t.iter().fold(Bounds::NONE, |b, &i| b.with(part.mesh.positions[i as usize].into())))
-                        .collect();
-                    if tris.is_empty() {
-                        continue;
-                    }
-                    ids.push(s.parts.len());
-                    s.parts.push(Part { model: model_id, part: pi, bvh: Bvh::new(&tris) });
+                    s.models.push(model);
                 }
-                s.models.push(model);
                 loaded.insert(key.clone(), ids);
             }
-            let to_world = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
-            if to_world.determinant().abs() < 1e-12 {
-                continue;
-            }
-            let to_model = to_world.inverse();
-            let normals = Mat3::from_mat4(to_model).transpose();
-            for &p in &loaded[&key] {
-                let look = s.look(m, from_file && m.keeps_asset_materials(), p, root, &mut pictures)?;
-                let b = s.parts[p].bvh.nodes[0].bounds;
-                let mut world_box = Bounds::NONE;
-                for k in 0..8 {
-                    let c = Vec3::new(
-                        if k & 1 == 0 { b.lo.x } else { b.hi.x },
-                        if k & 2 == 0 { b.lo.y } else { b.hi.y },
-                        if k & 4 == 0 { b.lo.z } else { b.hi.z },
-                    );
-                    world_box = world_box.with(to_world.transform_point3(c));
+            let whole = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+            let places = velay_core::scattered(world, e);
+            for place in places.as_ref().map_or(&[Mat4::IDENTITY][..], |p| &p[..]) {
+                let to_world = whole * *place;
+                if to_world.determinant().abs() < 1e-12 {
+                    continue;
                 }
-                s.bounds = s.bounds.join(world_box);
-                boxes.push(world_box);
-                s.instances.push(Instance { part: p, to_model, normals, look });
+                let to_model = to_world.inverse();
+                let normals = Mat3::from_mat4(to_model).transpose();
+                for &p in &loaded[&key] {
+                    let look =
+                        s.look(m, (from_file || from_land) && m.keeps_asset_materials(), p, root, &mut pictures)?;
+                    let b = s.parts[p].bvh.nodes[0].bounds;
+                    let mut world_box = Bounds::NONE;
+                    for k in 0..8 {
+                        let c = Vec3::new(
+                            if k & 1 == 0 { b.lo.x } else { b.hi.x },
+                            if k & 2 == 0 { b.lo.y } else { b.hi.y },
+                            if k & 4 == 0 { b.lo.z } else { b.hi.z },
+                        );
+                        world_box = world_box.with(to_world.transform_point3(c));
+                    }
+                    s.bounds = s.bounds.join(world_box);
+                    boxes.push(world_box);
+                    s.instances.push(Instance { part: p, to_model, normals, look });
+                }
             }
         }
         s.top = Bvh::new(&boxes);

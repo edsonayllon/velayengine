@@ -288,3 +288,83 @@ fn reflection_bake_writes_what_each_probe_sees() {
     assert!(format!("{err:#}").contains("above 0"), "{err:#}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A small street of three houses, a sun, a camera that looks at one of them, and a player.
+fn street(e: &Engine) {
+    let house =
+        |n: &str, x: f32| json!({"op": "spawn", "name": n, "components": {"Transform": {"translation": [x, 0, 0]}}});
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            house("first", 10.0), house("second", 90.0), house("third", 170.0),
+            {"op": "spawn", "name": "door", "components": {"Transform": {"translation": [1, 0, 2]}, "Parent": {"entity": "second"}}},
+            {"op": "spawn", "name": "camera", "components": {"Transform": {}, "Camera": {}, "LookAt": {"target": "third"}}},
+            {"op": "spawn", "name": "sun", "components": {"Transform": {}, "Light": {"intensity": 2}}},
+        ]}),
+    )
+    .unwrap();
+}
+
+fn standard(name: &str) -> (Engine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("velay_engine_test_{}_{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = Project::create(&dir, "t").unwrap();
+    let game = Game { name: "t", setup: |w| velay_sim::setup(w), schedule: velay_sim::schedule };
+    (Engine::new(game, Some(p)).unwrap(), dir)
+}
+
+#[test]
+fn a_part_of_the_world_is_kept_as_a_level_and_put_back() {
+    let (e, dir) = standard("level_save");
+    street(&e);
+    let before = e.trunk().world.hash();
+    let r = e.call("level.save", json!({"entities": ["second", "third"], "name": "row"})).unwrap();
+    assert_eq!((r["path"].as_str(), r["entities"].as_u64()), (Some("assets/levels/row.json"), Some(3)));
+    assert_eq!(r["still_named"], json!([{"by": "camera", "names": "third"}]));
+    assert!(dir.join("assets/levels/row.json").exists());
+    let mut w = e.trunk().world.clone();
+    assert!(w.find("door").is_none() && w.find("row").is_some());
+    // What a picture of it shows: all of it, where it was.
+    w.insert_resource(velay_core::AssetRoot(dir.clone()));
+    velay_sim::bring_in_levels(&mut w, &[]);
+    let door = velay_core::place_of(&w, w.find("row/door").unwrap()).w_axis;
+    assert!((door.x - 91.0).abs() < 1e-4 && (door.z - 2.0).abs() < 1e-4, "{door}");
+    e.call("world.undo", json!({"n": r["ops"]})).unwrap();
+    assert_eq!(e.trunk().world.hash(), before, "undone, it is as it was");
+}
+
+#[test]
+fn a_wide_world_is_cut_into_squares() {
+    let (e, dir) = standard("level_partition");
+    street(&e);
+    let r = e.call("level.partition", json!({"cell": 50, "keep": []})).unwrap();
+    let names: Vec<&str> = r["cells"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["cell_0_0", "cell_1_0"]);
+    let stayed = r["stayed"].as_array().unwrap();
+    assert!(["third", "camera", "sun"].iter().all(|n| stayed.contains(&json!(n))), "{stayed:?}");
+    assert!(dir.join("assets/levels/world/cell_1_0.json").exists());
+    let cell = e.trunk().world.find("cell_1_0").unwrap();
+    let own = e.trunk().world.get::<velay_sim::LevelInstance>(cell).unwrap();
+    assert_eq!((own.near, own.size), (75.0, [50.0, 50.0]));
+    // Played, only what is near is there, in its place.
+    e.call("sim.step", json!({"ticks": 3})).unwrap();
+    let find = |n: &str| {
+        let q = json!({"session": "play", "entities": [n]});
+        e.call("world.query", q).is_ok_and(|r| r["entities"].as_array().is_some_and(|a| a.len() == 1))
+    };
+    assert!(find("cell_0_0/first") && find("cell_1_0/door"), "50 m from its edge");
+    // A refused batch leaves the files as they were.
+    let was = std::fs::read(dir.join("assets/levels/world/cell_1_0.json")).unwrap();
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [{"op": "spawn", "name": "x", "components": {"Transform": {"translation": [60, 0, 9]}}}]}),
+    )
+    .unwrap();
+    let err = e.call("level.partition", json!({"cell": 50})).unwrap_err().to_string();
+    assert!(err.contains("cell_1_0"), "{err}");
+    assert_eq!(std::fs::read(dir.join("assets/levels/world/cell_1_0.json")).unwrap(), was);
+    for path in ["../x.json", "/tmp/x.json", "assets/x.txt"] {
+        let p = json!({"entities": ["third"], "path": path});
+        assert!(e.call("level.save", p).unwrap_err().to_string().contains("kept in the project"));
+    }
+}

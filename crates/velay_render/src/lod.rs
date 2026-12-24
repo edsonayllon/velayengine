@@ -24,7 +24,7 @@ pub(crate) struct Level {
 
 /// The levels of a part, finest first; empty for a small one.
 #[cfg(not(target_arch = "wasm32"))]
-fn levels(m: &MeshData) -> Vec<Level> {
+fn levels(m: &MeshData, fixed: &[bool]) -> Vec<Level> {
     let full = m.indices.len() / 3;
     if full < MIN_TRIANGLES || m.positions.is_empty() {
         return Vec::new();
@@ -33,7 +33,7 @@ fn levels(m: &MeshData) -> Vec<Level> {
     // they are: they are where parts meet (a head and its neck).
     let normals: Vec<[f32; 3]> =
         (0..m.positions.len()).map(|i| m.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])).collect();
-    let free = vec![false; m.positions.len()];
+    let fixed: Vec<bool> = (0..m.positions.len()).map(|i| fixed.get(i).copied().unwrap_or(false)).collect();
     let scale = meshopt::simplify_scale_decoder(&m.positions);
     let mut out: Vec<Level> = Vec::new();
     let mut last = full;
@@ -45,7 +45,7 @@ fn levels(m: &MeshData) -> Vec<Level> {
             bytemuck::cast_slice(&normals),
             &[0.3; 3],
             std::mem::size_of::<[f32; 3]>(),
-            &free,
+            &fixed,
             (full as f32 * share) as usize * 3,
             1.0,
             meshopt::SimplifyOptions::LockBorder,
@@ -63,19 +63,21 @@ fn levels(m: &MeshData) -> Vec<Level> {
     out
 }
 
-/// The levels of each of a model's parts, worked out side by side: a model has a handful, and
+/// The levels of each of a model's parts (each with its [`crate::assets::ModelPart::fixed`]), worked out side by side: a model has a handful, and
 /// they load while the game runs.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn levels_of(meshes: &[&MeshData]) -> Vec<Vec<Level>> {
+pub(crate) fn levels_of(meshes: &[(&MeshData, &[bool])]) -> Vec<Vec<Level>> {
     std::thread::scope(|s| {
-        let work: Vec<_> =
-            meshes.iter().map(|m| (m.indices.len() / 3 >= MIN_TRIANGLES).then(|| s.spawn(|| levels(m)))).collect();
+        let work: Vec<_> = meshes
+            .iter()
+            .map(|(m, fixed)| (m.indices.len() / 3 >= MIN_TRIANGLES).then(|| s.spawn(|| levels(m, fixed))))
+            .collect();
         work.into_iter().map(|w| w.map_or(Vec::new(), |w| w.join().unwrap_or_default())).collect()
     })
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn levels_of(meshes: &[&MeshData]) -> Vec<Vec<Level>> {
+pub(crate) fn levels_of(meshes: &[(&MeshData, &[bool])]) -> Vec<Vec<Level>> {
     let _ = (MIN_TRIANGLES, LEVELS);
     meshes.iter().map(|_| Vec::new()).collect()
 }
@@ -91,13 +93,21 @@ pub(crate) struct LodView {
     pub ortho: bool,
     /// The most a level may stray, in pixels (0: always full detail).
     pub allowed: f32,
+    /// Where the view begins, which its depth is finest at.
+    pub near: f32,
 }
 
 impl LodView {
     pub fn new(view: &View, height: u32, allowed: f32) -> LodView {
         let ortho = view.is_ortho();
         let span = if ortho { view.ortho_height } else { 2.0 * (view.fov_y_deg.to_radians() * 0.5).tan() };
-        LodView { eye: view.eye, pixels: height as f32 / span.max(1e-4), ortho, allowed: allowed.max(0.0) }
+        LodView {
+            eye: view.eye,
+            pixels: height as f32 / span.max(1e-4),
+            ortho,
+            allowed: allowed.max(0.0),
+            near: view.near,
+        }
     }
 
     /// The largest error, in world units, that stays unseen anywhere in the sphere.
@@ -135,7 +145,7 @@ mod tests {
     #[test]
     fn levels_shrink_and_stray_further() {
         let m = ball(48);
-        let l = levels(&m);
+        let l = levels(&m, &[]);
         assert!(l.len() >= 3, "{} levels", l.len());
         let mut last = (m.indices.len(), 0.0);
         for x in &l {
@@ -144,7 +154,7 @@ mod tests {
             last = (x.indices.len(), x.error);
         }
         assert!(l[0].error > 0.0 && l[0].error < 0.05, "a unit ball at half its triangles strays {}", l[0].error);
-        assert!(levels(&ball(7)).is_empty(), "a small part keeps its triangles");
+        assert!(levels(&ball(7), &[]).is_empty(), "a small part keeps its triangles");
     }
 
     #[test]

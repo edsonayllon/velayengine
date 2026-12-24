@@ -564,6 +564,12 @@ impl Resources {
         self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
     }
 
+    /// Registers a model with materials and pictures of its own under `key`, as one from a file is.
+    pub fn register_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str, data: &ModelData) {
+        let id = self.insert_model(device, queue, data, true);
+        self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
+    }
+
     /// Drops a mesh registered under `key` (see [`Resources::register`]) and frees what it held.
     pub fn unregister(&mut self, key: &str) {
         let Some(id) = self.assets.remove(key).and_then(|s| s.id) else { return };
@@ -851,7 +857,7 @@ impl Resources {
         // and simplifying it each time would cost more than drawing it.
         let full_parts = parts.len();
         if from_asset {
-            let meshes: Vec<&MeshData> = data.parts.iter().map(|p| &p.mesh).collect();
+            let meshes: Vec<(&MeshData, &[bool])> = data.parts.iter().map(|p| (&p.mesh, &p.fixed[..])).collect();
             for (pi, levels) in crate::lod::levels_of(&meshes).into_iter().enumerate() {
                 for level in levels {
                     let Ok(at) = u16::try_from(parts.len()) else { break };

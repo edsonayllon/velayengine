@@ -109,6 +109,37 @@ fn builtin_json() -> Value {
             }}
         },
         {
+            "name": "level.save",
+            "description": "Keep entities (and all that hangs on them) as a level: a JSON file in the project that a LevelInstance {level} \
+    puts into the world, as often as you like and only while someone is near if you give it near. With replace (the default) one \
+    LevelInstance takes their place in the world (undo with world.undo {n: the ops returned}; the file stays). Names of entities become <instance>/<name>; anything outside that names one of \
+    them is listed as still_named.",
+            "inputSchema": {"type": "object", "required": ["entities"], "properties": with_target(json!({
+                "entities": {"type": "array", "items": {}, "description": "Names or ids"},
+                "path": {"type": "string", "description": "Where to keep it (default assets/levels/<name>.json)"},
+                "name": {"type": "string", "description": "What to call the instance (default: the first entity's name)"},
+                "origin": {"type": "array", "items": {"type": "number"}, "description": "The level's middle (default: where the first entity is)"},
+                "near": {"type": "number", "description": "LevelInstance.near for the instance: metres at which it comes in (default 0, always there)"},
+                "replace": {"type": "boolean", "description": "Put an instance in their place (default true); false only writes the file"},
+                "author": {"type": "string"},
+                "override": {"type": "object", "description": "As in world.apply_ops, where a value of theirs is approved"}
+            }))}
+        },
+        {
+            "name": "level.partition",
+            "description": "Cut a wide world into square levels that come in as the camera or player nears and go again behind them, so only \
+    what is near is simulated and drawn. What belongs to the whole world stays (cameras, sun, sky, terrain, roads, scatters, player, UI), and so does \
+    whatever another entity names; tell it what else must stay with keep. The level files are written to dir; undo with world.undo {n: the ops returned}.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "cell": {"type": "number", "description": "Metres to a side of a square (default 64)"},
+                "near": {"type": "number", "description": "Metres from its edge at which a square comes in (default 1.5 cells)"},
+                "dir": {"type": "string", "description": "Where the files go (default assets/levels/world)"},
+                "keep": {"type": "array", "items": {}, "description": "Entities that must always be there, by name or id"},
+                "author": {"type": "string"},
+                "override": {"type": "object", "description": "As in world.apply_ops"}
+            }))}
+        },
+        {
             "name": "light.bake",
             "description": "Work out the bounce light of a LightProbes volume from the scene as it stands (sun, lamps, sky, glowing \
     surfaces, and the colours they pick up off walls and ground), write it to assets/probes/ and point the volume at it. Needs no GPU; \

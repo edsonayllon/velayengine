@@ -1,0 +1,357 @@
+//! Many of one thing, set out by rule ([`Scatter`]): a wood, a meadow, a fence.
+
+use crate::component::Component;
+use crate::entity::EntityId;
+use crate::kept::{Kept, Same};
+use crate::land::{Ground, ground, terrain_named};
+use crate::noise::{Chance, noise, smoothstep};
+use crate::spline::{Line, line_of, place_of};
+use crate::world::World;
+use glam::{Mat4, Quat, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// The most one entity sets out.
+const MOST: u32 = 200_000;
+
+/// Draws this entity's `MeshRenderer` many times instead of once, set out by rule: trees over a
+/// hillside, stones, tufts of grass, or with `along` lamp posts and fence posts beside a road. They
+/// stand on the ground of a [`crate::Terrain`] where there is one, level with the entity where there is
+/// none. One entity is one kind of thing, however many there are: they can't be told apart, moved or
+/// removed one by one (put a `keep_out` where one is in the way). A pick finds the entity and where it was hit.
+///
+/// `Sway` bends each of them in the wind, and a `Collider` makes each of them solid (a mesh asset
+/// as its convex hull).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Scatter {
+    /// Metres along the entity's x and z it covers, the entity in the middle.
+    pub area: [f32; 2],
+    /// Keep to the ellipse in that area, not the whole rectangle.
+    #[serde(skip_serializing_if = "is_false")]
+    pub round: bool,
+    /// How many are set out. Fewer stand where the rules below leave less room.
+    pub count: u32,
+    /// Another seed, another order.
+    pub seed: u32,
+    /// The least metres from the middle of one to the next: about a crown's breadth for trees.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub spacing: f32,
+    /// Each is made this much larger or smaller, from and to.
+    pub scale: [f32; 2],
+    /// Each is turned up to this many degrees either way. 0 with `along` has them all face alike.
+    pub turn_deg: f32,
+    /// How far each leans to the slope it is on, 0 (upright, as trees grow) to 1 (as stones lie).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lean: f32,
+    /// Metres each is set into the ground.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sink: f32,
+    /// Only where the ground is this steep, in degrees from level, from and to.
+    pub slope_deg: [f32; 2],
+    /// Only where the terrain is this high, in its own metres, from and to. Unset, at any height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<[f32; 2]>,
+    /// How much they gather in groups with clearings between, 0 to 1.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub clumps: f32,
+    /// Metres from one group to the next, about.
+    pub clump_size: f32,
+    /// Metres they keep from the edge of any road.
+    pub off_road: f32,
+    /// Places they keep out of, as `[x, z, radius]` in the entity's own space.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keep_out: Vec<[f32; 3]>,
+    /// The name of an entity with a `Spline` to set them out along, `every` so many metres,
+    /// instead of over `area`. `count` is then the most there are.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub along: String,
+    /// See `along`.
+    pub every: f32,
+    /// With `along`: metres to its right, or its left below 0. For a road, count from its middle.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub beside: f32,
+    /// With `along`: the same again on the other side, facing the other way.
+    #[serde(skip_serializing_if = "is_false")]
+    pub both_sides: bool,
+    /// The name of the terrain they stand on. Empty, the first there is.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub on: String,
+    /// Stay level with the entity, whatever terrain there is.
+    #[serde(skip_serializing_if = "is_false")]
+    pub flat: bool,
+    /// Those further from the camera than this many metres aren't drawn: for grass, 60. 0 draws all.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reach: f32,
+}
+
+impl Default for Scatter {
+    fn default() -> Self {
+        Scatter {
+            area: [40.0, 40.0],
+            round: false,
+            count: 100,
+            seed: 0,
+            spacing: 0.0,
+            scale: [0.8, 1.2],
+            turn_deg: 180.0,
+            lean: 0.0,
+            sink: 0.0,
+            slope_deg: [0.0, 90.0],
+            height: None,
+            clumps: 0.0,
+            clump_size: 12.0,
+            off_road: 1.0,
+            keep_out: Vec::new(),
+            along: String::new(),
+            every: 3.0,
+            beside: 0.0,
+            both_sides: false,
+            on: String::new(),
+            flat: false,
+            reach: 0.0,
+        }
+    }
+}
+
+impl Component for Scatter {
+    const NAME: &'static str = "Scatter";
+}
+
+/// What a scatter's places depend on. The matrices lead from its own space to the ground's and
+/// from its line's space to its own.
+type Key = (Scatter, Option<(Same<Ground>, Mat4)>, Option<(Line, Mat4)>, Vec<(u64, f32)>);
+
+/// Where each of the things entity `e` scatters stands, in `e`'s own space, or `None` where it has
+/// no [`Scatter`].
+pub fn scattered(world: &World, e: EntityId) -> Option<Arc<Vec<Mat4>>> {
+    static PLACES: Kept<Key, Vec<Mat4>> = Kept::new();
+    let s = world.get::<Scatter>(e)?;
+    let here = place_of(world, e);
+    let under = (!s.flat).then(|| terrain_named(world, &s.on)).flatten().and_then(|t| {
+        let g = ground(world, t)?;
+        Some((Same(g), place_of(world, t).inverse() * here))
+    });
+    let line = if s.along.is_empty() {
+        None
+    } else {
+        // A name that leads nowhere sets out nothing, rather than a field of lamp posts.
+        let l = world.find(&s.along).and_then(|l| Some((line_of(world, l)?, here.inverse() * place_of(world, l))));
+        Some(l.map_or((Line::new(Vec::new(), false), Mat4::IDENTITY), |(l, m)| ((*l).clone(), m)))
+    };
+    // How wide the roads on that ground are: it knows only where they go.
+    let roads = under.as_ref().map_or(Vec::new(), |(g, _)| {
+        let wide = |r| world.get::<crate::Road>(r).map_or(0.0, |r| r.width * 0.5);
+        g.0.beds.iter().map(|b| (b.road.0, wide(b.road))).collect()
+    });
+    Some(PLACES.get(e, (Scatter { reach: 0.0, ..s }, under, line, roads), set_out))
+}
+
+fn set_out((s, under, line, roads): &Key) -> Vec<Mat4> {
+    let mut chance = Chance::new(s.seed, 0x7363_6174);
+    let most = s.count.min(MOST) as usize;
+    let mut out: Vec<Mat4> = Vec::new();
+    let place = |p: Vec3, facing: Quat, chance: &mut Chance, out: &mut Vec<Mat4>| -> bool {
+        // Drawn whether or not it is used, so that a rule that takes one away leaves the others.
+        let turn = Quat::from_rotation_y(chance.between(-1.0, 1.0) * s.turn_deg.to_radians());
+        let [lo, hi] = s.scale;
+        let size = chance.between(lo.min(hi), hi.max(lo)).max(1e-3);
+        if s.keep_out.iter().any(|k| Vec2::new(p.x - k[0], p.z - k[1]).length() < k[2]) {
+            return false;
+        }
+        let (mut at, mut up) = (p, Vec3::Y);
+        if let Some((g, into)) = under {
+            let q = into.transform_point3(p);
+            let Some(h) = g.0.height(q.x, q.z) else { return false };
+            if s.height.is_some_and(|[lo, hi]| h < lo || h > hi) {
+                return false;
+            }
+            let n = g.0.normal(q.x, q.z);
+            let steep = n.y.clamp(-1.0, 1.0).acos().to_degrees();
+            if steep < s.slope_deg[0] || steep > s.slope_deg[1] {
+                return false;
+            }
+            if line.is_none() {
+                let q = q.with_y(0.0);
+                let on_road = g.0.beds.iter().zip(roads).any(|(b, (_, half))| {
+                    b.line.points.windows(2).any(|w| {
+                        let (a, c) = (w[0].with_y(0.0), w[1].with_y(0.0));
+                        let t = ((q - a).dot(c - a) / (c - a).length_squared().max(1e-12)).clamp(0.0, 1.0);
+                        q.distance(a.lerp(c, t)) < half + s.off_road
+                    })
+                });
+                if on_road {
+                    return false;
+                }
+            }
+            let back = into.inverse();
+            at = back.transform_point3(Vec3::new(q.x, h, q.z));
+            up = back.transform_vector3(n).normalize_or(Vec3::Y);
+        }
+        let lean = Quat::IDENTITY.slerp(Quat::from_rotation_arc(Vec3::Y, up), s.lean.clamp(0.0, 1.0));
+        let turned = lean * facing * turn;
+        out.push(Mat4::from_scale_rotation_translation(Vec3::splat(size), turned, at - turned * Vec3::Y * s.sink));
+        true
+    };
+
+    if let Some((line, into)) = line {
+        let line = Line::new(line.points.iter().map(|p| into.transform_point3(*p)).collect(), line.closed);
+        let every = s.every.max(0.05);
+        let long = line.length();
+        // Round a closed one the last is as far from the first as from the one before it.
+        let n = if line.closed { (long / every).round().max(1.0) } else { (long / every + 1e-3).floor() + 1.0 };
+        let gap = if line.closed { long / n } else { every };
+        for i in 0..n as usize {
+            let Some((p, d)) = line.at(i as f32 * gap) else { break };
+            let ahead = d.with_y(0.0).normalize_or(Vec3::NEG_Z);
+            let right = ahead.cross(Vec3::Y);
+            let facing = Quat::from_rotation_y((-ahead.x).atan2(-ahead.z));
+            for (side, half_turn) in [(s.beside, 0.0), (-s.beside, std::f32::consts::PI)] {
+                if out.len() < most {
+                    place(p + right * side, facing * Quat::from_rotation_y(half_turn), &mut chance, &mut out);
+                }
+                if !s.both_sides {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    let half = Vec2::from(s.area.map(|v| if v.is_finite() { v.abs() } else { 0.0 })) * 0.5;
+    let spacing = if s.spacing.is_finite() { s.spacing.max(0.0) } else { 0.0 };
+    // Those already set out, by squares no two of which one apart are nearer than `spacing`.
+    let mut taken: std::collections::HashMap<(i32, i32), Vec<Vec2>> = Default::default();
+    let square = |p: Vec2| ((p.x / spacing).floor() as i32, (p.y / spacing).floor() as i32);
+    // Where there is less room than that it gives up rather than looking for ever.
+    for _ in 0..most * if spacing > 0.0 || s.clumps > 0.0 { 30 } else { 2 } {
+        if out.len() >= most {
+            break;
+        }
+        let u = Vec2::new(chance.between(-1.0, 1.0), chance.between(-1.0, 1.0));
+        let (lot, p) = (chance.unit(), u * half);
+        if s.round && u.length_squared() > 1.0 {
+            continue;
+        }
+        let bare = spacing > 0.0 && {
+            let (x, y) = square(p);
+            (-1..=1).any(|i| {
+                (-1..=1).any(|j| taken.get(&(x + i, y + j)).is_some_and(|t| t.iter().any(|q| q.distance(p) < spacing)))
+            })
+        };
+        let q = p / s.clump_size.max(0.1);
+        let group = smoothstep(-0.05, 0.3, noise(s.seed ^ 0xc1, q.x, q.y));
+        let gathered = lot < 1.0 - s.clumps.clamp(0.0, 1.0) * (1.0 - group);
+        if bare || !gathered {
+            continue;
+        }
+        if place(Vec3::new(p.x, 0.0, p.y), Quat::IDENTITY, &mut chance, &mut out) && spacing > 0.0 {
+            taken.entry(square(p)).or_default().push(p);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Hills, Road, Spline, Terrain, Transform};
+
+    fn at(s: Scatter, w: &mut World) -> Vec<Vec3> {
+        let e = w.spawn();
+        w.insert(e, s);
+        w.insert(e, Transform { translation: Vec3::new(3.0, 40.0, -2.0), ..Default::default() });
+        let place = place_of(w, e);
+        let out = scattered(w, e).unwrap().iter().map(|m| (place * *m).w_axis.truncate()).collect();
+        w.despawn(e);
+        out
+    }
+
+    #[test]
+    fn they_keep_their_distance_and_their_area() {
+        let s = Scatter { count: 200, spacing: 2.0, round: true, ..Default::default() };
+        let mut w = World::new();
+        let p = at(s.clone(), &mut w);
+        assert_eq!(p.len(), 200);
+        for (i, a) in p.iter().enumerate() {
+            assert!((*a - Vec3::new(3.0, 40.0, -2.0)).length() <= 20.0);
+            assert!(p[..i].iter().all(|b| b.distance(*a) >= 2.0 - 1e-4));
+        }
+        assert_eq!(p, at(s.clone(), &mut w));
+        assert_ne!(p, at(Scatter { seed: 1, ..s.clone() }, &mut w));
+        // With no room for so many there are fewer.
+        let crowd = at(Scatter { count: 5000, spacing: 5.0, ..s }, &mut w);
+        assert!(crowd.len() > 20 && crowd.len() < 80, "{}", crowd.len());
+    }
+
+    #[test]
+    fn they_stand_on_the_ground_off_the_road_and_off_the_cliffs() {
+        let mut w = World::new();
+        let t = w.spawn();
+        let hills = vec![Hills { height: 25.0, breadth: 40.0, ..Default::default() }];
+        w.insert(t, Terrain { size: [100.0; 2], hills, ..Default::default() });
+        let r = w.spawn();
+        w.insert(r, Road::default());
+        w.insert(r, Spline { points: vec![[-50.0, 0.0, 0.0], [50.0, 0.0, 0.0]], ..Default::default() });
+        let out = [10.0, 10.0, 8.0];
+        let s =
+            Scatter { count: 400, area: [80.0; 2], slope_deg: [0.0, 25.0], keep_out: vec![out], ..Default::default() };
+        let p = at(s, &mut w);
+        assert!(p.len() > 200);
+        let g = ground(&w, t).unwrap();
+        for p in p {
+            assert!((p.y - g.height(p.x, p.z).unwrap()).abs() < 1e-2);
+            assert!(p.z.abs() > 4.0 - 1e-3, "on the road at {p}");
+            assert!(g.normal(p.x, p.z).y > 25f32.to_radians().cos() - 1e-3);
+            assert!(Vec2::new(p.x - 13.0, p.z - 8.0).length() > 8.0 - 1e-3);
+        }
+    }
+
+    #[test]
+    fn posts_stand_along_a_road_on_both_sides() {
+        let mut w = World::new();
+        let r = w.spawn();
+        w.set_name(r, Some("lane".into())).unwrap();
+        w.insert(r, Spline { points: vec![[0.0; 3], [0.0, 0.0, -30.0]], ..Default::default() });
+        let s = Scatter {
+            along: "lane".into(),
+            every: 10.0,
+            beside: 4.0,
+            both_sides: true,
+            turn_deg: 0.0,
+            ..Default::default()
+        };
+        let e = w.spawn();
+        w.insert(e, s.clone());
+        let m = scattered(&w, e).unwrap();
+        assert_eq!(m.len(), 8);
+        // Going along -z, right is +x.
+        assert!(m[0].w_axis.truncate().distance(Vec3::new(4.0, 0.0, 0.0)) < 1e-3, "{}", m[0].w_axis);
+        assert!(m[1].w_axis.truncate().distance(Vec3::new(-4.0, 0.0, 0.0)) < 1e-3);
+        let front = |m: &Mat4| m.transform_vector3(Vec3::NEG_Z).normalize();
+        assert!(front(&m[0]).z < -0.99 && front(&m[1]).z > 0.99);
+        assert!(at(Scatter { along: "nowhere".into(), ..s }, &mut w).is_empty());
+    }
+
+    #[test]
+    fn clumps_leave_clearings() {
+        let mut w = World::new();
+        let count = |clumps: f32, w: &mut World| {
+            let s = Scatter { count: 2000, area: [100.0; 2], clumps, clump_size: 25.0, ..Default::default() };
+            let mut squares = [0; 100];
+            for p in at(s, w) {
+                squares[(((p.x + 47.0) / 10.0) as usize).min(9) * 10 + (((p.z + 52.0) / 10.0) as usize).min(9)] += 1;
+            }
+            squares.iter().filter(|n| **n < 4).count()
+        };
+        assert_eq!(count(0.0, &mut w), 0);
+        assert!(count(1.0, &mut w) > 20);
+    }
+}

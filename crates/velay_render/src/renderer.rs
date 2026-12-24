@@ -438,6 +438,8 @@ struct Scratch {
     part_sets: Vec<u32>,
     /// This frame's ray-traced casters: (model, 3x4 world matrix in rows).
     traced: Vec<(u32, [f32; 12])>,
+    /// Terrains and roads as they are drawn.
+    lands: crate::land::Lands,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
     /// fingerprint of its arrays). Entities whose arrays are the same share one uploaded model
     /// (so a thousand like cubes are one draw), kept while any of them uses it.
@@ -1927,404 +1929,459 @@ impl Renderer {
         let mut delta: isize = 0;
         let parented = !parents.is_empty();
 
-        for (i, (e, r)) in renderers.iter().enumerate() {
+        // A terrain and a road are drawn whether or not they have a renderer.
+        let bare = crate::land::without_renderer(world);
+        s.lands.begin();
+        let scatters = world.view::<velay_core::Scatter>();
+        let any_land = !bare.is_empty()
+            || !world.view::<velay_core::Terrain>().is_empty()
+            || !world.view::<velay_core::Road>().is_empty();
+
+        for (i, (e, r)) in renderers.iter().chain(bare.iter().map(|(e, r)| (*e, r))).enumerate() {
             if !r.visible {
                 continue;
             }
-            // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
-            // its own when it is new or its version has changed.
-            let own_geometry = (!geometry.is_empty()).then(|| geometry.get(e)).flatten();
-            let model_id = match last_mesh {
-                _ if own_geometry.is_some() => {
-                    let g = own_geometry.unwrap();
-                    // The arrays are fingerprinted only when the version changes.
-                    let known = s.geometry.get(&e).copied();
-                    let print = match known {
-                        Some((version, _, print)) if version == g.version => print,
-                        _ => geometry_print(g),
-                    };
-                    if known.is_none_or(|k| k.2 != print) {
-                        if let Some(k) = known {
-                            release_geometry(res, &mut s.geometry_users, k.2);
-                        }
-                        *s.geometry_users.entry(print).or_insert(0) += 1;
+            // The pieces a terrain or a road is drawn in, and the places a scatter stands.
+            let land = if any_land { s.lands.models_of(res, (&gpu.device, &gpu.queue), world, e) } else { None };
+            let scatter = if scatters.is_empty() { None } else { scatters.get(e) };
+            let places = scatter.and_then(|_| velay_core::scattered(world, e));
+            for piece in 0..land.as_ref().map_or(1, |l| l.len()) {
+                // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
+                // its own when it is new or its version has changed.
+                let own_geometry = (land.is_none() && !geometry.is_empty()).then(|| geometry.get(e)).flatten();
+                let model_id = match last_mesh {
+                    _ if land.is_some() => {
+                        let asset = land.as_ref().unwrap()[piece].clone();
+                        res.model_for(&gpu.device, &gpu.queue, &MeshSource::Asset { asset })
                     }
-                    let key = geometry_key(print);
-                    if !res.has_asset(&key) {
-                        let mesh = MeshData {
-                            positions: g.positions.clone(),
-                            normals: g.normals.clone(),
-                            uvs: g.uvs.clone(),
-                            indices: g.indices.clone(),
-                            ..Default::default()
+                    _ if own_geometry.is_some() => {
+                        let g = own_geometry.unwrap();
+                        // The arrays are fingerprinted only when the version changes.
+                        let known = s.geometry.get(&e).copied();
+                        let print = match known {
+                            Some((version, _, print)) if version == g.version => print,
+                            _ => geometry_print(g),
                         };
-                        res.register(&gpu.device, &gpu.queue, &key, &mesh);
-                    }
-                    s.geometry.insert(e, (g.version, true, print));
-                    res.model_for(&gpu.device, &gpu.queue, &MeshSource::Asset { asset: key })
-                }
-                Some((src, id)) if *src == r.mesh => id,
-                _ => {
-                    let id = res.model_for(&gpu.device, &gpu.queue, &r.mesh);
-                    last_mesh = Some((&r.mesh, id));
-                    id
-                }
-            };
-            let Some(model_id) = model_id else {
-                missing += 1;
-                continue;
-            };
-            let tex_override = r.material.texture.as_deref().map(|path| match last_tex {
-                Some((p, id)) if p == path => id,
-                _ => {
-                    let id = res.texture_for(&gpu.device, &gpu.queue, path);
-                    last_tex = Some((path, id));
-                    id
-                }
-            });
-            let world_m = if parented && parents.contains(e) {
-                global_matrix(e, &transforms, &parents, &mut s.parent_cache)
-            } else {
-                let at = |j: isize| (j >= 0 && (j as usize) < t_ents.len() && t_ents[j as usize] == e).then_some(j);
-                let guess = i as isize + delta;
-                match at(guess).or_else(|| at(guess + 1)).or_else(|| at(guess - 1)) {
-                    Some(j) => {
-                        delta = j - i as isize;
-                        t_vals[j as usize].matrix()
-                    }
-                    None => transforms.get(e).map(|t| t.matrix()).unwrap_or(Mat4::IDENTITY),
-                }
-            };
-            // A replacing material resolves its map sets before the model is borrowed for the
-            // part loop (creating a set needs the resources mutably).
-            s.part_sets.clear();
-            let from_asset = res.model(model_id).from_asset;
-            // What it is made of beyond the usual: its place in `joints` (0 = nothing).
-            let finer = r.material.surface.as_deref().filter(|_| r.material.silhouette.is_none());
-            let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
-            let height = match finer.and_then(|f| f.relief.as_ref()) {
-                Some(relief) if !relief.map.is_empty() => res.texture_for(&gpu.device, &gpu.queue, &relief.map),
-                _ => WHITE,
-            };
-            if from_asset && r.material.keeps_asset_materials() {
-                for pi in (0..res.model(model_id).full_parts).filter(|_| height != WHITE) {
-                    let mut maps = res.set_maps(res.model(model_id).parts[pi].material.set);
-                    maps[4] = height;
-                    s.part_sets.push(res.material_set(&gpu.device, maps));
-                }
-            } else {
-                for pi in 0..res.model(model_id).full_parts {
-                    let pm = &res.model(model_id).parts[pi].material;
-                    // An explicit texture wins; otherwise the asset's own texture (tinted by the
-                    // color). The part keeps its normal map (shape, not stuff) but not its ORM or
-                    // emissive maps, which would fight the replacing material's own factors.
-                    let maps = [tex_override.unwrap_or(pm.texture), pm.normal, WHITE, WHITE, height];
-                    let id = match last_set {
-                        Some((m, id)) if m == maps => id,
-                        _ => {
-                            let id = res.material_set(&gpu.device, maps);
-                            last_set = Some((maps, id));
-                            id
+                        if known.is_none_or(|k| k.2 != print) {
+                            if let Some(k) = known {
+                                release_geometry(res, &mut s.geometry_users, k.2);
+                            }
+                            *s.geometry_users.entry(print).or_insert(0) += 1;
                         }
-                    };
-                    s.part_sets.push(id);
-                }
-            }
-            let model: &GpuModel = res.model(model_id);
-
-            // Skinning: this entity's pose (or the rest pose) appended to the frame's joints.
-            let mut joint_base = 0u32;
-            let (llo, lhi) = match &model.skin {
-                None => model.bounds,
-                Some(skin) => {
-                    joint_base = s.joints.len() as u32;
-                    let pose = poses.get(e);
-                    let mut blo = Vec3::splat(f32::INFINITY);
-                    let mut bhi = Vec3::splat(f32::NEG_INFINITY);
-                    for (j, rest) in skin.rest_skin.iter().enumerate() {
-                        let m = match pose.and_then(|p| p.joints.get(j)) {
-                            Some(cols) => Mat4::from_cols_array(cols),
-                            None => *rest,
+                        let key = geometry_key(print);
+                        if !res.has_asset(&key) {
+                            let mesh = MeshData {
+                                positions: g.positions.clone(),
+                                normals: g.normals.clone(),
+                                uvs: g.uvs.clone(),
+                                indices: g.indices.clone(),
+                                ..Default::default()
+                            };
+                            res.register(&gpu.device, &gpu.queue, &key, &mesh);
+                        }
+                        s.geometry.insert(e, (g.version, true, print));
+                        res.model_for(&gpu.device, &gpu.queue, &MeshSource::Asset { asset: key })
+                    }
+                    Some((src, id)) if *src == r.mesh => id,
+                    _ => {
+                        let id = res.model_for(&gpu.device, &gpu.queue, &r.mesh);
+                        last_mesh = Some((&r.mesh, id));
+                        id
+                    }
+                };
+                let Some(model_id) = model_id else {
+                    missing += 1;
+                    continue;
+                };
+                let tex_override = r.material.texture.as_deref().map(|path| match last_tex {
+                    Some((p, id)) if p == path => id,
+                    _ => {
+                        let id = res.texture_for(&gpu.device, &gpu.queue, path);
+                        last_tex = Some((path, id));
+                        id
+                    }
+                });
+                let world_m = if parented && parents.contains(e) {
+                    global_matrix(e, &transforms, &parents, &mut s.parent_cache)
+                } else {
+                    let at = |j: isize| (j >= 0 && (j as usize) < t_ents.len() && t_ents[j as usize] == e).then_some(j);
+                    let guess = i as isize + delta;
+                    match at(guess).or_else(|| at(guess + 1)).or_else(|| at(guess - 1)) {
+                        Some(j) => {
+                            delta = j - i as isize;
+                            t_vals[j as usize].matrix()
+                        }
+                        None => transforms.get(e).map(|t| t.matrix()).unwrap_or(Mat4::IDENTITY),
+                    }
+                };
+                // A replacing material resolves its map sets before the model is borrowed for the
+                // part loop (creating a set needs the resources mutably).
+                s.part_sets.clear();
+                let from_asset = res.model(model_id).from_asset;
+                // What it is made of beyond the usual: its place in `joints` (0 = nothing).
+                let finer = r.material.surface.as_deref().filter(|_| r.material.silhouette.is_none());
+                let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
+                let height = match finer.and_then(|f| f.relief.as_ref()) {
+                    Some(relief) if !relief.map.is_empty() => res.texture_for(&gpu.device, &gpu.queue, &relief.map),
+                    _ => WHITE,
+                };
+                if from_asset && r.material.keeps_asset_materials() {
+                    for pi in (0..res.model(model_id).full_parts).filter(|_| height != WHITE) {
+                        let mut maps = res.set_maps(res.model(model_id).parts[pi].material.set);
+                        maps[4] = height;
+                        s.part_sets.push(res.material_set(&gpu.device, maps));
+                    }
+                } else {
+                    for pi in 0..res.model(model_id).full_parts {
+                        let pm = &res.model(model_id).parts[pi].material;
+                        // An explicit texture wins; otherwise the asset's own texture (tinted by the
+                        // color). The part keeps its normal map (shape, not stuff) but not its ORM or
+                        // emissive maps, which would fight the replacing material's own factors.
+                        let maps = [tex_override.unwrap_or(pm.texture), pm.normal, WHITE, WHITE, height];
+                        let id = match last_set {
+                            Some((m, id)) if m == maps => id,
+                            _ => {
+                                let id = res.material_set(&gpu.device, maps);
+                                last_set = Some((maps, id));
+                                id
+                            }
                         };
-                        s.joints.push(m.to_cols_array());
-                        let (c, rad) = skin.spheres[j];
-                        if rad >= 0.0 {
-                            let pc = m.transform_point3(c);
-                            let scale = m
-                                .x_axis
-                                .truncate()
-                                .length()
-                                .max(m.y_axis.truncate().length())
-                                .max(m.z_axis.truncate().length());
-                            blo = blo.min(pc - rad * scale);
-                            bhi = bhi.max(pc + rad * scale);
+                        s.part_sets.push(id);
+                    }
+                }
+                let model: &GpuModel = res.model(model_id);
+
+                // Skinning: this entity's pose (or the rest pose) appended to the frame's joints.
+                let mut joint_base = 0u32;
+                let (llo, lhi) = match &model.skin {
+                    None => model.bounds,
+                    Some(skin) => {
+                        joint_base = s.joints.len() as u32;
+                        let pose = poses.get(e);
+                        let mut blo = Vec3::splat(f32::INFINITY);
+                        let mut bhi = Vec3::splat(f32::NEG_INFINITY);
+                        for (j, rest) in skin.rest_skin.iter().enumerate() {
+                            let m = match pose.and_then(|p| p.joints.get(j)) {
+                                Some(cols) => Mat4::from_cols_array(cols),
+                                None => *rest,
+                            };
+                            s.joints.push(m.to_cols_array());
+                            let (c, rad) = skin.spheres[j];
+                            if rad >= 0.0 {
+                                let pc = m.transform_point3(c);
+                                let scale = m
+                                    .x_axis
+                                    .truncate()
+                                    .length()
+                                    .max(m.y_axis.truncate().length())
+                                    .max(m.z_axis.truncate().length());
+                                blo = blo.min(pc - rad * scale);
+                                bhi = bhi.max(pc + rad * scale);
+                            }
                         }
+                        if blo.x.is_finite() { (blo, bhi) } else { model.bounds }
                     }
-                    if blo.x.is_finite() { (blo, bhi) } else { model.bounds }
-                }
-            };
-            // Blend shapes: only entities with a non-zero weight pay for them (a header and their
-            // weights in the joint buffer; the shader adds the deltas). Everyone else draws the
-            // plain mesh through the same path.
-            let mut morph_header = 0u32;
-            let weights = if model.morph.is_some() { morphs.get(e) } else { None };
-            let (llo, lhi) = match (&model.morph, weights) {
-                (Some(info), Some(mw)) if mw.weights.iter().take(info.targets as usize).any(|w| *w != 0.0) => {
-                    morph_header = s.joints.len() as u32;
-                    let mut head = [0.0f32; 16];
-                    head[..6].copy_from_slice(&[
-                        joint_base as f32,
-                        info.base as f32,
-                        info.first_vertex as f32,
-                        info.vertex_count as f32,
-                        info.targets as f32,
-                        info.stride as f32,
-                    ]);
-                    s.joints.push(head);
-                    let targets = info.targets as usize;
-                    for c in 0..targets.div_ceil(16) {
-                        s.joints.push(std::array::from_fn(|k| {
-                            let t = c * 16 + k;
-                            if t < targets { mw.weights.get(t).copied().unwrap_or(0.0) } else { 0.0 }
-                        }));
+                };
+                // Blend shapes: only entities with a non-zero weight pay for them (a header and their
+                // weights in the joint buffer; the shader adds the deltas). Everyone else draws the
+                // plain mesh through the same path.
+                let mut morph_header = 0u32;
+                let weights = if model.morph.is_some() { morphs.get(e) } else { None };
+                let (llo, lhi) = match (&model.morph, weights) {
+                    (Some(info), Some(mw)) if mw.weights.iter().take(info.targets as usize).any(|w| *w != 0.0) => {
+                        morph_header = s.joints.len() as u32;
+                        let mut head = [0.0f32; 16];
+                        head[..6].copy_from_slice(&[
+                            joint_base as f32,
+                            info.base as f32,
+                            info.first_vertex as f32,
+                            info.vertex_count as f32,
+                            info.targets as f32,
+                            info.stride as f32,
+                        ]);
+                        s.joints.push(head);
+                        let targets = info.targets as usize;
+                        for c in 0..targets.div_ceil(16) {
+                            s.joints.push(std::array::from_fn(|k| {
+                                let t = c * 16 + k;
+                                if t < targets { mw.weights.get(t).copied().unwrap_or(0.0) } else { 0.0 }
+                            }));
+                        }
+                        // A morph moves vertices up to `reach` (scaled by the weight) past the rest bounds.
+                        let wmax = mw.weights.iter().fold(0.0f32, |a, w| a.max(w.abs()));
+                        let pad = Vec3::splat(info.reach * wmax);
+                        (llo - pad, lhi + pad)
                     }
-                    // A morph moves vertices up to `reach` (scaled by the weight) past the rest bounds.
-                    let wmax = mw.weights.iter().fold(0.0f32, |a, w| a.max(w.abs()));
-                    let pad = Vec3::splat(info.reach * wmax);
-                    (llo - pad, lhi + pad)
-                }
-                _ => (llo, lhi),
-            };
-            let center = world_m.transform_point3((llo + lhi) * 0.5);
-            let max_scale = world_m
-                .x_axis
-                .truncate()
-                .length()
-                .max(world_m.y_axis.truncate().length())
-                .max(world_m.z_axis.truncate().length());
-            let mut radius = (lhi - llo).length() * 0.5 * max_scale;
-            // The wind goes with the instance, so every pass bends the plant alike and a still
-            // one costs nothing. A hand's or a glass's outline doesn't blow about.
-            let sway = if air.strength > 0.0 && r.material.silhouette.is_none() { sways.get(e) } else { None };
-            let wind = match sway {
-                Some(w) if w.amount > 0.0 => {
-                    // The furthest any of it stands above or below the entity's origin.
-                    let foot = world_m.w_axis.y;
-                    let tall = (0..8)
-                        .map(|k| {
-                            let pick = |b: usize, a: f32, c: f32| if k >> b & 1 == 0 { a } else { c };
-                            let corner = Vec3::new(pick(0, llo.x, lhi.x), pick(1, llo.y, lhi.y), pick(2, llo.z, lhi.z));
-                            (world_m.transform_point3(corner).y - foot).abs()
-                        })
-                        .fold(1e-3f32, f32::max);
-                    let height = if w.height > 0.0 { w.height } else { tall };
-                    let lean = w.amount * height * air.strength;
-                    // As far as `blown` in common.wgsl may move a point.
-                    radius += lean * ((tall / height).min(1.5).powi(2) * 1.1 + 0.45);
-                    let (z, x) = air.heading_deg.to_radians().sin_cos();
-                    // Never quite zero: the pair would then be too small a float to survive.
-                    let tremble = crate::ibl::f16(w.flutter.clamp(0.001, 1.0));
-                    let shape = f32::from_bits((tremble as u32) << 16 | crate::ibl::f16(1.0 / height) as u32);
-                    [x * lean, z * lean, air.clock, shape]
-                }
-                _ => [0.0; 4],
-            };
-            let swaying = wind[0] != 0.0 || wind[1] != 0.0;
-            let silhouette = r.material.silhouette.clone();
-            // A silhouette, like a catcher, is no solid surface: no shadow, no rays.
-            let catcher = r.material.shadow_catcher > 0.0 || silhouette.is_some();
-            // A catcher only receives shadows, so it doesn't widen the shadow maps' reach.
-            if !catcher {
-                lo = lo.min(center - radius);
-                hi = hi.max(center + radius);
-            }
-            let sphere = center.extend(radius);
-            let rows = [world_m.row(0).to_array(), world_m.row(1).to_array(), world_m.row(2).to_array()];
-            // Override vs tint: on an asset, a material that differs from the default only in
-            // `tint` and `emissive` keeps every part's own material, multiplies its colour and
-            // adds the glow; any other field replaces all parts' materials with this one.
-            let is_mirror = mirror_entity.as_ref().is_some_and(|(me, _)| *me == e);
-            if is_mirror {
-                // The mirror lies on the mesh's top surface (its highest local Y): y = 0 for a
-                // plane, the top face of a cylinder or box.
-                let top = world_m * Mat4::from_translation(Vec3::new(0.0, model.bounds.1.y, 0.0));
-                s.mirror = mirror_entity.as_ref().map(|(_, m)| (top, m.clone()));
-                let (b0, b1) = model.bounds;
-                s.mirror_top = [[b0.x, b0.z], [b1.x, b0.z], [b0.x, b1.z], [b1.x, b1.z]]
-                    .map(|[x, z]| world_m.transform_point3(Vec3::new(x, b1.y, z)));
-            }
-            let use_asset = model.from_asset && r.material.keeps_asset_materials();
-            let tint = r.material.tint;
-            let (veins, veins_shape) = match &r.material.veins {
-                Some(v) if v.amount > 0.0 => {
-                    let space = pattern_space(e, &pattern_spaces, &parents);
-                    (
-                        [v.color[0], v.color[1], v.color[2], v.amount.min(1.0)],
-                        [v.scale.max(1e-3), 0.0, 0.0, (space * 2 + v.patches as u32) as f32],
-                    )
-                }
-                _ => ([0.0; 4], [0.0; 4]),
-            };
-            let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
-            let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
-            // Rays hit this entity's static parts as they stand: not swaying, not a morphed shape, and not
-            // the holes of a cut-out.
-            let in_rays = traced.is_some()
-                && !swaying
-                && r.cast_shadows
-                && !catcher
-                && model.blas.is_some()
-                && morph_header == 0
-                && r.material.alpha_cutoff <= 0.0
-                && r.material.opacity >= 1.0;
-            if in_rays {
-                s.traced.push((model_id, [rows[0], rows[1], rows[2]].concat().try_into().unwrap()));
-            }
-            let rays_shadow = in_rays && traced == Some(true);
-            let figure_slot = match figure_lights.get(e) {
-                Some(f) if s.figures.len() < MAX_FIGURES => {
-                    s.figures.push(f.clone());
-                    s.figures.len() as f32
-                }
-                _ => 0.0,
-            };
+                    _ => (llo, lhi),
+                };
+                let figure_slot = match figure_lights.get(e) {
+                    Some(f) if s.figures.len() < MAX_FIGURES => {
+                        s.figures.push(f.clone());
+                        s.figures.len() as f32
+                    }
+                    _ => 0.0,
+                };
+                // Usually it stands in one place.
+                let (one, whole) = ([Mat4::IDENTITY], world_m);
+                for place in places.as_ref().map_or(&one[..], |p| &p[..]) {
+                    let mut world_m = whole * *place;
+                    if !lod.ortho && land.is_some() && world.has::<velay_core::Road>(e) {
+                        // A road lies a hand's breadth over its ground, which from afar is less than
+                        // the depth buffer tells apart. Drawn a little smaller about the eye it looks
+                        // just the same, and is that much nearer: a thousandth, and more the further
+                        // off it is, as a step of the buffer at a distance d is d² / near · 2⁻²⁴.
+                        let from = world_m.inverse().transform_point3(lod.eye);
+                        let off = world_m.transform_point3(from.clamp(llo, lhi)).distance(lod.eye);
+                        let nearer = (off / lod.near.max(1e-4) * 3e-7).clamp(0.001, 0.02);
+                        let eye = Mat4::from_translation(lod.eye);
+                        world_m = eye * Mat4::from_scale(Vec3::splat(1.0 - nearer)) * eye.inverse() * world_m;
+                    }
+                    // Out at the end of a scatter's reach its things shrink away, and past it are only counted.
+                    let mut unreached = false;
+                    if let Some(reach) = scatter.map(|s| s.reach).filter(|r| *r > 0.0 && !lod.ortho) {
+                        let left = 1.0
+                            - velay_core::noise::smoothstep(
+                                reach * 0.8,
+                                reach,
+                                world_m.w_axis.truncate().distance(lod.eye),
+                            );
+                        unreached = left < 0.02;
+                        world_m *= Mat4::from_scale(Vec3::splat(left.max(0.02)));
+                    }
+                    let center = world_m.transform_point3((llo + lhi) * 0.5);
+                    let max_scale = world_m
+                        .x_axis
+                        .truncate()
+                        .length()
+                        .max(world_m.y_axis.truncate().length())
+                        .max(world_m.z_axis.truncate().length());
+                    let mut radius = (lhi - llo).length() * 0.5 * max_scale;
+                    // The wind goes with the instance, so every pass bends the plant alike and a still
+                    // one costs nothing. A hand's or a glass's outline doesn't blow about.
+                    let sway = if air.strength > 0.0 && r.material.silhouette.is_none() { sways.get(e) } else { None };
+                    let wind = match sway {
+                        Some(w) if w.amount > 0.0 => {
+                            // The furthest any of it stands above or below the entity's origin.
+                            let foot = world_m.w_axis.y;
+                            let tall = (0..8)
+                                .map(|k| {
+                                    let pick = |b: usize, a: f32, c: f32| if k >> b & 1 == 0 { a } else { c };
+                                    let corner =
+                                        Vec3::new(pick(0, llo.x, lhi.x), pick(1, llo.y, lhi.y), pick(2, llo.z, lhi.z));
+                                    (world_m.transform_point3(corner).y - foot).abs()
+                                })
+                                .fold(1e-3f32, f32::max);
+                            let height = if w.height > 0.0 { w.height } else { tall };
+                            let lean = w.amount * height * air.strength;
+                            // As far as `blown` in common.wgsl may move a point.
+                            radius += lean * ((tall / height).min(1.5).powi(2) * 1.1 + 0.45);
+                            let (z, x) = air.heading_deg.to_radians().sin_cos();
+                            // Never quite zero: the pair would then be too small a float to survive.
+                            let tremble = crate::ibl::f16(w.flutter.clamp(0.001, 1.0));
+                            let shape = f32::from_bits((tremble as u32) << 16 | crate::ibl::f16(1.0 / height) as u32);
+                            [x * lean, z * lean, air.clock, shape]
+                        }
+                        _ => [0.0; 4],
+                    };
+                    let swaying = wind[0] != 0.0 || wind[1] != 0.0;
+                    let silhouette = r.material.silhouette.clone();
+                    // A silhouette, like a catcher, is no solid surface: no shadow, no rays.
+                    let catcher = r.material.shadow_catcher > 0.0 || silhouette.is_some();
+                    // A catcher only receives shadows, so it doesn't widen the shadow maps' reach.
+                    if unreached {
+                        // In no view, whichever way that looks.
+                        radius = f32::MIN / 4.0;
+                    } else if !catcher {
+                        lo = lo.min(center - radius);
+                        hi = hi.max(center + radius);
+                    }
+                    let sphere = center.extend(radius);
+                    let rows = [world_m.row(0).to_array(), world_m.row(1).to_array(), world_m.row(2).to_array()];
+                    // Override vs tint: on an asset, a material that differs from the default only in
+                    // `tint` and `emissive` keeps every part's own material, multiplies its colour and
+                    // adds the glow; any other field replaces all parts' materials with this one.
+                    let is_mirror = mirror_entity.as_ref().is_some_and(|(me, _)| *me == e);
+                    if is_mirror {
+                        // The mirror lies on the mesh's top surface (its highest local Y): y = 0 for a
+                        // plane, the top face of a cylinder or box.
+                        let top = world_m * Mat4::from_translation(Vec3::new(0.0, model.bounds.1.y, 0.0));
+                        s.mirror = mirror_entity.as_ref().map(|(_, m)| (top, m.clone()));
+                        let (b0, b1) = model.bounds;
+                        s.mirror_top = [[b0.x, b0.z], [b1.x, b0.z], [b0.x, b1.z], [b1.x, b1.z]]
+                            .map(|[x, z]| world_m.transform_point3(Vec3::new(x, b1.y, z)));
+                    }
+                    let use_asset = model.from_asset && r.material.keeps_asset_materials();
+                    let tint = r.material.tint;
+                    let (veins, veins_shape) = match &r.material.veins {
+                        Some(v) if v.amount > 0.0 => {
+                            let space = pattern_space(e, &pattern_spaces, &parents);
+                            (
+                                [v.color[0], v.color[1], v.color[2], v.amount.min(1.0)],
+                                [v.scale.max(1e-3), 0.0, 0.0, (space * 2 + v.patches as u32) as f32],
+                            )
+                        }
+                        _ => ([0.0; 4], [0.0; 4]),
+                    };
+                    let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
+                    let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
+                    // Rays hit this entity's static parts as they stand: not swaying, not a morphed shape, and not
+                    // the holes of a cut-out.
+                    let in_rays = traced.is_some()
+                        && !unreached
+                        && !swaying
+                        && r.cast_shadows
+                        && !catcher
+                        && model.blas.is_some()
+                        && morph_header == 0
+                        && r.material.alpha_cutoff <= 0.0
+                        && r.material.opacity >= 1.0;
+                    if in_rays {
+                        s.traced.push((model_id, [rows[0], rows[1], rows[2]].concat().try_into().unwrap()));
+                    }
+                    let rays_shadow = in_rays && traced == Some(true);
+                    // How far a coarser level may stray here before it shows. Full detail for what the
+                    // rays hit (they are cast against the full surface, and a level a hair inside it would
+                    // shadow itself), for the mirror (drawn again as water, to the same depth) and for a
+                    // part being morphed (its error was measured on the face at rest).
+                    let unseen = if model.parts.len() == model.full_parts || in_rays || is_mirror {
+                        0.0
+                    } else {
+                        lod.unseen(center, radius) / max_scale.max(1e-9)
+                    };
 
-            // How far a coarser level may stray here before it shows. Full detail for what the
-            // rays hit (they are cast against the full surface, and a level a hair inside it would
-            // shadow itself), for the mirror (drawn again as water, to the same depth) and for a
-            // part being morphed (its error was measured on the face at rest).
-            let unseen = if model.parts.len() == model.full_parts || in_rays || is_mirror {
-                0.0
-            } else {
-                lod.unseen(center, radius) / max_scale.max(1e-9)
-            };
-
-            for (pi, part) in model.parts[..model.full_parts].iter().enumerate() {
-                if let Some(sil) = &silhouette {
-                    if !part.skinned {
-                        let idx = s.instances.len() as u32;
-                        s.instances.push(InstanceData {
-                            rows,
-                            base_color: sil.fill,
-                            emissive_metallic: [0.0; 4],
-                            params: [1.0, 0.0, 0.0, 0.0],
-                            figure: [0.0; 4],
-                            veins: sil.outline,
-                            veins_shape: [sil.outline_width.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
-                            wind: [0.0; 4],
-                        });
-                        s.spheres.push(sphere);
-                        s.casts.push(false);
-                        s.lamp_casts.push(LampCaster::No);
-                        s.silhouette_parts.push((model_id, pi as u16, idx));
-                    }
-                    continue;
-                }
-                if catcher {
-                    if !part.skinned {
-                        let idx = s.instances.len() as u32;
-                        s.instances.push(InstanceData {
-                            rows,
-                            base_color: [0.0, 0.0, 0.0, r.material.shadow_catcher.min(1.0)],
-                            emissive_metallic: [0.0; 4],
-                            params: [1.0, 0.0, 0.0, 0.0],
-                            figure: [0.0; 4],
-                            veins: [0.0; 4],
-                            veins_shape: [0.0; 4],
-                            wind: [0.0; 4],
-                        });
-                        s.spheres.push(sphere);
-                        s.casts.push(false);
-                        s.lamp_casts.push(LampCaster::No);
-                        s.catcher_parts.push((model_id, pi as u16, idx));
-                    }
-                    continue;
-                }
-                let (base_color, metallic, roughness, emissive, unlit, cutoff, subsurface) = if use_asset {
-                    let m = &part.material;
-                    // The entity's emissive glows on top of each part's own.
-                    let e = std::array::from_fn(|c| m.emissive[c] + r.material.emissive[c]);
-                    (m.base_color, m.metallic, m.roughness, e, m.unlit, m.alpha_cutoff, m.subsurface)
-                } else {
-                    let m = &r.material;
-                    let cutoff = m.alpha_cutoff.max(part.material.alpha_cutoff);
-                    (m.base_color, m.metallic, m.roughness, m.emissive, m.unlit, cutoff, 0.0)
-                };
-                let base_color = std::array::from_fn(|c| base_color[c] * tint[c]);
-                let pm = &part.material;
-                let set = if use_asset && s.part_sets.is_empty() { pm.set } else { s.part_sets[pi] };
-                let normal_scale = if pm.normal == FLAT_NORMAL { 0.0 } else { pm.normal_scale };
-                let cut = cutoff > 0.0 || left_out > 0.0;
-                let level = if part.morphed && morph_header > 0 {
-                    None
-                } else {
-                    part.levels.iter().rev().find(|(_, error)| *error < unseen)
-                };
-                let drawn = level.map_or(pi as u16, |l| l.0);
-                let key = (model_id, drawn, set, cut as u8 | ((surface > 0) as u8) << 1);
-                let b = if last_bucket.0 == key {
-                    last_bucket.1
-                } else if let Some(&b) = s.bucket_of.get(&key) {
-                    b
-                } else {
-                    s.buckets.push(Bucket {
-                        model: model_id,
-                        part: drawn,
-                        set,
-                        skinned: part.skinned,
-                        cut,
-                        maps: res.set_has_maps(set),
-                        surface: surface > 0,
-                        panel: false,
-                        items: Vec::new(),
-                    });
-                    let b = (s.buckets.len() - 1) as u32;
-                    s.bucket_of.insert(key, b);
-                    b
-                };
-                last_bucket = (key, b);
-                let idx = s.instances.len() as u32;
-                s.instances.push(InstanceData {
-                    rows,
-                    base_color,
-                    emissive_metallic: [emissive[0], emissive[1], emissive[2], metallic],
-                    // A morphed part points at its morph header instead (negative: see common.wgsl).
-                    params: [
-                        roughness,
-                        // 1 unlit, 2 painted (three flat tones), 0 lit.
-                        // (Plus 4 times where its finer make-up lies.)
-                        if unlit {
-                            1.0
-                        } else if r.material.painted {
-                            s.painted = true;
-                            2.0
+                    for (pi, part) in model.parts[..model.full_parts].iter().enumerate() {
+                        if let Some(sil) = &silhouette {
+                            if !part.skinned {
+                                let idx = s.instances.len() as u32;
+                                s.instances.push(InstanceData {
+                                    rows,
+                                    base_color: sil.fill,
+                                    emissive_metallic: [0.0; 4],
+                                    params: [1.0, 0.0, 0.0, 0.0],
+                                    figure: [0.0; 4],
+                                    veins: sil.outline,
+                                    veins_shape: [sil.outline_width.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                                    wind: [0.0; 4],
+                                });
+                                s.spheres.push(sphere);
+                                s.casts.push(false);
+                                s.lamp_casts.push(LampCaster::No);
+                                s.silhouette_parts.push((model_id, pi as u16, idx));
+                            }
+                            continue;
+                        }
+                        if catcher {
+                            if !part.skinned {
+                                let idx = s.instances.len() as u32;
+                                s.instances.push(InstanceData {
+                                    rows,
+                                    base_color: [0.0, 0.0, 0.0, r.material.shadow_catcher.min(1.0)],
+                                    emissive_metallic: [0.0; 4],
+                                    params: [1.0, 0.0, 0.0, 0.0],
+                                    figure: [0.0; 4],
+                                    veins: [0.0; 4],
+                                    veins_shape: [0.0; 4],
+                                    wind: [0.0; 4],
+                                });
+                                s.spheres.push(sphere);
+                                s.casts.push(false);
+                                s.lamp_casts.push(LampCaster::No);
+                                s.catcher_parts.push((model_id, pi as u16, idx));
+                            }
+                            continue;
+                        }
+                        let (base_color, metallic, roughness, emissive, unlit, cutoff, subsurface) = if use_asset {
+                            let m = &part.material;
+                            // The entity's emissive glows on top of each part's own.
+                            let e = std::array::from_fn(|c| m.emissive[c] + r.material.emissive[c]);
+                            (m.base_color, m.metallic, m.roughness, e, m.unlit, m.alpha_cutoff, m.subsurface)
                         } else {
-                            0.0
-                        } + (surface * 4) as f32,
-                        if morph_header > 0 && part.morphed { -(morph_header as f32) } else { joint_base as f32 },
-                        cutoff,
-                    ],
-                    figure: [subsurface, figure_slot, normal_scale, ids::entity_bits(e)],
-                    veins,
-                    veins_shape,
-                    wind,
-                });
-                s.spheres.push(sphere);
-                // A part the sun's rays hit needs no place in the shadow maps.
-                s.casts.push(r.cast_shadows && !(rays_shadow && !part.skinned));
-                s.lamp_casts.push(if !r.cast_shadows {
-                    LampCaster::No
-                } else if unlit || emissive.iter().any(|c| *c > 0.0) {
-                    LampCaster::Glows
-                } else {
-                    LampCaster::Yes
-                });
-                s.buckets[b as usize].items.push(idx);
-                if is_mirror && !part.skinned {
-                    s.mirror_parts.push((model_id, pi as u16, idx));
+                            let m = &r.material;
+                            let cutoff = m.alpha_cutoff.max(part.material.alpha_cutoff);
+                            (m.base_color, m.metallic, m.roughness, m.emissive, m.unlit, cutoff, 0.0)
+                        };
+                        let base_color = std::array::from_fn(|c| base_color[c] * tint[c]);
+                        let pm = &part.material;
+                        let set = if use_asset && s.part_sets.is_empty() { pm.set } else { s.part_sets[pi] };
+                        let normal_scale = if pm.normal == FLAT_NORMAL { 0.0 } else { pm.normal_scale };
+                        let cut = cutoff > 0.0 || left_out > 0.0;
+                        let level = if part.morphed && morph_header > 0 {
+                            None
+                        } else {
+                            part.levels.iter().rev().find(|(_, error)| *error < unseen)
+                        };
+                        let drawn = level.map_or(pi as u16, |l| l.0);
+                        let key = (model_id, drawn, set, cut as u8 | ((surface > 0) as u8) << 1);
+                        let b = if last_bucket.0 == key {
+                            last_bucket.1
+                        } else if let Some(&b) = s.bucket_of.get(&key) {
+                            b
+                        } else {
+                            s.buckets.push(Bucket {
+                                model: model_id,
+                                part: drawn,
+                                set,
+                                skinned: part.skinned,
+                                cut,
+                                maps: res.set_has_maps(set),
+                                surface: surface > 0,
+                                panel: false,
+                                items: Vec::new(),
+                            });
+                            let b = (s.buckets.len() - 1) as u32;
+                            s.bucket_of.insert(key, b);
+                            b
+                        };
+                        last_bucket = (key, b);
+                        let idx = s.instances.len() as u32;
+                        s.instances.push(InstanceData {
+                            rows,
+                            base_color,
+                            emissive_metallic: [emissive[0], emissive[1], emissive[2], metallic],
+                            // A morphed part points at its morph header instead (negative: see common.wgsl).
+                            params: [
+                                roughness,
+                                // 1 unlit, 2 painted (three flat tones), 0 lit.
+                                // (Plus 4 times where its finer make-up lies.)
+                                if unlit {
+                                    1.0
+                                } else if r.material.painted {
+                                    s.painted = true;
+                                    2.0
+                                } else {
+                                    0.0
+                                } + (surface * 4) as f32,
+                                if morph_header > 0 && part.morphed {
+                                    -(morph_header as f32)
+                                } else {
+                                    joint_base as f32
+                                },
+                                cutoff,
+                            ],
+                            figure: [subsurface, figure_slot, normal_scale, ids::entity_bits(e)],
+                            veins,
+                            veins_shape,
+                            wind,
+                        });
+                        s.spheres.push(sphere);
+                        // A part the sun's rays hit needs no place in the shadow maps.
+                        s.casts.push(r.cast_shadows && !unreached && !(rays_shadow && !part.skinned));
+                        s.lamp_casts.push(if !r.cast_shadows || unreached {
+                            LampCaster::No
+                        } else if unlit || emissive.iter().any(|c| *c > 0.0) {
+                            LampCaster::Glows
+                        } else {
+                            LampCaster::Yes
+                        });
+                        s.buckets[b as usize].items.push(idx);
+                        if is_mirror && !part.skinned {
+                            s.mirror_parts.push((model_id, pi as u16, idx));
+                        }
+                    }
                 }
             }
         }
+        s.lands.sweep(res);
 
         // Geometry whose entity is gone (or no longer drawn) is dropped.
         if s.geometry.values().any(|seen| !seen.1) {
@@ -2918,7 +2975,7 @@ impl Renderer {
                 let mut bits = 0u32;
                 for (k, (pos, range)) in reach.iter().enumerate() {
                     let far = range + r;
-                    if pos.distance_squared(c) < far * far {
+                    if far > 0.0 && pos.distance_squared(c) < far * far {
                         bits |= 1 << k;
                     }
                 }

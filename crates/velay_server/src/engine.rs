@@ -782,6 +782,8 @@ impl Engine {
             "world.query" => self.query(p),
             "assets.info" => self.assets_info(p),
             "light.bake" => self.light_bake(p),
+            "level.save" => self.level_save(p),
+            "level.partition" => self.level_partition(p),
             "reflection.bake" => self.reflection_bake(p),
             "sim.input" => self.sim_input(p),
             "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
@@ -1318,7 +1320,7 @@ impl Engine {
         use velay_core::LightProbes;
         let t: Target = serde_json::from_value(p.clone())?;
         self.project.as_ref().context("light.bake needs a project")?;
-        let world = self.clone_world(&t)?;
+        let world = self.scene(&t, &[])?;
         let (entity, volume) = match p.get("entity") {
             Some(v) => {
                 let r: velay_core::EntityRef =
@@ -1425,7 +1427,7 @@ impl Engine {
         use velay_core::ReflectionProbe;
         let t: Target = serde_json::from_value(p.clone())?;
         self.project.as_ref().context("reflection.bake needs a project")?;
-        let mut world = self.clone_world(&t)?;
+        let mut world = self.scene(&t, &[])?;
         let probes: Vec<(velay_core::EntityId, ReflectionProbe)> = match p.get("entity") {
             Some(v) => {
                 let r: velay_core::EntityRef =
@@ -1746,7 +1748,7 @@ impl Engine {
         let t: Target = serde_json::from_value(p.clone())?;
         let (specs, width, height) = Self::capture_params(&p, 960, 540)?;
         let t0 = Instant::now();
-        let mut world = self.clone_world(&t)?;
+        let mut world = self.scene(&t, &specs)?;
         // `"ui": false` draws the scene alone: a picture of the game without its words on top.
         if p.get("ui").and_then(Value::as_bool) == Some(false) {
             velay_ui::strip_screen_ui(&mut world);
@@ -1814,7 +1816,7 @@ impl Engine {
                 bail!("no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette or metallic")
             }
         };
-        let mut world = self.clone_world(&t)?;
+        let mut world = self.scene(&t, &specs)?;
         if p.get("ui").and_then(Value::as_bool) == Some(false) {
             velay_ui::strip_screen_ui(&mut world);
         }

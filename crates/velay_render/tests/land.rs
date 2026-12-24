@@ -1,0 +1,112 @@
+//! Ground, roads and scattered things as they are drawn.
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use velay_core::{Op, World, ops::apply_batch};
+use velay_render::{Renderer, View};
+
+fn world(ops: Value) -> World {
+    let mut all = vec![
+        json!({"op": "spawn", "name": "env", "components": {"Environment": {"bloom": 0.0}}}),
+        json!({"op": "spawn", "name": "sun", "components": {"Light": {"intensity": 2.0}, "Transform": {"rotation": [-60, 30, 0]}}}),
+        json!({"op": "spawn", "name": "camera", "components": {
+            "Transform": {"translation": [0, 60, 0], "rotation": [-90, 0, 0]}, "Camera": {"fov_y_deg": 50}}}),
+    ];
+    all.extend(ops.as_array().unwrap().iter().cloned());
+    let ops: Vec<Op> = serde_json::from_value(Value::Array(all)).unwrap();
+    let mut w = World::new();
+    apply_batch(&mut w, &ops).unwrap();
+    w
+}
+
+fn draw(r: &mut Renderer, gpu: &velay_render::Gpu, w: &World) -> image::RgbaImage {
+    r.capture(gpu, w, &View::for_world(w), 320, 320).unwrap()
+}
+
+/// How many pixels `is` holds for.
+fn count(img: &image::RgbaImage, is: impl Fn([i32; 3]) -> bool) -> usize {
+    img.pixels().filter(|p| is([p[0] as i32, p[1] as i32, p[2] as i32])).count()
+}
+
+fn green([r, g, b]: [i32; 3]) -> bool {
+    g > r + 8 && g > b + 8
+}
+
+#[test]
+fn ground_needs_no_mesh_and_a_material_tints_its_paint() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = world(json!([{"op": "spawn", "name": "land", "components": {
+        "Transform": {}, "Terrain": {"size": [40, 40], "hills": []}}}]));
+    let grass = count(&draw(&mut r, &gpu, &w), green);
+    // 40 of the 56 metres in view, each way.
+    assert!((45_000..60_000).contains(&grass), "{grass} green pixels");
+
+    let land = w.find("land").unwrap();
+    let red = |[r, g, b]: [i32; 3]| r > g + 25 && r > b + 25;
+    w.set_json(land, "MeshRenderer", json!({"material": {"base_color": [1, 0.05, 0.05, 1]}})).unwrap();
+    assert!(count(&draw(&mut r, &gpu, &w), red) > 40_000);
+    w.set_json(land, "MeshRenderer", json!({})).unwrap();
+    assert!(count(&draw(&mut r, &gpu, &w), green) > 40_000, "one that says nothing leaves its paint");
+
+    // Painted by a stroke, and seen at once.
+    let paint = json!([{}, {"color": [0.6, 0.02, 0.02], "by_hand": true}]);
+    let dab = json!([{"tool": "paint", "layer": 1, "at": [8, 0], "radius": 6, "soft": 0.1}]);
+    w.set_json(land, "Terrain", json!({"size": [40, 40], "hills": [], "paint": paint, "strokes": dab})).unwrap();
+    let dabbed = count(&draw(&mut r, &gpu, &w), red);
+    assert!((2_000..5_500).contains(&dabbed), "{dabbed} red pixels for a round of 6 m");
+    w.set_json(land, "Terrain", json!({"visible": false})).unwrap();
+    assert_eq!(count(&draw(&mut r, &gpu, &w), green), 0);
+}
+
+#[test]
+fn a_road_shows_from_far_above_without_the_ground_coming_through() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = world(json!([
+        {"op": "spawn", "name": "land", "components": {"Transform": {},
+            "Terrain": {"size": [400, 400], "hills": [{"height": 30, "breadth": 90}]}}},
+        {"op": "spawn", "name": "lane", "components": {"Transform": {},
+            "Road": {"width": 12, "color": [0.7, 0.02, 0.02]},
+            "Spline": {"points": [[-150, 0, 0], [-40, 0, 30], [40, 0, -30], [150, 0, 0]]}}}
+    ]));
+    let red = |[r, g, b]: [i32; 3]| r > g + 40 && r > b + 40;
+    let camera = w.find("camera").unwrap();
+    for up in [120.0, 400.0] {
+        w.set_json(camera, "Transform", json!({"translation": [0, up, 0], "rotation": [-90, 0, 0]})).unwrap();
+        let img = draw(&mut r, &gpu, &w);
+        // Every column the road crosses shows it, as wide as it is and without a hole.
+        let metres = 2.0 * up * 25f32.to_radians().tan() / 320.0;
+        let reach = (100.0 / metres) as u32;
+        for x in (160u32.saturating_sub(reach)..(160 + reach).min(320)).step_by(3) {
+            let rows: Vec<u32> = (0..320).filter(|y| red([0, 1, 2].map(|c| img.get_pixel(x, *y)[c] as i32))).collect();
+            let (Some(a), Some(b)) = (rows.first(), rows.last()) else { panic!("no road in column {x} from {up} m") };
+            assert_eq!((b - a + 1) as usize, rows.len(), "the ground comes through in column {x} from {up} m");
+            assert!(rows.len() as f32 * metres > 8.0, "{} m wide in column {x}", rows.len() as f32 * metres);
+        }
+    }
+}
+
+#[test]
+fn a_scatter_draws_its_mesh_everywhere_it_stands_and_no_further_than_its_reach() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let post =
+        json!({"mesh": {"shape": "cube", "size": [1, 1, 1]}, "material": {"base_color": [1, 0, 0, 1], "unlit": true}});
+    let mut w = world(json!([{"op": "spawn", "name": "posts", "components": {"Transform": {}, "MeshRenderer": post,
+        "Scatter": {"area": [40, 40], "count": 30, "spacing": 4, "scale": [1, 1], "turn_deg": 0}}}]));
+    let red = |[r, g, b]: [i32; 3]| r > 150 && g < 90 && b < 90;
+    let all = count(&draw(&mut r, &gpu, &w), red);
+    // Each is a metre across: about 33 pixels, and a little of its sides.
+    assert!((750..1_800).contains(&all), "{all}");
+    let posts = w.find("posts").unwrap();
+    let mut s = w.get::<velay_core::Scatter>(posts).unwrap();
+    s.reach = 30.0;
+    w.insert(posts, s.clone());
+    assert_eq!(count(&draw(&mut r, &gpu, &w), red), 0, "60 m below the camera");
+    s.reach = 200.0;
+    w.insert(posts, s);
+    assert_eq!(count(&draw(&mut r, &gpu, &w), red), all);
+}

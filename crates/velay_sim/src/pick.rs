@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, OnceLock};
 use velay_core::mesh::MeshData;
-use velay_core::{Camera, EntityId, MeshRenderer, MeshSource, Primitive, World, global_transforms};
+use velay_core::{Camera, EntityId, MeshRenderer, MeshSource, Primitive, Road, Terrain, World, global_transforms};
 
 /// A ray in world space. `dir` is normalized.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,63 +139,101 @@ pub fn sprite_at(
     })
 }
 
+/// A hit so far: how far, what, which triangle, where, which way it faces, its uv, whether on a cube.
+type Best = (f32, EntityId, u32, Vec3, Vec3, Vec2, bool);
+
 /// The nearest visible mesh along `ray` within `max_distance`. Ties go to the lower entity id, so
 /// the answer never depends on storage order.
 pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
     let globals = global_transforms(world);
     let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());
     let renderers = world.view::<MeshRenderer>();
-    let mut best: Option<(f32, EntityId, u32, Vec3, Vec3, Vec2, bool)> = None;
-    for (e, r) in renderers.iter() {
+    let mut best: Option<Best> = None;
+    // Ground and roads are there with or without a renderer.
+    let own = |e: &EntityId| !renderers.contains(*e);
+    let mut bare: Vec<EntityId> = world.view::<Terrain>().entities().iter().copied().filter(own).collect();
+    bare.extend(world.view::<Road>().entities().iter().copied().filter(own));
+    bare.sort_unstable();
+    bare.dedup();
+    let plain = MeshRenderer::default();
+    for (e, r) in renderers.iter().chain(bare.into_iter().map(|e| (e, &plain))) {
         if !r.visible || r.material.shadow_catcher > 0.0 || world.has::<velay_core::NoPick>(e) {
             continue;
         }
-        let Some(mesh) = mesh_for(&r.mesh, root.as_deref()) else { continue };
-        let m = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
-        // Broad phase: the mesh's bounding sphere in world space.
-        let (lo, hi) = mesh.bounds();
-        let center = m.transform_point3((lo + hi) * 0.5);
-        let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
-        let radius = (hi - lo).length() * 0.5 * scale;
-        let limit = best.as_ref().map(|b| b.0).unwrap_or(max_distance);
-        let oc = center - ray.origin;
-        let along = oc.dot(ray.dir);
-        if along + radius < 0.0 || along - radius > limit || oc.length_squared() - along * along > radius * radius {
-            continue;
-        }
-        // Narrow phase in the mesh's own space; distances measured back in world space.
-        let inv = m.inverse();
-        let lo_o = inv.transform_point3(ray.origin);
-        let lo_d = inv.transform_vector3(ray.dir);
-        let tris = mesh.indices.len() / 3;
-        for t in 0..tris {
-            let [a, b, c] = [0, 1, 2].map(|k| mesh.indices[t * 3 + k] as usize);
-            let (Some(pa), Some(pb), Some(pc)) = (mesh.positions.get(a), mesh.positions.get(b), mesh.positions.get(c))
-            else {
-                continue;
-            };
-            let (pa, pb, pc) = (Vec3::from(*pa), Vec3::from(*pb), Vec3::from(*pc));
-            let Some((s, u, v)) = intersect(lo_o, lo_d, pa, pb, pc) else { continue };
-            let local_hit = lo_o + lo_d * s;
-            let world_hit = m.transform_point3(local_hit);
-            let dist = (world_hit - ray.origin).dot(ray.dir);
-            if dist < 0.0 || dist > max_distance {
-                continue;
-            }
-            let better = match &best {
-                None => true,
-                Some(b) => dist < b.0 - 1e-6 || (dist <= b.0 + 1e-6 && e < b.1),
-            };
-            if better {
-                let n_local = (pb - pa).cross(pc - pa);
-                let mut n = inv.transpose().transform_vector3(n_local).normalize_or_zero();
+        let whole = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+        let better = |best: &Option<Best>, dist: f32| match best {
+            None => true,
+            Some(b) => dist < b.0 - 1e-6 || (dist <= b.0 + 1e-6 && e < b.1),
+        };
+        if let Some(t) = world.get::<Terrain>(e) {
+            // Along the ground from cell to cell: it has too many triangles to try each.
+            let Some(g) = velay_core::ground(world, e).filter(|_| t.visible) else { continue };
+            let inv = whole.inverse();
+            let (o, d) = (inv.transform_point3(ray.origin), inv.transform_vector3(ray.dir));
+            let limit = best.as_ref().map_or(max_distance, |b| b.0 + 1e-6);
+            if let Some((dist, n)) = g.raycast(o, d, limit).filter(|h| better(&best, h.0)) {
+                let mut n = inv.transpose().transform_vector3(n).normalize_or_zero();
                 if n.dot(ray.dir) > 0.0 {
                     n = -n;
                 }
-                let uv_at = |i: usize| mesh.uvs.get(i).map(|uv| Vec2::from(*uv)).unwrap_or(Vec2::ZERO);
-                let uv = uv_at(a) * (1.0 - u - v) + uv_at(b) * u + uv_at(c) * v;
-                let is_cube = matches!(r.mesh, MeshSource::Primitive(Primitive::Cube { .. }));
-                best = Some((dist, e, t as u32, world_hit, n, uv, is_cube));
+                let p = o + d * dist;
+                let uv = Vec2::new(p.x / g.size[0] + 0.5, p.z / g.size[1] + 0.5);
+                best = Some((dist, e, 0, whole.transform_point3(p), n, uv, false));
+            }
+            continue;
+        }
+        let road = velay_core::road(world, e);
+        if world.has::<Road>(e) && (road.is_none() || !world.get::<Road>(e).unwrap().visible) {
+            continue;
+        }
+        let of_file = if road.is_some() { None } else { mesh_for(&r.mesh, root.as_deref()) };
+        let Some(mesh) = road.as_ref().map(|r| &r.mesh).or(of_file.as_deref()) else { continue };
+        let (lo, hi) = mesh.bounds();
+        let places = velay_core::scattered(world, e);
+        for place in places.as_ref().map_or(&[Mat4::IDENTITY][..], |p| &p[..]) {
+            let m = whole * *place;
+            // Broad phase: the mesh's bounding sphere in world space.
+            let center = m.transform_point3((lo + hi) * 0.5);
+            let scale =
+                m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+            let radius = (hi - lo).length() * 0.5 * scale;
+            let limit = best.as_ref().map(|b| b.0).unwrap_or(max_distance);
+            let oc = center - ray.origin;
+            let along = oc.dot(ray.dir);
+            if along + radius < 0.0 || along - radius > limit || oc.length_squared() - along * along > radius * radius {
+                continue;
+            }
+            // Narrow phase in the mesh's own space; distances measured back in world space.
+            let inv = m.inverse();
+            let lo_o = inv.transform_point3(ray.origin);
+            let lo_d = inv.transform_vector3(ray.dir);
+            let tris = mesh.indices.len() / 3;
+            for t in 0..tris {
+                let [a, b, c] = [0, 1, 2].map(|k| mesh.indices[t * 3 + k] as usize);
+                let (Some(pa), Some(pb), Some(pc)) =
+                    (mesh.positions.get(a), mesh.positions.get(b), mesh.positions.get(c))
+                else {
+                    continue;
+                };
+                let (pa, pb, pc) = (Vec3::from(*pa), Vec3::from(*pb), Vec3::from(*pc));
+                let Some((s, u, v)) = intersect(lo_o, lo_d, pa, pb, pc) else { continue };
+                let local_hit = lo_o + lo_d * s;
+                let world_hit = m.transform_point3(local_hit);
+                let dist = (world_hit - ray.origin).dot(ray.dir);
+                if dist < 0.0 || dist > max_distance {
+                    continue;
+                }
+                if better(&best, dist) {
+                    let n_local = (pb - pa).cross(pc - pa);
+                    let mut n = inv.transpose().transform_vector3(n_local).normalize_or_zero();
+                    if n.dot(ray.dir) > 0.0 {
+                        n = -n;
+                    }
+                    let uv_at = |i: usize| mesh.uvs.get(i).map(|uv| Vec2::from(*uv)).unwrap_or(Vec2::ZERO);
+                    let uv = uv_at(a) * (1.0 - u - v) + uv_at(b) * u + uv_at(c) * v;
+                    let is_cube = matches!(r.mesh, MeshSource::Primitive(Primitive::Cube { .. }));
+                    best = Some((dist, e, t as u32, world_hit, n, uv, is_cube));
+                }
             }
         }
     }
