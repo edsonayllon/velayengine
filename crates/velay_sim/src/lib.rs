@@ -13,6 +13,7 @@
 //! | [`Trigger`] | sensor that emits enter/exit events |
 //! | [`CharacterController`] | input-driven walk/run/jump with slopes and steps |
 //! | [`CharacterState`] | grounded flag and velocity, written by the controller |
+//! | [`Controls`], [`ControlLabel`], [`ControlsMenu`] | the player's own keys and buttons for each action |
 //! | [`FollowCamera`] | third-person orbit camera with wall collision |
 //! | [`Spin`], [`Bob`], [`Waypoints`] | transform animation (spinning, floating, patrols) |
 //! | [`Tween`], [`Squash`] | eased moves / squash and stretch |
@@ -32,6 +33,7 @@ pub mod audio;
 pub mod behaviours;
 pub mod camera;
 pub mod character;
+pub mod controls;
 pub mod debug;
 pub mod events;
 mod feel;
@@ -51,6 +53,7 @@ pub use behaviours::{
 };
 pub use camera::FollowCamera;
 pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};
+pub use controls::{ControlAction, ControlDevice, ControlLabel, Controls, ControlsMenu};
 pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use feel::Squash;
@@ -72,6 +75,9 @@ pub fn setup(world: &mut World) {
     world.register::<Trigger>();
     world.register::<CharacterController>();
     world.register::<CharacterState>();
+    world.register::<Controls>();
+    world.register::<ControlLabel>();
+    world.register::<ControlsMenu>();
     world.register::<FollowCamera>();
     world.register::<Spin>();
     world.register::<Tween>();
@@ -95,6 +101,10 @@ pub fn setup(world: &mut World) {
 
 /// Adds the sim systems in tick order:
 ///
+/// `controls.map` runs ahead of them all and puts the player's own bindings into `Input`;
+/// `controls.restore`, last of all, puts the device's input back. `controls.rebind`,
+/// `controls.menus` and `controls.labels` (the settings screen) follow `ui.text_fields`.
+///
 /// 1. `events.prune` — drop old events (then `sim.hit_stop` counts down each `HitStop`; while one
 ///    holds, 3 to 9 stand still)
 /// 2. `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
@@ -113,10 +123,14 @@ pub fn setup(world: &mut World) {
 /// 10. `audio` — start and position sounds (no-op headless); runs after the game's own systems
 pub fn add_systems(schedule: &mut Schedule) {
     schedule
+        .add("controls.map", controls::map_controls)
         .add("events.prune", events::prune_events)
         .add("sim.hit_stop", feel::hit_stop)
         .add("ui.pointers", pointer::ui_pointers)
         .add("ui.text_fields", pointer::ui_text_fields)
+        .add("controls.rebind", controls::rebind_clicks)
+        .add("controls.menus", controls::controls_menus)
+        .add("controls.labels", controls::control_labels)
         .add("store.test", store::test_store)
         .add("auth.test", store::test_auth)
         .add("sim.timers", feel::unless_held(behaviours::timers))
@@ -136,7 +150,8 @@ pub fn add_systems(schedule: &mut Schedule) {
         // starts this tick. Run earlier, it would hear the event a tick late, and never at all
         // where events are taken between ticks (a session stepped one tick at a time, as the
         // studio plays a game).
-        .add_last("audio", audio::audio);
+        .add_last("audio", audio::audio)
+        .add_last("controls.restore", controls::restore_input);
 }
 
 /// A schedule with only the sim systems, for `Game::schedule`.

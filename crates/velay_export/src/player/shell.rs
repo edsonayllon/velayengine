@@ -106,6 +106,12 @@ impl App {
         }
     }
 
+    /// Whether the game waits for the player to press the key an action should have.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn choosing_a_key(&self) -> bool {
+        self.running.borrow().as_ref().is_some_and(|r| velay_sim::controls::listening(&r.session.world))
+    }
+
     /// Moves the free camera with `turn`, starting it from the game's own view on first use.
     /// `turn` also gets the pixels per point, so gestures feel the same on dense screens.
     fn turn_look(&mut self, turn: impl FnOnce(&mut Look, &mut Fingers, f32)) {
@@ -342,6 +348,9 @@ impl ApplicationHandler for App {
                 }
                 if down && !event.repeat {
                     match code {
+                        // While the player chooses a key, Escape is the game's: it cancels.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        KeyCode::Escape if self.choosing_a_key() => {}
                         #[cfg(not(target_arch = "wasm32"))]
                         KeyCode::Escape => el.exit(),
                         // Restart is for developing (R alone belongs to the game).
