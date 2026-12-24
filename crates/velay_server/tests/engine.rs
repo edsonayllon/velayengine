@@ -205,6 +205,7 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
             cube("lid", json!({"Parent": {"entity": "crate"}})),
             cube("door", json!({"Tags": ["no_bake"]})),
             cube("guard", json!({"NavAgent": {}})),
+            {"op": "spawn", "name": "curtain", "components": {"Transform": {}, "Cloth": {}}},
             {"op": "spawn", "name": "bounce", "components": {"Transform": {"translation": [0, 1, 0]}, "LightProbes": {"size": [4, 2, 4], "spacing": 2}}}
         ]}),
     )
@@ -214,7 +215,7 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
     assert_eq!(r["counts"], json!([3, 2, 3]));
     let mut out: Vec<&str> = r["left_out"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     out.sort();
-    assert_eq!(out, ["crate", "door", "guard", "lid"]);
+    assert_eq!(out, ["crate", "curtain", "door", "guard", "lid"]);
     assert!(dir.join("assets/probes/bounce.probes").exists());
     let set = |e: &Engine| {
         let w = &e.trunk().world;
@@ -243,6 +244,7 @@ fn reflection_bake_writes_what_each_probe_sees() {
         json!({"ops": [
             {"op": "spawn", "name": "wall", "components": cube},
             {"op": "spawn", "name": "crate", "components": crate_},
+            {"op": "spawn", "name": "curtain", "components": {"Transform": {}, "Cloth": {}}},
             {"op": "spawn", "name": "hall", "components": probe(0.0)},
             {"op": "spawn", "name": "attic", "components": probe(9.0)}
         ]}),
@@ -252,7 +254,7 @@ fn reflection_bake_writes_what_each_probe_sees() {
         Err(err) if format!("{err:#}").contains("no GPU") => return,
         r => r.unwrap(),
     };
-    assert_eq!(r["left_out"], json!(["crate"]));
+    assert_eq!(r["left_out"], json!(["crate", "curtain"]));
     assert_eq!(r["baked"].as_array().unwrap().len(), 2, "{r}");
     let asset = |n: &str| {
         let w = &e.trunk().world;

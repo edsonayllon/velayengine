@@ -3,7 +3,8 @@
 
 use crate::behaviours::Lifetime;
 use crate::events::emit;
-use crate::physics::{BodyKind, Collider, ColliderShape, PhysicsState, RigidBody, Velocity, settings};
+use crate::levels::FromLevel;
+use crate::physics::{Collider, ColliderShape, PhysicsState, RigidBody, Velocity, settings};
 use crate::util::{active_camera, gv, sorted};
 use glam::{Mat4, Vec3};
 use rapier3d::parry::transformation::try_convex_hull;
@@ -14,7 +15,7 @@ use velay_core::mesh::MeshData;
 use velay_core::noise::Chance;
 use velay_core::{
     AssetRoot, CameraShake, Component, EntityId, HitStop, MeshGeometry, MeshRenderer, MeshSource, Parent,
-    ParticleEmitter, Time, Transform, World, place_of,
+    ParticleEmitter, Primitive, Time, Transform, World, place_of,
 };
 
 fn is_zero(v: &f32) -> bool {
@@ -93,6 +94,9 @@ impl Component for Impact {
     const NAME: &'static str = "Impact";
 }
 
+/// How fast two things have to come together to hit each other, in metres a second.
+const LEAST: f32 = 0.5;
+
 /// One thing run into another.
 #[derive(Clone, Copy, Debug)]
 struct Hit {
@@ -127,9 +131,23 @@ fn hits(world: &World, counts: &dyn Fn(EntityId) -> bool) -> BTreeMap<EntityId, 
         });
         let middle = || place_of(world, if counts(a) { a } else { b }).w_axis.truncate();
         let at = at.unwrap_or_else(middle);
+        // What only stands on something presses on it, but doesn't hit it: they have to have come
+        // together.
+        let speed = |c| st.rapier.colliders.get(c).map_or(Vec3::ZERO, |c| st.speed_before(c.parent(), at));
+        if (speed(pair.collider1) - speed(pair.collider2)).dot(faces) < LEAST {
+            continue;
+        }
         for (own, other, faces) in [(a, b, -faces), (b, a, faces)] {
             if counts(own) && out.get(&own).is_none_or(|h| h.force < force) {
                 out.insert(own, Hit { other: Some(other), force, at, faces });
+            }
+        }
+    }
+    // Characters stop short of what they run into, so they tell of it themselves.
+    for k in &st.knocks {
+        for (own, other, faces) in [(k.who, k.on, k.faces), (k.on, k.who, -k.faces)] {
+            if counts(own) && out.get(&own).is_none_or(|h| h.force < k.force) {
+                out.insert(own, Hit { other: Some(other), force: k.force, at: k.at, faces });
             }
         }
     }
@@ -159,7 +177,8 @@ pub fn impacts(world: &mut World) {
     }
     let fragile = sorted(&world.view::<Breakable>());
     for e in fragile {
-        let own = world.get::<Breakable>(e).unwrap();
+        // (It may have hung on something that has just broken.)
+        let Some(own) = world.get::<Breakable>(e) else { continue };
         let hit = hits.get(&e).filter(|h| own.strength > 0.0 && h.force >= own.strength);
         if own.broken || hit.is_some() {
             shatter(world, e, &own, hit.copied());
@@ -171,7 +190,7 @@ fn tell(world: &mut World, e: EntityId, own: &Impact, h: &Hit) {
     let other = h.other.and_then(|o| world.name(o).map(String::from));
     let data = json!({"other": other, "other_id": h.other, "force": h.force, "at": h.at.to_array(), "faces": h.faces.to_array()});
     emit(world, "impact", Some(e), data);
-    if own.particles.is_some() || own.sound.is_some() {
+    if own.particles.is_some() || own.sound.is_some() || own.hold > 0.0 {
         let at = world.spawn();
         let up = glam::Quat::from_rotation_arc(Vec3::Y, h.faces.normalize_or(Vec3::Y));
         world.insert(at, Transform { translation: h.at, rotation: up, ..Default::default() });
@@ -190,6 +209,11 @@ fn tell(world: &mut World, e: EntityId, own: &Impact, h: &Hit) {
                 crate::AudioSource { volume: s.volume * loud, autoplay: true, looping: false, ..s.clone() },
             );
         }
+        if own.hold > 0.0 {
+            // (Here and not on the thing itself, which this very hit may break.)
+            lasts += own.hold;
+            world.insert(at, HitStop { seconds: own.hold, holding: false });
+        }
         world.insert(at, Lifetime { seconds: lasts, elapsed: 0.0 });
     }
     if own.shake > 0.0
@@ -199,10 +223,6 @@ fn tell(world: &mut World, e: EntityId, own: &Impact, h: &Hit) {
         let mut shake = world.get::<CameraShake>(c).unwrap_or_default();
         shake.trauma = (shake.trauma + own.shake / (1.0 + (away / 12.0).powi(2))).min(1.0);
         world.insert(c, shake);
-    }
-    if own.hold > 0.0 {
-        let stop = world.get::<HitStop>(e).unwrap_or_default();
-        world.insert(e, HitStop { seconds: stop.seconds.max(own.hold), ..stop });
     }
 }
 
@@ -354,7 +374,15 @@ fn pieces(whole: &Solid, seeds: &[Vec3]) -> Vec<Solid> {
 
 /// The points of what an entity shows, with its scale.
 fn points_of(world: &World, e: EntityId, scale: Vec3) -> Vec<Vec3> {
+    let built = world.get::<MeshGeometry>(e).filter(|g| !g.positions.is_empty());
+    let shape = world.get::<Collider>(e).unwrap_or_default();
+    let solid = |p: Primitive| {
+        let mut m = MeshData::from_primitive(&p);
+        m.positions.iter_mut().for_each(|p| *p = (Vec3::from_array(*p) + Vec3::from_array(shape.offset)).to_array());
+        m
+    };
     let mesh = match world.get::<MeshRenderer>(e).map(|m| m.mesh) {
+        _ if built.is_some() => MeshData { positions: built.unwrap().positions, ..Default::default() },
         Some(MeshSource::Primitive(p)) => MeshData::from_primitive(&p),
         Some(MeshSource::Asset { asset }) => {
             let root = world.resource::<AssetRoot>().map(|r| r.0.clone());
@@ -363,7 +391,17 @@ fn points_of(world: &World, e: EntityId, scale: Vec3) -> Vec<Vec3> {
                 Err(_) => MeshData::default(),
             }
         }
-        None => MeshData::default(),
+        // Nothing is seen of it: what is solid breaks.
+        None => match &shape.shape {
+            ColliderShape::Box { half_extents: h } => solid(Primitive::Cube { size: h.map(|v| v * 2.0) }),
+            ColliderShape::Sphere { radius } => solid(Primitive::Sphere { radius: *radius }),
+            ColliderShape::Capsule { radius, height } => solid(Primitive::Capsule { radius: *radius, height: *height }),
+            ColliderShape::Cylinder { radius, height } => {
+                solid(Primitive::Cylinder { radius: *radius, height: *height })
+            }
+            ColliderShape::Hull { points } => MeshData { positions: points.clone(), ..Default::default() },
+            _ => MeshData::default(),
+        },
     };
     let mut at: Vec<Vec3> = mesh.positions.iter().map(|p| Vec3::from_array(*p) * scale).collect();
     // A pane or a sheet is given a little thickness, or it would have no inside to break.
@@ -429,12 +467,18 @@ fn shatter(world: &mut World, e: EntityId, own: &Breakable, hit: Option<Hit>) {
         .filter(|(_, v, _)| *v > 0.0)
         .collect();
     let all: f32 = parts.iter().map(|p| p.1).sum::<f32>().max(1e-9);
-    let body = world.get::<RigidBody>(e);
-    let mass = body.as_ref().map_or(0.0, |b| b.mass);
-    // Without a mass of its own it is as heavy as wood.
-    let mass = if mass > 0.0 { mass } else { all * 500.0 };
-    let going = body.filter(|b| b.kind == BodyKind::Dynamic).and_then(|_| world.get::<Velocity>(e)).unwrap_or_default();
-    let (linear, spin) = (Vec3::from_array(going.linear), Vec3::from_array(going.angular));
+    // Its weight as the physics has it; what is no body of its own is as heavy as wood.
+    let physics = world.resource::<PhysicsState>();
+    let own_body = physics.and_then(|st| st.rapier.bodies.get(st.body_handle(e)?)).filter(|b| b.is_dynamic());
+    let mass = own_body.map_or(all * 500.0, |b| b.mass()).max(1e-3);
+    // What it was part of carries its pieces along.
+    let bearer = std::iter::successors(Some(e), |e| world.get::<Parent>(*e).map(|p| p.entity))
+        .take(64)
+        .find_map(|e| physics?.body_handle(e));
+    let (linear, spin) = (physics.zip(bearer))
+        .and_then(|(st, h)| st.rapier.bodies.get(h))
+        .map_or((Vec3::ZERO, Vec3::ZERO), |b| (gv(b.velocity_at_point(crate::util::rv(at))), gv(b.angvel())));
+    let level = world.get::<FromLevel>(e);
     let shown = world.get::<MeshRenderer>(e);
     let surface = world.get::<Collider>(e).unwrap_or_default();
     let from = hit.map_or(at + turned * ((lo + hi) * 0.5), |h| h.at);
@@ -442,6 +486,9 @@ fn shatter(world: &mut World, e: EntityId, own: &Breakable, hit: Option<Hit>) {
     for (solid, volume, middle) in parts {
         let there = place.transform_point3(middle);
         let piece = world.spawn();
+        if let Some(l) = level {
+            world.insert(piece, l);
+        }
         world.insert(piece, Transform { translation: there, rotation: turned, ..Default::default() });
         let apart = (there - from).normalize_or(Vec3::Y);
         let wild = Vec3::new(chance.between(-1.0, 1.0), chance.between(-0.3, 1.0), chance.between(-1.0, 1.0));
@@ -479,6 +526,9 @@ fn shatter(world: &mut World, e: EntityId, own: &Breakable, hit: Option<Hit>) {
                 Some([r, g, b]) => {
                     show(world, piece, look.clone(), &|f| !f.broken);
                     let core = world.spawn();
+                    if let Some(l) = level {
+                        world.insert(core, l);
+                    }
                     world.insert(core, Transform::default());
                     world.insert(core, Parent { entity: piece });
                     let mut within = look.clone();

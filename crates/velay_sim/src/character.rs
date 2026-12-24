@@ -44,7 +44,8 @@ pub struct CharacterController {
     pub turn_smoothing: f32,
     /// Ignore input (cutscenes, dialogue). Gravity still applies.
     pub disabled: bool,
-    /// Mass in kg used when walking into dynamic bodies to push them (0 = don't push).
+    /// Mass in kg used when walking into dynamic bodies to push them (0 = don't push), and how hard it
+    /// hits a `Breakable` or `Impact` it runs into.
     pub push_mass: f32,
     /// A velocity the world lays on the character, in m/s, added to its own walking: wind, a
     /// current, a conveyor, a blast. It collides like any other movement, applies while `disabled`
@@ -250,6 +251,7 @@ pub fn character_move(world: &mut World) {
     let input = world.resource::<Input>().cloned().unwrap_or_default();
     let yaw = camera_yaw(world);
     with_state(world, |world, st| {
+        st.knocks.clear();
         let ccs = world.view::<CharacterController>();
         let parents = world.view::<Parent>();
         let mut transforms = world.view_mut::<Transform>();
@@ -376,6 +378,21 @@ pub fn character_move(world: &mut World) {
                     filter,
                 );
                 controller.solve_character_collision_impulses(dt, &mut qpm, shape.as_ref(), cc.push_mass, &hits);
+            }
+            // What it had speed toward and is stopped by, it has run into. (By the speed it had: one
+            // that goes on pushing at a wall doesn't hit it again.)
+            let had = Vec3::from_array(state.velocity);
+            for c in hits.iter().filter(|_| cc.push_mass > 0.0 && had != Vec3::ZERO) {
+                let n = gv(c.hit.normal1);
+                let faces = if n.dot(had) > 0.0 { -n } else { n };
+                let speed = -had.dot(faces);
+                if speed > 0.5
+                    && let Some(on) =
+                        st.rapier.colliders.get(c.handle).map(|c| velay_core::EntityId(c.user_data as u64))
+                {
+                    let at = pos + moved - faces * shape.compute_local_aabb().half_extents().x;
+                    st.knocks.push(crate::physics::Knock { who: e, on, force: cc.push_mass * speed, at, faces });
+                }
             }
             let mut moved = moved;
             state.grounded = mv.grounded;

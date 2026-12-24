@@ -3,7 +3,7 @@
 //! saved goes on from where it was.
 
 use crate::physics::{Collider, PhysicsState, THROUGH, settings, with_state};
-use crate::util::{gv, rv, set_world_tr, sorted};
+use crate::util::{WorldPose, gv, rv, set_world_tr, sorted, world_pose};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use rapier3d::prelude::{
     ColliderBuilder, Group, InteractionGroups, InteractionTestMode, SoftBodyBuilder, SoftBodyCellModel, SoftBodyHandle,
@@ -80,7 +80,7 @@ struct SoftKey {
 }
 
 /// A soft thing in the physics.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SoftEntry {
     handle: SoftBodyHandle,
     key: SoftKey,
@@ -94,6 +94,8 @@ pub(crate) struct SoftEntry {
     /// What was last written to the world: something else there now was put there by someone.
     written: Option<SoftState>,
     asleep: bool,
+    /// Where its held points were last put.
+    held: Option<Mat4>,
 }
 
 /// How far the place of a cloth may go in a tick and still pull it along, in metres; further, all of it
@@ -314,15 +316,19 @@ fn key_of(world: &World, e: EntityId, root: Option<&std::path::Path>) -> SoftKey
         Some(MeshSource::Asset { asset }) => velay_assets::file_stamp(&velay_assets::resolve(root, asset)),
         _ => None,
     };
-    let (scale, _, _) = place_of(world, e).to_scale_rotation_translation();
+    let scale = pose(world, e).scale;
     let body = if cloth.is_some() { None } else { world.get::<SoftBody>(e) };
     SoftKey { cloth, body, collider: world.get::<Collider>(e), mesh, stamp, scale }
 }
 
 /// The place of `e` without its scale, which its points have in them.
 fn stand(world: &World, e: EntityId) -> Mat4 {
-    let (_, r, t) = place_of(world, e).to_scale_rotation_translation();
-    Mat4::from_rotation_translation(r, t)
+    let p = pose(world, e);
+    Mat4::from_rotation_translation(p.rotation, p.translation)
+}
+
+fn pose(world: &World, e: EntityId) -> WorldPose {
+    world_pose(&world.view::<Transform>(), &world.view::<Parent>(), e)
 }
 
 /// Whether `e` is worked out here and not as a rigid thing.
@@ -334,7 +340,8 @@ pub(crate) fn is_soft(world: &World, e: EntityId) -> bool {
 /// on them.
 pub fn soft_sync(world: &mut World) {
     let none = world.view::<Cloth>().is_empty() && world.view::<SoftBody>().is_empty();
-    if none && world.resource::<PhysicsState>().is_none_or(|s| s.softs.is_empty()) {
+    let left = !world.view::<SoftState>().is_empty();
+    if none && !left && world.resource::<PhysicsState>().is_none_or(|s| s.softs.is_empty()) {
         return;
     }
     with_state(world, sync);
@@ -350,9 +357,21 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
         let old = st.softs.remove(&e).unwrap();
         st.rapier.remove_soft_body(old.handle);
     }
+    // What is no longer soft is drawn by its own mesh again.
+    let states = sorted(&world.view::<SoftState>());
+    for e in states.into_iter().filter(|e| all.binary_search(e).is_err()) {
+        world.remove::<SoftState>(e);
+        world.remove::<MeshGeometry>(e);
+    }
     let root = world.resource::<AssetRoot>().map(|r| r.0.clone());
     for e in all {
-        let key = key_of(world, e, root.as_deref());
+        let mut key = key_of(world, e, root.as_deref());
+        // (Taken out of a turned parent's matrix, a scale differs in its last digits each time.)
+        if let Some(old) = st.softs.get(&e).map(|s| s.key.scale)
+            && old.abs_diff_eq(key.scale, old.abs().max_element() * 1e-4)
+        {
+            key.scale = old;
+        }
         let place = stand(world, e);
         if st.softs.get(&e).is_none_or(|s| s.key != key) {
             if let Some(old) = st.softs.remove(&e) {
@@ -368,6 +387,7 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
         let Some(soft) = st.rapier.soft_bodies.get_mut(entry.handle) else { continue };
         if known != entry.written {
             // Made anew, or put elsewhere by hand: its points are where the world says.
+            entry.asleep = false;
             match known.filter(|k| k.at.len() == soft.num_particles() && k.going.len() == k.at.len()) {
                 Some(k) => {
                     for (i, (p, v)) in k.at.iter().zip(&k.going).enumerate() {
@@ -401,15 +421,20 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
                     soft.set_particle_velocity(i, rv(by.transform_vector3(v)));
                 }
                 soft.wake_up();
+                entry.asleep = false;
             }
         }
-        if let Some(c) = &entry.key.cloth {
+        if let Some(c) = &entry.key.cloth
+            && !(entry.asleep && entry.held == Some(place))
+        {
+            entry.held = Some(place);
             for i in c.held() {
                 soft.set_particle_kinematic_target(i as usize, rv(place.transform_point3(entry.rest[i as usize])));
             }
+        }
+        if let Some(c) = &entry.key.cloth {
             blow(world, c, soft);
         }
-        entry.asleep = false;
     }
 }
 
@@ -452,7 +477,7 @@ fn make(
     let handle = rapier.insert_soft_body(b);
     let (_, r, t) = place.to_scale_rotation_translation();
     let written = SoftState { placed: t.to_array(), turned: r.to_array(), ..Default::default() };
-    SoftEntry { handle, key, rest, drawn, skin, under, written: Some(written), asleep: false }
+    SoftEntry { handle, key, rest, drawn, skin, under, written: Some(written), asleep: false, held: None }
 }
 
 /// The wind on a cloth: each patch is pushed the way it faces, by as much as it stands in the wind's
@@ -464,10 +489,9 @@ fn blow(world: &World, c: &Cloth, soft: &mut rapier3d::prelude::SoftBody) {
     if force <= 0.0 {
         return;
     }
-    let (dt, clock) = world.resource::<Time>().map_or((1.0 / 60.0, 0.0), |t| (t.dt, t.tick as f32 * t.dt));
+    let dt = world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt);
     let (z, x) = air.heading_deg.to_radians().sin_cos();
     let toward = Vec3::new(x, 0.0, z);
-    let clock = clock * air.speed.max(0.0);
     let n = soft.num_particles();
     let mass = (soft.mass() / n as f32).max(1e-6);
     let mut push = vec![Vec3::ZERO; n];
@@ -478,7 +502,8 @@ fn blow(world: &World, c: &Cloth, soft: &mut rapier3d::prelude::SoftBody) {
         let (area, Some(faces)) = (faces.length() * 0.5, faces.try_normalize()) else { continue };
         // Gusts travel with the wind.
         let at = (a + b + d) / 3.0;
-        let (along, across) = (at.dot(toward) - clock * force.min(12.0), at.dot(toward.cross(Vec3::Y)) + at.y);
+        // (At a pace of their own: were it the wind's, any change of it would shift them all at once.)
+        let (along, across) = (at.dot(toward) - air.clock * 4.0, at.dot(toward.cross(Vec3::Y)) + at.y);
         let gust = 1.0 + 0.55 * noise(71, along * 0.35, across * 0.3) + 0.35 * noise(72, along * 1.3, across * 0.9);
         let swirl = Vec3::Y * noise(73, along * 0.6, across * 0.6)
             + toward.cross(Vec3::Y) * noise(74, along * 0.5, across * 0.7);
@@ -527,6 +552,7 @@ pub fn soft_write(world: &mut World) {
         return;
     }
     with_state(world, |world, st| {
+        let mut lost = Vec::new();
         for (&e, entry) in st.softs.iter_mut() {
             let Some(soft) = st.rapier.soft_bodies.get(entry.handle) else { continue };
             let asleep = soft.is_sleeping();
@@ -535,9 +561,11 @@ pub fn soft_write(world: &mut World) {
             }
             entry.asleep = asleep;
             let now: Vec<Vec3> = soft.particle_positions().map(gv).collect();
-            if now.iter().any(|p| !p.is_finite()) {
-                // (Squeezed past all bearing: it starts over.)
+            if !soft.is_enabled() || now.iter().any(|p| !p.is_finite()) {
+                // Squeezed past all bearing, it starts over; rapier has turned it off by now, so it is
+                // made anew.
                 world.remove::<SoftState>(e);
+                lost.push(e);
                 continue;
             }
             let mut place = stand(world, e);
@@ -578,9 +606,6 @@ pub fn soft_write(world: &mut World) {
             let version = world.get::<MeshGeometry>(e).map_or(1, |g| g.version + 1);
             let MeshData { positions, normals, uvs, indices, .. } = mesh;
             world.insert(e, MeshGeometry { positions, normals, uvs, indices, version });
-            if !world.has::<MeshRenderer>(e) {
-                world.insert(e, MeshRenderer::default());
-            }
             let (_, r, t) = place.to_scale_rotation_translation();
             let state = SoftState {
                 at: now.iter().map(|p| p.to_array()).collect(),
@@ -590,6 +615,10 @@ pub fn soft_write(world: &mut World) {
             };
             entry.written = Some(state.clone());
             world.insert(e, state);
+        }
+        for e in lost {
+            let old = st.softs.remove(&e).unwrap();
+            st.rapier.remove_soft_body(old.handle);
         }
     });
 }

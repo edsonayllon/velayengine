@@ -431,3 +431,29 @@ fn muscles_hold_a_figure_that_is_pushed() {
     weak.run(240);
     assert!(weak.at(w, "head").y < 0.8, "{}", weak.at(w, "head"));
 }
+
+#[test]
+fn a_figure_held_by_its_muscles_keeps_up_with_itself() {
+    let (mut s, e) = stage(
+        Some(flat()),
+        json!({"Transform": {}, "Animator": {"clip": "idle"}, "Ragdoll": {"limp": true, "hold": 0.6}}),
+    );
+    s.run(60);
+    let away = |s: &Stage| {
+        let at = s.world.get::<Transform>(e).unwrap().translation;
+        let hips = Vec3::from_array(s.world.get::<Ragdoll>(e).unwrap().hips);
+        Vec3::new(hips.x - at.x, 0.0, hips.z - at.z).length()
+    };
+    let rest = away(&s);
+    let mut t = s.world.get::<Transform>(e).unwrap();
+    for _ in 0..90 {
+        t.translation.z -= 5.0 / 60.0;
+        s.world.insert(e, t);
+        s.run(1);
+    }
+    assert!(away(&s) < rest + 0.04, "at 5 m/s it is {} m behind", away(&s));
+    t.translation.x += 50.0;
+    s.world.insert(e, t);
+    s.run(1);
+    assert!(away(&s) < rest + 0.1, "put elsewhere, it is there at once: {}", away(&s));
+}

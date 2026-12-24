@@ -160,6 +160,9 @@ pub struct Ragdoll {
     /// Where each joint is and was a tick ago, in the world. Kept by the engine.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub joints: Vec<[f32; 6]>,
+    /// Where the clip had each joint a tick ago, while muscles hold it. Kept by the engine.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<[f32; 3]>,
 }
 
 impl Component for Ragdoll {
@@ -179,6 +182,7 @@ impl Default for Ragdoll {
             shown: 0.0,
             falling: false,
             joints: Vec::new(),
+            held: Vec::new(),
         }
     }
 }
@@ -316,6 +320,16 @@ impl Ragdoll {
         let mut now: Vec<Vec3> = self.joints.iter().map(|j| Vec3::from_slice(&j[..3])).collect();
         let mut was: Vec<Vec3> = self.joints.iter().map(|j| Vec3::from_slice(&j[3..])).collect();
         let hold_on = if self.limp { self.hold.clamp(0.0, 1.0) } else { 0.0 };
+        let mut before = clip.clone();
+        if hold_on > 0.0 && self.held.len() == clip.len() {
+            before = self.held.iter().map(|p| Vec3::from_array(*p)).collect();
+            // Put somewhere else, it is there at once, as it was.
+            let jump = clip[0] - before[0];
+            if jump.length() > 1.0 {
+                [&mut before, &mut now, &mut was].into_iter().flatten().for_each(|p| *p += jump);
+            }
+        }
+        self.held = if hold_on > 0.0 { clip.iter().map(Vec3::to_array).collect() } else { Vec::new() };
         if first || hold_on > 0.0 {
             let blow = Vec3::from_array(self.push);
             let hit = find(skel, &self.push_at).map(|i| now[i]);
@@ -346,11 +360,14 @@ impl Ragdoll {
             }
             if hold_on > 0.0 {
                 // Muscles: springs to where the clip has each joint, damped so that they don't ring.
+                // It is their speed against the clip's that is damped, or a figure that runs would
+                // hang back.
+                let along = (part + 1) as f32 / PARTS as f32;
                 let pull = 0.02 * hold_on.powi(4);
                 let calm = pull.sqrt();
-                for ((n, w), c) in now.iter_mut().zip(&mut was).zip(&clip) {
-                    *w += (*n - *w) * calm;
-                    *n += (*c - *n) * pull;
+                for (((n, w), c), b) in now.iter_mut().zip(&mut was).zip(&clip).zip(&before) {
+                    *w += (*n - *w - (*c - *b) / PARTS as f32) * calm;
+                    *n += (b.lerp(*c, along) - *n) * pull;
                 }
             }
             let had = energy(&now, &was, PULL * step * step);

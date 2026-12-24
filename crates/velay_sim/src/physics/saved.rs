@@ -9,13 +9,15 @@ use rapier3d::prelude::{CCDSolver, CollisionPipeline, PhysicsPipeline, PhysicsWo
 impl Clone for PhysicsState {
     fn clone(&self) -> PhysicsState {
         // Every field is named, here and below, so that adding one makes whoever adds it decide.
-        let PhysicsState { rapier, bodies, statics, inside, refresh_queries, asset_stamps } = self;
+        let PhysicsState { rapier, bodies, softs, statics, inside, before, knocks, asset_stamps } = self;
         PhysicsState {
             rapier: copy(rapier),
             bodies: bodies.clone(),
+            softs: softs.clone(),
             statics: statics.clone(),
             inside: inside.clone(),
-            refresh_queries: *refresh_queries,
+            before: before.clone(),
+            knocks: knocks.clone(),
             asset_stamps: asset_stamps.clone(),
         }
     }

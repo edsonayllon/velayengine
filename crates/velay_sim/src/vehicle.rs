@@ -106,6 +106,9 @@ pub struct Vehicle {
     /// simulation.
     #[serde(skip_serializing_if = "is_zero")]
     pub turned: f32,
+    /// Why it doesn't drive `along`, if something is wrong (no such entity). Written by the simulation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl Default for Vehicle {
@@ -128,6 +131,7 @@ impl Default for Vehicle {
             soft: 0.5,
             speed: 0.0,
             turned: 0.0,
+            error: None,
         }
     }
 }
@@ -149,7 +153,9 @@ fn usual(world: &World, e: EntityId) -> Vec<Wheel> {
         None => (Vec3::new(-0.8, 0.0, -1.8), Vec3::new(0.8, 1.2, 1.8)),
     };
     let size = hi - lo;
-    let radius = (size.z * 0.09).clamp(0.05, 0.6);
+    // By how large it stands in the world; `roll` takes it by the height's scale again.
+    let scale = place_of(world, e).to_scale_rotation_translation().0.abs().max(Vec3::splat(1e-4));
+    let radius = (size.z * scale.z * 0.09).clamp(0.05, 0.6) / scale.y;
     [(-1.0, true), (1.0, true), (-1.0, false), (1.0, false)]
         .map(|(side, front)| Wheel {
             at: [
@@ -217,6 +223,7 @@ pub fn vehicles(world: &mut World) {
                 v.wheels = usual(world, e);
             }
             if v.player {
+                let input = crate::players::input_of(world, e, &input);
                 v.throttle = input.axis("move_y");
                 v.turn = input.axis("move_x");
                 v.brake = input.held("jump") as u32 as f32;
@@ -237,10 +244,17 @@ fn roll(world: &World, st: &mut PhysicsState, e: EntityId, v: &mut Vehicle, dt: 
     let (at, facing) = (gv(body.position().translation), crate::util::gq(body.position().rotation));
     let mass = body.mass();
     let going = -(facing.inverse() * gv(body.linvel())).z;
-    if !v.along.is_empty()
-        && let Some((throttle, turn, brake)) = drive(world, v, at, facing, going)
-    {
-        (v.throttle, v.turn, v.brake) = (throttle, turn, brake);
+    v.error = None;
+    if !v.along.is_empty() {
+        // With no way to follow it stops where it is.
+        let now = drive(world, v, at, facing, going);
+        (v.throttle, v.turn, v.brake) = now.unwrap_or((0.0, v.turn, 1.0));
+        if now.is_none() {
+            v.error = Some(match world.find(&v.along) {
+                Some(_) => format!("\"{}\" has no Spline or Road to drive along", v.along),
+                None => format!("no entity \"{}\" to drive along", v.along),
+            });
+        }
     }
     let throttle = if v.throttle.is_finite() { v.throttle.clamp(-1.0, 1.0) } else { 0.0 };
     let turn = if v.turn.is_finite() { v.turn.clamp(-1.0, 1.0) } else { 0.0 };

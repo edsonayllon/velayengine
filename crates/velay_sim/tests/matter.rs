@@ -367,3 +367,138 @@ fn a_cushion_catches_a_stone() {
     let y = at(&w, stone).y;
     assert!((0.55..0.85).contains(&y), "it lies on it, a little sunk in: {y}");
 }
+
+#[test]
+fn standing_is_no_hit_and_running_into_something_is() {
+    let (mut w, mut s) = new_world();
+    floor(&mut w);
+    let heavy = spawn(
+        &mut w,
+        "heavy",
+        json!({"Transform": {"translation": [8, 0.5, 0]}, "RigidBody": {"mass": 400}, "Collider": {},
+            "MeshRenderer": {"mesh": {"shape": "cube"}}, "Breakable": {}, "Impact": {}}),
+    );
+    let pane = spawn(
+        &mut w,
+        "pane",
+        json!({"Transform": {"translation": [0, 1, -3]}, "Collider": {"shape": {"type": "box", "half_extents": [1, 1, 0.05]}},
+            "Breakable": {"strength": 100}, "Impact": {"hold": 0.1}}),
+    );
+    spawn(
+        &mut w,
+        "hero",
+        json!({"Transform": {"translation": [0, 1, 2]}, "CharacterController": {"camera_relative": false}}),
+    );
+    run(&mut w, &mut s, 60);
+    assert!(w.contains(heavy) && told(&w, "impact").is_empty(), "standing hits nothing: {:?}", told(&w, "impact"));
+    w.resource_mut::<Input>().unwrap().axes.insert("move_y".into(), 1.0);
+    let mut held = false;
+    for _ in 0..180 {
+        s.step(&mut w);
+        held |= !w.contains(pane) && velay_core::held_still(&w);
+    }
+    assert!(!w.contains(pane), "the hero runs through it");
+    assert_eq!(told(&w, "broke")[0].data["by"], json!("hero"));
+    assert!(held, "and the world holds its breath, though what was hit is gone");
+    assert!(at(&w, w.find("hero").unwrap()).z < -4.0);
+}
+
+#[test]
+fn what_hangs_on_a_broken_thing_goes_with_it() {
+    let (mut w, mut s) = new_world();
+    floor(&mut w);
+    let table = spawn(
+        &mut w,
+        "table",
+        json!({"Transform": {"translation": [0, 5, 0]}, "RigidBody": {"mass": 0},
+        "Collider": {"density": 40}, "MeshRenderer": {"mesh": {"shape": "cube"}}, "Velocity": {"linear": [6, 0, 0]}}),
+    );
+    let vase = json!({"Transform": {"translation": [0, 1, 0]}, "Parent": {"entity": table.0}, "Collider": {}, "Breakable": {}});
+    let vase = spawn(&mut w, "vase", vase);
+    let glass = spawn(
+        &mut w,
+        "glass",
+        json!({"Transform": {"translation": [2, 0, 0]}, "Parent": {"entity": table.0},
+        "Collider": {}, "MeshRenderer": {"mesh": {"shape": "cube"}}, "Breakable": {"broken": true, "burst": 0}}),
+    );
+    run(&mut w, &mut s, 2);
+    assert!(!w.contains(glass));
+    for e in w.view::<MeshGeometry>().entities().to_vec() {
+        let v = w.get::<velay_sim::Velocity>(e).unwrap();
+        assert!(v.linear[0] > 4.0, "the pieces go on with what they were part of: {v:?}");
+    }
+    let before = w.view::<MeshGeometry>().len();
+    w.set_json(table, "Breakable", json!({"broken": true})).unwrap();
+    run(&mut w, &mut s, 2);
+    assert!(!w.contains(table) && !w.contains(vase) && w.view::<MeshGeometry>().len() > before);
+}
+
+#[test]
+fn a_soft_ball_enters_a_goal_and_rests() {
+    let (mut w, mut s) = new_world();
+    floor(&mut w);
+    spawn(
+        &mut w,
+        "goal",
+        json!({"Transform": {"translation": [0, 0.5, 0]}, "Trigger": {},
+        "Collider": {"shape": {"type": "box", "half_extents": [2, 0.5, 2]}}}),
+    );
+    let ball = spawn(
+        &mut w,
+        "ball",
+        json!({"Transform": {"translation": [0, 3, 0], "rotation": [0.3, 0.2, 0.1, 0.927]},
+        "MeshRenderer": {"mesh": {"shape": "cube"}}, "SoftBody": {"damping": 1}}),
+    );
+    run(&mut w, &mut s, 600);
+    assert_eq!(told(&w, "trigger_enter").iter().filter(|e| e.data["other"] == json!("ball")).count(), 1);
+    let version = w.get::<MeshGeometry>(ball).unwrap().version;
+    run(&mut w, &mut s, 60);
+    assert_eq!(w.get::<MeshGeometry>(ball).unwrap().version, version, "once it lies still it costs nothing to draw");
+    w.remove::<velay_sim::SoftBody>(ball);
+    run(&mut w, &mut s, 1);
+    assert!(!w.has::<MeshGeometry>(ball) && !w.has::<SoftState>(ball));
+}
+
+#[test]
+fn a_car_of_a_stretched_cube_has_wheels_its_size_and_stops_where_its_way_ends() {
+    let (mut w, mut s) = new_world();
+    floor(&mut w);
+    let mut c = car(json!({"along": "nowhere"}));
+    c["Transform"] = json!({"translation": [0, 1, 0], "scale": [1.7, 0.7, 4]});
+    c["Collider"] = json!({});
+    c["MeshRenderer"] = json!({"mesh": {"shape": "cube"}});
+    c["Velocity"] = json!({"linear": [0, 0, -10]});
+    let e = spawn(&mut w, "car", c);
+    run(&mut w, &mut s, 240);
+    let v = w.get::<Vehicle>(e).unwrap();
+    assert!((v.wheels[0].radius * 0.7 - 0.36).abs() < 0.01, "{}", v.wheels[0].radius);
+    assert!(v.error.as_ref().unwrap().contains("nowhere") && v.speed.abs() < 0.1, "{v:?}");
+}
+
+#[test]
+fn a_built_wall_breaks_in_its_own_shape_and_a_crushed_jelly_starts_over() {
+    let (mut w, mut s) = new_world();
+    floor(&mut w);
+    let wall = velay_core::mesh::MeshData::from_primitive(&velay_core::Primitive::Cube { size: [6.0, 2.0, 0.3] });
+    let e = spawn(
+        &mut w,
+        "wall",
+        json!({"Transform": {"translation": [0, 1, 0]}, "MeshRenderer": {}, "Collider": {},
+        "Breakable": {"broken": true, "burst": 0}}),
+    );
+    let (positions, indices) = (wall.positions, wall.indices);
+    w.insert(e, MeshGeometry { positions, indices, version: 1, ..Default::default() });
+    let jelly =
+        spawn(&mut w, "jelly", json!({"Transform": {"translation": [9, 2, 0]}, "MeshRenderer": {}, "SoftBody": {}}));
+    run(&mut w, &mut s, 1);
+    let pieces = w.view::<MeshGeometry>().entities().to_vec();
+    let widest = pieces.iter().filter(|p| **p != jelly).map(|p| at(&w, *p).x.abs()).fold(0.0, f32::max);
+    assert!(widest > 1.5, "{widest}");
+
+    let mut state = w.get::<SoftState>(jelly).unwrap();
+    state.at[0] = [f32::NAN; 3];
+    w.insert(jelly, state);
+    run(&mut w, &mut s, 90);
+    assert!(points(&w, jelly).iter().all(|p| p.is_finite()));
+    assert!(at(&w, jelly).y < 1.0, "it falls again: {}", at(&w, jelly));
+}

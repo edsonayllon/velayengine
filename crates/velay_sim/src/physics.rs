@@ -21,6 +21,7 @@ use rapier3d::prelude::{
     ActiveCollisionTypes, ColliderBuilder, ColliderHandle, Group, InteractionGroups, InteractionTestMode, PhysicsWorld,
     RigidBodyBuilder, RigidBodyHandle, RigidBodyType, SharedShape,
 };
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,6 +339,17 @@ struct StaticEntry {
     last_pose: (Vec3, Quat),
 }
 
+/// A character run into something.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Knock {
+    pub who: EntityId,
+    pub on: EntityId,
+    pub force: f32,
+    pub at: Vec3,
+    /// Away from what it ran into.
+    pub faces: Vec3,
+}
+
 /// The rapier world and the mapping from entities to rapier handles. Runtime only: it is not
 /// saved or cloned with the world and is rebuilt from components when missing.
 pub struct PhysicsState {
@@ -348,6 +360,11 @@ pub struct PhysicsState {
     pub(crate) softs: BTreeMap<EntityId, crate::soft::SoftEntry>,
     statics: BTreeMap<EntityId, StaticEntry>,
     inside: BTreeSet<(EntityId, EntityId)>,
+    /// How each body moved before this tick's step, where something listens for hits: its middle,
+    /// its speed and its spin.
+    before: FxHashMap<RigidBodyHandle, (Vec3, Vec3, Vec3)>,
+    /// What the characters ran into this tick.
+    pub(crate) knocks: Vec<Knock>,
     /// Asset file times, re-read at most every [`ASSET_POLL_TICKS`] per path (tick last checked).
     asset_stamps: BTreeMap<String, (u64, Option<std::time::SystemTime>)>,
 }
@@ -363,6 +380,8 @@ impl Default for PhysicsState {
             softs: BTreeMap::new(),
             statics: BTreeMap::new(),
             inside: BTreeSet::new(),
+            before: FxHashMap::default(),
+            knocks: Vec::new(),
             asset_stamps: BTreeMap::new(),
         }
     }
@@ -372,6 +391,16 @@ impl PhysicsState {
     /// The entity owning a collider.
     pub fn collider_entity(&self, h: ColliderHandle) -> Option<EntityId> {
         self.rapier.colliders.get(h).map(|c| EntityId(c.user_data as u64))
+    }
+
+    /// How fast a body's place `at` moved before this tick's step. (One that is moved by hand has the
+    /// speed of its move.)
+    pub(crate) fn speed_before(&self, body: Option<RigidBodyHandle>, at: Vec3) -> Vec3 {
+        let Some(h) = body else { return Vec3::ZERO };
+        match self.rapier.bodies.get(h) {
+            Some(b) if b.is_kinematic() => gv(b.velocity_at_point(rv(at))),
+            _ => self.before.get(&h).map_or(Vec3::ZERO, |(middle, v, spin)| *v + spin.cross(at - *middle)),
+        }
     }
 
     /// The rapier body of an entity, if it has one.
@@ -1069,6 +1098,13 @@ pub fn physics_step(world: &mut World) {
 }
 
 fn step(world: &mut World, st: &mut PhysicsState) {
+    st.before.clear();
+    if !world.view::<crate::Impact>().is_empty() || !world.view::<crate::Breakable>().is_empty() {
+        st.before.extend(st.bodies.values().filter_map(|b| {
+            let body = st.rapier.bodies.get(b.handle).filter(|b| b.is_dynamic())?;
+            Some((b.handle, (gv(body.center_of_mass()), gv(body.linvel()), gv(body.angvel()))))
+        }));
+    }
     st.rapier.step();
 
     {
@@ -1115,16 +1151,18 @@ fn triggers(world: &mut World, st: &mut PhysicsState) {
         if trig.is_empty() && st.inside.is_empty() {
             return;
         }
+        let softs = world.view::<crate::SoftBody>();
+        let enters = |e: EntityId| st.bodies.contains_key(&e) || softs.contains(e);
         for (h1, h2, intersecting) in st.rapier.narrow_phase.intersection_pairs() {
             if !intersecting {
                 continue;
             }
             let (Some(a), Some(b)) = (st.collider_entity(h1), st.collider_entity(h2)) else { continue };
             // Overlaps with level geometry (static colliders) aren't interesting entries.
-            if trig.contains(a) && st.bodies.contains_key(&b) {
+            if trig.contains(a) && enters(b) {
                 now.insert((a, b));
             }
-            if trig.contains(b) && st.bodies.contains_key(&a) {
+            if trig.contains(b) && enters(a) {
                 now.insert((b, a));
             }
         }

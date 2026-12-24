@@ -204,11 +204,11 @@ pub fn water(world: &mut World) {
     }
 }
 
-/// System: runs the wind's clock (`Wind::clock`) while it blows on something that sways. It lives in the
+/// System: runs the wind's clock (`Wind::clock`) while it blows on something that sways or a cloth. It lives in the
 /// component so that captures and viewers, which get copies of components alone, see the wind too;
 /// and it stands still when it moves nothing, so a still view stays one.
 pub fn wind(world: &mut World) {
-    if world.view::<Sway>().is_empty() {
+    if world.view::<Sway>().is_empty() && world.view::<velay_core::Cloth>().is_empty() {
         return;
     }
     let dt = world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt);

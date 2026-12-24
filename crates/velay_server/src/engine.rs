@@ -1351,12 +1351,10 @@ impl Engine {
         // What will move is lit by this light but mustn't leave its own mark where it stands now.
         let movers = movers(&world);
         let moves = |e: velay_core::EntityId| movers.contains(&e);
-        let left_out: Vec<String> = world
-            .view::<velay_core::MeshRenderer>()
-            .iter()
-            .filter(|(e, _)| moves(*e))
-            .map(|(e, _)| world.name(e).map_or_else(|| e.0.to_string(), String::from))
-            .collect();
+        let mut out: Vec<velay_core::EntityId> = movers.iter().copied().collect();
+        out.sort_unstable();
+        let left_out: Vec<String> =
+            out.into_iter().map(|e| world.name(e).map_or_else(|| e.0.to_string(), String::from)).collect();
         let center =
             velay_core::global_transforms(&world).get(&entity).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
         let number = |k: &str, d: u32| p.get(k).and_then(Value::as_u64).map_or(d, |v| v.min(1 << 16) as u32);
@@ -1469,7 +1467,9 @@ impl Engine {
         let mut movers: Vec<velay_core::EntityId> = movers(&world).into_iter().collect();
         movers.sort_by_key(|e| e.0);
         for e in movers {
-            if world.remove::<velay_core::MeshRenderer>(e).is_some() {
+            // (A cloth is drawn without a renderer too.)
+            let cloth = world.remove::<velay_core::Cloth>(e).is_some();
+            if world.remove::<velay_core::MeshRenderer>(e).is_some() || cloth {
                 left_out.push(world.name(e).map_or_else(|| e.0.to_string(), String::from));
             }
         }
@@ -2149,7 +2149,8 @@ fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
         }
         false
     };
-    world.view::<velay_core::MeshRenderer>().iter().map(|(e, _)| e).filter(|e| moves(*e)).collect()
+    let (shown, cloths) = (world.view::<velay_core::MeshRenderer>(), world.view::<velay_core::Cloth>());
+    shown.entities().iter().chain(cloths.entities()).copied().filter(|e| moves(*e)).collect()
 }
 
 /// The events of a step that fit in its answer, and how many of each kind don't. The last 50 are
