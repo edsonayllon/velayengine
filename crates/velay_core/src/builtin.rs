@@ -53,6 +53,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::Cloth>();
     w.register::<crate::Decal>();
     w.register::<crate::FogVolume>();
+    crate::flow::register(w);
     w.register::<crate::DrawDistance>();
     w.register::<crate::Billboard>();
     w.register::<crate::Impostor>();

@@ -89,6 +89,8 @@ ControlsMenu {} on a UiPanel (the whole settings screen) and ControlLabel {actio
 Collider {shape:auto|box|sphere|capsule|cylinder|mesh_from_renderer, sensor}, Velocity, \
 Cloth {size:[across, down], pinned:none|top|corners|left|all_corners, weight, stiff, wind} (a flag, a curtain, a cape on a Parent; needs no mesh), SoftBody {mass, softness} (jelly, cushions; in place of a RigidBody), \
 Vehicle {player or throttle, turn, brake, or along (a Road) and pace; wheels:[{at, radius, steers, shown}], top_speed, grip} (on a dynamic RigidBody with a mass; its front is -z), \
+Smoke {size, fire:0..2, color, thickness, rise, swirl, cools, fades, wind, sources:[{at, radius, smoke, heat, push, flicker}], on} (gas that rises, curls and parts round colliders: a camp fire is {\"fire\":1} beside a flickering Light, steam is white and fades fast; a few at a time), \
+Liquid {size, fill, detail, pours:[{at, radius, push}], walls, thick:0 water..1 honey} (drops that pour, splash and settle in a box, drawn with the entity's MeshRenderer material, for water clear glass that bends 1.33; a lake is a WaterBody), \
 Breakable {strength, pieces, inside} (goes to pieces when hit), Impact {above, particles, sound, shake, hold} (what a hit looks and sounds like; emits impact events), \
 PhysicsSettings, Trigger (emits enter/exit events), CharacterController (WASD/move_x,move_y + jump), \
 FollowCamera {target, distance, height, look_ahead (seconds), dead_zone:[across,up] (m)}, Tween {translation, rotation, scale, seconds, ease, event}, Squash {amount, kick} (squash and stretch; on the drawn child of the body that moves), Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \

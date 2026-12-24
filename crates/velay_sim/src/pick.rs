@@ -333,6 +333,7 @@ fn intersect(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f
 /// Whether the simulation makes its `MeshGeometry` (a game's own is the game's to test).
 fn worked_out(world: &World, e: EntityId) -> bool {
     crate::soft::is_soft(world, e)
+        || world.has::<velay_core::Liquid>(e)
         || world.get::<crate::Collider>(e).is_some_and(|c| matches!(c.shape, crate::ColliderShape::Hull { .. }))
 }
 

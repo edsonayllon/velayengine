@@ -17,6 +17,7 @@ pub mod entity;
 pub mod exact;
 pub mod ext;
 pub mod film;
+pub mod flow;
 pub mod fog;
 pub mod game;
 pub mod hand;
@@ -50,6 +51,7 @@ pub use decal::{Decal, DecalShape};
 pub use entity::{EntityId, EntityRef};
 pub use ext::{ExtContext, Extension, ToolDef};
 pub use film::{AutoExposure, Cine, Film, ToneCurve, UNIT_NITS, exposure_from_ev100, kelvin_rgb};
+pub use flow::{Liquid, LiquidState, Pour, Smoke, SmokeSource, SmokeState};
 pub use fog::{FogShape, FogVolume, LitFog};
 pub use game::{
     AssetRoot, Game, HeadPose, HostRequest, HostState, Input, Pointer, PointerKind, PointerPhase, PointerQueue,

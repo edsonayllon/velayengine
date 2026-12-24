@@ -12,6 +12,7 @@
 //! | [`PhysicsSettings`] | gravity, solver iterations, pause |
 //! | [`Vehicle`] | cars and carts: wheels that spring, grip and steer |
 //! | `Cloth` (in `velay_core`), [`SoftBody`] | flags, capes, curtains / jelly, cushions, tyres |
+//! | `Smoke`, `Liquid` (in `velay_core`) | gas that rises, curls and burns / water that pours and splashes |
 //! | [`Breakable`], [`Impact`] | goes to pieces when hit / sparks, sound and shake where it is hit |
 //! | [`Trigger`] | sensor that emits enter/exit events |
 //! | [`CharacterController`] | input-driven walk/run/jump with slopes and steps |
@@ -43,6 +44,7 @@ pub mod debug;
 pub mod events;
 mod feel;
 pub mod levels;
+mod liquid;
 pub mod particles;
 pub mod path;
 pub mod physics;
@@ -50,6 +52,7 @@ pub mod pick;
 pub mod players;
 pub mod pointer;
 mod sky;
+mod smoke;
 pub mod soft;
 pub mod steps;
 pub mod store;
@@ -159,7 +162,8 @@ pub fn setup(world: &mut World) {
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
 ///    (then `physics.vehicles` drives each `Vehicle`)
 /// 7. `physics.step` — rapier step, write-back, trigger events (then `physics.soft_write` the soft things and
-///    `sim.impacts` breaks each `Breakable` and shows each `Impact`)
+///    `sim.impacts` breaks each `Breakable` and shows each `Impact`; `sim.smoke` and `sim.liquid` move each `Smoke`
+///    and `Liquid` round where things are now)
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
 ///    (then `sim.squash` springs each `Squash` and `sim.footsteps` counts strides,
 ///    `sim.treads` keeps the track of each `Treads`)
@@ -194,6 +198,8 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("physics.step", feel::unless_held(physics::physics_step))
         .add("physics.soft_write", feel::unless_held(soft::soft_write))
         .add("sim.impacts", feel::unless_held(breaks::impacts))
+        .add("sim.smoke", feel::unless_held(smoke::smoke))
+        .add("sim.liquid", feel::unless_held(liquid::liquid))
         .add("sim.follow", feel::unless_held(behaviours::follow))
         .add("sim.squash", feel::unless_held(feel::squash))
         .add("sim.footsteps", feel::unless_held(steps::footsteps))

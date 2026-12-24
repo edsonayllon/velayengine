@@ -227,6 +227,10 @@ impl Renderer {
         for e in fogs {
             world.remove::<velay_core::FogVolume>(e);
         }
+        let smokes: Vec<EntityId> = world.view::<velay_core::Smoke>().iter().map(|(e, _)| e).collect();
+        for e in smokes {
+            world.remove::<velay_core::Smoke>(e);
+        }
         // The light itself: nothing of a lens, nor what is worked out from one view of the scene.
         let envs: Vec<(EntityId, Environment)> =
             world.view::<Environment>().iter().map(|(e, v)| (e, v.clone())).collect();
