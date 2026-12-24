@@ -4595,6 +4595,10 @@ impl Renderer {
                 let (mut bound, mut maps) = (None, u32::MAX);
                 for d in &s.pass_draws[0] {
                     let b = &s.buckets[d.bucket as usize];
+                    // (Glass is drawn later, over the mirrored picture.)
+                    if b.glass {
+                        continue;
+                    }
                     let (skinned, cut, maps_) = (b.skinned, b.cut, b.maps);
                     let frame = gathering | b.made();
                     let key = LeanKey { samples: 1, skinned, cut, maps: maps_, frame, out: None };

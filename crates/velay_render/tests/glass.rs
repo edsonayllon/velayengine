@@ -224,3 +224,21 @@ fn glass_stands_in_the_fog() {
         assert!((milky - bare).abs() < 26, "{kind} fog: {milky} for a milky one, {bare} without");
     }
 }
+
+/// Beside surfaces that mirror the screen, whose pass has nothing to do with it.
+#[test]
+fn glass_goes_with_screen_reflections() {
+    let Some(gpu) = gpu() else { return };
+    let mut all = wall();
+    all.push(thing(
+        "floor",
+        [0.0, -1.0, -3.0],
+        json!({"shape": "plane", "size": [20, 20]}),
+        json!({"roughness": 0.05}),
+    ));
+    let bare = shoot(&gpu, &world(json!({"screen_reflections": 1.0}), &all));
+    let pane = json!({"shape": "cube", "size": [1, 1, 0.02]});
+    all.push(thing("pane", [0.0, 0.0, -2.0], pane, glass([1.0; 3], 0.0, json!({}))));
+    let with = shoot(&gpu, &world(json!({"screen_reflections": 1.0}), &all));
+    assert!((at(&with, 130)[0] - at(&bare, 130)[0]).abs() < 14, "{:?} {:?}", at(&with, 130), at(&bare, 130));
+}
