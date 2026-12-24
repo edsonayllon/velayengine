@@ -406,6 +406,54 @@ impl PhysicsState {
     }
 }
 
+/// Whether the collider of `h` is part of the figure `who`: its own, one that hangs from it, or the
+/// character or moving body it hangs from.
+fn is_own(world: &World, st: &PhysicsState, h: EntityId, who: EntityId) -> bool {
+    use crate::steps::within;
+    within(world, h, who) || ((st.moves(h) || world.has::<crate::CharacterController>(h)) && within(world, who, h))
+}
+
+/// The first solid thing a ray from `origin` along the unit vector `dir` meets within `far`, other
+/// than the figure `who` and characters: where, and which way its surface faces. For feet that look
+/// for ground.
+pub fn touch_ray(world: &World, who: EntityId, origin: Vec3, dir: Vec3, far: f32) -> Option<(Vec3, Vec3)> {
+    let st = world.resource::<PhysicsState>()?;
+    let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| {
+        let h = EntityId(c.user_data as u64);
+        !world.has::<crate::CharacterController>(h) && !is_own(world, st, h, who)
+    };
+    let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
+    let ray = rapier3d::prelude::Ray::new(rv(origin), rv(dir));
+    let (_, hit) = st.rapier.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&ray, far, true)?;
+    (hit.time_of_impact > 0.0).then(|| (origin + dir * hit.time_of_impact, gv(hit.normal)))
+}
+
+/// Where a ball at `at` has to move to be clear of everything solid but the figure `who`, and which
+/// way it is pushed. `None` when it is clear. For limbs that lie on things.
+pub fn touch_push(world: &World, who: EntityId, at: Vec3, radius: f32) -> Option<(Vec3, Vec3)> {
+    let st = world.resource::<PhysicsState>()?;
+    let wanted =
+        |_: ColliderHandle, c: &rapier3d::prelude::Collider| !is_own(world, st, EntityId(c.user_data as u64), who);
+    let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
+    let (mut p, mut pushed) = (at, None);
+    // Out of one thing can be into another: a floor and a wall.
+    for _ in 0..3 {
+        let qp = st.rapier.query_pipeline_with_filter(filter);
+        // Looked for further than the ball reaches: from deep inside, the way out is long.
+        let Some((_, on)) = qp.project_point(rv(p), radius.max(2.0), false) else { break };
+        let near = gv(on.point);
+        let away = if on.is_inside { near - p } else { p - near };
+        let far = away.length();
+        if !on.is_inside && far >= radius {
+            break;
+        }
+        let Some(faces) = away.try_normalize() else { break };
+        p = near + faces * (radius + 1e-4);
+        pushed = Some(faces);
+    }
+    pushed.map(|faces| (p, faces))
+}
+
 /// Runs `f` with the physics state taken out of the world, so `f` can borrow both.
 pub(crate) fn with_state<R>(world: &mut World, f: impl FnOnce(&mut World, &mut PhysicsState) -> R) -> R {
     let mut state = world.take_resource::<PhysicsState>().unwrap_or_default();

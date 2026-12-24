@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 97 |
-| Partly | Some of it works; the note says what doesn't | 29 |
+| **New** | Just added | 108 |
+| Partly | Some of it works; the note says what doesn't | 27 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 102 |
+| Not yet | Not built | 93 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -327,19 +327,19 @@ Everything new is off until it is set: a game that names none of it draws the sa
 |---|---|---|
 | Skeletal Animation | Yes | `Animator` |
 | Control Rig | Not yet |  |
-| IK (Inverse Kinematics) | Partly | Legs, when the forge makes a clip; not in play |
-| Full-Body IK | Not yet |  |
-| Foot IK / Foot Placement | Not yet |  |
+| IK (Inverse Kinematics) | **New** | `Reach`: any limb of two bones |
+| Full-Body IK | Partly | `Reach {lean}`: the back bends to help an arm; the legs do not |
+| Foot IK / Foot Placement | **New** | `FootPlant` |
 | Motion Matching | Not yet |  |
 | Animation Blending | Yes | `Animator.blend_to`, `mix` |
-| Blend Spaces | Partly | Walk and run blend by speed |
-| State Machines | Not yet | A game picks the clip |
-| Root Motion | Not yet |  |
-| Motion Warping | Not yet |  |
+| Blend Spaces | **New** | `BlendSpace`, in one or two dimensions |
+| State Machines | **New** | `AnimationStates` |
+| Root Motion | **New** | `RootMotion` |
+| Motion Warping | **New** | `RootMotion {warp}` |
 | Procedural Animation | Yes | Forge gaits, `HeadLook`, `Sway`, `Squash` |
-| Additive Animation | Not yet |  |
-| Ragdoll | Not yet |  |
-| Physical Animation | Not yet |  |
+| Additive Animation | **New** | `AnimationLayers`, with `additive`; layers for some bones only as well |
+| Ragdoll | **New** | `Ragdoll`: joints held at their lengths, over anything solid |
+| Physical Animation | Partly | `BoneSprings` and `Ragdoll`; no muscles that hold a pose against a push |
 | Cloth Simulation | Not yet |  |
 | Hair / Groom | Yes | The forge grows hair as meshes |
 | Strand Hair | Not yet |  |
@@ -347,8 +347,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Blend Shapes / Morph Targets | Yes | `MorphWeights` |
 | Eye Shading | Not yet | Eyes are plain glossy surfaces |
 | Skin Shading | Yes |  |
-| Secondary Motion | Partly | `Sway` and `Squash`; no chains of bones |
-| Retargeting | Not yet | `forge.rig` gives a model the standard skeleton, whose clips it then plays |
+| Secondary Motion | **New** | `BoneSprings` for tails, ears and braids; `Sway` and `Squash` |
+| Retargeting | **New** | `Animator {clips}` plays another file's clips; bones are matched by name |
 
 ## VFX & Physics
 
@@ -380,7 +380,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Camera Look-Ahead | **New** | `FollowCamera.look_ahead` |
 | Coyote Time | Yes | `CharacterController` |
 | Input Buffering | Yes | `CharacterController`, for jumps |
-| Animation Canceling | Partly | Setting a new clip takes over at once; no cancel windows |
+| Animation Canceling | **New** | `AnimationStates`: `after` and `before` say when, and the pose carries over |
 | Juice | By hand | `Squash`, `HitStop`, `CameraShake`, particles, rumble |
 | Haptics / Rumble | Yes |  |
 | Responsive Controls | Yes | Late and early jumps count |
