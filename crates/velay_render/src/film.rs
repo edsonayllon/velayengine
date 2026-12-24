@@ -70,6 +70,8 @@ pub(crate) struct FilmFx {
     flares: Option<([wgpu::TextureView; 4], (u32, u32))>,
     /// A texel of nothing, to bind where a frame has no flares.
     none: wgpu::TextureView,
+    /// The picture's broad light, for exposing each part of it for itself.
+    broad: Option<([wgpu::TextureView; 2], (u32, u32))>,
     lut: wgpu::TextureView,
     lut_file: Option<Lut>,
     /// The whole set, and one whose own targets are left out, for the passes that write them.
@@ -82,7 +84,9 @@ pub(crate) struct FilmFrame {
     pub meters: bool,
     pub flares: bool,
     pub streaks: bool,
-    /// The flares' textures are other ones than the last frame's.
+    /// Each part of the picture is exposed for itself.
+    pub local: bool,
+    /// The flares' textures, or the broad light's, are other ones than the last frame's.
     pub remade: bool,
 }
 
@@ -177,6 +181,7 @@ impl FilmFx {
                 tex(1, wgpu::TextureViewDimension::D2),
                 tex(2, wgpu::TextureViewDimension::D2),
                 tex(3, wgpu::TextureViewDimension::D3),
+                tex(4, wgpu::TextureViewDimension::D2),
             ],
         });
         let buffer = || {
@@ -190,7 +195,7 @@ impl FilmFx {
         let (uniform, longer) = (buffer(), buffer());
         let none = target(device, "no flares", 1, 1);
         let lut = lut_texture(device, queue, 1, &[[0.0; 3]]);
-        let inner = [&uniform, &longer].map(|u| bind(device, &layout, u, &none, &none, &lut));
+        let inner = [&uniform, &longer].map(|u| bind(device, &layout, u, [&none, &none, &none], &lut));
         FilmFx {
             uniform,
             longer,
@@ -199,6 +204,7 @@ impl FilmFx {
             moved: Instant::now(),
             flares: None,
             none,
+            broad: None,
             lut,
             lut_file: None,
             full: None,
@@ -214,6 +220,11 @@ impl FilmFx {
     /// The flares' textures: the bright spots, two for the streaks, and the finished flares.
     pub fn flare_targets(&self) -> Option<&[wgpu::TextureView; 4]> {
         self.flares.as_ref().map(|f| &f.0)
+    }
+
+    /// The two textures the picture's broad light is worked out in; it ends in the second.
+    pub fn broad_targets(&self) -> Option<&[wgpu::TextureView; 2]> {
+        self.broad.as_ref().map(|b| &b.0)
     }
 
     /// Why the colour table can't be used, if it can't.
@@ -269,6 +280,16 @@ impl FilmFx {
         } else if !flares && self.flares.take().is_some() {
             self.full = None;
         }
+        let local = film.local_exposure.clamp(0.0, 1.0);
+        if local > 0.0 && self.broad.as_ref().is_none_or(|b| b.1 != want) {
+            let make = |label| target(device, label, want.0, want.1);
+            self.broad = Some(([make("broad light"), make("broad light, blurred")], want));
+            self.full = None;
+            remade = true;
+        } else if local <= 0.0 && self.broad.take().is_some() {
+            self.full = None;
+            remade = true;
+        }
         let auto = film.auto_exposure;
         let meters = auto.is_some() && !clock.second_eye && !clock.later_part;
         let mut go = 0.0;
@@ -299,16 +320,18 @@ impl FilmFx {
             adapts: auto.is_some() as u32 as f32,
             streak_color: [film.streak_color[0], film.streak_color[1], film.streak_color[2], 0.0],
             meter: [auto_or.min, auto_or.max, auto_or.key, go],
-            more: [clock.camera, 1.0, 0.0, 0.0],
+            // (The blur reaches a twelfth of the picture's height each way.)
+            more: [clock.camera, 1.0, local, want.1 as f32 / 96.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         u.more[1] = 6.0;
         queue.write_buffer(&self.longer, 0, bytemuck::bytes_of(&u));
         if self.full.is_none() {
             let flares = self.flares.as_ref().map_or(&self.none, |f| &f.0[3]);
-            self.full = Some(bind(device, &self.layout, &self.uniform, &self.metered, flares, &self.lut));
+            let broad = self.broad.as_ref().map_or(&self.none, |b| &b.0[1]);
+            self.full = Some(bind(device, &self.layout, &self.uniform, [&self.metered, flares, broad], &self.lut));
         }
-        FilmFrame { meters, flares, streaks: streak > 0.0, remade }
+        FilmFrame { meters, flares, streaks: streak > 0.0, local: local > 0.0, remade }
     }
 }
 
@@ -316,8 +339,7 @@ fn bind(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform: &wgpu::Buffer,
-    metered: &wgpu::TextureView,
-    flares: &wgpu::TextureView,
+    [metered, flares, broad]: [&wgpu::TextureView; 3],
     lut: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -328,6 +350,7 @@ fn bind(
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(metered) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(flares) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(lut) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(broad) },
         ],
     })
 }

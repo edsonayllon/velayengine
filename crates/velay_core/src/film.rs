@@ -73,6 +73,11 @@ pub struct Film {
     /// Exposure that adapts to the picture. None (the default): `Environment::exposure` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_exposure: Option<AutoExposure>,
+    /// Exposes each part of the picture a little for itself, 0 to 1, as a painter or a developed raw photo
+    /// does: a dark room keeps its corners and the street outside its window isn't burnt out. It evens
+    /// out broad light and shade and leaves fine detail its contrast. 0.3 to 0.5 looks natural.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub local_exposure: f32,
     /// Film grain, 0 to 1, strongest in the midtones. 0.15 is a fine stock, 0.5 a gritty one. It
     /// changes with the world's clock.
     #[serde(skip_serializing_if = "is_zero")]
@@ -121,6 +126,7 @@ impl Default for Film {
             lut: String::new(),
             lut_amount: 1.0,
             auto_exposure: None,
+            local_exposure: 0.0,
             grain: 0.0,
             sharpen: 0.0,
             fringe: 0.0,
@@ -139,6 +145,7 @@ impl Film {
         self.tone == ToneCurve::Neutral
             && (self.lut.is_empty() || self.lut_amount <= 0.0)
             && self.auto_exposure.is_none()
+            && self.local_exposure <= 0.0
             && self.grain <= 0.0
             && self.sharpen <= 0.0
             && self.fringe <= 0.0

@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 140 |
+| **New** | Just added | 145 |
 | Partly | Some of it works; the note says what doesn't | 24 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 64 |
+| Not yet | Not built | 59 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -155,7 +155,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Screen-Space Subsurface Scattering | Not yet |  |
 | Translucency | **New** | `surface.translucent` |
 | Two-Sided Foliage Shading | **New** | `surface.translucent` |
-| Transmission | Partly | Light through thin things. Clear glass that bends the view isn't here |
+| Transmission | **New** | `surface.glass`: clear glass that bends, tints, frosts and splits what is behind it, and `surface.translucent` |
 | Multi-Scatter Energy Compensation | **New** | On any material with a `surface` |
 | GGX / Microfacet BRDF | Yes |  |
 | Detail Textures | **New** | `surface.relief`; it adds bumps, not colour |
@@ -181,16 +181,16 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Technique | Support | How |
 |---|---|---|
 | Level of Detail (LOD) | Yes | Made and chosen by the engine, by error on screen |
-| HLOD (Hierarchical LOD) | Not yet |  |
+| HLOD (Hierarchical LOD) | Partly | A `DrawDistance` on a group and one on a single stand-in for all of it; the stand-in is made by hand |
 | Virtual Geometry (Nanite-style) | Not yet |  |
 | Meshlets / Cluster Culling | Not yet |  |
 | GPU-Driven Rendering | Not yet |  |
 | Indirect Draw | Not yet |  |
 | Instancing | Yes | Same mesh and maps, one draw |
 | Hierarchical Instanced Meshes | Partly | Instanced, and culled one by one |
-| Impostors | Not yet |  |
+| Impostors | Partly | A picture on a `Billboard` with a `DrawDistance` of its own; the picture isn't taken for you |
 | Octahedral Impostors | Not yet |  |
-| Billboards | Partly | Particles face the camera; meshes don't on their own |
+| Billboards | **New** | `Billboard` turns any mesh to the camera; particles always do |
 | Mesh Simplification | Yes |  |
 | Bevel / Chamfer Edges | Yes | Forge: `round_box` and smooth joins |
 | Weighted Normals | Not yet |  |
@@ -201,7 +201,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Frustum Culling | Yes |  |
 | Occlusion Culling | Not yet |  |
 | Hi-Z Occlusion | Not yet |  |
-| Distance Culling | Partly | Distant models simplify; none are dropped |
+| Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
 | Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files load as they are needed |
 | Virtual Texturing | Not yet |  |
 | Runtime Virtual Texturing | Not yet |  |
@@ -259,11 +259,11 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Pivot Painter | Not yet |  |
 | Grass Instancing | Yes | Same mesh, one draw |
 | Grass Interaction | Not yet |  |
-| Tree Impostors | Not yet |  |
+| Tree Impostors | Partly | As impostors: a `Scatter` of `Billboard` cards past the trees' own range |
 | Foliage Translucency | **New** | `surface.translucent` |
 | Leaf Backlighting | **New** | `surface.translucent` |
 | Alpha-to-Coverage | Yes |  |
-| Dithered LOD Transition | Not yet | `opacity` can stipple a thing away |
+| Dithered LOD Transition | **New** | `DrawDistance {fade}`: one version melts into the next |
 | Procedural Scattering | **New** | `Scatter`: by slope, height, clumps, along a path |
 | Biome Rules | Not yet |  |
 | Ground Cover | Partly | `surface.cover`; no scattered plants |
@@ -284,7 +284,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | LUTs | **New** | `film.lut` (.cube files) |
 | Auto-Exposure / Eye Adaptation | **New** | `film.auto_exposure` |
 | EV100 Exposure | **New** | `Camera.cine` with `expose` |
-| Local Exposure | Not yet |  |
+| Local Exposure | **New** | `film.local_exposure` |
 | Bloom | Yes |  |
 | Lens Flare | **New** | `film.flare` |
 | Anamorphic Flare | **New** | `film.streak` |

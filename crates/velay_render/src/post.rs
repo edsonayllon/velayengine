@@ -6,8 +6,18 @@ use rustc_hash::FxHashMap;
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MAX_BLOOM_LEVELS: u32 = 6;
 /// The passes of film.wgsl, which bind the film's own group as well.
-const FILM_PASSES: [&str; 6] =
-    ["fs_meter", "fs_flare_from", "fs_streak", "fs_flare", "fs_composite_film", "fs_finish_film"];
+const FILM_PASSES: [&str; 10] = [
+    "fs_meter",
+    "fs_flare_from",
+    "fs_streak",
+    "fs_flare",
+    "fs_broad_from",
+    "fs_broad_across",
+    "fs_broad_down",
+    "fs_broad_fit",
+    "fs_composite_film",
+    "fs_finish_film",
+];
 /// The tallest image the painterly filter runs on; a taller target gets the filtered image scaled
 /// up, with the brush marks and canvas added at full resolution (`fs_finish`). The filter's cost
 /// grows with its pixel count times its radius squared, so at a Retina window's full size it took
@@ -136,6 +146,8 @@ pub(crate) struct FilmPasses {
     layout: wgpu::PipelineLayout,
     /// The bind groups that read the flares' textures, and the frame they were made for.
     reads: Option<[wgpu::BindGroup; 3]>,
+    /// As `reads`, of the two textures of the picture's broad light.
+    broad_reads: Option<[wgpu::BindGroup; 2]>,
 }
 
 impl PostFx {
@@ -290,7 +302,7 @@ impl PostFx {
             bind_group_layouts: &[Some(&self.layout), Some(&fx.layout)],
             immediate_size: 0,
         });
-        self.film = Some(FilmPasses { fx, shader, layout, reads: None });
+        self.film = Some(FilmPasses { fx, shader, layout, reads: None, broad_reads: None });
     }
 
     /// (Re)creates the work textures for a new frame size, reading the scene from `hdr`.
@@ -394,7 +406,10 @@ impl PostFx {
                     [(&bright, &bright), (&streak, &bright), (&bright, &streaks)]
                         .map(|(a, b)| self.reading(device, a, b))
                 });
-                self.film.as_mut().unwrap().reads = reads;
+                let passes = self.film.as_ref().unwrap();
+                let broad = passes.fx.broad_targets().map(|t| [&t[0], &t[1]].map(|t| self.reading(device, t, t)));
+                let passes = self.film.as_mut().unwrap();
+                (passes.reads, passes.broad_reads) = (reads, broad);
             }
             frame
         });
@@ -484,6 +499,20 @@ impl PostFx {
                 let meter = self.pipeline(device, "fs_meter", WORK_FORMAT, Mix::Ease);
                 let (s, f) = (self.sized.as_ref().unwrap(), self.film.as_ref().unwrap());
                 fullscreen(enc, f.fx.metered(), &meter, &s.down[0], Some(&f.fx.inner[0]), true, "tonemap");
+            }
+            if frame.local {
+                let [from, across, down, fit] = ["fs_broad_from", "fs_broad_across", "fs_broad_down", "fs_broad_fit"]
+                    .map(|entry| self.pipeline(device, entry, WORK_FORMAT, Mix::Replace));
+                let (s, f) = (self.sized.as_ref().unwrap(), self.film.as_ref().unwrap());
+                if let (Some([a, b]), Some([of_a, of_b])) = (f.fx.broad_targets(), &f.broad_reads) {
+                    let set = Some(&f.fx.inner[0]);
+                    fullscreen(enc, a, &from, &s.down[0], set, false, "tonemap");
+                    for (target, pipeline, reads) in
+                        [(b, &across, of_a), (a, &down, of_b), (b, &fit, of_a), (a, &across, of_b), (b, &down, of_a)]
+                    {
+                        fullscreen(enc, target, pipeline, reads, set, false, "tonemap");
+                    }
+                }
             }
             if frame.flares {
                 let from = self.pipeline(device, "fs_flare_from", WORK_FORMAT, Mix::Replace);

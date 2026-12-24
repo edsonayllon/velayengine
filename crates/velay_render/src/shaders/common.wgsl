@@ -3,6 +3,27 @@
 // Each pass draws `draw_indices[instance_index]`, so one instance buffer serves the camera and
 // every shadow cascade, each with its own culled list.
 
+// Whether a surface that leaves some of its pixels out (`Instance::veins_shape.y`) leaves out the one at
+// `at`: an even stipple, fixed on the screen. Up to 1 it is the share left out by a surface's opacity;
+// from 2, two more than the share by a mesh that goes with distance; from 4, four more than that by one
+// that comes, which has just the pixels that one going leaves free.
+fn left_out(how: f32, at: vec2f) -> bool {
+    if (how <= 0.0) {
+        return false;
+    }
+    let dither = fract(52.9829189 * fract(dot(floor(at), vec2f(0.06711056, 0.00583715))));
+    if (how >= 4.0) {
+        return dither >= 5.0 - how;
+    }
+    return dither < select(how, how - 2.0, how >= 2.0);
+}
+
+// Whether it has no one depth to give a shadow map or the trace pass, and nothing to be clicked on. A mesh
+// that comes or goes with distance is there while more than half of it is.
+fn hardly_there(how: f32) -> bool {
+    return (how > 0.0 && how < 2.0) || (how > 2.5 && how < 4.0) || how >= 4.5;
+}
+
 struct Instance {
     // Rows of the 3x4 affine model matrix.
     row0: vec4f,

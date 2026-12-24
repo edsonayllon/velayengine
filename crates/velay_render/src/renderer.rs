@@ -14,14 +14,14 @@ use crate::weather::WeatherUniform;
 use crate::{Gpu, View};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 use std::sync::OnceLock;
 use velay_core::mesh::MeshData;
 use velay_core::{
     EntityId, Environment, FigureLight, Light, LightKind, LightProbes, LightUnit, MeshGeometry, MeshRenderer,
-    MeshSource, MorphWeights, Parent, PatternSpace, Pose, Reflection, Splat, Sway, Time, ToneCurve, Transform, World,
-    global_transforms, storage::SparseSet,
+    MeshSource, MorphWeights, Parent, PatternSpace, Pose, Reflection, Shown, Splat, Sway, Time, ToneCurve, Transform,
+    World, global_transforms, storage::SparseSet,
 };
 
 mod crowd;
@@ -311,6 +311,8 @@ struct Bucket {
     panel: bool,
     /// Decals, blended over the surfaces under them, in this order after everything else. 0: not one.
     laid: u32,
+    /// Its surfaces are clear (`Surface::glass`), and drawn after the scene (glass.rs).
+    glass: bool,
     /// Indices into the frame's instance list.
     items: Vec<u32>,
 }
@@ -318,7 +320,9 @@ struct Bucket {
 impl Bucket {
     /// The part of `LeanKey::frame` that is the bucket's own.
     fn made(&self) -> u32 {
-        (if self.surface { LeanKey::SURFACE } else { 0 }) | (if self.laid > 0 { LeanKey::LAID } else { 0 })
+        (if self.surface { LeanKey::SURFACE } else { 0 })
+            | (if self.glass { LeanKey::GLASS } else { 0 })
+            | (if self.laid > 0 { LeanKey::LAID } else { 0 })
     }
 }
 
@@ -389,6 +393,14 @@ impl Finer {
         let (tiles, bump, depth) = relief.map_or((0.0, 0.0, 0.0), |r| (r.tiles.max(1e-3), r.bump, r.depth));
         let mut last = [0.0; 16];
         last[..6].copy_from_slice(&[g[0], g[1], g[2], tiles, bump, depth.clamp(0.0, 0.3)]);
+        if let Some(g) = &f.glass {
+            last[8..12].copy_from_slice(&[
+                unit(g.clear),
+                g.bend.clamp(1.0, 4.0),
+                g.thickness.max(0.0),
+                unit(g.rainbow),
+            ]);
+        }
         joints.push(last);
         self.met.push((f.clone(), at));
         at
@@ -458,6 +470,12 @@ struct Scratch {
     geometry: FxHashMap<EntityId, (u64, bool, u64)>,
     /// Something gathered this frame has a painted material (`LeanKey::PAINTED`).
     painted: bool,
+    /// Clear things are drawn as such this frame, and, if not, whether that is because the room shows
+    /// behind the world.
+    glassy: bool,
+    stippled: bool,
+    /// Something clear was met.
+    glass: bool,
     /// How many entities use each uploaded geometry, by fingerprint.
     geometry_users: FxHashMap<u64, u32>,
 }
@@ -533,6 +551,8 @@ struct Wants {
     water: bool,
     bloom: bool,
     painterly: bool,
+    /// The world has something clear in it.
+    glass: bool,
 }
 
 impl Wants {
@@ -541,12 +561,15 @@ impl Wants {
         let shafts = env.light_shafts > 0.0;
         let particles = env.mist.is_some() || !world.view::<velay_core::ParticleEmitter>().is_empty();
         let water = !world.view::<velay_core::WaterBody>().is_empty();
+        let clear = |r: &MeshRenderer| r.material.surface.as_ref().is_some_and(|f| f.glass.is_some());
+        let glass = world.view::<MeshRenderer>().values().iter().any(clear);
         let weather = !world.view::<velay_core::Weather>().is_empty();
         Wants {
             // One sample a pixel: a calm frame lays the scene's depth back (`Still`).
             depth: ssao
                 || env.near_light.is_some()
                 || env.lit_fog.is_some()
+                || glass
                 || !world.view::<velay_core::FogVolume>().is_empty()
                 || dof
                 || shafts
@@ -562,6 +585,7 @@ impl Wants {
             water,
             bloom: env.bloom > 0.0,
             painterly: env.painterly > 0.0,
+            glass,
         }
     }
 
@@ -576,6 +600,7 @@ impl Wants {
             water: self.water || o.water,
             bloom: self.bloom || o.bloom,
             painterly: self.painterly || o.painterly,
+            glass: self.glass || o.glass,
         }
     }
 }
@@ -814,6 +839,8 @@ impl LeanKey {
     const LAID: u32 = 16384;
     /// More lamps matter to the frame than its uniforms hold (`crowd.rs`).
     const CROWD: u32 = 32768;
+    /// The bucket is clear (`Bucket::glass`).
+    const GLASS: u32 = 65536;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -834,7 +861,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 18] {
+    fn parts(self) -> [(&'static str, bool); 19] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -853,6 +880,7 @@ impl LeanKey {
             ("gather", self.frame & Self::GATHER != 0),
             ("weather", self.frame & Self::WEATHER != 0),
             ("laid", self.frame & Self::LAID != 0),
+            ("glass", self.frame & Self::GLASS != 0),
             ("direct", self.frame & Self::DIRECT != 0),
         ]
     }
@@ -971,6 +999,8 @@ struct PipelineKit {
     scene_source: &'static str,
     rt_source: &'static str,
     scene_pl: wgpu::PipelineLayout,
+    /// The same with what a clear thing reads after it.
+    glass_pl: wgpu::PipelineLayout,
     water_pl: wgpu::PipelineLayout,
     frame_pl: wgpu::PipelineLayout,
 }
@@ -1073,6 +1103,8 @@ pub struct Renderer {
     crowd_cells: Storage,
     /// Fog that light shines in, and what it reads of the frame: a part of `frame_bg`, for compute.
     fog: Option<crate::fog::FogPass>,
+    glass: Option<crate::glass::GlassPass>,
+    glass_layout: wgpu::BindGroupLayout,
     air_layout: wgpu::BindGroupLayout,
     air_bg: Option<wgpu::BindGroup>,
     shadow_array: wgpu::TextureView,
@@ -1459,6 +1491,9 @@ impl Renderer {
             entries: &air_entries,
         });
         let scene_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout)], "scene");
+        let glass_layout = crate::glass::layout(device);
+        let glass_pl =
+            pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout), Some(&glass_layout)], "glass");
         // The water pass binds the mirrored view alone; the sky its picture. Shadow
         // catchers read no maps.
         let water_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.texture_layout)], "water");
@@ -1471,6 +1506,7 @@ impl Renderer {
             scene_source,
             rt_source,
             scene_pl,
+            glass_pl,
             water_pl,
             frame_pl,
         };
@@ -1524,6 +1560,8 @@ impl Renderer {
             area_tables: crate::masks::area_tables(device, &gpu.queue),
             vein_sampler,
             frame_layout,
+            glass: None,
+            glass_layout,
             fog: None,
             air_layout,
             air_bg: None,
@@ -1887,6 +1925,7 @@ impl Renderer {
             }
         }
         let read = ra | wgpu::TextureUsages::TEXTURE_BINDING;
+        let read = if wants.glass { read | wgpu::TextureUsages::COPY_SRC } else { read };
         let depth = tex("depth", DEPTH_FORMAT, samples, if wants.depth { read } else { tile });
         if wants.ssao {
             let ssao = self.ssao.get_or_insert_with(|| crate::ssao::Ssao::new(device, HDR_FORMAT, samples > 1));
@@ -1931,6 +1970,9 @@ impl Renderer {
         if let Some(fog) = &mut self.fog {
             fog.forget_targets();
         }
+        if let Some(glass) = &mut self.glass {
+            glass.forget_targets();
+        }
         // New targets hold nothing: the depth a kept frame's particles read is gone with them.
         self.still.forget();
     }
@@ -1956,6 +1998,7 @@ impl Renderer {
         s.figures.clear();
         s.mirror = None;
         s.painted = false;
+        s.glass = false;
         s.mirror_parts.clear();
         s.catcher_parts.clear();
         s.silhouette_parts.clear();
@@ -2019,6 +2062,8 @@ impl Renderer {
             || !world.view::<velay_core::Terrain>().is_empty()
             || !world.view::<velay_core::Road>().is_empty();
 
+        let ranges = world.view::<velay_core::DrawDistance>();
+        let billboards = world.view::<velay_core::Billboard>();
         let decals = !world.view::<velay_core::Decal>().is_empty();
         // What they can lie on.
         let mut met: Vec<crate::decals::Met> = Vec::new();
@@ -2029,6 +2074,18 @@ impl Renderer {
             if !r.visible {
                 continue;
             }
+            // How much of it its distance leaves, where all of it stands in one place.
+            let (range, from) = if ranges.is_empty() { (None, e) } else { range_of(e, &ranges, &parents) };
+            let scattered = range.is_some() && scatters.contains(e);
+            let mut shown = Shown::Whole;
+            if let Some(r) = range.filter(|_| !scattered) {
+                let at = global_matrix(from, &transforms, &parents, &mut s.parent_cache).w_axis.truncate();
+                shown = r.at(lod.distance(at));
+                if shown == Shown::No {
+                    continue;
+                }
+            }
+            let faces = if billboards.is_empty() { None } else { billboards.get(e) };
             // The pieces a terrain or a road is drawn in, and the places a scatter stands.
             let land = if any_land { s.lands.models_of(res, (&gpu.device, &gpu.queue), world, e) } else { None };
             let scatter = if scatters.is_empty() { None } else { scatters.get(e) };
@@ -2223,13 +2280,16 @@ impl Renderer {
                     }
                     _ => 0.0,
                 };
+                let clear =
+                    finer.and_then(|f| f.glass).filter(|g| g.clear > 0.0 && !r.material.unlit).map_or(0.0, |g| g.clear);
                 let solid = r.material.silhouette.is_none()
+                    && clear <= 0.0
                     && r.material.shadow_catcher <= 0.0
                     && r.material.opacity >= 1.0
                     && r.material.alpha_cutoff <= 0.0
                     && model.parts[..model.full_parts].iter().all(|p| p.material.alpha_cutoff <= 0.0);
                 let stiff = model.skin.is_none() && morph_header == 0 && !cloths.contains(e) && !sways.contains(e);
-                if decals && solid && stiff && scatter.is_none() {
+                if decals && solid && stiff && scatter.is_none() && faces.is_none() && shown == Shown::Whole {
                     let scale = Mat3::from_mat4(world_m);
                     let scale = scale.x_axis.length().max(scale.y_axis.length()).max(scale.z_axis.length());
                     met.push(crate::decals::Met {
@@ -2244,6 +2304,19 @@ impl Renderer {
                 let (one, whole) = ([Mat4::IDENTITY], world_m);
                 for place in places.as_ref().map_or(&one[..], |p| &p[..]) {
                     let mut world_m = whole * *place;
+                    let mut shown = shown;
+                    if let Some(r) = range.filter(|_| scattered) {
+                        shown = r.at(lod.distance(world_m.w_axis.truncate()));
+                        if shown == Shown::No {
+                            nth += model.full_parts as u32;
+                            continue;
+                        }
+                    }
+                    if let Some(b) = faces.filter(|_| land.is_none()) {
+                        let (size, _, at) = world_m.to_scale_rotation_translation();
+                        let own = transforms.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
+                        world_m = Mat4::from_scale_rotation_translation(size, lod.facing(at, b.upright) * own, at);
+                    }
                     if !lod.ortho && land.is_some() && world.has::<velay_core::Road>(e) {
                         // A road lies a hand's breadth over its ground, which from afar is less than
                         // the depth buffer tells apart. Drawn a little smaller about the eye it looks
@@ -2347,7 +2420,21 @@ impl Renderer {
                         }
                         _ => ([0.0; 4], [0.0; 4]),
                     };
-                    let left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
+                    let mut left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
+                    if s.stippled {
+                        left_out = left_out.max(clear.min(1.0) * 0.75);
+                    }
+                    // How the shader leaves pixels out by distance: `left_out` in common.wgsl.
+                    let there = !matches!(shown, Shown::Going(g) | Shown::Coming(g) if g > 0.5);
+                    if left_out <= 0.0 {
+                        left_out = match shown {
+                            Shown::Going(g) => 2.0 + g,
+                            Shown::Coming(g) => 4.0 + g,
+                            _ => 0.0,
+                        };
+                    }
+                    let glass = clear > 0.0 && s.glassy && !is_mirror;
+                    s.glass |= glass;
                     let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
                     // Rays hit this entity's static parts as they stand: not swaying, not a morphed shape, and not
                     // the holes of a cut-out.
@@ -2358,7 +2445,9 @@ impl Renderer {
                         && model.blas.is_some()
                         && morph_header == 0
                         && r.material.alpha_cutoff <= 0.0
-                        && r.material.opacity >= 1.0;
+                        && r.material.opacity >= 1.0
+                        && clear <= 0.0
+                        && there;
                     if in_rays {
                         s.traced.push((model_id, [rows[0], rows[1], rows[2]].concat().try_into().unwrap()));
                     }
@@ -2439,7 +2528,7 @@ impl Renderer {
                             part.levels.iter().rev().find(|(_, error)| *error < unseen)
                         };
                         let drawn = level.map_or(pi as u16, |l| l.0);
-                        let key = (model_id, drawn, set, cut as u8 | ((surface > 0) as u8) << 1);
+                        let key = (model_id, drawn, set, cut as u8 | ((surface > 0) as u8) << 1 | (glass as u8) << 3);
                         let b = if last_bucket.0 == key {
                             last_bucket.1
                         } else if let Some(&b) = s.bucket_of.get(&key) {
@@ -2455,6 +2544,7 @@ impl Renderer {
                                 surface: surface > 0,
                                 panel: false,
                                 laid: 0,
+                                glass,
                                 items: Vec::new(),
                             });
                             let b = (s.buckets.len() - 1) as u32;
@@ -2494,10 +2584,11 @@ impl Renderer {
                         });
                         s.spheres.push(sphere);
                         // A part the sun's rays hit needs no place in the shadow maps.
-                        s.casts.push(r.cast_shadows && !(rays_shadow && !part.skinned));
+                        let casts = r.cast_shadows && clear <= 0.5;
+                        s.casts.push(casts && !(rays_shadow && !part.skinned));
                         s.nths.push(nth);
                         nth += 1;
-                        s.lamp_casts.push(if !r.cast_shadows {
+                        s.lamp_casts.push(if !casts {
                             LampCaster::No
                         } else if unlit || emissive.iter().any(|c| *c > 0.0) {
                             LampCaster::Glows
@@ -2583,6 +2674,7 @@ impl Renderer {
                         surface: false,
                         panel: true,
                         laid: 0,
+                        glass: false,
                         items: Vec::new(),
                     });
                     let b = (s.buckets.len() - 1) as u32;
@@ -2679,6 +2771,7 @@ impl Renderer {
                     surface: surface > 0,
                     panel: false,
                     laid: 0,
+                    glass: false,
                     items: Vec::new(),
                 });
                 (s.buckets.len() - 1) as u32
@@ -2720,7 +2813,7 @@ impl Renderer {
         let buckets = &s.buckets;
         s.order.sort_unstable_by_key(|&b| {
             let k = &buckets[b as usize];
-            (k.laid, k.cut, k.skinned, k.model, k.part, k.set)
+            (k.laid, k.glass, k.cut, k.skinned, k.model, k.part, k.set)
         });
         // Buckets for models or textures that went away stay empty; drop them now and then.
         if s.buckets.len() > 64 && s.order.len() * 4 < s.buckets.len() {
@@ -2729,7 +2822,7 @@ impl Renderer {
             s.buckets = keep;
             s.bucket_of.clear();
             for (i, b) in s.buckets.iter().enumerate() {
-                let kind = b.cut as u8 | (b.surface as u8) << 1 | ((b.laid > 0) as u8) << 2;
+                let kind = b.cut as u8 | (b.surface as u8) << 1 | ((b.laid > 0) as u8) << 2 | (b.glass as u8) << 3;
                 s.bucket_of.insert((b.model, b.part, b.set, kind), i as u32);
             }
             s.order = (0..s.buckets.len() as u32).collect();
@@ -2767,6 +2860,9 @@ impl Renderer {
             // second run of the bucket.
             let mut across: Vec<u32> = Vec::new();
             for &b in order {
+                if pass == REFLECT_PASS && buckets[b as usize].glass {
+                    continue;
+                }
                 let first = indices.len() as u32;
                 for &i in &buckets[b as usize].items {
                     let sp = spheres[i as usize];
@@ -2925,6 +3021,8 @@ impl Renderer {
             // Both eyes choose from the point between them, or they would see different surfaces.
             lod.eye = st.cover.eye;
         }
+        self.scratch.stippled = passthrough;
+        self.scratch.glassy = self.debug == DebugView::Lit && !passthrough;
         let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows), lod);
 
         // ----- camera, sun and cascades -----
@@ -3648,6 +3746,9 @@ impl Renderer {
         for (pass, samples, out, frame) in passes.into_iter().take(if glancing { 3 } else { 2 }) {
             for d in &self.scratch.pass_draws[pass] {
                 let b = &self.scratch.buckets[d.bucket as usize];
+                if b.glass && frame & LeanKey::GATHER != 0 {
+                    continue;
+                }
                 let key = LeanKey {
                     samples,
                     skinned: b.skinned,
@@ -3861,6 +3962,7 @@ impl Renderer {
                     put(k, &v);
                 }
                 put(k, &b.laid);
+                put(k, &(b.glass as u32));
             }
             for list in [&s.mirror_parts, &s.catcher_parts, &s.silhouette_parts] {
                 put(k, &(list.len() as u32));
@@ -3909,6 +4011,7 @@ impl Renderer {
             && !ssao_on
             && near_light.is_none()
             && air.is_none()
+            && !s.glass
             && !glancing
             && !wet
             && weather.is_none()
@@ -4059,7 +4162,7 @@ impl Renderer {
                 let mut skinned_bound: Option<bool> = None;
                 for d in &s.pass_draws[0] {
                     let b = &s.buckets[d.bucket as usize];
-                    if b.panel || b.laid > 0 {
+                    if b.panel || b.laid > 0 || b.glass {
                         continue;
                     }
                     if skinned_bound != Some(b.skinned) {
@@ -4274,6 +4377,7 @@ impl Renderer {
                         store: if ssao_on
                             || near_light.is_some()
                             || air.is_some()
+                            || s.glass
                             || wet
                             || weather.is_some()
                             || shafts_on
@@ -4299,6 +4403,9 @@ impl Renderer {
             let mut tex_bound = u32::MAX;
             for d in &s.pass_draws[0] {
                 let b = &s.buckets[d.bucket as usize];
+                if b.glass {
+                    continue;
+                }
                 let key = LeanKey {
                     samples: self.samples,
                     skinned: b.skinned,
@@ -4322,7 +4429,9 @@ impl Renderer {
                 stats.instances += d.count;
                 stats.triangles += (model.parts[b.part as usize].index_count / 3) as u64 * d.count as u64;
             }
-            stats.culled = s.instances.len() as u32 - stats.instances;
+            let clear: u32 =
+                s.pass_draws[0].iter().filter(|d| s.buckets[d.bucket as usize].glass).map(|d| d.count).sum();
+            stats.culled = s.instances.len() as u32 - stats.instances - clear;
             stats.lights_skipped = self.lights_skipped;
             // Sky last: it sits at the far plane, so it only shades pixels nothing covered.
             if !passthrough {
@@ -4612,6 +4721,39 @@ impl Renderer {
                 roofs: &self.lamp_maps.array,
             };
             pass.air(device, &mut enc, w, &inputs, under_water, &self.timer);
+        }
+
+        // ----- clear things, over all that shows through them -----
+        if s.glass && !reuse {
+            let (kit, layout) = (&self.lean, &self.glass_layout);
+            let glass = self.glass.get_or_insert_with(|| crate::glass::GlassPass::new(device, HDR_FORMAT, layout));
+            let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
+            let (depth, msaa) = (targets.depth.texture(), targets.hdr_msaa.as_ref());
+            glass.run(device, &mut enc, layout, hdr, depth, msaa, &self.timer, |pass, behind| {
+                pass.set_bind_group(0, self.frame_bg.as_ref().unwrap(), &[]);
+                pass.set_bind_group(2, behind, &[]);
+                for d in &s.pass_draws[0] {
+                    let b = &s.buckets[d.bucket as usize];
+                    if !b.glass {
+                        continue;
+                    }
+                    let key = LeanKey {
+                        samples: self.samples,
+                        skinned: b.skinned,
+                        cut: b.cut,
+                        maps: b.maps,
+                        frame: features | b.made(),
+                        out,
+                    };
+                    pass.set_pipeline(&kit[&key]);
+                    pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
+                    let model = res.model(b.model);
+                    draw_bucket(pass, model, b, pass_base[0] + d.first, d.count);
+                    stats.draw_calls += 1;
+                    stats.instances += d.count;
+                    stats.triangles += (model.parts[b.part as usize].index_count / 3) as u64 * d.count as u64;
+                }
+            });
         }
 
         // ----- the background out of focus, before the particles (each spread by its own blur) -----
@@ -5712,7 +5854,7 @@ fn lean_pipeline(
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(entry),
-        layout: Some(&kit.scene_pl),
+        layout: Some(if key.frame & LeanKey::GLASS != 0 { &kit.glass_pl } else { &kit.scene_pl }),
         vertex: wgpu::VertexState {
             module,
             entry_point: Some(entry),
@@ -5946,6 +6088,7 @@ fn empty_bucket() -> Bucket {
         panel: false,
         surface: false,
         laid: 0,
+        glass: false,
         items: Vec::new(),
     }
 }
@@ -5997,6 +6140,25 @@ fn pattern_space(e: EntityId, spaces: &[(EntityId, u32)], parents: &SparseSet<Pa
 
 /// An entity's world matrix. Unparented entities (the common case) cost one lookup; parent
 /// chains are memoized per frame.
+/// The range `e` is drawn in, its own or the nearest above it, and whose it is.
+fn range_of(
+    e: EntityId,
+    ranges: &SparseSet<velay_core::DrawDistance>,
+    parents: &SparseSet<Parent>,
+) -> (Option<velay_core::DrawDistance>, EntityId) {
+    let mut at = e;
+    for _ in 0..64 {
+        if let Some(r) = ranges.get(at) {
+            return (Some(*r), at);
+        }
+        match parents.get(at) {
+            Some(p) if p.entity != at => at = p.entity,
+            _ => break,
+        }
+    }
+    (None, e)
+}
+
 fn global_matrix(
     e: EntityId,
     transforms: &SparseSet<Transform>,
@@ -6238,6 +6400,22 @@ mod variant_tests {
                 valid(&format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key)), key);
             }
         }
+        // Glass, whose surface is always of the finer sort.
+        for (enable, tail) in &tails {
+            for bits in 0..128u32 {
+                let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
+                let frame = LeanKey::GLASS
+                    | LeanKey::SURFACE
+                    | on(1, LeanKey::LIGHTS | LeanKey::CROWD | LeanKey::LAMP_SHADOWS)
+                    | on(2, LeanKey::PROBES)
+                    | on(4, LeanKey::MIRRORS)
+                    | on(8, LeanKey::SKY | LeanKey::WEATHER)
+                    | on(16, LeanKey::AREA | LeanKey::MASKS | LeanKey::FIGURES | LeanKey::PAINTED);
+                let (cut, maps) = (bits & 32 != 0, bits & 64 != 0);
+                let key = LeanKey { samples: 0, skinned: false, cut, maps, frame, out: None };
+                valid(&format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key)), key);
+            }
+        }
         // The light between near surfaces, with every choice of what lights them.
         let near = format!("{}\n{}", include_str!("shaders/near_common.wgsl"), include_str!("shaders/near.wgsl"));
         for bits in 0..128u32 {
@@ -6286,12 +6464,12 @@ mod variant_tests {
         let none =
             scene_variant(scene, LeanKey { samples: 0, skinned: false, cut: false, maps: false, frame: 0, out: None });
         assert!(
-            all.contains("dither < left_out")
+            all.contains("if (left_out(")
                 && all.contains("debug_channel(debug")
                 && all.contains("point_light(frame.lights[k]")
         );
         assert!(
-            !none.contains("dither < left_out")
+            !none.contains("if (left_out(")
                 && !none.contains("debug_channel(debug")
                 && !none.contains("point_light(frame.lights[k]")
         );
