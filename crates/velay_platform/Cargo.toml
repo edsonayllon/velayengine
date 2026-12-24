@@ -13,6 +13,8 @@ serde_json.workspace = true
 blake3.workspace = true
 image.workspace = true
 log.workspace = true
+# The language the player's device is set to, asked of each system its own way.
+sys-locale = { version = "0.3", features = ["js"] }
 
 [dev-dependencies]
 velay_render.workspace = true

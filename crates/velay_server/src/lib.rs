@@ -19,6 +19,7 @@ pub mod project;
 pub mod stats;
 pub mod tidy;
 pub use hot::{engine_libraries_dir, engine_target_dir};
+mod lang;
 pub mod tools;
 pub mod ui;
 pub mod visual;

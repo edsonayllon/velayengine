@@ -27,6 +27,7 @@ pub fn setup(world: &mut World) {
 /// The standard systems, in order: simulation, locomotion clip choice, then animation.
 pub fn schedule() -> Schedule {
     let mut s = velay_sim::schedule();
+    velay_lang::add_systems(&mut s);
     s.add("velay.locomotion", locomotion);
     velay_forge::add_systems(&mut s);
     s

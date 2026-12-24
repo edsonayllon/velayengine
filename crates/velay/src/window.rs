@@ -153,6 +153,7 @@ pub(crate) fn host_state(window: Option<&Window>) -> velay_core::HostState {
         max_fps: window
             .and_then(|w| w.current_monitor()?.refresh_rate_millihertz())
             .map_or(0, |mhz| (mhz as f32 / 1000.0).round() as u16),
+        language: velay_platform::device_language(),
     }
 }
 

@@ -540,6 +540,7 @@ mod tests {
             unfocused: false,
             development: false,
             max_fps: 30,
+            language: velay_core::LanguageTag::new("fr-CA"),
         };
         s.mouse_moved(10.0, 20.0);
         s.wheel(10.0, 20.0, 0.0, 40.0);
@@ -565,7 +566,8 @@ mod tests {
                 backgrounded: false,
                 unfocused: false,
                 development: false,
-                max_fps: 30
+                max_fps: 30,
+                language: velay_core::LanguageTag::new("fr-CA"),
             }
         );
         // The gestures are taken once; the host's facts stay.

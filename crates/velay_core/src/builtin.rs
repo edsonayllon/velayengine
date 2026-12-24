@@ -27,6 +27,8 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiPanel>();
     w.register::<UiImage>();
     w.register::<UiButton>();
+    w.register::<crate::Language>();
+    w.register::<crate::UiTranslate>();
     w.register::<UiScroll>();
     w.register::<UiFocusScope>();
     w.register::<UiKeep>();

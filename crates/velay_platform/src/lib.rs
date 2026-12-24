@@ -35,6 +35,13 @@ pub use router::{Route, Router};
 
 use std::path::PathBuf;
 
+/// The language the player's device is set to, for `HostState::language`: asked of the system
+/// once, since changing it restarts an app or waits for the next start.
+pub fn device_language() -> velay_core::LanguageTag {
+    static SAID: std::sync::OnceLock<velay_core::LanguageTag> = std::sync::OnceLock::new();
+    *SAID.get_or_init(|| velay_core::LanguageTag::new(&sys_locale::get_locale().unwrap_or_default()))
+}
+
 /// The Velay home folder: `$VELAY_HOME` if set, else `~/.velay`.
 pub fn velay_home() -> PathBuf {
     if let Some(h) = std::env::var_os("VELAY_HOME").filter(|h| !h.is_empty()) {

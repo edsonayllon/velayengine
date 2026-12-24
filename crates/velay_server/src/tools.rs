@@ -156,6 +156,18 @@ fn builtin_json() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "lang.check",
+            "description": "Check a game's translations. For each language file (assets/lang/<tag>.json): missing and extra keys, messages that \
+    can't be read or drop a {value} or a plural the language needs, characters no font has (and which font to add), and screen: the layout \
+    problems the world's UI has in that language and not in the source's (text out of its button, overlaps). Also the screen with words a \
+    third longer, keys no file has, and texts with no UiTranslate. Languages are set by a Language entity and shown by UiTranslate {key}. \
+    Check a session to see the screen it is on.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "languages": {"type": "array", "items": {"type": "string"}, "description": "Only these tags (default all)"},
+                "width": {"type": "integer"}, "height": {"type": "integer", "description": "Default 1280x720: use the device's"}
+            }))}
+        },
+        {
             "name": "world.snapshot",
             "description": "The whole world as JSON (large; prefer world_query).",
             "inputSchema": {"type": "object", "properties": with_target(json!({}))}

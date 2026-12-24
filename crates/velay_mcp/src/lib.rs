@@ -58,7 +58,9 @@ gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/fla
 colours; a UI child of a panel via Parent sits inside it): UiText {text, font:serif|sans|inter|inter-light|inter-medium|path.ttf, font_size, \
 color, align, anchor:top_left|top|..|center|..|bottom_right, offset, max_width (wraps), opacity (fade), \
 shadow, z}, UiPanel {anchor, offset, size ([0,0] fills), color, corner_radius, border_width, border_color, \
-opacity, z}, UiImage {texture, anchor, offset, size, tint, corner_radius, opacity, z}. 2D games: a camera at \
+opacity, z}, UiImage {texture, anchor, offset, size, tint, corner_radius, opacity, z}. Several languages: words go in assets/lang/<tag>.json \
+({\"menu\":{\"play\":\"Play\"},\"keys\":\"{count, plural, one {# key} other {# keys}}\"}), UiTranslate {key:menu.play, values:{count:3}} beside a UiText shows them, one \
+Language {current:tag (empty = the player's device), source:en, fonts:{ja:[path.ttf]}} picks, a button with action language:fr switches; then call lang_check. 2D games: a camera at \
 {Transform:{translation:[0,0,100]}, Camera:{ortho_height:720}} makes one world unit one pixel at 720p, x right and y up from the camera, \
 which scrolls by moving and zooms by a smaller ortho_height; Sprite {texture (PNG path; empty = a plain rectangle), rect:[x,y,w,h] \
 (texels of a sheet or tileset; default the whole picture), size (world units; [0,0] = a unit per texel), pivot ([0.5,0.5] middle, [0.5,0] feet), \

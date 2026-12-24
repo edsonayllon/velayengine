@@ -1,0 +1,19 @@
+[package]
+name = "velay_lang"
+description = "Velay's translations: a game's words in every language, with plurals, numbers and checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+velay_assets.workspace = true
+velay_sim.workspace = true
+serde_json.workspace = true
+log.workspace = true
+fixed_decimal = "0.7"
+icu_decimal = "2.4"
+icu_locale_core = "2.4"
+icu_plurals = "2.4"
+# sync: the data is shared between threads, as a world is.
+icu_provider = { version = "2.4", features = ["sync"] }
