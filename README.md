@@ -82,14 +82,15 @@ techniques the engine supports, and which it does not yet.
 | `velay_render` | wgpu renderer: PBR, cascaded shadows, ray-traced shadows and occlusion (on GPUs with ray queries), skinning, glTF, splats, bloom, painterly post |
 | `velay_sim` | Physics (rapier), character controller, cameras, behaviours, triggers, audio |
 | `velay_forge` | Procedural modeling, textures, humanoids, motion, generation providers |
-| `velay_std` | The standard game every project runs (sim + animation + locomotion) |
+| `velay_ai` | Characters that act by themselves: navigation meshes, pathfinding, crowds, senses, behavior trees |
+| `velay_std` | The standard game every project runs (sim + AI + animation + locomotion) |
 | `velay_server` | Engine methods, project files, TCP server, hot reload, playtests |
 | `velay_mcp` | MCP adapter (tools generated from engine methods) |
 | `velay_export` / `velay_xr` | Packaging for every platform, the exported player, OpenXR |
 | `velay_platform` | Keys, credits ledger, plans, splash |
 | `velay` | CLI, viewer and player |
 
-See `CLAUDE.md` for contracts, `docs/export.md` for shipping, and `bench/RESULTS.md` for numbers.
+See `CLAUDE.md` for contracts, `docs/ai.md` for enemies and other characters, `docs/export.md` for shipping, and `bench/RESULTS.md` for numbers.
 
 ## License
 

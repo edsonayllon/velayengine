@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 velay_core.workspace = true
 velay_sim.workspace = true
+velay_ai.workspace = true
 velay_forge = { workspace = true, default-features = false }
 glam.workspace = true
 serde.workspace = true
