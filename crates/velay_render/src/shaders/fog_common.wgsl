@@ -2,7 +2,8 @@
 // evenly spaced over the picture and, away from the eye, finer near it.
 
 const FOG_DEEP = 64u;
-// How much finer: the first cell is about a twentieth as deep as the last.
+// How much finer: the first cell is about a twentieth as deep as the last. (`fog_before` in scene.wgsl
+// counts on it.)
 const FOG_BEND = 3.0;
 const FOG_VOLUMES = 16u;
 

@@ -125,8 +125,8 @@ impl Default for Surface {
 }
 
 /// Clear stuff ([`Surface::glass`]): window glass, a bottle, ice, a lens, a jelly. The material's
-/// `base_color` tints what is seen through it, its `roughness` frosts it (0.02 clear, 0.3 a bathroom
-/// window), and it mirrors as any smooth thing does. With `coat` or `film` it is lacquered, or a soap
+/// `base_color` tints what is seen through it, `frost` blurs that, and it mirrors as any smooth thing
+/// does. (The material's `roughness` is that of what isn't clear of it.) With `coat` or `film` it is lacquered, or a soap
 /// bubble.
 ///
 /// What shows through is looked up in the finished picture of everything that isn't clear, so a clear
@@ -144,6 +144,9 @@ pub struct Glass {
     /// How far light goes through it, in metres: how much what is behind it is shifted. Little for a
     /// pane (0.01, the default) or a bubble (0), about its breadth for a solid ball.
     pub thickness: f32,
+    /// How rough it is, 0 to 1: 0 (the default) polished, 0.3 a bathroom window, 0.6 thick ice.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub frost: f32,
     /// How far it spreads colours apart, 0 to 1: crystal, a prism.
     #[serde(skip_serializing_if = "is_zero")]
     pub rainbow: f32,
@@ -151,7 +154,7 @@ pub struct Glass {
 
 impl Default for Glass {
     fn default() -> Self {
-        Glass { clear: 1.0, bend: 1.5, thickness: 0.01, rainbow: 0.0 }
+        Glass { clear: 1.0, bend: 1.5, thickness: 0.01, frost: 0.0, rainbow: 0.0 }
     }
 }
 

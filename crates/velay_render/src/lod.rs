@@ -7,7 +7,7 @@
 //! (no memory of the last frame), so a capture is the same whatever was drawn before it.
 
 use crate::View;
-use glam::{Quat, Vec3};
+use glam::Vec3;
 use velay_core::mesh::MeshData;
 
 /// Parts with fewer triangles than this aren't worth a level.
@@ -112,16 +112,9 @@ impl LodView {
         }
     }
 
-    /// How far a thing at `at` counts as being from the camera (an orthographic one has no distance).
-    pub fn distance(&self, at: Vec3) -> f32 {
-        if self.ortho { 0.0 } else { self.eye.distance(at) }
-    }
-
-    /// The turn that brings a thing at `at` round to face the camera with its +Z ([`velay_core::Billboard`]).
-    pub fn facing(&self, at: Vec3, upright: bool) -> Quat {
-        let to = if self.ortho { -self.forward } else { self.eye - at };
-        let turn = Quat::from_rotation_y(to.x.atan2(to.z));
-        if upright { turn } else { turn * Quat::from_rotation_x(-to.y.atan2(to.x.hypot(to.z))) }
+    /// The same, for what goes by where the camera is.
+    pub fn viewer(&self) -> velay_core::Viewer {
+        velay_core::Viewer { eye: self.eye, forward: self.forward, ortho: self.ortho }
     }
 
     /// The largest error, in world units, that stays unseen anywhere in the sphere.
@@ -169,17 +162,6 @@ mod tests {
         }
         assert!(l[0].error > 0.0 && l[0].error < 0.05, "a unit ball at half its triangles strays {}", l[0].error);
         assert!(levels(&ball(7), &[]).is_empty(), "a small part keeps its triangles");
-    }
-
-    #[test]
-    fn a_billboard_faces_the_camera() {
-        let v = LodView::new(&View::look_at(Vec3::new(3.0, 4.0, -2.0), Vec3::ZERO, 60.0), 1000, 1.0);
-        let at = Vec3::new(-1.0, 1.0, 5.0);
-        let to = (v.eye - at).normalize();
-        assert!((v.facing(at, false) * Vec3::Z).distance(to) < 1e-5);
-        let level = Vec3::new(to.x, 0.0, to.z).normalize();
-        assert!((v.facing(at, true) * Vec3::Z).distance(level) < 1e-5);
-        assert!((v.facing(at, true) * Vec3::Y).distance(Vec3::Y) < 1e-6);
     }
 
     #[test]

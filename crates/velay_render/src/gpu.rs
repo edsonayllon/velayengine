@@ -39,10 +39,10 @@ impl Gpu {
         if ray_query {
             wanted |= ray_features;
             limits = limits.using_acceleration_structure_values(adapter.limits());
-            // The traced light and its depth come on top of the 15 textures a surface reads.
-            limits.max_sampled_textures_per_shader_stage =
-                adapter.limits().max_sampled_textures_per_shader_stage.min(32);
         }
+        // The traced light and its depth, and the fog before clear things, come on top of the 16 textures
+        // every GPU can read at once.
+        limits.max_sampled_textures_per_shader_stage = adapter.limits().max_sampled_textures_per_shader_stage.min(32);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("velay"),
             // Optional, and free to enable. PRIMITIVE_INDEX lets the ID buffer report which

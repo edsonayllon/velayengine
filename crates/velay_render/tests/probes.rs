@@ -177,3 +177,22 @@ fn a_lamps_mask_shapes_its_bounce_light_and_one_below_nothing_is_off() {
     let sun = boxed(json!({"kind": "point", "intensity": -5}));
     assert_eq!(sun, Vec3::ZERO);
 }
+
+/// Glass in the roof, a stand-in for the whole room seen from afar and a card that turns to the camera are
+/// nothing to the light inside.
+#[test]
+fn what_light_passes_and_what_is_not_there_from_near_by_is_left_out() {
+    let w = room();
+    let mut more = room();
+    let ops = json!([
+        {"op": "spawn", "name": "pane", "components": {"Transform": {"translation": [0, 3.1, 0]},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [1.6, 0.02, 4.4]}, "material": {"surface": {"glass": {}}}}}},
+        {"op": "spawn", "name": "afar", "components": {"Transform": {}, "DrawDistance": {"from": 40}}},
+        {"op": "spawn", "name": "block", "components": {"Parent": {"entity": "afar"}, "Transform": {"translation": [0, 1.5, 0]},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [6, 2.9, 4]}}}},
+        {"op": "spawn", "name": "card", "components": {"Transform": {"translation": [0, 1, 0]}, "Billboard": {},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [2, 2, 0.1]}}}},
+    ]);
+    apply_batch(&mut more, &serde_json::from_value::<Vec<Op>>(ops).unwrap()).unwrap();
+    assert_eq!(bake(&w, BakeSettings::default()), bake(&more, BakeSettings::default()));
+}

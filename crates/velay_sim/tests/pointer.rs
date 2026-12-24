@@ -1032,3 +1032,31 @@ fn a_tap_may_slide_a_few_points_on_a_dense_screen() {
         assert_eq!(ev.iter().any(|k| k == "ui_click"), taps, "{points:?} {slide}: {ev:?}");
     }
 }
+
+/// What `DrawDistance` leaves out from where the player looks isn't in the way of a click, and a card that
+/// turns to them is clicked on as they see it.
+#[test]
+fn a_click_lands_on_what_is_drawn() {
+    let (mut w, _) = new_world();
+    let block = |at: [f32; 3], size: f32, more: Value| {
+        let mut c = json!({"Transform": {"translation": at},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [size, size, size]}}});
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c
+    };
+    let hit = |w: &World, from: [f32; 3], dir: [f32; 3]| {
+        velay_sim::raycast(w, velay_sim::Ray::new(from.into(), dir.into()), f32::MAX).and_then(|h| h.name)
+    };
+    spawn(&mut w, "house", block([0.0; 3], 2.0, json!({"DrawDistance": {"to": 40, "fade": 4}})));
+    let afar = spawn(&mut w, "afar", json!({"Transform": {}, "DrawDistance": {"from": 40, "fade": 4}}));
+    spawn(&mut w, "stand_in", block([0.0; 3], 2.2, json!({"Parent": {"entity": afar}})));
+    let back = [0.0, 0.0, -1.0];
+    assert_eq!(hit(&w, [0.0, 0.0, 10.0], back).as_deref(), Some("house"));
+    assert_eq!(hit(&w, [0.0, 0.0, 37.0], back).as_deref(), Some("house"), "a quarter gone");
+    assert_eq!(hit(&w, [0.0, 0.0, 39.0], back).as_deref(), Some("stand_in"));
+
+    let card = json!({"Transform": {"translation": [20, 0, 0], "rotation": [90, 0, 0]}, "Billboard": {},
+        "MeshRenderer": {"mesh": {"shape": "plane", "size": [2, 2]}}});
+    spawn(&mut w, "card", card);
+    assert_eq!(hit(&w, [30.0, 0.5, 0.8], [-1.0, 0.0, 0.0]).as_deref(), Some("card"), "from its side");
+}

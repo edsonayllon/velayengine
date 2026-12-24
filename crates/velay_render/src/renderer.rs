@@ -841,6 +841,8 @@ impl LeanKey {
     const CROWD: u32 = 32768;
     /// The bucket is clear (`Bucket::glass`).
     const GLASS: u32 = 65536;
+    /// It stands in fog that light shines in, which it reads (`FogPass::before`).
+    const GLASS_FOG: u32 = 131072;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -861,7 +863,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 19] {
+    fn parts(self) -> [(&'static str, bool); 20] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -881,6 +883,7 @@ impl LeanKey {
             ("weather", self.frame & Self::WEATHER != 0),
             ("laid", self.frame & Self::LAID != 0),
             ("glass", self.frame & Self::GLASS != 0),
+            ("glass_fog", self.frame & Self::GLASS_FOG != 0),
             ("direct", self.frame & Self::DIRECT != 0),
         ]
     }
@@ -1001,6 +1004,8 @@ struct PipelineKit {
     scene_pl: wgpu::PipelineLayout,
     /// The same with what a clear thing reads after it.
     glass_pl: wgpu::PipelineLayout,
+    /// The same, and the fog before it; `None` where a shader can't read that many pictures.
+    glass_fog_pl: Option<wgpu::PipelineLayout>,
     water_pl: wgpu::PipelineLayout,
     frame_pl: wgpu::PipelineLayout,
 }
@@ -1494,6 +1499,15 @@ impl Renderer {
         let glass_layout = crate::glass::layout(device);
         let glass_pl =
             pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout), Some(&glass_layout)], "glass");
+        // The frame's 10 textures, a material's 5, the picture behind and the fog; and what is traced.
+        let reads = 17 + ray_tracing as u32 * 2;
+        let glass_fog_pl = (device.limits().max_sampled_textures_per_shader_stage >= reads).then(|| {
+            let fog = crate::fog::layout_before(device);
+            pipeline_layout(
+                &[Some(&frame_layout), Some(&res.material_layout), Some(&glass_layout), Some(&fog)],
+                "glass in fog",
+            )
+        });
         // The water pass binds the mirrored view alone; the sky its picture. Shadow
         // catchers read no maps.
         let water_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.texture_layout)], "water");
@@ -1507,6 +1521,7 @@ impl Renderer {
             rt_source,
             scene_pl,
             glass_pl,
+            glass_fog_pl,
             water_pl,
             frame_pl,
         };
@@ -2064,7 +2079,10 @@ impl Renderer {
 
         let ranges = world.view::<velay_core::DrawDistance>();
         let billboards = world.view::<velay_core::Billboard>();
+        let viewer = lod.viewer();
         let decals = !world.view::<velay_core::Decal>().is_empty();
+        // What is part gone with distance, which what lies on it is too.
+        let mut fading: FxHashMap<EntityId, Shown> = FxHashMap::default();
         // What they can lie on.
         let mut met: Vec<crate::decals::Met> = Vec::new();
 
@@ -2075,14 +2093,18 @@ impl Renderer {
                 continue;
             }
             // How much of it its distance leaves, where all of it stands in one place.
-            let (range, from) = if ranges.is_empty() { (None, e) } else { range_of(e, &ranges, &parents) };
-            let scattered = range.is_some() && scatters.contains(e);
+            let range = velay_core::draw_range(e, &ranges, &parents);
+            // (A scatter's own range counts for each of its things.)
+            let scattered = range.filter(|(_, from)| *from == e && scatters.contains(e)).map(|(r, _)| r);
             let mut shown = Shown::Whole;
-            if let Some(r) = range.filter(|_| !scattered) {
+            if let Some((r, from)) = range.filter(|_| scattered.is_none()) {
                 let at = global_matrix(from, &transforms, &parents, &mut s.parent_cache).w_axis.truncate();
-                shown = r.at(lod.distance(at));
+                shown = r.at(viewer.distance(at));
                 if shown == Shown::No {
                     continue;
+                }
+                if decals && shown != Shown::Whole {
+                    fading.insert(e, shown);
                 }
             }
             let faces = if billboards.is_empty() { None } else { billboards.get(e) };
@@ -2289,7 +2311,7 @@ impl Renderer {
                     && r.material.alpha_cutoff <= 0.0
                     && model.parts[..model.full_parts].iter().all(|p| p.material.alpha_cutoff <= 0.0);
                 let stiff = model.skin.is_none() && morph_header == 0 && !cloths.contains(e) && !sways.contains(e);
-                if decals && solid && stiff && scatter.is_none() && faces.is_none() && shown == Shown::Whole {
+                if decals && solid && stiff && scatter.is_none() && faces.is_none() {
                     let scale = Mat3::from_mat4(world_m);
                     let scale = scale.x_axis.length().max(scale.y_axis.length()).max(scale.z_axis.length());
                     met.push(crate::decals::Met {
@@ -2305,17 +2327,16 @@ impl Renderer {
                 for place in places.as_ref().map_or(&one[..], |p| &p[..]) {
                     let mut world_m = whole * *place;
                     let mut shown = shown;
-                    if let Some(r) = range.filter(|_| scattered) {
-                        shown = r.at(lod.distance(world_m.w_axis.truncate()));
+                    if let Some(r) = scattered {
+                        shown = r.at(viewer.distance(world_m.w_axis.truncate()));
                         if shown == Shown::No {
                             nth += model.full_parts as u32;
                             continue;
                         }
                     }
                     if let Some(b) = faces.filter(|_| land.is_none()) {
-                        let (size, _, at) = world_m.to_scale_rotation_translation();
                         let own = transforms.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
-                        world_m = Mat4::from_scale_rotation_translation(size, lod.facing(at, b.upright) * own, at);
+                        world_m = viewer.turned(world_m, own, b);
                     }
                     if !lod.ortho && land.is_some() && world.has::<velay_core::Road>(e) {
                         // A road lies a hand's breadth over its ground, which from afar is less than
@@ -2424,17 +2445,8 @@ impl Renderer {
                     if s.stippled {
                         left_out = left_out.max(clear.min(1.0) * 0.75);
                     }
-                    // How the shader leaves pixels out by distance: `left_out` in common.wgsl.
-                    let there = !matches!(shown, Shown::Going(g) | Shown::Coming(g) if g > 0.5);
-                    if left_out <= 0.0 {
-                        left_out = match shown {
-                            Shown::Going(g) => 2.0 + g,
-                            Shown::Coming(g) => 4.0 + g,
-                            _ => 0.0,
-                        };
-                    }
+                    let left_out = leaves_out(left_out, shown);
                     let glass = clear > 0.0 && s.glassy && !is_mirror;
-                    s.glass |= glass;
                     let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
                     // Rays hit this entity's static parts as they stand: not swaying, not a morphed shape, and not
                     // the holes of a cut-out.
@@ -2447,7 +2459,7 @@ impl Renderer {
                         && r.material.alpha_cutoff <= 0.0
                         && r.material.opacity >= 1.0
                         && clear <= 0.0
-                        && there;
+                        && shown.mostly();
                     if in_rays {
                         s.traced.push((model_id, [rows[0], rows[1], rows[2]].concat().try_into().unwrap()));
                     }
@@ -2517,6 +2529,12 @@ impl Renderer {
                             let cutoff = m.alpha_cutoff.max(part.material.alpha_cutoff);
                             (m.base_color, m.metallic, m.roughness, m.emissive, m.unlit, cutoff, 0.0)
                         };
+                        // (What isn't lit, as a file's label may be, isn't clear either.)
+                        let glass = glass && !unlit;
+                        s.glass |= glass;
+                        let clear = if unlit { 0.0 } else { clear.min(1.0) };
+                        let frost = finer.and_then(|f| f.glass).map_or(0.0, |g| g.frost.clamp(0.0, 1.0));
+                        let roughness = roughness + (frost - roughness) * clear;
                         let base_color = std::array::from_fn(|c| base_color[c] * tint[c]);
                         let pm = &part.material;
                         let set = if use_asset && s.part_sets.is_empty() { pm.set } else { s.part_sets[pi] };
@@ -2711,6 +2729,15 @@ impl Renderer {
             Vec::new()
         };
         for (i, l) in laid.iter().enumerate() {
+            // Gone as far as what it lies on. (On things that come and go in each other's place, or not at
+            // all, there is something under all of it.)
+            let mut under = s.decals.under(l.entity).map(|e| fading.get(&e).copied().unwrap_or(Shown::Whole));
+            let first = under.next().unwrap_or(Shown::Whole);
+            let shown = under.fold(first, |a, b| match (a, b) {
+                (Shown::Going(a), Shown::Going(b)) => Shown::Going(a.min(b)),
+                (Shown::Coming(a), Shown::Coming(b)) => Shown::Coming(a.min(b)),
+                _ => Shown::Whole,
+            });
             let mesh = MeshSource::Asset { asset: l.key.clone() };
             if s.instances.len() >= most {
                 crowded = true;
@@ -2785,7 +2812,7 @@ impl Renderer {
                 params: [m.roughness, mode + (surface * 4) as f32, 0.0, m.alpha_cutoff],
                 figure: [edge, 0.0, 0.0, ids::entity_bits(e)],
                 veins,
-                veins_shape: [laid_in[0], 0.0, 0.0, laid_in[1]],
+                veins_shape: [laid_in[0], leaves_out(0.0, shown), 0.0, laid_in[1]],
                 wind: [0.0; 4],
             });
             s.spheres.push(center.extend(radius + lift));
@@ -3632,6 +3659,7 @@ impl Renderer {
             .flatten()
             // (Splats leave no depth: they would be as deep in it as what is behind them.)
             .filter(|_| self.debug == DebugView::Lit && !view.is_ortho() && !passthrough && self.splats.is_empty());
+        let glass_fogged = air.is_some() && self.kit.glass_fog_pl.is_some();
         let direct = passthrough
             && !backdrop
             && self.debug == DebugView::Lit
@@ -3757,8 +3785,13 @@ impl Renderer {
                     frame: frame | b.made(),
                     out,
                 };
-                if !self.lean.contains_key(&key) && !unmade.contains(&key) {
-                    unmade.push(key);
+                // (Under water there is no fog, which is known only later.)
+                let fogged =
+                    (b.glass && glass_fogged).then_some(LeanKey { frame: key.frame | LeanKey::GLASS_FOG, ..key });
+                for key in fogged.into_iter().chain((fogged.is_none() || wet).then_some(key)) {
+                    if !self.lean.contains_key(&key) && !unmade.contains(&key) {
+                        unmade.push(key);
+                    }
                 }
             }
         }
@@ -4726,12 +4759,16 @@ impl Renderer {
         // ----- clear things, over all that shows through them -----
         if s.glass && !reuse {
             let (kit, layout) = (&self.lean, &self.glass_layout);
+            let fog = self.fog.as_ref().filter(|_| glass_fogged && !under_water).and_then(|f| f.before());
             let glass = self.glass.get_or_insert_with(|| crate::glass::GlassPass::new(device, HDR_FORMAT, layout));
             let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
             let (depth, msaa) = (targets.depth.texture(), targets.hdr_msaa.as_ref());
             glass.run(device, &mut enc, layout, hdr, depth, msaa, &self.timer, |pass, behind| {
                 pass.set_bind_group(0, self.frame_bg.as_ref().unwrap(), &[]);
                 pass.set_bind_group(2, behind, &[]);
+                if let Some(fog) = fog {
+                    pass.set_bind_group(3, fog, &[]);
+                }
                 for d in &s.pass_draws[0] {
                     let b = &s.buckets[d.bucket as usize];
                     if !b.glass {
@@ -4742,7 +4779,7 @@ impl Renderer {
                         skinned: b.skinned,
                         cut: b.cut,
                         maps: b.maps,
-                        frame: features | b.made(),
+                        frame: features | b.made() | if fog.is_some() { LeanKey::GLASS_FOG } else { 0 },
                         out,
                     };
                     pass.set_pipeline(&kit[&key]);
@@ -5854,7 +5891,11 @@ fn lean_pipeline(
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(entry),
-        layout: Some(if key.frame & LeanKey::GLASS != 0 { &kit.glass_pl } else { &kit.scene_pl }),
+        layout: Some(match &kit.glass_fog_pl {
+            Some(pl) if key.frame & LeanKey::GLASS_FOG != 0 => pl,
+            _ if key.frame & LeanKey::GLASS != 0 => &kit.glass_pl,
+            _ => &kit.scene_pl,
+        }),
         vertex: wgpu::VertexState {
             module,
             entry_point: Some(entry),
@@ -6140,23 +6181,16 @@ fn pattern_space(e: EntityId, spaces: &[(EntityId, u32)], parents: &SparseSet<Pa
 
 /// An entity's world matrix. Unparented entities (the common case) cost one lookup; parent
 /// chains are memoized per frame.
-/// The range `e` is drawn in, its own or the nearest above it, and whose it is.
-fn range_of(
-    e: EntityId,
-    ranges: &SparseSet<velay_core::DrawDistance>,
-    parents: &SparseSet<Parent>,
-) -> (Option<velay_core::DrawDistance>, EntityId) {
-    let mut at = e;
-    for _ in 0..64 {
-        if let Some(r) = ranges.get(at) {
-            return (Some(*r), at);
-        }
-        match parents.get(at) {
-            Some(p) if p.entity != at => at = p.entity,
-            _ => break,
-        }
-    }
-    (None, e)
+/// How a surface leaves pixels out (`Instance::veins_shape.y`), which `left_out` in common.wgsl reads: by
+/// its opacity, `share` of them, and by its distance.
+fn leaves_out(share: f32, shown: Shown) -> f32 {
+    let by_distance = match shown {
+        Shown::Going(g) => 2.0 + g,
+        Shown::Coming(g) => 4.0 + g,
+        _ => return share,
+    };
+    // (Both in one number: the opacity's in steps fine enough for the stipple.)
+    by_distance + 8.0 * (share * 1024.0).ceil()
 }
 
 fn global_matrix(
@@ -6402,9 +6436,10 @@ mod variant_tests {
         }
         // Glass, whose surface is always of the finer sort.
         for (enable, tail) in &tails {
-            for bits in 0..128u32 {
+            for bits in 0..256u32 {
                 let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
                 let frame = LeanKey::GLASS
+                    | on(128, LeanKey::GLASS_FOG)
                     | LeanKey::SURFACE
                     | on(1, LeanKey::LIGHTS | LeanKey::CROWD | LeanKey::LAMP_SHADOWS)
                     | on(2, LeanKey::PROBES)

@@ -60,7 +60,7 @@ pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};
 pub use ops::{Op, OpError, OpOutcome};
 pub use scatter::{Scatter, scattered};
 pub use schedule::{Schedule, Span, System, span};
-pub use seen::{Billboard, DrawDistance, Shown};
+pub use seen::{Billboard, DrawDistance, Shown, Viewer, draw_range};
 pub use sky::{Air, Atmosphere, Daylight, Hdri, TimeOfDay};
 pub use spline::{Line, MiddleLine, Road, RoadLines, Spline, place_of, road};
 pub use surface::{Cover, Glass, Relief, Surface, Wear};

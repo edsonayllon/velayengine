@@ -1,7 +1,9 @@
 //! How a mesh is shown to the camera, wherever the camera is: from how far ([`DrawDistance`]), and
 //! turned toward it ([`Billboard`]).
 
-use crate::Component;
+use crate::storage::SparseSet;
+use crate::{Component, EntityId, Parent};
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 fn is_zero(v: &f32) -> bool {
@@ -19,7 +21,7 @@ fn is_true(v: &bool) -> bool {
 /// simplifies by itself with distance, `Environment::lod_pixels`; that needs nothing.)
 ///
 /// On an entity with a `Scatter`, each thing it sets out counts its own distance. The nearest
-/// `DrawDistance` up the tree is the one that counts. It is only about what is drawn: colliders, lights
+/// `DrawDistance` up the tree is the one that counts, from where its own entity stands. It is only about what is drawn: colliders, lights
 /// and scripts go on as they are. An orthographic camera is as near to everything as can be.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -53,6 +55,17 @@ pub enum Shown {
     No,
 }
 
+impl Shown {
+    /// Whether more than half of it is there: enough to cast a shadow and be clicked on.
+    pub fn mostly(self) -> bool {
+        match self {
+            Shown::Whole => true,
+            Shown::Going(g) | Shown::Coming(g) => g <= 0.5,
+            Shown::No => false,
+        }
+    }
+}
+
 impl DrawDistance {
     /// How it shows at `distance` metres.
     pub fn at(&self, distance: f32) -> Shown {
@@ -76,6 +89,55 @@ impl DrawDistance {
             (c, _) if c < 1.0 => Shown::Coming(1.0 - c),
             _ => Shown::Whole,
         }
+    }
+}
+
+/// The range `e` is drawn in, its own or the nearest above it, and whose it is.
+pub fn draw_range(
+    e: EntityId,
+    ranges: &SparseSet<DrawDistance>,
+    parents: &SparseSet<Parent>,
+) -> Option<(DrawDistance, EntityId)> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut at = e;
+    // (Bounded, in case of a ring of parents.)
+    for _ in 0..64 {
+        if let Some(r) = ranges.get(at) {
+            return Some((*r, at));
+        }
+        at = parents.get(at)?.entity;
+    }
+    None
+}
+
+/// Where the world is looked at from, which `DrawDistance` and `Billboard` go by.
+#[derive(Clone, Copy, Debug)]
+pub struct Viewer {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    /// It sees everything along `forward`, wherever it is.
+    pub ortho: bool,
+}
+
+impl Viewer {
+    /// How far a thing at `at` counts as being away (from an orthographic camera nothing is).
+    pub fn distance(&self, at: Vec3) -> f32 {
+        if self.ortho { 0.0 } else { self.eye.distance(at) }
+    }
+
+    /// The turn that brings a thing at `at` round to face it with its +Z.
+    pub fn facing(&self, at: Vec3, board: &Billboard) -> Quat {
+        let to = if self.ortho { -self.forward } else { self.eye - at };
+        let turn = Quat::from_rotation_y(to.x.atan2(to.z));
+        if board.upright { turn } else { turn * Quat::from_rotation_x(-to.y.atan2(to.x.hypot(to.z))) }
+    }
+
+    /// Where a `Billboard` is drawn: `place` is where it would stand, `own` its `Transform`'s rotation.
+    pub fn turned(&self, place: glam::Mat4, own: Quat, board: &Billboard) -> glam::Mat4 {
+        let (size, _, at) = place.to_scale_rotation_translation();
+        glam::Mat4::from_scale_rotation_translation(size, self.facing(at, board) * own, at)
     }
 }
 
@@ -105,6 +167,17 @@ impl Default for Billboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_billboard_faces_the_eye() {
+        let v = Viewer { eye: Vec3::new(3.0, 4.0, -2.0), forward: Vec3::NEG_Z, ortho: false };
+        let at = Vec3::new(-1.0, 1.0, 5.0);
+        let to = (v.eye - at).normalize();
+        assert!((v.facing(at, &Billboard { upright: false }) * Vec3::Z).distance(to) < 1e-5);
+        let level = Vec3::new(to.x, 0.0, to.z).normalize();
+        assert!((v.facing(at, &Billboard::default()) * Vec3::Z).distance(level) < 1e-5);
+        assert!((v.facing(at, &Billboard::default()) * Vec3::Y).distance(Vec3::Y) < 1e-6);
+    }
 
     #[test]
     fn one_range_goes_as_the_next_comes() {

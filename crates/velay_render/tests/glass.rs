@@ -42,8 +42,9 @@ fn wall() -> Vec<Value> {
     vec![half("red", -10.0, [0.6, 0.05, 0.05, 1.0]), half("green", 10.0, [0.05, 0.6, 0.05, 1.0])]
 }
 
-fn glass(color: [f32; 3], rough: f32, more: Value) -> Value {
-    json!({"base_color": [color[0], color[1], color[2], 1.0], "roughness": rough, "surface": {"glass": more}})
+fn glass(color: [f32; 3], frost: f32, mut more: Value) -> Value {
+    more["frost"] = json!(frost);
+    json!({"base_color": [color[0], color[1], color[2], 1.0], "surface": {"glass": more}})
 }
 
 fn view() -> View {
@@ -196,4 +197,30 @@ fn glass_rests_with_the_scene() {
     let (one, four) = (look(1), look(4));
     let far = (0..W).filter(|x| at(&one, *x).iter().zip(at(&four, *x)).any(|(a, b)| (a - b).abs() > 12)).count();
     assert!(far < 8, "{far} pixels of a row differ");
+}
+
+/// In fog, whichever kind, a pane is no brighter and no plainer than what is round it.
+#[test]
+fn glass_stands_in_the_fog() {
+    let Some(gpu) = gpu() else { return };
+    let plain = json!({"fog_density": 0.08, "fog_color": [0.3, 0.3, 0.3]});
+    let lit = json!({"lit_fog": {"density": 0.2, "ambient": 1.0, "reach": 60}});
+    for (kind, env) in [("plain", plain), ("lit", lit)] {
+        let look = |clear: Option<f32>| {
+            let mut all = vec![thing(
+                "back",
+                [0.0, 0.0, -40.0],
+                json!({"shape": "cube", "size": [200, 200, 1]}),
+                json!({"base_color": [0.02, 0.02, 0.02, 1.0]}),
+            )];
+            if let Some(clear) = clear {
+                let mesh = json!({"shape": "cube", "size": [12, 12, 0.02]});
+                all.push(thing("pane", [0.0, 0.0, -25.0], mesh, glass([1.0; 3], 0.0, json!({"clear": clear}))));
+            }
+            shoot(&gpu, &world(env.clone(), &all)).get_pixel(W / 2, H / 2)[0] as i32
+        };
+        let (bare, clear, milky) = (look(None), look(Some(1.0)), look(Some(0.3)));
+        assert!((clear - bare).abs() < 14, "{kind} fog: {clear} through a clear pane, {bare} without");
+        assert!((milky - bare).abs() < 26, "{kind} fog: {milky} for a milky one, {bare} without");
+    }
 }

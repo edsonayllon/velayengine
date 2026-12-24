@@ -76,7 +76,7 @@ fn fs_id(i: IdVsOut /*PRIM_ARG*/) -> IdOut {
     let tex = textureSample(base_tex, base_sampler, i.uv);
     let inst = instances[i.inst];
     // (And of two meshes that melt into each other with distance, the one there is more of.)
-    if (inst.base_color.a * tex.a < inst.params.w || (inst.veins_shape.y >= 2.0 && hardly_there(inst.veins_shape.y))) {
+    if (inst.base_color.a * tex.a < inst.params.w || half_gone(inst.veins_shape.y)) {
         discard;
     }
     var o: IdOut;

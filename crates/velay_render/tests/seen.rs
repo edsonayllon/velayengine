@@ -202,3 +202,71 @@ fn each_part_can_be_exposed_for_itself() {
     }
     assert_eq!(plain, row(json!({"tone": "linear", "local_exposure": 0.0})));
 }
+
+/// Half see-through versions melt into each other too: together they never cover more or less than one does.
+#[test]
+fn versions_that_leave_pixels_out_melt_as_well() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = versions(4.0);
+    for name in ["near", "far"] {
+        let op = json!([{"op": "patch", "entity": name, "component": "MeshRenderer", "value": {"material": {"opacity": 0.6}}}]);
+        apply_batch(&mut w, &serde_json::from_value::<Vec<Op>>(op).unwrap()).unwrap();
+    }
+    for (z, share) in [(10.0, 0.0), (17.0, 0.25), (18.0, 0.5), (19.0, 0.75), (30.0, 1.0)] {
+        let (red, green) = shares(&r.capture(&gpu, &w, &from(z), W, H).unwrap());
+        assert!((red + green - 0.6).abs() < 0.02, "at {z} m {red} and {green}");
+        assert!((green - 0.6 * share).abs() < 0.03, "at {z} m {green}");
+    }
+}
+
+/// A range on a group counts from the group for a scatter in it as well.
+#[test]
+fn a_groups_range_takes_all_of_a_scatter_at_once() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let w = world(
+        json!({}),
+        &[
+            ("village", json!({"Transform": {}, "DrawDistance": {"to": 30, "fade": 0}})),
+            (
+                "stones",
+                json!({"Parent": {"entity": "village"}, "Transform": {}, "Scatter": {"area": [60, 60], "count": 900},
+                    "MeshRenderer": {"mesh": {"shape": "cube", "size": [0.6, 0.6, 0.6]}, "material": flat([0.8, 0.0, 0.0])}}),
+            ),
+        ],
+    );
+    let mut at = |y: f32| {
+        let view = View::look_at(Vec3::new(0.0, y, 0.01), Vec3::ZERO, 90.0);
+        shares(&r.capture(&gpu, &w, &view, W, H).unwrap()).0
+    };
+    let (inside, outside) = (at(29.0), at(31.0));
+    assert!(inside > 0.01, "{inside}");
+    assert_eq!(outside, 0.0);
+}
+
+/// A decal goes as far as what it lies on has gone.
+#[test]
+fn a_decal_fades_with_its_wall() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let w = world(
+        json!({}),
+        &[
+            (
+                "wall",
+                json!({"Transform": {}, "DrawDistance": {"to": 20, "fade": 4},
+                "MeshRenderer": {"mesh": {"shape": "cube", "size": [4, 4, 0.1]}, "material": flat([0.8, 0.0, 0.0])}}),
+            ),
+            (
+                "poster",
+                json!({"Transform": {"translation": [0, 0, 0.05], "rotation": [90, 0, 0]},
+                "Decal": {"size": [3, 3], "depth": 0.5, "material": flat([0.0, 0.8, 0.0])}}),
+            ),
+        ],
+    );
+    for (z, there) in [(15.0, 1.0), (17.0, 0.75), (19.0, 0.25), (21.0, 0.0)] {
+        let (red, green) = shares(&r.capture(&gpu, &w, &from(z), W, H).unwrap());
+        assert!((green - there).abs() < 0.03 && red < 0.01, "at {z} m {green}, and {red} of the wall");
+    }
+}
