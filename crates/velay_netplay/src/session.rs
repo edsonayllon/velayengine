@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 use velay_core::{Input, Schedule, World};
-use velay_sim::emit_next;
+use velay_sim::controls::controls_entity;
+use velay_sim::{Controls, emit_next};
 
 /// The port a match is hosted on when none is named.
 pub const PORT: u16 = 7777;
@@ -983,7 +984,14 @@ impl Table {
             return Ok(0);
         }
         // Read while this player's own camera is still the one in use.
-        let pressed = Pressed::read(input, world, seat);
+        // Their own buttons stay in the lobby, so the others get what is meant and not the keys.
+        let mut input = input.clone();
+        if let Some(lobby) = &self.lobby
+            && let Some(controls) = controls_entity(lobby).and_then(|e| lobby.get::<Controls>(e))
+        {
+            controls.map(&mut input);
+        }
+        let pressed = Pressed::read(&input, world, seat);
         let mut pressed = match self.pending.take() {
             Some(before) => pressed.after(before),
             None => pressed,

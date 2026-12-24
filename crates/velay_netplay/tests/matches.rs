@@ -445,3 +445,29 @@ fn a_player_who_leaves_around_a_repair_is_missed_once() {
     }
     assert!(mended > 10, "some of these were repaired: {mended}");
 }
+
+#[test]
+fn a_player_keeps_their_own_buttons_in_a_match() {
+    let mut room = Room::new(GAME, 2, 2);
+    let m = &mut room.machines[1];
+    let mut controls = velay_sim::Controls::default();
+    controls.bind("jump", 0, "key_j").unwrap();
+    let e = m.world.spawn();
+    m.world.insert(e, controls);
+    room.frames(60, idle);
+    assert_eq!(room.stages(), ["playing", "playing"]);
+    // Both press J. It jumps for the one who chose it.
+    let mut highest = [0.0f32; 2];
+    for _ in 0..30 {
+        room.frames(1, |_| {
+            let mut input = Input::default();
+            input.held.insert("key_j".into());
+            input
+        });
+        for (p, y) in highest.iter_mut().enumerate() {
+            *y = y.max(at(&room.machines[0].world, &format!("p{p}")).y);
+        }
+    }
+    assert!(highest[0] < 0.2 && highest[1] > 0.4, "{highest:?}");
+    assert!(room.machines.iter().all(|m| m.net.status().repairs == 0));
+}

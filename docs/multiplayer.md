@@ -49,7 +49,8 @@ A game starts matches itself with events (`velay_sim::emit`), and hears back thr
 A match runs in a world of its own that starts as a copy of the host's. Afterwards each player gets
 back the world they came from, so record a win when `netplay_ended` arrives. `LocalSave`,
 `CloudSave`, `Auth`, `Store`, `Net` and `Controls` belong to one machine: they are never sent, and
-don't exist in a match.
+don't exist in a match. Each player's own buttons still work there, as they were set in the lobby;
+they can't be changed during a match, and a `ControlLabel` doesn't show them.
 
 ## What keeps players in step
 
