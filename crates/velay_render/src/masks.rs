@@ -113,6 +113,11 @@ impl LightMasks {
         true
     }
 
+    /// Whether the file of `layer` (as `ask` gave it) can't be used.
+    pub fn broken(&self, layer: f32) -> bool {
+        layer > 0.0 && self.slots.get(layer as usize - 1).is_some_and(|s| s.problem.is_some())
+    }
+
     /// What is wrong with the files this frame's lights name.
     pub fn errors(&self) -> Vec<String> {
         let mut e: Vec<String> =

@@ -9,6 +9,9 @@ fn is_zero(v: &f32) -> bool {
 fn is_one(v: &f32) -> bool {
     *v == 1.0
 }
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
 fn is_still(v: &[f32; 2]) -> bool {
     *v == [0.0; 2]
 }
@@ -22,7 +25,8 @@ fn is_false(v: &bool) -> bool {
 /// shows the world from under it when the camera dives. It needs no mesh: put a floor, a beach or
 /// nothing under it. (`Reflection` is the plainer thing, a mirror laid on a flat mesh.)
 ///
-/// Only the drawing moves: nothing floats on it by itself, and a tap finds what is under it. Up to
+/// Only the drawing moves: nothing floats on it by itself, and a tap finds what is under it.
+/// Particles and splats under its surface don't show through it from above. Up to
 /// four to a picture; it is left out of an orthographic view and a passthrough headset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -35,6 +39,10 @@ pub struct WaterBody {
     pub color: [f32; 3],
     /// How far one sees through it, in metres: 1 a pond, 6 (default) a lake, 25 a clear sea.
     pub clarity: f32,
+    /// How many metres of it there are under its surface, for a camera down there. 0 (default) has no end;
+    /// give it where the camera can also go under the bottom, as in a room below a pool.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub depth: f32,
     /// How much it bends the view through it, 0 (not at all) to 1 (as water does).
     #[serde(skip_serializing_if = "is_one")]
     pub refraction: f32,
@@ -60,6 +68,12 @@ pub struct WaterBody {
     /// Metres a second at the strongest `flow_map` can show.
     #[serde(skip_serializing_if = "is_one")]
     pub flow_speed: f32,
+    /// How fast all of it moves against real water. 0 holds it still.
+    #[serde(skip_serializing_if = "is_one")]
+    pub speed: f32,
+    /// How long it has moved, in seconds times `speed`. The simulation runs it.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub clock: f64,
     pub visible: bool,
 }
 
@@ -70,6 +84,7 @@ impl Default for WaterBody {
             waves: Waves::default(),
             color: [0.015, 0.09, 0.12],
             clarity: 6.0,
+            depth: 0.0,
             refraction: 1.0,
             ripples: 0.4,
             foam: 0.5,
@@ -78,6 +93,8 @@ impl Default for WaterBody {
             flow: [0.0; 2],
             flow_map: String::new(),
             flow_speed: 1.0,
+            speed: 1.0,
+            clock: 0.0,
             visible: true,
         }
     }
@@ -101,9 +118,6 @@ pub struct Waves {
     pub heading_deg: f32,
     /// How sharp their crests are, 0 (round swell) to 1 (peaked, about to break).
     pub choppy: f32,
-    /// How fast they go against real ones. 0 holds them still.
-    #[serde(skip_serializing_if = "is_one")]
-    pub speed: f32,
     /// A whole sea of them, thousands of waves worked out from how wind raises water, instead of
     /// the eight a pool or lake makes do with. It costs the processor more.
     #[serde(skip_serializing_if = "is_false")]
@@ -112,6 +126,6 @@ pub struct Waves {
 
 impl Default for Waves {
     fn default() -> Self {
-        Waves { height: 0.1, length: 4.0, heading_deg: 0.0, choppy: 0.5, speed: 1.0, sea: false }
+        Waves { height: 0.1, length: 4.0, heading_deg: 0.0, choppy: 0.5, sea: false }
     }
 }

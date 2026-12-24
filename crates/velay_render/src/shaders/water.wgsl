@@ -11,6 +11,7 @@ struct Body {
     sea: vec4f,   // x metres along the square of a sea (0 = the eight waves), y its first layer, z ripples,
                   // w how far the crests are drawn together
     lens: vec4f,  // x near, y far, z the highest the waves go, w the longest one's length
+    under: vec4f, // x metres of water under the surface (0 = no end)
     waves: array<vec4f, 8>, // xy the way each runs, z 2 pi over its length, w how high
     phases: array<vec4f, 2>,
 }
@@ -122,7 +123,7 @@ fn scene_z(px: vec2f) -> f32 {
 // What stands behind a pixel (w 0 where nothing does, and then far off).
 fn scene_at(px: vec2f, z: f32) -> vec4f {
     let ndc = vec2f(px.x / frame.viewport.x * 2.0 - 1.0, 1.0 - px.y / frame.viewport.y * 2.0);
-    let h = frame.inv_view_proj * vec4f(ndc, min(z, 0.99999), 1.0);
+    let h = frame.inv_view_proj * vec4f(ndc, select(0.99999, z, z < 1.0), 1.0);
     let p = h.xyz / h.w;
     if (z < 1.0) {
         return vec4f(p, 1.0);
@@ -147,11 +148,11 @@ fn daylight(p: vec3f, sunny: f32) -> vec3f {
         + frame.sun_color.rgb * (max(-frame.sun_dir.y, 0.0) * frame.sun_dir.w * sunny / PI);
 }
 
-fn sunny_at(p: vec3f) -> f32 {
+fn sunny_at(p: vec3f, px: vec2f) -> f32 {
     if (frame.sun_dir.w < 0.5 || frame.sun_dir.y >= 0.0) {
         return 0.0;
     }
-    return sun_shadow(p, vec3f(0.0, 1.0, 0.0), -frame.sun_dir.y, 1.0);
+    return sun_shadow(p, vec3f(0.0, 1.0, 0.0), -frame.sun_dir.y, rt_sun_at(p, px));
 }
 
 // The net sunlight makes through ripples: 1 on average, bright along its lines.
@@ -170,7 +171,7 @@ fn net(p: vec2f, seconds: f32) -> f32 {
 }
 
 // How much more or less sun falls on `p`, under the water.
-fn caustics(b: Body, p: vec3f) -> vec3f {
+fn caustics(b: Body, p: vec3f, px: vec2f) -> vec3f {
     let deep = b.at.y - p.y;
     if (b.look.w <= 0.0 || deep <= 0.0 || frame.sun_dir.w < 0.5 || frame.sun_dir.y > -0.05) {
         return vec3f(1.0);
@@ -183,7 +184,7 @@ fn caustics(b: Body, p: vec3f) -> vec3f {
     let sharp = smoothstep(0.0, 0.5, deep) * exp(-deep / b.color.w) * b.look.w;
     let sun = frame.sun_color.rgb * -frame.sun_dir.y / PI;
     let share = sun / max(sun + ambient_light(vec3f(0.0, 1.0, 0.0)) * frame.sky_zenith.w, vec3f(1e-4));
-    return 1.0 + (lines * 2.6 - 0.45) * sharp * share * sunny_at(p);
+    return 1.0 + (lines * 2.6 - 0.45) * sharp * share * sunny_at(p, px);
 }
 
 // The current at a place, metres a second.
@@ -295,7 +296,8 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
     let px = i.clip.xy;
     let cell = max(length(dpdx(i.rest)), length(dpdy(i.rest)));
     let behind = scene_z(px);
-    if (i.clip.z > behind) {
+    // (Past the far plane all of it has one depth, nearer than the last of what is drawn there.)
+    if (i.clip.z > behind || (behind < 1.0 && i.clip.w >= b.lens.y)) {
         discard;
     }
     let p = i.world_pos;
@@ -311,7 +313,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
     let slope = w.slope / max(w.fold, 0.35) + small.xy * b.sea.z * fine;
     var n = normalize(vec3f(-slope.x, 1.0, -slope.y));
     let rough = 0.05 + (0.06 + 0.1 * b.sea.z) * (1.0 - fine);
-    let sunny = sunny_at(p + vec3f(0.0, 0.02, 0.0));
+    let sunny = sunny_at(p + vec3f(0.0, 0.02, 0.0), px);
     let day = daylight(p, sunny);
     let take = takes(b);
     let deep_color = b.color.rgb * day * PI * 0.5;
@@ -341,7 +343,8 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
 
     // ----- what is under it -----
     let straight = scene_at(px, behind);
-    let thick = max(p.y - straight.y, 0.0);
+    // (What stands higher than this, past a crest, is as far under it as it is off.)
+    let thick = select(p.y - straight.y, distance(straight.xyz, p), straight.y > p.y);
     var under_px = px;
     if (b.look.x > 0.0) {
         // Where the bent ray meets a bottom as deep as the one straight on.
@@ -366,7 +369,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
     let floor_color = textureSampleLevel(scene_tex, edge_sampler, under_px / frame.viewport.xy, 0.0).rgb;
     var under = floor_color * comes;
     if (bottom.w > 0.5) {
-        under *= caustics(b, bottom.xyz);
+        under *= caustics(b, bottom.xyz, px);
     }
     under += deep_color * (1.0 - comes);
 
@@ -453,7 +456,7 @@ fn fs_under(i: UnderOut) -> @location(0) vec4f {
         rest = glass.xz - swell(b, rest, 0.0).by.xz * held(b, into_body(b, rest));
     }
     let top = b.at.y + swell(b, rest, 0.0).by.y;
-    if (glass.y >= top) {
+    if (glass.y >= top || (b.under.x > 0.0 && glass.y < b.at.y - b.under.x)) {
         discard;
     }
     let z = scene_z(px);
@@ -461,13 +464,17 @@ fn fs_under(i: UnderOut) -> @location(0) vec4f {
     let met = scene_at(px, min(z, surface));
     var c = textureSampleLevel(scene_tex, edge_sampler, px / frame.viewport.xy, 0.0).rgb;
     if (z < surface && met.w > 0.5) {
-        c *= caustics(b, met.xyz);
+        c *= caustics(b, met.xyz, px);
     }
     let take = takes(b);
     let comes = exp(-take * distance(met.xyz, glass));
     // Darker the farther down, and brighter toward the light.
     let way = normalize(met.xyz - glass);
-    let day = daylight(glass, 1.0) * exp(-take * 0.35 * (top - glass.y));
+    // The sun on the water round about, so a pole's shadow doesn't darken it all.
+    let up = vec3f(glass.x, top + 0.02, glass.z);
+    let sunny = (sunny_at(up, px) + sunny_at(up + vec3f(3.0, 0.0, 1.5), px) + sunny_at(up + vec3f(-2.8, 0.0, 2.0), px)
+        + sunny_at(up + vec3f(-0.5, 0.0, -3.2), px)) * 0.25;
+    let day = daylight(glass, sunny) * exp(-take * 0.35 * (top - glass.y));
     let deep = b.color.rgb * day * PI * 0.5 * (1.0 + 0.6 * way.y);
     return vec4f(c * comes + deep * (1.0 - comes), 1.0);
 }

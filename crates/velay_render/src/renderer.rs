@@ -2817,7 +2817,14 @@ impl Renderer {
                 self.shadow_drawn = [None; CASCADES];
                 self.frame_bg = None;
             }
-            if self.masks.finish(device, &gpu.queue) {
+            let masks_changed = self.masks.finish(device, &gpu.queue);
+            // (A light's missing picture lets all light through; a current's is no current.)
+            for (_, _, map) in &mut waters {
+                if self.masks.broken(*map) {
+                    *map = 0.0;
+                }
+            }
+            if masks_changed {
                 self.frame_bg = None;
                 // The frame's inputs name a mask only by its layer.
                 self.still.forget();
@@ -3161,15 +3168,18 @@ impl Renderer {
         // What water with a depth takes from the scene's shader.
         let wet_parts = features & (LeanKey::MIRRORS | LeanKey::SKY);
         if wet {
-            let multisampled = self.samples > 1;
-            let pass = match self.water.take().filter(|p| p.multisampled() == multisampled) {
+            let samples = self.samples;
+            let pass = match self.water.take().filter(|p| p.samples() == samples) {
                 Some(p) => p,
-                None => crate::water::WaterPass::new(device, &gpu.queue, HDR_FORMAT, DEPTH_FORMAT, multisampled),
+                None => crate::water::WaterPass::new(device, &gpu.queue, HDR_FORMAT, DEPTH_FORMAT, samples),
             };
             let pass = self.water.insert(pass);
             let seen = crate::water::WaterView { eye: view.eye, near: view.near, far: view.far };
-            pass.take(device, &gpu.queue, &waters, &seen, world.resource::<Time>().map_or(0.0, |t| t.elapsed));
+            pass.take(device, &gpu.queue, &waters, &seen);
             pass.prepare(device, wet_parts, &self.frame_layout, |own| water_shader(&self.kit, wet_parts, own));
+            if !self.splats.is_empty() {
+                self.splats.prepare_over_water(device);
+            }
         }
         // What the gathering pass has no use for: lights, and how the finished colour is written.
         let gathering = features
@@ -3336,7 +3346,7 @@ impl Renderer {
                 put(k, &v);
             }
             put(k, &(if glancing { env.screen_reflections } else { 0.0 }));
-            // (With the world's clock in it: water is still only while the world is.)
+            // (With their clocks in it: water is still only while the world is.)
             if let Some(water) = self.water.as_ref().filter(|_| wet) {
                 k.extend_from_slice(bytemuck::cast_slice(&water.bodies));
             }
@@ -4038,6 +4048,10 @@ impl Renderer {
             let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
             let frame_bg = self.frame_bg.as_ref().unwrap();
             water.run(device, &mut enc, wet_parts, frame_bg, hdr, &targets.depth, &self.timer);
+            // Splats leave no depth, so the water has covered those before it too.
+            if !self.splats.is_empty() {
+                water.before(device, &mut enc, hdr.1, |pass| self.splats.draw_over_water(pass));
+            }
         }
 
         // ----- the sun in the air -----

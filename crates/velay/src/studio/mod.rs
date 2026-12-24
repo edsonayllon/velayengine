@@ -215,10 +215,11 @@ fn reload_code(engine: &Engine, code: &std::sync::Mutex<CodeLoad>) -> Result<(),
     outcome
 }
 
-/// Whether a world has anything on screen: a mesh, a splat or text.
+/// Whether a world has anything on screen: a mesh, a splat, water or text.
 fn shows_something(world: &World) -> bool {
     !world.view::<MeshRenderer>().is_empty()
         || !world.view::<velay_core::Splat>().is_empty()
+        || !world.view::<velay_core::WaterBody>().is_empty()
         || !world.view::<velay_core::UiText>().is_empty()
 }
 

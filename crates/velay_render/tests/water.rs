@@ -6,7 +6,7 @@ use common::*;
 use glam::Vec3;
 use image::RgbaImage;
 use serde_json::{Value, json};
-use velay_core::{Op, Time, World, ops::apply_batch};
+use velay_core::{Op, WaterBody, World, ops::apply_batch};
 use velay_render::{Renderer, View};
 
 const W: u32 = 320;
@@ -37,7 +37,10 @@ fn flat(with: Value) -> Value {
 }
 
 fn at_time(mut w: World, seconds: f64) -> World {
-    w.insert_resource(Time { elapsed: seconds, ..Default::default() });
+    let all: Vec<_> = w.view::<WaterBody>().iter().map(|(e, _)| e).collect();
+    for e in all {
+        w.insert(e, WaterBody { clock: seconds, ..w.get::<WaterBody>(e).unwrap() });
+    }
     w
 }
 
@@ -206,7 +209,8 @@ fn a_current_carries_the_ripples_and_a_missing_picture_of_one_is_named() {
         apart(&box_(&still), &box_(&mapped))
     };
     assert!(near(left) == 0.0 && near(right) > 0.01, "{} left, {} right", near(left), near(right));
-    shot(json!({"flow_map": "nowhere/flow.png"}));
+    let missing = shot(json!({"flow_map": "nowhere/flow.png"}));
+    assert_eq!(apart(&still, &missing), 0.0, "no picture, no current");
     let errors = r.asset_errors();
     assert!(errors.iter().any(|e| e.contains("flow map") && e.contains("nowhere/flow.png")), "{errors:?}");
 }
@@ -235,5 +239,73 @@ fn it_is_drawn_among_the_other_effects() {
         w.insert(e, serde_json::from_value::<velay_core::Environment>(all).unwrap());
         r.capture(&gpu, &w, &v, W, H).unwrap().save(out_dir().join("water_effects.png")).unwrap();
         r.capture(&gpu, &pool(json!({}), 1, effects.clone()), &v, W, H).unwrap();
+    }
+}
+
+#[test]
+fn under_water_is_under_that_water_and_not_under_its_bottom() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    // A sea with waves above the camera's height, had it been there, and a pool two metres over it.
+    let v = View::look_at(Vec3::new(0.0, -1.0, 3.0), Vec3::new(0.0, -1.0, 0.0), 60.0);
+    let sea = json!([{"op": "spawn", "components": {"Transform": {"translation": [0, -3, 0]}, "WaterBody": {"size": [0, 0], "waves": {"height": 2, "sea": true}}}}]);
+    let mut shot = |with: Value, more: &Value| r.capture(&gpu, &pool(flat(with), 4, more.clone()), &v, W, H).unwrap();
+    let far = on_screen(&v, Vec3::new(-3.0, -2.0, -8.0));
+    let (dry, alone) = (shot(json!({"visible": false}), &json!([])), shot(json!({}), &json!([])));
+    assert!(apart(&dry, &alone) > 5.0);
+    let both = shot(json!({}), &sea);
+    assert!((px(&both, far)[0] - px(&alone, far)[0]).abs() < 6, "{:?} {:?}", px(&both, far), px(&alone, far));
+    // With an end to it above the camera, the camera is in a dry room.
+    let room = shot(json!({"depth": 0.5}), &json!([]));
+    assert!(px(&room, far)[0] > px(&alone, far)[0] + 20);
+}
+
+#[test]
+fn a_patched_sea_shows_while_the_world_rests() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(0.0, 3.0, 8.0), Vec3::ZERO, 50.0);
+    let sea =
+        |choppy: f32| pool(json!({"waves": {"height": 1, "length": 8, "sea": true, "choppy": choppy}}), 4, json!([]));
+    let screen = Screen::new(&gpu, W, H);
+    for _ in 0..3 {
+        screen.draw(&mut r, &gpu, &sea(0.0), &v);
+    }
+    let round = screen.read(&gpu);
+    screen.draw(&mut r, &gpu, &sea(1.0), &v);
+    assert!(apart(&round, &screen.read(&gpu)) > 0.2);
+}
+
+#[test]
+fn a_crest_before_a_cliff_is_not_a_shore() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(0.0, 0.3, 8.0), Vec3::new(0.0, 0.3, 0.0), 50.0);
+    let cliff = json!([{"op": "spawn", "components": {"Transform": {"translation": [0, 0, -60]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [300, 80, 4]}, "material": {"base_color": [0.02, 0.02, 0.02, 1]}}}}]);
+    let mut shot = |foam: f32| {
+        let water =
+            json!({"size": [0, 0], "waves": {"height": 1.5, "length": 14, "choppy": 0}, "foam": foam, "ripples": 0});
+        r.capture(&gpu, &at_time(pool(water, 4, cliff.clone()), 1.0), &v, W, H).unwrap()
+    };
+    let (none, all) = (shot(0.0), shot(1.0));
+    let whiter = none.pixels().zip(all.pixels()).filter(|(a, b)| b[0] > a[0].saturating_add(40)).count();
+    assert!(whiter < 200, "{whiter} pixels of foam on the open water");
+}
+
+#[test]
+fn what_is_drawn_after_finds_the_water_and_not_the_bottom() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = above();
+    // Bright dust under it doesn't show through it; over it, it does.
+    let dust = |y: f32| json!([{"op": "spawn", "components": {"Transform": {"translation": [-2, y, 0]}, "ParticleEmitter": {"age": 2.0, "speed": [0, 0], "lift": [0, 0], "gravity": [0, 0, 0], "radius": 0.1, "color": [5, 5, 5, 1], "color_end": [5, 5, 5, 1], "lit": false, "size": [0.3, 0.3], "soft": 0}}}]);
+    let at = on_screen(&v, Vec3::new(-2.0, 0.0, 0.0));
+    for samples in [1, 4] {
+        let none = r.capture(&gpu, &pool(flat(json!({})), samples, json!([])), &v, W, H).unwrap();
+        let under = r.capture(&gpu, &pool(flat(json!({})), samples, dust(-1.5)), &v, W, H).unwrap();
+        let over = r.capture(&gpu, &pool(flat(json!({})), samples, dust(0.3)), &v, W, H).unwrap();
+        assert!(apart(&none, &under) < 0.05, "{}", apart(&none, &under));
+        let near = (at.1 - 12..at.1 + 4).map(|y| px(&over, (at.0, y))[0] - px(&none, (at.0, y))[0]).max().unwrap();
+        assert!(near > 40, "{near}");
     }
 }

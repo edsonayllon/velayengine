@@ -32,6 +32,7 @@ pub(crate) struct GpuBody {
     grid: [f32; 4],
     sea: [f32; 4],
     lens: [f32; 4],
+    under: [f32; 4],
     waves: [[f32; 4]; 8],
     phases: [[f32; 4]; 2],
 }
@@ -40,6 +41,10 @@ struct Sized {
     size: (u32, u32),
     picture: wgpu::Texture,
     depth: wgpu::TextureView,
+    /// `depth` for the depth pipelines to read, and where only the water is (made for the first
+    /// splats before it).
+    level_group: wgpu::BindGroup,
+    only: Option<wgpu::TextureView>,
     /// For the surface, and for the view from under it (which reads the surface's depth).
     groups: [wgpu::BindGroup; 2],
 }
@@ -47,7 +52,7 @@ struct Sized {
 /// What a frame's water is drawn with, besides the scene's own bindings.
 pub(crate) struct WaterPass {
     layout: wgpu::BindGroupLayout,
-    multisampled: bool,
+    samples: u32,
     hdr: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     uniform: wgpu::Buffer,
@@ -60,6 +65,8 @@ pub(crate) struct WaterPass {
     sized: Option<Sized>,
     /// The pipelines, by the parts of the scene's shader they have.
     pipes: Vec<(u16, [wgpu::RenderPipeline; 2])>,
+    /// Lay the surface's depth over the scene's, and into a depth of its own (water_depth.wgsl).
+    levels: Option<(wgpu::BindGroupLayout, [wgpu::RenderPipeline; 2])>,
     /// This frame's, and which of them the camera may be in.
     pub bodies: Vec<GpuBody>,
     in_it: Vec<bool>,
@@ -86,13 +93,36 @@ fn sea_texture(device: &wgpu::Device, layers: u32) -> wgpu::Texture {
     })
 }
 
+/// Where a body of water lies, in the world's metres.
+struct Footprint {
+    at: Vec3,
+    /// Its x axis on the ground.
+    x: Vec2,
+    /// Half its size along its own x and z.
+    half: Vec2,
+    endless: bool,
+    /// The eye from its middle, along its own x and z.
+    eye: Vec2,
+}
+
+impl Footprint {
+    fn of(w: &WaterBody, m: &Mat4, eye: Vec3) -> Footprint {
+        let (scale, turn, at) = m.to_scale_rotation_translation();
+        let x = (turn * Vec3::X).xz().normalize_or(Vec2::X);
+        let endless = w.size[0] <= 0.0 || w.size[1] <= 0.0;
+        let half = if endless { Vec2::splat(1e9) } else { Vec2::from_array(w.size) * 0.5 * scale.abs().xz() };
+        let off = (eye - at).xz();
+        Footprint { at, x, half, endless, eye: Vec2::new(off.dot(x), off.dot(Vec2::new(-x.y, x.x))) }
+    }
+}
+
 impl WaterPass {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         hdr: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
-        multisampled: bool,
+        samples: u32,
     ) -> WaterPass {
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
         let fragment = wgpu::ShaderStages::FRAGMENT;
@@ -116,7 +146,7 @@ impl WaterPass {
                 entry(0, both, uniform),
                 entry(1, fragment, image(float, D::D2, false)),
                 entry(2, fragment, sampler),
-                entry(3, fragment, image(T::Depth, D::D2, multisampled)),
+                entry(3, fragment, image(T::Depth, D::D2, samples > 1)),
                 entry(4, both, image(float, D::D2Array, false)),
                 entry(5, both, sampler),
                 entry(6, fragment, image(T::Depth, D::D2, false)),
@@ -149,7 +179,7 @@ impl WaterPass {
         });
         WaterPass {
             layout,
-            multisampled,
+            samples,
             hdr,
             depth_format,
             uniform: device.create_buffer(&wgpu::BufferDescriptor {
@@ -165,13 +195,15 @@ impl WaterPass {
             no_depth: depth_image(device, depth_format, (1, 1)),
             sized: None,
             pipes: Vec::new(),
+            levels: None,
             bodies: Vec::new(),
             in_it: Vec::new(),
         }
     }
 
-    pub fn multisampled(&self) -> bool {
-        self.multisampled
+    /// The samples a pixel of the scenes it was made for.
+    pub fn samples(&self) -> u32 {
+        self.samples
     }
 
     /// Takes in this frame's water: each with where it stands and its `flow_map`'s layer of the
@@ -182,55 +214,44 @@ impl WaterPass {
         queue: &wgpu::Queue,
         found: &[(WaterBody, Mat4, f32)],
         view: &WaterView,
-        seconds: f64,
     ) {
         self.bodies.clear();
         self.in_it.clear();
         let mut near: Vec<(f32, usize)> = Vec::new();
         for (i, (w, m, _)) in found.iter().enumerate() {
-            let q = m.inverse().transform_point3(view.eye);
-            let half = Vec2::from_array(w.size) * 0.5;
-            let past = Vec2::new(q.x, q.z).abs() - half;
-            let endless = w.size[0] <= 0.0 || w.size[1] <= 0.0;
-            near.push((if endless { 0.0 } else { past.max(Vec2::ZERO).length() }, i));
+            let Footprint { half, eye, .. } = Footprint::of(w, m, view.eye);
+            near.push(((eye.abs() - half).max(Vec2::ZERO).length(), i));
         }
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         near.truncate(MAX_BODIES);
         let mut tiles: Vec<[Vec<[f32; 4]>; 2]> = Vec::new();
         for (_, i) in near {
             let (w, m, map) = &found[i];
-            let (scale, turn, at) = m.to_scale_rotation_translation();
-            let x = turn * Vec3::X;
-            let x = Vec2::new(x.x, x.z).normalize_or(Vec2::X);
-            let endless = w.size[0] <= 0.0 || w.size[1] <= 0.0;
-            let half = if endless { Vec2::splat(1e9) } else { Vec2::from_array(w.size) * 0.5 * scale.abs().xz() };
+            let Footprint { at, x, half, endless, eye: under } = Footprint::of(w, m, view.eye);
             let waves = &w.waves;
             let length = waves.length.max(0.1);
-            let clock = seconds * waves.speed as f64;
             // The finest cells have a sixteenth of the longest wave each, and lie round the place
             // under the eye, stepping with it a cell at a time so the waves don't shimmer.
-            let off = Vec2::new(view.eye.x - at.x, view.eye.z - at.z);
-            let under = Vec2::new(off.dot(x), off.dot(Vec2::new(-x.y, x.x)));
             let cell = (length / 16.0).max(0.02);
             let middle = (under / cell).round() * cell;
             let middle = middle.clamp(-half, half);
             let reach = (middle.abs() + half).max_element().min(HORIZON);
             let cell = cell.min(reach * 2.0 / CELLS as f32);
-            let (list, sharp) = gerstner(waves, clock);
+            let (list, sharp) = gerstner(waves, w.clock);
             let ([sea, layer, draw], high) = if waves.sea && waves.height > 0.0 {
                 let k = tiles.len();
                 if self.seas.get(k).is_none_or(|s| !s.is_of(waves)) {
                     self.seas.truncate(k);
                     self.seas.push(Sea::new(waves));
                 }
-                tiles.push(self.seas[k].at(clock));
-                ([self.seas[k].side, k as f32 * 2.0, 0.0], waves.height)
+                tiles.push(self.seas[k].at(w.clock));
+                ([self.seas[k].side, k as f32 * 2.0, waves.choppy], waves.height)
             } else {
                 ([0.0, 0.0, sharp], waves.height.max(0.0) * 0.5)
             };
             let [r, g, b] = w.color;
             self.bodies.push(GpuBody {
-                at: at.extend((seconds.rem_euclid(ROUND)) as f32).into(),
+                at: at.extend(w.clock.rem_euclid(ROUND) as f32).into(),
                 turn: [x.x, x.y, half.x, half.y],
                 color: [r, g, b, w.clarity.max(0.05)],
                 look: [w.refraction, w.foam, w.shore, w.caustics].map(|v| v.clamp(0.0, 1.0)),
@@ -238,11 +259,15 @@ impl WaterPass {
                 grid: [middle.x, middle.y, reach, cell],
                 sea: [sea, layer, w.ripples.max(0.0), draw],
                 lens: [view.near, view.far, high, length],
+                under: [w.depth.max(0.0), 0.0, 0.0, 0.0],
                 waves: list.map(|w| [w.way.x, w.way.y, w.k, w.high]),
                 phases: [0, 4].map(|i| std::array::from_fn(|j| list[i + j].phase)),
             });
             // (The near plane's corners are up to twice as far as its middle.)
-            self.in_it.push(view.eye.y < at.y + high * 1.5 + view.near * 2.0);
+            let margin = view.near * 2.0;
+            let within = (under.abs() - half).max_element() < margin;
+            let above_bottom = w.depth <= 0.0 || view.eye.y > at.y - w.depth - margin;
+            self.in_it.push(within && above_bottom && view.eye.y < at.y + high * 1.5 + margin);
         }
         self.seas.truncate(tiles.len());
         if !tiles.is_empty() {
@@ -309,11 +334,14 @@ impl WaterPass {
         frame_layout: &wgpu::BindGroupLayout,
         scene: impl FnOnce(&str) -> String,
     ) {
+        if self.levels.is_none() {
+            self.levels = Some(level_pipelines(device, self.depth_format, self.samples));
+        }
         if self.pipes.iter().any(|(p, _)| *p == parts) {
             return;
         }
         let own = include_str!("shaders/water.wgsl");
-        let own = if self.multisampled {
+        let own = if self.samples > 1 {
             own.into()
         } else {
             own.replace("texture_depth_multisampled_2d", "texture_depth_2d")
@@ -410,21 +438,58 @@ impl WaterPass {
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..CELLS * CELLS * 6, 0, 0..self.bodies.len() as u32);
         }
-        // Only one can be round the camera: the nearest of them that is.
-        let Some(k) = self.in_it.iter().position(|i| *i) else { return };
-        enc.copy_texture_to_texture(hdr.0.as_image_copy(), s.picture.as_image_copy(), whole);
+        if self.in_it.contains(&true) {
+            enc.copy_texture_to_texture(hdr.0.as_image_copy(), s.picture.as_image_copy(), whole);
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("under water"),
+                color_attachments: &[color],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.pass("water"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipes[1]);
+            pass.set_bind_group(0, frame, &[]);
+            pass.set_bind_group(1, &s.groups[1], &[]);
+            // Each finds out for every pixel whether that is in it.
+            for k in (0..self.in_it.len()).filter(|k| self.in_it[*k]) {
+                pass.draw(0..3, k as u32..k as u32 + 1);
+            }
+        }
+        // What is drawn from here on finds the water where it is, not the bottom.
+        let (_, [level, _]) = self.levels.as_ref().unwrap();
+        lay(enc, "water into the depth", depth, wgpu::LoadOp::Load, level, &s.level_group);
+    }
+
+    /// Draws with `draw`, over `hdr`, what stands before the water and left no depth of its own.
+    pub fn before(
+        &mut self,
+        device: &wgpu::Device,
+        enc: &mut wgpu::CommandEncoder,
+        hdr: &wgpu::TextureView,
+        draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
+    ) {
+        let (Some(s), Some((_, [_, only]))) = (&mut self.sized, &self.levels) else { return };
+        let depth = s.only.get_or_insert_with(|| depth_image(device, self.depth_format, s.size));
+        lay(enc, "only the water", depth, wgpu::LoadOp::Clear(0.0), only, &s.level_group);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("under water"),
-            color_attachments: &[color],
-            depth_stencil_attachment: None,
-            timestamp_writes: timer.pass("water"),
+            label: Some("before the water"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: hdr,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&pipes[1]);
-        pass.set_bind_group(0, frame, &[]);
-        pass.set_bind_group(1, &s.groups[1], &[]);
-        pass.draw(0..3, k as u32..k as u32 + 1);
+        draw(&mut pass);
     }
 
     fn targets(&self, device: &wgpu::Device, size: (u32, u32), scene_depth: &wgpu::TextureView) -> Sized {
@@ -464,8 +529,99 @@ impl WaterPass {
                 ],
             })
         });
-        Sized { size, picture, depth, groups }
+        let level_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water depth"),
+            layout: &self.levels.as_ref().unwrap().0,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) }],
+        });
+        Sized { size, picture, depth, level_group, only: None, groups }
     }
+}
+
+/// Draws one of the depth pipelines over the whole of `onto`.
+fn lay(
+    enc: &mut wgpu::CommandEncoder,
+    label: &str,
+    onto: &wgpu::TextureView,
+    load: wgpu::LoadOp<f32>,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+) {
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: onto,
+            depth_ops: Some(wgpu::Operations { load, store: wgpu::StoreOp::Store }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn level_pipelines(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    samples: u32,
+) -> (wgpu::BindGroupLayout, [wgpu::RenderPipeline; 2]) {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("water depth"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("water depth"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/water_depth.wgsl").into()),
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("water depth"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    use wgpu::CompareFunction::{Always, LessEqual};
+    let pipes = [("fs_level", LessEqual, samples), ("fs_only", Always, 1)].map(|(fs, compare, count)| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(fs),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(compare),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count, mask: !0, alpha_to_coverage_enabled: false },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(fs),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    });
+    (layout, pipes)
 }
 
 fn depth_image(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> wgpu::TextureView {

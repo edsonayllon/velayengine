@@ -214,7 +214,7 @@ mod tests {
     use super::*;
 
     fn waves() -> Waves {
-        Waves { height: 2.0, length: 30.0, heading_deg: 30.0, choppy: 0.6, speed: 1.0, sea: true }
+        Waves { height: 2.0, length: 30.0, heading_deg: 30.0, choppy: 0.6, sea: true }
     }
 
     /// The transform against the sum it stands for.
