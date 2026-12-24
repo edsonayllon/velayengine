@@ -23,6 +23,7 @@
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, GamepadId, Gilrs};
+use std::collections::BTreeMap;
 use velay_core::Input;
 
 /// A stick inside this much of its centre is at rest.
@@ -129,13 +130,11 @@ impl Pads {
         }
     }
 
-    /// Adds the pads' state to `input`.
-    pub fn apply(&mut self, input: &mut Input) {
-        let Some(g) = self.gilrs.as_mut() else { return };
+    /// Reads the pad in use: the first with anything pressed or pushed, else the first connected.
+    fn read(&mut self) -> Option<Reading> {
+        let g = self.gilrs.as_mut()?;
         // Drain events so the cached state is this frame's.
         while g.next_event().is_some() {}
-        let dead = |v: f32| if v.abs() < DEADZONE { 0.0 } else { v };
-        // The pad in use: the first with anything pressed or pushed, else the first connected.
         let mut chosen = None;
         for (id, pad) in g.gamepads() {
             let busy = pad.state().buttons().any(|(_, b)| b.is_pressed())
@@ -149,52 +148,98 @@ impl Pads {
             chosen.get_or_insert(id);
         }
         self.in_use = chosen;
-        let Some(id) = chosen else { return };
-        let pad = g.gamepad(id);
-        input.held.insert("pad_connected".into());
-        if let Some(f) = family(pad.name(), self.steam_deck) {
-            input.held.insert(f.into());
-        }
-        for (button, name) in [
-            (Button::South, "pad_a"),
-            (Button::East, "pad_b"),
-            (Button::West, "pad_x"),
-            (Button::North, "pad_y"),
-            (Button::LeftTrigger, "pad_lb"),
-            (Button::RightTrigger, "pad_rb"),
-            (Button::Select, "pad_back"),
-            (Button::Start, "pad_start"),
-            (Button::Mode, "pad_guide"),
-            (Button::LeftThumb, "pad_ls"),
-            (Button::RightThumb, "pad_rs"),
-            (Button::DPadUp, "pad_dpad_up"),
-            (Button::DPadDown, "pad_dpad_down"),
-            (Button::DPadLeft, "pad_dpad_left"),
-            (Button::DPadRight, "pad_dpad_right"),
-        ] {
-            if pad.is_pressed(button) {
-                input.held.insert(name.into());
-            }
-        }
-        // Sticks: +y down in the raw axes, as controllers (and most engines) report them.
-        let (lx, ly) = (dead(pad.value(Axis::LeftStickX)), -dead(pad.value(Axis::LeftStickY)));
-        let (rx, ry) = (dead(pad.value(Axis::RightStickX)), -dead(pad.value(Axis::RightStickY)));
+        let pad = g.gamepad(chosen?);
         let trigger = |b: Button| pad.button_data(b).map(|d| d.value()).unwrap_or(0.0).clamp(0.0, 1.0);
-        for (name, v) in [
-            ("pad_left_x", lx),
-            ("pad_left_y", ly),
-            ("pad_right_x", rx),
-            ("pad_right_y", ry),
+        let axes = [
+            ("pad_left_x", dead(pad.value(Axis::LeftStickX))),
+            // Sticks: +y down in the raw axes, as controllers (and most engines) report them.
+            ("pad_left_y", -dead(pad.value(Axis::LeftStickY))),
+            ("pad_right_x", dead(pad.value(Axis::RightStickX))),
+            ("pad_right_y", -dead(pad.value(Axis::RightStickY))),
             ("pad_lt", trigger(Button::LeftTrigger2)),
             ("pad_rt", trigger(Button::RightTrigger2)),
-        ] {
-            if v != 0.0 {
-                input.axes.insert(name.into(), v);
-            }
+        ];
+        Some(Reading {
+            family: family(pad.name(), self.steam_deck),
+            buttons: BUTTONS.iter().filter(|(b, _)| pad.is_pressed(*b)).map(|(_, n)| *n).collect(),
+            axes: axes.into_iter().filter(|(_, v)| *v != 0.0).collect(),
+        })
+    }
+
+    /// Adds the pads' state to `input`.
+    pub fn apply(&mut self, input: &mut Input) {
+        if let Some(r) = self.read() {
+            r.add_to(input);
         }
-        // The engine's own actions: movement adds to the keyboard's, and never past full tilt.
-        let dx = pad.is_pressed(Button::DPadRight) as i32 - pad.is_pressed(Button::DPadLeft) as i32;
-        let dy = pad.is_pressed(Button::DPadUp) as i32 - pad.is_pressed(Button::DPadDown) as i32;
+    }
+
+    /// Whether a pad is connected, and whether the player is doing anything with it: a host that
+    /// waits between frames looks here, as no window event says a pad's button went down.
+    pub fn state(&mut self) -> PadState {
+        match self.read() {
+            None => PadState::None,
+            Some(r) if r.buttons.is_empty() && r.axes.is_empty() => PadState::Idle,
+            Some(_) => PadState::Busy,
+        }
+    }
+}
+
+/// What [`Pads::state`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadState {
+    /// No pad is connected.
+    None,
+    /// One is, untouched.
+    Idle,
+    /// Something on it is pressed or pushed.
+    Busy,
+}
+
+fn dead(v: f32) -> f32 {
+    if v.abs() < DEADZONE { 0.0 } else { v }
+}
+
+const BUTTONS: [(Button, &str); 15] = [
+    (Button::South, "pad_a"),
+    (Button::East, "pad_b"),
+    (Button::West, "pad_x"),
+    (Button::North, "pad_y"),
+    (Button::LeftTrigger, "pad_lb"),
+    (Button::RightTrigger, "pad_rb"),
+    (Button::Select, "pad_back"),
+    (Button::Start, "pad_start"),
+    (Button::Mode, "pad_guide"),
+    (Button::LeftThumb, "pad_ls"),
+    (Button::RightThumb, "pad_rs"),
+    (Button::DPadUp, "pad_dpad_up"),
+    (Button::DPadDown, "pad_dpad_down"),
+    (Button::DPadLeft, "pad_dpad_left"),
+    (Button::DPadRight, "pad_dpad_right"),
+];
+
+/// One pad this tick, by the names games know.
+#[derive(Clone, Debug, Default)]
+struct Reading {
+    family: Option<&'static str>,
+    buttons: Vec<&'static str>,
+    /// Only those away from rest.
+    axes: BTreeMap<&'static str, f32>,
+}
+
+impl Reading {
+    /// The raw state, then the engine's own actions read from it. `velay_sim`'s `Controls` holds
+    /// the same bindings in its table; the two must agree.
+    fn add_to(&self, input: &mut Input) {
+        input.held.insert("pad_connected".into());
+        input.held.extend(self.family.iter().chain(&self.buttons).map(|n| n.to_string()));
+        input.axes.extend(self.axes.iter().map(|(n, v)| (n.to_string(), *v)));
+
+        let down = |name: &str| self.buttons.contains(&name);
+        let axis = |name: &str| self.axes.get(name).copied().unwrap_or(0.0);
+        let (lx, ly) = (axis("pad_left_x"), axis("pad_left_y"));
+        let dx = down("pad_dpad_right") as i32 - down("pad_dpad_left") as i32;
+        let dy = down("pad_dpad_up") as i32 - down("pad_dpad_down") as i32;
+        // Movement adds to the keyboard's, and never past full tilt.
         let mut add = |name: &str, v: f32| {
             if v != 0.0 {
                 let cur = input.axes.get(name).copied().unwrap_or(0.0);
@@ -203,21 +248,21 @@ impl Pads {
         };
         add("move_x", lx + dx as f32);
         add("move_y", -ly + dy as f32);
-        let mut hold = |on: bool, action: &str| {
+        for (on, action) in [
+            (dy > 0 || ly < -NAV_THRESHOLD, "ui_up"),
+            (dy < 0 || ly > NAV_THRESHOLD, "ui_down"),
+            (dx < 0 || lx < -NAV_THRESHOLD, "ui_left"),
+            (dx > 0 || lx > NAV_THRESHOLD, "ui_right"),
+            (down("pad_a"), "jump"),
+            (down("pad_a"), "confirm"),
+            (down("pad_a"), "ui_confirm"),
+            (down("pad_x"), "interact"),
+            (down("pad_ls"), "run"),
+        ] {
             if on {
                 input.held.insert(action.into());
             }
-        };
-        hold(dy > 0 || ly < -NAV_THRESHOLD, "ui_up");
-        hold(dy < 0 || ly > NAV_THRESHOLD, "ui_down");
-        hold(dx < 0 || lx < -NAV_THRESHOLD, "ui_left");
-        hold(dx > 0 || lx > NAV_THRESHOLD, "ui_right");
-        let a = pad.is_pressed(Button::South);
-        hold(a, "jump");
-        hold(a, "confirm");
-        hold(a, "ui_confirm");
-        hold(pad.is_pressed(Button::West), "interact");
-        hold(pad.is_pressed(Button::LeftThumb), "run");
+        }
     }
 }
 
@@ -229,6 +274,11 @@ thread_local! {
 /// Adds the pads' state to a tick's input (call it on the window's thread, beside the keys).
 pub fn apply(input: &mut Input) {
     PADS.with(|p| p.borrow_mut().get_or_insert_with(Pads::new).apply(input));
+}
+
+/// What the pads are doing (see [`Pads::state`]); call it on the window's thread.
+pub fn state() -> PadState {
+    PADS.with(|p| p.borrow_mut().get_or_insert_with(Pads::new).state())
 }
 
 /// Buzzes the pad in use (see [`Pads::rumble`]); call it on the window's thread.
@@ -274,6 +324,47 @@ mod tests {
         assert!(is_steam_deck("", "", "  ID=\"steamos\"  \n"));
         assert!(!is_steam_deck("", "", "NAME=\"Arch Linux\"\nID=arch\n"));
         assert!(!is_steam_deck("0", "", "ID_LIKE=steamos\n"), "only the system's own id counts");
+    }
+
+    #[test]
+    fn a_pad_plays_a_game_written_for_the_keyboard() {
+        let mut input = Input::default();
+        input.axes.insert("move_x".into(), 1.0);
+        let r = Reading {
+            family: Some("pad_family_xbox"),
+            buttons: vec!["pad_a", "pad_dpad_left"],
+            axes: [("pad_left_y", -0.75), ("pad_rt", 0.5)].into(),
+        };
+        r.add_to(&mut input);
+        for held in ["pad_connected", "pad_family_xbox", "pad_a", "jump", "confirm", "ui_confirm", "ui_up", "ui_left"] {
+            assert!(input.held(held), "{held}");
+        }
+        assert!(!input.held("interact") && !input.held("ui_right"));
+        assert_eq!((input.axis("move_x"), input.axis("move_y")), (0.0, 0.75), "against the keyboard's own");
+        assert_eq!((input.axis("pad_left_y"), input.axis("pad_rt")), (-0.75, 0.5));
+    }
+
+    /// `velay_sim`'s `Controls` tells which actions a pad accounts for by its own table: with
+    /// nothing changed, whatever a pad does must come out of it as it went in.
+    #[test]
+    fn unchanged_controls_change_nothing() {
+        let named = |name: &str| velay_sim::ControlAction { name: name.into(), ..Default::default() };
+        let mut all = velay_sim::Controls::default();
+        all.actions = all.actions();
+        all.actions.extend(["confirm", "ui_up", "ui_down", "ui_left", "ui_right", "ui_confirm"].map(named));
+        for (_, button) in BUTTONS {
+            for (axis, v) in [("pad_left_x", -0.6), ("pad_left_y", 0.7), ("pad_left_x", 0.3), ("pad_rt", 1.0)] {
+                let mut input = Input::default();
+                Reading { family: None, buttons: vec![button], axes: [(axis, v)].into() }.add_to(&mut input);
+                let mut mapped = input.clone();
+                all.map(&mut mapped);
+                assert_eq!(mapped.held, input.held, "{button} and {axis} {v}");
+                for name in ["move_x", "move_y"] {
+                    let (was, is) = (input.axis(name), mapped.axis(name));
+                    assert!((was - is).abs() < 1e-6, "{name} with {button} and {axis} {v}: {was} became {is}");
+                }
+            }
+        }
     }
 
     #[test]

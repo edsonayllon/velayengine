@@ -6134,7 +6134,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "env_logger",
- "gilrs",
  "glam 0.34.2",
  "image",
  "log",
@@ -6150,6 +6149,7 @@ dependencies = [
  "velay_forge",
  "velay_mcp",
  "velay_net",
+ "velay_pad",
  "velay_platform",
  "velay_render",
  "velay_server",
@@ -6213,6 +6213,7 @@ dependencies = [
  "velay_assets",
  "velay_core",
  "velay_net",
+ "velay_pad",
  "velay_platform",
  "velay_render",
  "velay_server",
@@ -6276,6 +6277,16 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "zip 2.6.1",
+]
+
+[[package]]
+name = "velay_pad"
+version = "0.1.0"
+dependencies = [
+ "gilrs",
+ "log",
+ "velay_core",
+ "velay_sim",
 ]
 
 [[package]]
