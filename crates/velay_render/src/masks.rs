@@ -102,7 +102,7 @@ impl LightMasks {
             let read = s.image.is_none();
             let image = s.image.get_or_insert_with(|| {
                 let read = if s.profile { read_profile(&s.path) } else { read_cookie(&s.path) };
-                let what = if s.profile { "profile" } else { "cookie" };
+                let what = if s.profile { "profile" } else { "cookie or water flow map" };
                 s.problem = read.as_ref().err().map(|e| format!("light {what}: {e:#}"));
                 read.unwrap_or_else(|_| image::RgbaImage::from_pixel(SIZE, SIZE, image::Rgba([255; 4])))
             });
@@ -118,7 +118,10 @@ impl LightMasks {
         let mut e: Vec<String> =
             self.slots.iter().filter(|s| s.used == self.frame).filter_map(|s| s.problem.clone()).collect();
         if self.over > 0 {
-            e.push(format!("{} light profiles and cookies left out: a world can show {MAX_LAYERS}", self.over));
+            e.push(format!(
+                "{} light profiles, cookies and water flow maps left out: a world can show {MAX_LAYERS}",
+                self.over
+            ));
         }
         e
     }

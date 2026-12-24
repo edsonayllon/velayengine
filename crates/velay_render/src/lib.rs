@@ -21,6 +21,7 @@ mod probes;
 mod renderer;
 mod resources;
 mod rt;
+mod sea;
 mod shadow;
 mod shafts;
 mod sky_image;
@@ -29,6 +30,7 @@ mod ssao;
 mod timing;
 mod ui;
 mod view;
+mod water;
 
 pub use gpu::Gpu;
 pub use mirrors::MirrorCube;

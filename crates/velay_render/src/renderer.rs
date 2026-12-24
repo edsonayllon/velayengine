@@ -510,6 +510,7 @@ struct Wants {
     /// The world holds an emitter, seen yet or not, or has ground mist, which is laid in the same
     /// pass.
     particles: bool,
+    water: bool,
     bloom: bool,
     painterly: bool,
 }
@@ -519,14 +520,16 @@ impl Wants {
         let (ssao, dof) = (env.ssao > 0.0, !view.depth_of_field.is_off());
         let shafts = env.light_shafts > 0.0;
         let particles = env.mist.is_some() || !world.view::<velay_core::ParticleEmitter>().is_empty();
+        let water = !world.view::<velay_core::WaterBody>().is_empty();
         Wants {
             // One sample a pixel: a calm frame lays the scene's depth back (`Still`).
-            depth: ssao || dof || shafts || particles || samples == 1,
+            depth: ssao || dof || shafts || particles || water || samples == 1,
             ssao,
             screen_reflections: env.screen_reflections > 0.0,
             shafts,
             dof,
             particles,
+            water,
             bloom: env.bloom > 0.0,
             painterly: env.painterly > 0.0,
         }
@@ -540,6 +543,7 @@ impl Wants {
             shafts: self.shafts || o.shafts,
             dof: self.dof || o.dof,
             particles: self.particles || o.particles,
+            water: self.water || o.water,
             bloom: self.bloom || o.bloom,
             painterly: self.painterly || o.painterly,
         }
@@ -1011,6 +1015,8 @@ pub struct Renderer {
     still: Still,
     /// Ground mist, made with the first frame that has any.
     mist: Option<crate::mist::MistPass>,
+    /// Water with a depth (`WaterBody`), made with the first frame that has any.
+    water: Option<crate::water::WaterPass>,
     /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
     still_on: bool,
     /// Lights the last gathered frame had no room for ([`FrameStats::lights_skipped`]).
@@ -1494,6 +1500,7 @@ impl Renderer {
             glance_covers: None,
             still: Still::default(),
             mist: None,
+            water: None,
             still_on: true,
             lights_skipped: 0,
             shadow_array,
@@ -1828,6 +1835,9 @@ impl Renderer {
         let hdr_msaa = (samples > 1).then(|| tex("hdr msaa", HDR_FORMAT, samples, tile));
         self.targets =
             Some(Targets { size: (w, h), samples, wants, finished, hdr_msaa, hdr_resolve, hdr_texture, depth });
+        if let Some(water) = &mut self.water {
+            water.forget_targets();
+        }
         // New targets hold nothing: the depth a kept frame's particles read is gone with them.
         self.still.forget();
     }
@@ -2682,6 +2692,8 @@ impl Renderer {
         // Toward the sun of a `TimeOfDay`, which isn't the world's light once it has set, and how
         // strong its moon is.
         let mut sky_sun: Option<(Vec3, f32)> = None;
+        // The water in the world, where each stands, and its current's picture among the masks.
+        let mut waters: Vec<(velay_core::WaterBody, Mat4, f32)> = Vec::new();
         {
             let transforms = world.view::<Transform>();
             let parents = world.view::<Parent>();
@@ -2698,6 +2710,13 @@ impl Renderer {
             let root = self.res.asset_root.as_deref();
             let seconds = world.resource::<Time>().map_or(0.0, |t| t.elapsed);
             self.masks.begin();
+            // (What isn't lit, flat to the eye or laid over the room shows no water.)
+            if self.debug == DebugView::Lit && !view.is_ortho() && !passthrough {
+                for (e, w) in world.view::<velay_core::WaterBody>().iter().filter(|(_, w)| w.visible) {
+                    let at = global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache);
+                    waters.push((w.clone(), at, self.masks.ask(root, &w.flow_map, false)));
+                }
+            }
             for (e, l) in lights.iter() {
                 let m = global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache);
                 let (_, rot, pos) = m.to_scale_rotation_translation();
@@ -3101,6 +3120,7 @@ impl Renderer {
         // only, for now: the sky has no direct variant yet.
         // (Splats lie over the surfaces without being any: a ray would find what is behind them.)
         let glancing = env.screen_reflections > 0.0 && self.debug == DebugView::Lit && self.splats.is_empty();
+        let wet = !waters.is_empty();
         let direct = passthrough
             && !backdrop
             && self.debug == DebugView::Lit
@@ -3113,6 +3133,7 @@ impl Renderer {
             && !(env.ssao > 0.0 && !view.is_ortho())
             && !glancing
             && !dof_on
+            && !wet
             && !asked.any()
             && particle_count == 0
             && mirror_frame.is_none()
@@ -3137,6 +3158,19 @@ impl Renderer {
             } else {
                 0
             });
+        // What water with a depth takes from the scene's shader.
+        let wet_parts = features & (LeanKey::MIRRORS | LeanKey::SKY);
+        if wet {
+            let multisampled = self.samples > 1;
+            let pass = match self.water.take().filter(|p| p.multisampled() == multisampled) {
+                Some(p) => p,
+                None => crate::water::WaterPass::new(device, &gpu.queue, HDR_FORMAT, DEPTH_FORMAT, multisampled),
+            };
+            let pass = self.water.insert(pass);
+            let seen = crate::water::WaterView { eye: view.eye, near: view.near, far: view.far };
+            pass.take(device, &gpu.queue, &waters, &seen, world.resource::<Time>().map_or(0.0, |t| t.elapsed));
+            pass.prepare(device, wet_parts, &self.frame_layout, |own| water_shader(&self.kit, wet_parts, own));
+        }
         // What the gathering pass has no use for: lights, and how the finished colour is written.
         let gathering = features
             & (LeanKey::PROBES | LeanKey::FIGURES | LeanKey::MIRRORS | LeanKey::PAINTED | LeanKey::SKY)
@@ -3302,6 +3336,10 @@ impl Renderer {
                 put(k, &v);
             }
             put(k, &(if glancing { env.screen_reflections } else { 0.0 }));
+            // (With the world's clock in it: water is still only while the world is.)
+            if let Some(water) = self.water.as_ref().filter(|_| wet) {
+                k.extend_from_slice(bytemuck::cast_slice(&water.bodies));
+            }
             for v in [dof_on, ssao_on, shafts_on, tracing, mist.is_some()] {
                 put(k, &(v as u8));
             }
@@ -3397,6 +3435,7 @@ impl Renderer {
             && !tracing
             && !ssao_on
             && !glancing
+            && !wet
             && !shafts_on
             && !passthrough
             && mirror_frame.is_some()
@@ -3756,7 +3795,14 @@ impl Renderer {
                     // storing MSAA depth isn't free).
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if ssao_on || shafts_on || dof_on || particle_count > 0 || mist.is_some() || keep_calm {
+                        store: if ssao_on
+                            || wet
+                            || shafts_on
+                            || dof_on
+                            || particle_count > 0
+                            || mist.is_some()
+                            || keep_calm
+                        {
                             wgpu::StoreOp::Store
                         } else {
                             wgpu::StoreOp::Discard
@@ -3981,6 +4027,17 @@ impl Renderer {
                 },
                 &self.timer,
             );
+        }
+
+        // ----- water with a depth -----
+        // (After the contact shadows, which are the bottom's, and before the sunlit air over it.)
+        if wet
+            && !reuse
+            && let Some(water) = &mut self.water
+        {
+            let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
+            let frame_bg = self.frame_bg.as_ref().unwrap();
+            water.run(device, &mut enc, wet_parts, frame_bg, hdr, &targets.depth, &self.timer);
         }
 
         // ----- the sun in the air -----
@@ -5183,6 +5240,12 @@ fn scene_variant(source: &str, key: LeanKey) -> String {
     text
 }
 
+/// The scene's shader with the parts in `frame`, and `own` (water.wgsl) after it.
+fn water_shader(kit: &PipelineKit, frame: u16, own: &str) -> String {
+    let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
+    format!("{}{}\n{}", kit.head, scene_variant(&format!("{}\n{own}", kit.scene_source), key), kit.rt_source)
+}
+
 /// A fingerprint of everything the shadow map of draw list `list` would be drawn from this frame
 /// with `view_proj`: its fit, and
 /// each caster's model, placement and the two instance values the shadow shader reads. `None`
@@ -5522,6 +5585,19 @@ mod variant_tests {
                 let frame = made | mirrors | on(8, LeanKey::PAINTED) | on(16, LeanKey::SKY);
                 let key = LeanKey { cut: bits & 32 != 0, maps: bits & 64 != 0, frame, ..LeanKey::ALL };
                 let text = format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key));
+                let module = naga::front::wgsl::parse_str(&text)
+                    .unwrap_or_else(|e| panic!("{key:?}: {}", e.emit_to_string(&text)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{key:?}: {e:?}"));
+            }
+        }
+        // And the water's, which comes after the scene's.
+        for (enable, tail) in &tails {
+            for frame in [0, LeanKey::MIRRORS, LeanKey::SKY, LeanKey::MIRRORS | LeanKey::SKY] {
+                let whole = format!("{scene}\n{}", include_str!("shaders/water.wgsl"));
+                let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
+                let text = format!("{enable}{common}\n{}\n{tail}", scene_variant(&whole, key));
                 let module = naga::front::wgsl::parse_str(&text)
                     .unwrap_or_else(|e| panic!("{key:?}: {}", e.emit_to_string(&text)));
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())

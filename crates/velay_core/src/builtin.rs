@@ -48,6 +48,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<Reflection>();
     w.register::<LightProbes>();
     w.register::<ReflectionProbe>();
+    w.register::<crate::water::WaterBody>();
     w.register::<Sway>();
     w.register::<CameraShake>();
     w.register::<HitStop>();
