@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 125 |
-| Partly | Some of it works; the note says what doesn't | 27 |
+| **New** | Just added | 134 |
+| Partly | Some of it works; the note says what doesn't | 26 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 76 |
+| Not yet | Not built | 68 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -18,7 +18,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| Global Illumination (GI) | Partly | Baked, by light probes. Nothing yet follows moving lights |
+| Global Illumination (GI) | Partly | Baked, by light probes; what is on the screen also throws light as it moves (`Environment.near_light`) |
 | Real-time GI | Not yet |  |
 | Baked GI | Yes | `LightProbes`, then `light.bake` |
 | Lightmaps | Not yet | Probes light still and moving things alike, more coarsely than a lightmap would |
@@ -28,13 +28,13 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Radiance Cache | Not yet |  |
 | Surfel GI | Not yet |  |
 | Voxel GI (VXGI) | Not yet |  |
-| Screen-Space GI (SSGI) | Not yet |  |
+| Screen-Space GI (SSGI) | **New** | `Environment.near_light {bounce}`: one bounce, from what the picture shows |
 | Lumen-style Hybrid GI | Not yet |  |
 | Multi-Bounce Indirect Light | Yes | `light.bake` |
 | Color Bleeding | Yes | `light.bake` |
 | Sky Light | Yes | The sky lights everything on its own |
 | Skylight Occlusion | Yes | From the probes, and close up from ambient occlusion |
-| Bent Normals | Not yet |  |
+| Bent Normals | **New** | In `near_light`: what light is left comes from the open side |
 | Spherical Harmonics (SH) Lighting | **New** | The light of a physical or photographed sky |
 | Image-Based Lighting (IBL) | Yes | Reflections of the sky or of the room (`ReflectionProbe`), blurred by roughness |
 | HDRI Environment Lighting | **New** | `Environment.hdri` (.hdr files) |
@@ -70,8 +70,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Cascade Blending | Yes |  |
 | Virtual Shadow Maps | Not yet |  |
 | PCF Soft Shadows | Yes |  |
-| PCSS (Percentage-Closer Soft Shadows) | Partly | For `rect` lights. The sun's edges are one softness |
-| Contact Shadows | Not yet |  |
+| PCSS (Percentage-Closer Soft Shadows) | **New** | For the sun with `Light.width_deg`, and for `rect` lights |
+| Contact Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
 | Screen-Space Shadows | Not yet |  |
 | Distance Field Shadows | Not yet |  |
 | Capsule Shadows | Not yet |  |
@@ -80,14 +80,14 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Shadow Bias / Slope Bias | Yes | Set by the engine |
 | Ambient Occlusion (AO) | Yes |  |
 | SSAO | Yes |  |
-| HBAO+ | Not yet | SSAO or ray-traced instead |
-| GTAO | Not yet | SSAO or ray-traced instead |
+| HBAO+ | **New** | `near_light` does the same by horizons |
+| GTAO | **New** | `Environment.near_light {occlusion, radius}`, darkening only the light from all round |
 | Ray-Traced AO (RTAO) | Yes |  |
 | Distance Field AO | Not yet |  |
 | Baked AO | Yes | The forge bakes it into a model's maps |
 | Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light; in a `ReflectionProbe` room the open sky no longer shows at all |
 | Micro-Shadowing | Not yet |  |
-| Horizon-Based Occlusion | Not yet |  |
+| Horizon-Based Occlusion | **New** | `near_light` |
 
 ## Reflections
 
@@ -164,9 +164,9 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Tileable Textures | Yes | `forge.texture` makes seamless ones |
 | Texture Bombing / Anti-Tiling | **New** | `surface.untile` |
 | Stochastic Texturing | **New** | `surface.untile` |
-| Decals | Not yet |  |
-| Deferred Decals | Not yet |  |
-| Mesh Decals | Partly | A cut-out card laid just off a surface |
+| Decals | **New** | `Decal`, on meshes, ground and roads, standing or moving |
+| Deferred Decals | Partly | The renderer is a forward one; `Decal` gives the same picture |
+| Mesh Decals | **New** | What a `Decal` is drawn as: the triangles under its box |
 | Wear & Tear / Edge Wear | **New** | `surface.wear`; forge `layers` can bake it |
 | Weathering | **New** | `surface`: `wear`, `grime`, `wet`, `cover` |
 | Grime / Dirt Masks | **New** | `surface.grime` |

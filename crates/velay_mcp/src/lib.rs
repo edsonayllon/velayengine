@@ -74,7 +74,10 @@ Outdoors: Terrain {size:[x,z], hills:[{height, breadth, rough, ridged}], erosion
 paint:[{color or texture, slope_deg, height, patches}]} (ground that draws and paints itself, no mesh needed; add Collider {} to stand on it), \
 Spline {points:[[x,y,z],..], closed, straight} (a path), Road {width, shoulder, level, lines:{}, color or texture} on a Spline's entity (laid over the ground and cut into it), \
 Scatter {area:[x,z], count, spacing, slope_deg, height, clumps, off_road, keep_out, along (a spline), every, reach} on an entity with a MeshRenderer (sets that mesh out all over the ground: woods, stones, lamps along a road; add Collider {} to make them solid), \
-FollowSpline {spline, speed, mode:loop|pingpong|once, beside} (carts, trains, camera moves). LevelInstance {level (a file), near (metres; 0 always there)} brings a file of entities into the world at its Transform and takes it out again; \
+FollowSpline {spline, speed, mode:loop|pingpong|once, beside} (carts, trains, camera moves). \
+Light close up: Environment {near_light:{}} (corners darken, colours bounce from one surface to the next, small things cast shadows where they stand), \
+Light {width_deg:0.5 to 5} on the sun (shadows soften the further they fall), \
+Decal {size:[x,z], depth, material, shape:rect|round, soft 0..1, on (an entity's name), order} (a stain, crack, poster or road mark thrown along its -Y onto what it touches; turn it 90 degrees about X for a wall that faces +Z). LevelInstance {level (a file), near (metres; 0 always there)} brings a file of entities into the world at its Transform and takes it out again; \
 level_save turns entities into such a file, level_partition cuts a wide world into squares that come and go around the camera. \
 Input a game reads: Input.held has key_a..key_z, key_0..key_9, key_space, key_enter, key_escape, key_up/down/left/right, key_shift... \
 and mouse_right, mouse_middle; the left button and touches are Input.pointers. Players change their controls with \

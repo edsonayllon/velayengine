@@ -106,6 +106,8 @@ pub(crate) struct SkinInfo {
 }
 
 pub(crate) struct GpuModel {
+    /// Told apart from whatever else had, or will have, the same id.
+    pub made: u64,
     pub vertices: wgpu::Buffer,
     pub skin_vertices: Option<wgpu::Buffer>,
     pub indices: wgpu::Buffer,
@@ -914,6 +916,7 @@ impl Resources {
         });
         let (morph, block) = morph_block(data, &parts);
         let model = GpuModel {
+            made: self.model_epoch + 1,
             vertices,
             skin_vertices,
             indices: index_buf,

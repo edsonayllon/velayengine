@@ -69,7 +69,9 @@ struct Frame {
     figures: array<Figure, MAX_FIGURES>,
     probe_min: vec4f,  // xyz the first light probe's place, w how strong they are (0 = none)
     probe_size: vec4f, // xyz the box the probes stand in, w metres between them
-    mist: vec4f,       // x the height the fog lies up to, y the metres it thins over (0 = even fog)
+    // x the height the fog lies up to, y the metres it thins over (0 = even fog); z the tangent of half
+    // the sun's width (0 = every shadow is as soft)
+    mist: vec4f,
     // A sky that is a picture: x 1 the atmosphere's, 2 a photograph (0 = the colours above), y how
     // far it is turned, z how bright the stars are, w how strongly distance fades into it
     sky_image: vec4f,
@@ -956,7 +958,57 @@ fn sample_cascade(c: u32, world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
     if (frame.viewport.w > 0.5) {
         return pcf_fast(uv, ndc.z, c);
     }
+    if (frame.mist.z > 0.0) {
+        return wide_shadow(uv, ndc.z, c, n, world_pos);
+    }
     return pcf(uv, ndc.z, c);
+}
+
+// The shadow of a sun with a width (`Light::width_deg`; `mist.z` the tangent of half of it): what
+// stands between is looked for round the point first, and the further off it is, the wider the shadow's
+// edge. The taps follow the surface, which would else shade itself.
+fn wide_shadow(uv: vec2f, z: f32, layer: u32, n: vec3f, world_pos: vec3f) -> f32 {
+    let m = frame.cascade_vp[layer];
+    let across = vec3f(m[0].x, m[1].x, m[2].x);
+    let up = vec3f(m[0].y, m[1].y, m[2].y);
+    let into = vec3f(m[0].z, m[1].z, m[2].z);
+    // Of the map, and of its depth, to the metre.
+    let to_uv = vec2f(length(across), -length(up)) * 0.5;
+    let to_z = length(into);
+    let ln = vec3f(dot(n, across) / length(across), dot(n, up) / length(up), dot(n, into) / to_z);
+    let lean = -ln.xy / min(ln.z, -0.2) * to_z;
+    let size = f32(frame.counts.y);
+    let texel = frame.cascade_texel[layer];
+    // Things up to 25 metres off, but no wider than some 60 texels.
+    let reach = clamp(frame.mist.z * 25.0, texel * 2.0, texel * 60.0);
+    let turn = 6.2831853 * fract(52.9829189 * fract(dot(world_pos.xz + world_pos.yy, vec2f(67.11056, 5.83715))));
+    var gap = 0.0;
+    var count = 0.0;
+    for (var i = 0; i < 16; i++) {
+        let a = f32(i) * 2.3999632 + turn;
+        // (Closer together toward the middle, so that a thin thing right in the way isn't missed.)
+        let o = f32(i) / 15.0 * reach * vec2f(cos(a), sin(a));
+        let at = vec2i(clamp(uv + o * to_uv, vec2f(0.0), vec2f(0.9999)) * size);
+        let past = z + dot(o, lean) - textureLoad(shadow_map, at, layer, 0);
+        if (past > texel * to_z) {
+            gap += past;
+            count += 1.0;
+        }
+    }
+    if (count == 0.0) {
+        return pcf(uv, z, layer);
+    }
+    let soft = min(frame.mist.z * gap / (count * to_z), reach);
+    if (soft < texel * 1.5) {
+        return pcf(uv, z, layer);
+    }
+    var sum = 0.0;
+    for (var i = 0; i < 32; i++) {
+        let a = f32(i) * 2.3999632 + turn;
+        let o = sqrt((f32(i) + 0.5) / 32.0) * soft * vec2f(cos(a), sin(a));
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + o * to_uv, layer, z + dot(o, lean));
+    }
+    return sum / 32.0;
 }
 
 // The sun's shadow at a point: the shadow maps times the traced share (`traced`: `rt_light().x`,
@@ -1373,6 +1425,22 @@ fn fs_main(i: VsOut) -> Gathered {
         discard;
     }
     // </if cut>
+    // <if laid>
+    // A decal covers by its alpha, less toward its edge (`figure.x`: 0 to 1 how much of the way out
+    // it fades over; round ones -1 to -2).
+    let out_from = i.uv * 2.0 - 1.0;
+    let round = inst.figure.x < 0.0;
+    let fades = select(inst.figure.x, -1.0 - inst.figure.x, round);
+    let left = 1.0 - select(max(abs(out_from.x), abs(out_from.y)), length(out_from), round);
+    // (At least over a pixel, so that a clean edge isn't a jagged one.)
+    let cover = clamp(albedo.a, 0.0, 1.0) * smoothstep(0.0, 1.0, clamp(left / max(fades, 1e-6 + max(length(uv_dx), length(uv_dy)) * 2.0), 0.0, 1.0));
+    if (cover <= 0.0) {
+        discard;
+    }
+    // </if laid>
+    // <unless laid>
+    let cover = 1.0;
+    // </unless laid>
     var base = albedo.rgb;
     if (inst.veins.a > 0.0) {
         // The point in the pattern's own space: the world, or what carries it (`PatternSpace`).
@@ -1549,7 +1617,7 @@ fn fs_main(i: VsOut) -> Gathered {
     // </if weather>
     // <if debug>
     if (debug > 0u) {
-        return debug_channel(debug, base, n, rough, metallic, occlusion, curv);
+        return vec4f(debug_channel(debug, base, n, rough, metallic, occlusion, curv).rgb, cover);
     }
     // </if debug>
     // Unlit (1) and panels (3) show their colour as it is.
@@ -1558,14 +1626,19 @@ fn fs_main(i: VsOut) -> Gathered {
         return Gathered(vec4f(0.0), vec4f(0.0), vec4f(0.0));
         // </if gather>
         // <unless gather>
-        return finish(vec4f(base + emissive, 1.0));
+        return finish(vec4f(base + emissive, cover));
         // </unless gather>
     }
     // Painted (Material::painted): the sun lights it in three flat tones, lit, halftone and
     // shade, with crisp edges; its shadow is the shade tone. Light and shade fall as shapes.
     let painted = mode_of(i.inst) > 1.5;
 
+    // <if laid>
+    let sss = 0.0;
+    // </if laid>
+    // <unless laid>
     let sss = inst.figure.x;
+    // </unless laid>
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
     let traced = rt_light(i.world_pos, n, i.clip.xy);
     var color = vec3f(0.0);
@@ -1791,7 +1864,7 @@ fn fs_main(i: VsOut) -> Gathered {
     if (fog > 0.0) {
         color = mix(frame.fog_color.rgb, color, exp(-fog * fog_to(i.world_pos)));
     }
-    return finish(vec4f(color, 1.0));
+    return finish(vec4f(color, cover));
     // </unless gather>
 }
 

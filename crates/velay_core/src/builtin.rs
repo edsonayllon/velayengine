@@ -51,6 +51,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::water::WaterBody>();
     w.register::<crate::weather::Weather>();
     w.register::<crate::Cloth>();
+    w.register::<crate::Decal>();
     w.register::<crate::Terrain>();
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
@@ -649,6 +650,12 @@ pub struct Light {
     /// second (cloud shadows: 3 to 10).
     #[serde(skip_serializing_if = "is_zero2")]
     pub cookie_drift: [f32; 2],
+    /// Directional only: how wide the light stands in the sky, in degrees. Above 0 its shadows are
+    /// sharp where a thing meets the ground and soften with the distance from what casts them: 0.5
+    /// is the real sun, 2 a hazy one, 5 to 10 a bright overcast. 0 (default) softens every shadow
+    /// alike, which costs less. It needs `Environment::soft_shadows`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub width_deg: f32,
 }
 component!(Light, "Light");
 
@@ -717,6 +724,7 @@ impl Default for Light {
             cookie: String::new(),
             cookie_size: COOKIE_SIZE,
             cookie_drift: [0.0; 2],
+            width_deg: 0.0,
         }
     }
 }
@@ -1073,6 +1081,11 @@ pub struct Environment {
     /// How far (metres) SSAO looks for occluders: the size of the contact shadows.
     #[serde(skip_serializing_if = "is_default_ssao_radius")]
     pub ssao_radius: f32,
+    /// Light worked out from what is on the screen: finer occlusion than `ssao`, light thrown from
+    /// one surface onto the next, and the small shadows shadow maps miss ([`NearLight`]). `{}` turns
+    /// it on, in place of `ssao`. None (default): off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_light: Option<NearLight>,
     /// Mixed reality: no sky, and the frame's alpha shows where nothing was drawn, so the real
     /// room (an XR headset's passthrough camera) shows behind the game. Painterly is off in this
     /// mode. Captures come back with transparent backgrounds.
@@ -1186,6 +1199,36 @@ pub struct Temporal {
 impl Default for Temporal {
     fn default() -> Self {
         Temporal { keep: 0.9 }
+    }
+}
+
+/// What surfaces near each other do to each other's light ([`Environment::near_light`]), worked out
+/// from the picture and its depth at half size.
+///
+/// Corners and the undersides of things darken only as far as their light came from all round: a sunlit
+/// or lamplit surface isn't greyed, as [`Environment::ssao`] would. What is left comes from the side
+/// that is open, and what stands in the way throws its own light: a red wall warms the floor beside
+/// it, a lit floor its ceiling. It knows only what the picture shows: what is off its edge or hidden
+/// throws nothing. Not over passthrough or a UI backdrop, and not on a planar mirror's picture.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct NearLight {
+    /// How strongly surfaces shade each other from the light all round, 0 to 1.
+    pub occlusion: f32,
+    /// How far, in metres, a surface looks for others: a fifth of the room's size suits most.
+    pub radius: f32,
+    /// How much light they throw on each other: 0 none, 1 as much as they do, more for effect.
+    pub bounce: f32,
+    /// How strong the sun's small shadows are, 0 to 1: under a cup, a door handle, a blade of grass,
+    /// where shadow maps are too coarse. For a sun that casts shadows.
+    pub contact: f32,
+    /// How long those are at most, in metres.
+    pub contact_length: f32,
+}
+
+impl Default for NearLight {
+    fn default() -> Self {
+        NearLight { occlusion: 1.0, radius: 1.5, bounce: 1.0, contact: 1.0, contact_length: 0.25 }
     }
 }
 
@@ -1592,6 +1635,7 @@ impl Default for Environment {
             grade: Grade::default(),
             ssao: 0.0,
             ssao_radius: 0.5,
+            near_light: None,
             passthrough: false,
             ray_tracing: RayTracing::default(),
             render_scale: 1.0,
