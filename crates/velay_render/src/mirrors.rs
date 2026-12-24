@@ -216,7 +216,14 @@ impl Renderer {
         }
         let dust: Vec<EntityId> = world.view::<ParticleEmitter>().iter().map(|(e, _)| e).collect();
         for e in dust {
+            if velay_core::throws_solids(&world, e) {
+                world.remove::<MeshRenderer>(e);
+            }
             world.remove::<ParticleEmitter>(e);
+        }
+        let trails: Vec<EntityId> = world.view::<velay_core::Trail>().iter().map(|(e, _)| e).collect();
+        for e in trails {
+            world.remove::<velay_core::Trail>(e);
         }
         // (Nor today's weather.)
         let weathers: Vec<EntityId> = world.view::<velay_core::Weather>().iter().map(|(e, _)| e).collect();

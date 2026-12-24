@@ -551,7 +551,12 @@ impl Scene {
         let cards = world.view::<velay_core::Impostor>();
         for (e, r) in world.view::<MeshRenderer>().iter().chain(bare.iter().map(|(e, r)| (*e, r))) {
             let m = &r.material;
-            if !r.visible || m.shadow_catcher > 0.0 || m.silhouette.is_some() || skip(e) {
+            if !r.visible
+                || m.shadow_catcher > 0.0
+                || m.silhouette.is_some()
+                || skip(e)
+                || velay_core::throws_solids(world, e)
+            {
                 continue;
             }
             // Light goes through glass, as it does in the picture; of a thing's versions the one seen from

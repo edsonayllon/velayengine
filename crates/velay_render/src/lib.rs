@@ -8,6 +8,7 @@ mod cull;
 mod decals;
 mod dof;
 mod film;
+mod flight;
 mod fog;
 mod gas;
 mod glance;

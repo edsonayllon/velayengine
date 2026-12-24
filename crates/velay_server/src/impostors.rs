@@ -327,6 +327,9 @@ fn extent(world: &World, root: Option<&std::path::Path>) -> Option<(Vec3, Vec3)>
         }
     }
     for (e, r) in world.view::<MeshRenderer>().iter().filter(|(_, r)| r.visible) {
+        if velay_core::throws_solids(world, e) {
+            continue;
+        }
         if let Some(g) = world.get::<MeshGeometry>(e).filter(|g| !g.positions.is_empty()) {
             take(e, &g.positions);
             continue;

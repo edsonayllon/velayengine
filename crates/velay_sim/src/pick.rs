@@ -173,7 +173,11 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
     bare.dedup();
     let plain = MeshRenderer::default();
     for (e, r) in renderers.iter().chain(bare.into_iter().map(|e| (e, &plain))) {
-        if !r.visible || r.material.shadow_catcher > 0.0 || world.has::<velay_core::NoPick>(e) {
+        if !r.visible
+            || r.material.shadow_catcher > 0.0
+            || world.has::<velay_core::NoPick>(e)
+            || velay_core::throws_solids(world, e)
+        {
             continue;
         }
         let whole = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);

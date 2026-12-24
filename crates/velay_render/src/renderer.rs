@@ -239,7 +239,7 @@ pub struct FrameStats {
     pub traced_instances: u32,
     /// Gaussian splats drawn (in front of the camera, across all clouds).
     pub splats: u32,
-    /// Particle cards drawn (every slot of every visible `ParticleEmitter`).
+    /// Particle cards drawn (every slot of every visible `ParticleEmitter`), and one for each `Trail`'s ribbon.
     pub particles: u32,
     /// Quads and draw calls of the screen UI (panels, pictures, glyphs).
     pub ui_quads: u32,
@@ -455,6 +455,8 @@ struct Draw {
 /// Per-frame working memory, kept between frames so steady-state rendering doesn't allocate.
 #[derive(Default)]
 struct Scratch {
+    /// Where particles are born on the things that give them off.
+    births: crate::particles::Births,
     buckets: Vec<Bucket>,
     bucket_of: FxHashMap<(u32, u16, u32, u8), u32>,
     finer: Finer,
@@ -601,6 +603,7 @@ impl Wants {
         let shafts = env.light_shafts > 0.0;
         let particles = env.mist.is_some()
             || !world.view::<velay_core::ParticleEmitter>().is_empty()
+            || !world.view::<velay_core::Trail>().is_empty()
             || !world.view::<velay_core::Smoke>().is_empty();
         let water = !world.view::<velay_core::WaterBody>().is_empty();
         let clear = |r: &MeshRenderer| r.material.surface.as_ref().is_some_and(|f| f.glass.is_some());
@@ -2066,6 +2069,9 @@ impl Renderer {
             named.extend(d.material.texture.clone());
             named.extend(d.material.surface.as_ref().and_then(|s| Some(s.relief.as_ref()?.map.clone())));
         }
+        for (_, p) in world.view::<velay_core::ParticleEmitter>().iter() {
+            named.extend(p.picture.as_ref().map(|p| Resources::sprite_slot(&p.texture)));
+        }
         named.extend(world.view::<velay_core::Sprite>().iter().map(|(_, s)| Resources::sprite_slot(&s.texture)));
         self.res.free_unnamed(keep, |key| named.contains(key));
     }
@@ -2313,6 +2319,8 @@ impl Renderer {
         s.lands.begin();
         s.settled.begin();
         let scatters = world.view::<velay_core::Scatter>();
+        let emitters = world.view::<velay_core::ParticleEmitter>();
+        s.births.sweep();
         let any_land = !bare.is_empty()
             || !world.view::<velay_core::Terrain>().is_empty()
             || !world.view::<velay_core::Road>().is_empty()
@@ -2359,7 +2367,17 @@ impl Renderer {
             // (A mesh shaped by a height map comes the same way, and is a thing like any other.)
             let on_land = land.is_some() && (world.has::<velay_core::Terrain>(e) || world.has::<velay_core::Road>(e));
             let scatter = if scatters.is_empty() { None } else { scatters.get(e) };
-            let places = scatter.and_then(|_| velay_core::scattered(world, e));
+            // (Or each particle of an emitter whose particles it is: these are places in the world.)
+            let thrown = if emitters.is_empty() { None } else { emitters.get(e).filter(|p| p.solid) };
+            let places = match thrown {
+                Some(p) => {
+                    let mut at = |e| global_matrix(e, &transforms, &parents, &mut s.parent_cache);
+                    let own = at(e);
+                    let surface = s.births.of(world, p, res, at);
+                    Some(std::sync::Arc::new(crate::particles::solids(p, own, surface.as_ref())))
+                }
+                None => scatter.and_then(|_| velay_core::scattered(world, e)),
+            };
             let mut nth = 0;
             for piece in 0..land.as_ref().map_or(1, |l| l.len()) {
                 // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
@@ -2570,7 +2588,7 @@ impl Renderer {
                     && r.material.alpha_cutoff <= 0.0
                     && model.parts[..model.full_parts].iter().all(|p| p.material.alpha_cutoff <= 0.0);
                 let stiff = model.skin.is_none() && morph_header == 0 && !cloths.contains(e) && !sways.contains(e);
-                if decals && solid && stiff && scatter.is_none() && faces.is_none() {
+                if decals && solid && stiff && places.is_none() && faces.is_none() {
                     let scale = Mat3::from_mat4(world_m);
                     let scale = scale.x_axis.length().max(scale.y_axis.length()).max(scale.z_axis.length());
                     met.push(crate::decals::Met {
@@ -2586,7 +2604,11 @@ impl Renderer {
                 // How fine its pictures are seen where it is nearest: pixels to a metre, and to one of its own.
                 let (mut to_metre, mut to_own, mut in_view) = (0.0f32, 0.0f32, false);
                 for (which, place) in places.as_ref().map_or(&one[..], |p| &p[..]).iter().enumerate() {
-                    let mut world_m = whole * *place;
+                    if *place == Mat4::ZERO {
+                        nth += model.full_parts as u32;
+                        continue;
+                    }
+                    let mut world_m = if thrown.is_some() { *place } else { whole * *place };
                     let mut shown = shown;
                     if let Some(r) = scattered {
                         shown = shown.and(r.at(viewer.distance(world_m.w_axis.truncate())));
@@ -3955,15 +3977,29 @@ impl Renderer {
         let particle_count = if self.debug == DebugView::Lit {
             let transforms = world.view::<Transform>();
             let parents = world.view::<Parent>();
-            let emitters: Vec<(Mat4, velay_core::ParticleEmitter)> = world
-                .view::<velay_core::ParticleEmitter>()
-                .iter()
-                .filter(|(_, p)| p.visible)
-                .map(|(e, p)| (global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache), p.clone()))
+            let s = &mut self.scratch;
+            let mut emitters = Vec::new();
+            // (Those that are solid things have been drawn with the scene.)
+            for (e, p) in world.view::<velay_core::ParticleEmitter>().iter().filter(|(_, p)| p.visible && !p.solid) {
+                let mut at = |e| global_matrix(e, &transforms, &parents, &mut s.parent_cache);
+                let model = at(e);
+                let surface = s.births.of(world, p, &self.res, at);
+                let picture = p.picture.as_ref().filter(|p| !p.texture.is_empty()).map(|p| {
+                    let id = self.res.sprite_texture_for(device, &gpu.queue, &p.texture);
+                    self.res.texture(id).view.clone()
+                });
+                emitters.push(crate::particles::Cloud { model, p: p.clone(), picture, surface });
+            }
+            let trails: Vec<(Vec3, velay_core::Trail)> = (world.view::<velay_core::Trail>().iter())
+                .filter(|(_, t)| t.visible && t.points.len() > 1)
+                .map(|(e, t)| {
+                    let at = global_matrix(e, &transforms, &parents, &mut s.parent_cache);
+                    (at.w_axis.truncate(), t.clone())
+                })
                 .collect();
             self.particles.as_mut().map_or(0, |particles| {
                 particles.prepare(
-                    &gpu.queue,
+                    (device, &gpu.queue),
                     &crate::particles::ParticleFrame {
                         view_proj,
                         eye: view.eye,
@@ -3989,6 +4025,7 @@ impl Renderer {
                         },
                     },
                     &emitters,
+                    &trails,
                 )
             })
         } else {
@@ -7050,7 +7087,8 @@ pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
     let mut shown: Vec<(EntityId, MeshSource)> = renderers.iter().map(|(e, r)| (e, r.mesh.clone())).collect();
     let bare = cloths.entities().iter().filter(|e| !renderers.contains(**e));
     shown.extend(bare.map(|e| (*e, MeshRenderer::default().mesh)));
-    for (e, mesh) in shown {
+    // (What an emitter throws is nowhere in particular.)
+    for (e, mesh) in shown.into_iter().filter(|(e, _)| !velay_core::throws_solids(world, *e)) {
         let own = built.get(e).filter(|g| !g.positions.is_empty()).map(|g| {
             (g.positions.iter().map(|p| Vec3::from_array(*p)))
                 .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(a, b), p| (a.min(p), b.max(p)))
