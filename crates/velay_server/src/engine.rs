@@ -818,6 +818,7 @@ impl Engine {
             "sim.step" => self.sim_step(p),
             "view.capture" => self.capture(p),
             "lang.check" => self.lang_check(p),
+            "view.trace" => self.trace(p),
             "view.inspect" => self.inspect(p),
             "device.recording" => self.recording(p),
             "ui.agent" => self.agent_state(p),
@@ -1805,6 +1806,74 @@ impl Engine {
             "encode_ms": round3(t1.elapsed().as_secs_f64() * 1000.0),
             "total_ms": round3(t0.elapsed().as_secs_f64() * 1000.0), "stats": serde_json::to_value(stats)?,
         }))
+    }
+
+    /// `view.trace`: the true picture of a scene, worked out path by path, and how the game's own compares.
+    fn trace(&self, p: Value) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(default)]
+        struct Asked {
+            samples: u32,
+            bounces: u32,
+            clean: bool,
+            seconds: f32,
+            beside: bool,
+        }
+        impl Default for Asked {
+            fn default() -> Self {
+                let s = velay_render::TraceSettings::default();
+                Asked { samples: s.samples, bounces: s.bounces, clean: s.clean, seconds: 45.0, beside: true }
+            }
+        }
+        let asked: Asked = serde_json::from_value(p.clone())?;
+        let t: Target = serde_json::from_value(p.clone())?;
+        let (specs, width, height) = Self::capture_params(&p, 640, 360)?;
+        anyhow::ensure!(specs.len() <= 1, "view.trace takes one camera at a time, not {}", specs.len());
+        let mut world = self.scene(&t, &specs)?;
+        if p.get("ui").and_then(Value::as_bool) == Some(false) {
+            velay_ui::strip_screen_ui(&mut world);
+        }
+        let view = *Self::views(&world, &specs)?.first().context("no camera to look from")?;
+        let gpu = self.gpu()?;
+        let settings = velay_render::TraceSettings {
+            samples: asked.samples,
+            bounces: asked.bounces,
+            clean: asked.clean,
+            seconds: if asked.seconds.is_finite() { asked.seconds.max(0.0) } else { 0.0 },
+        };
+        let t0 = Instant::now();
+        let root = self.project.as_ref().map(|p| p.root.clone());
+        let traced = velay_render::trace(&world, root.as_deref(), &view, (width, height), settings)?;
+        let took = t0.elapsed().as_secs_f64();
+        let name = |e: &velay_core::EntityId| world.name(*e).map_or_else(|| json!(e.0), |n| json!(n));
+        let simplified: Vec<Value> = traced.simplified.iter().map(name).collect();
+        let samples = traced.samples;
+        let quick = if asked.beside { Some(gpu.render(world.clone(), vec![view], width, height)?) } else { None };
+        let img = gpu.over(world, view, traced)?;
+        let mean = |i: &image::RgbaImage| {
+            let sum: f64 = i.pixels().map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64).sum();
+            sum / (255.0 * (i.width() * i.height()) as f64)
+        };
+        let meta = json!({"what": "traced", "eye": view.eye.to_array(), "brightness": round3(mean(&img))});
+        let mut images = vec![image_json(&png(&img)?, meta)];
+        let mut out = json!({
+            "width": width, "height": height, "target": t.label(), "samples": samples, "trace_s": round3(took),
+            "simplified": simplified,
+        });
+        if samples < asked.samples.min(4096) {
+            out["stopped_early"] =
+                json!(format!("after {} s; raise seconds for all {} samples", asked.seconds, asked.samples));
+        }
+        if let Some((own, _)) = quick.and_then(|q| q.images.into_iter().next()) {
+            let off: f64 = (own.as_raw().iter().zip(img.as_raw())).map(|(a, b)| a.abs_diff(*b) as f64).sum();
+            out["differs_by"] = json!(round3(off / (255.0 * 3.0 * (width * height) as f64)));
+            images.push(image_json(
+                &png(&own)?,
+                json!({"what": "as the game draws it", "brightness": round3(mean(&own))}),
+            ));
+        }
+        out["images"] = json!(images);
+        Ok(out)
     }
 
     /// `perf.frames`: what a frame of the target costs the GPU, measured over a run of frames

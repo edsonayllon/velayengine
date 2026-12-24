@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 167 |
-| Partly | Some of it works; the note says what doesn't | 18 |
+| **New** | Just added | 168 |
+| Partly | Some of it works; the note says what doesn't | 25 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 43 |
+| Not yet | Not built | 35 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -53,7 +53,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Light Portals | Not yet |  |
 | Clustered Forward / Deferred Lighting | **New** | Up to 1024 lamps, found by cells of space; the 24 that matter most may cast shadows |
 | Tiled Lighting | **New** | The same cells, of the world rather than of the picture |
-| Many-Light Sampling | Not yet |  |
+| Many-Light Sampling | Partly | `view.trace` asks a few of many lamps, by how much each would give; a running game lights by all that reach a thing |
 | ReSTIR | Not yet |  |
 | MegaLights-style Stochastic Lighting | Not yet |  |
 | Light Leaking Prevention | Partly | Probes inside walls are left out, and `live_light` reads none it cannot see; walls far thinner than `spacing` / 8 may still let a trace by |
@@ -99,7 +99,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Reflection Captures | **New** | The same: `reflection.bake` looks around from the probe |
 | Box-Projected / Parallax-Corrected Cubemaps | **New** | Every `ReflectionProbe`, by its `size` |
 | Planar Reflections | Yes | `Reflection` |
-| Ray-Traced Reflections | Not yet |  |
+| Ray-Traced Reflections | Partly | In `view.trace` stills; a running game has `screen_reflections` and baked rooms |
 | Hybrid Reflections (SSR + RT Fallback) | Partly | Screen reflections fall back to the baked room, then the sky; no traced ones |
 | Stochastic SSR | Not yet |  |
 | Glossy Reflections | **New** | Of the sky, `rect` lights, baked rooms and what is on the screen |
@@ -115,17 +115,17 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Ray Queries / Inline Ray Tracing | Yes |  |
 | BVH (Bounding Volume Hierarchy) | Yes | Built by the driver |
 | TLAS / BLAS | Yes |  |
-| RT Global Illumination (RTGI) | Not yet |  |
-| RT Reflections | Not yet |  |
+| RT Global Illumination (RTGI) | Partly | In `view.trace` stills; a running game has `live_light`, which goes through blocks |
+| RT Reflections | Partly | In `view.trace` stills; a running game has `screen_reflections` and baked rooms |
 | RT Shadows | Yes |  |
-| RT Translucency | Not yet |  |
-| RT Caustics | Not yet |  |
-| Path Tracing | Not yet |  |
+| RT Translucency | Partly | In `view.trace` stills: glass that bends and tints, frosted or clear |
+| RT Caustics | Partly | In `view.trace` stills, from things that glow and the sky; the sun and lamps go straight through glass |
+| Path Tracing | **New** | `view.trace`: a still worked out path by path, beside the game's own; not for a running game |
 | Denoising | Yes | A spatial filter over ray-traced shadow and occlusion |
-| SVGF / Temporal Denoiser | Not yet |  |
+| SVGF / Temporal Denoiser | Partly | `view.trace` cleans its stills with SVGF's filter over neighbours; nothing is carried over between frames |
 | NRD-style Denoising | Not yet |  |
 | Importance Sampling | Yes | In the sky's blurred reflections |
-| Blue Noise Sampling | Partly | Interleaved gradient noise, a close stand-in |
+| Blue Noise Sampling | Partly | Interleaved gradient noise, a close stand-in; `view.trace` uses Halton points shifted by the pixel |
 
 ## Materials & Surfaces
 

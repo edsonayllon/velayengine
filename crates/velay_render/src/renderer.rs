@@ -1243,6 +1243,8 @@ pub struct Renderer {
     /// The baked reflections in use (`ReflectionProbe`).
     pub(crate) mirrors: crate::mirrors::Mirrors,
     /// The lit scene of a still view, kept for the frames that would draw it again.
+    /// A picture to lay over the scene (`capture_over`).
+    over: Option<crate::over::Over>,
     still: Still,
     /// Ground mist, made with the first frame that has any.
     mist: Option<crate::mist::MistPass>,
@@ -1799,6 +1801,7 @@ impl Renderer {
             mirrors: crate::mirrors::Mirrors::new(device, cube_arrays),
             glance: None,
             glance_covers: None,
+            over: None,
             still: Still::default(),
             mist: None,
             weather: None,
@@ -5276,6 +5279,11 @@ impl Renderer {
             near.run(device, &gpu.queue, &mut enc, near_parts, frame_bg, hdr, &targets.depth, &uniform, &self.timer);
         }
 
+        // ----- a picture made elsewhere -----
+        if let Some(over) = &self.over {
+            over.draw(&mut enc, &targets.hdr_resolve);
+        }
+
         // ----- the weather in the sky -----
         // (Before water, which mirrors it.)
         let under_water = wet && self.water.as_ref().is_some_and(|w| w.holds_eye());
@@ -5373,7 +5381,7 @@ impl Renderer {
         }
 
         // ----- clear things, over all that shows through them -----
-        if s.glass && !reuse {
+        if s.glass && !reuse && self.over.is_none() {
             let (kit, layout) = (&self.lean, &self.glass_layout);
             let fog = self.fog.as_ref().filter(|_| glass_fogged && !under_water).and_then(|f| f.before());
             let glass = self.glass.get_or_insert_with(|| crate::glass::GlassPass::new(device, HDR_FORMAT, layout));
@@ -6048,6 +6056,27 @@ impl Renderer {
             }
             None => self.finish_timing(device),
         }
+        image
+    }
+
+    /// As [`Renderer::capture`], with a traced picture of the same view ([`crate::trace()`]) in place of every
+    /// surface its paths could meet. What they can't is drawn as ever: the sky, particles, splats, water,
+    /// weather, panels, the interface, and the look of the lens over all of it.
+    pub fn capture_over(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        view: &View,
+        width: u32,
+        height: u32,
+        traced: &crate::Traced,
+    ) -> Result<image::RgbaImage> {
+        // A pixel that shows something no path could meet keeps it.
+        let ids = self.capture_ids(gpu, world, view, traced.width, traced.height, None)?;
+        let keep = |i: usize| ids.ids[i] != 0 && !traced.met.contains(&ids.ids[i]);
+        self.over = Some(crate::over::Over::new(gpu, HDR_FORMAT, traced, keep));
+        let image = self.capture(gpu, world, view, width, height);
+        self.over = None;
         image
     }
 
