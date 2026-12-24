@@ -67,7 +67,7 @@ pub(crate) struct PartMaterial {
 }
 
 /// The four maps a lit surface reads, by texture id: base colour, normal, ORM and emissive.
-pub(crate) type Maps = [u32; 4];
+pub(crate) type Maps = [u32; 5];
 
 pub(crate) struct GpuPart {
     pub first_index: u32,
@@ -294,6 +294,7 @@ impl Resources {
                 tex_entry(2),
                 tex_entry(3),
                 tex_entry(4),
+                tex_entry(5),
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -393,7 +394,7 @@ impl Resources {
         let flat = image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255]));
         let id = r.upload_texture(device, queue, &flat, true);
         debug_assert_eq!(id, FLAT_NORMAL);
-        let id = r.material_set(device, [WHITE, FLAT_NORMAL, WHITE, WHITE]);
+        let id = r.material_set(device, [WHITE, FLAT_NORMAL, WHITE, WHITE, WHITE]);
         debug_assert_eq!(id, DEFAULT_SET);
         r
     }
@@ -406,6 +407,11 @@ impl Resources {
             .get(set as usize)
             .and_then(|s| s.as_ref())
             .is_none_or(|(maps, _)| maps[1] != FLAT_NORMAL || maps[2] != WHITE || maps[3] != WHITE)
+    }
+
+    /// The textures of a material set.
+    pub fn set_maps(&self, set: u32) -> Maps {
+        self.sets.get(set as usize).and_then(|s| s.as_ref()).map_or([WHITE, FLAT_NORMAL, WHITE, WHITE, WHITE], |s| s.0)
     }
 
     /// The bind group id for a combination of maps, created on first use. Sets are dropped when
@@ -424,6 +430,7 @@ impl Resources {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view(maps[1])) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(maps[2])) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(maps[3])) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(maps[4])) },
             ],
         });
         let id = match self.free_sets.pop() {
@@ -817,7 +824,7 @@ impl Resources {
                 (tex(a.texture, WHITE), tex(a.orm_texture, WHITE), tex(a.emissive_texture, WHITE));
             // A normal map is only usable with tangents to read it by.
             let normal = if has_tangents { tex(a.normal_texture, FLAT_NORMAL) } else { FLAT_NORMAL };
-            let set = self.material_set(device, [texture, normal, orm, emissive_map]);
+            let set = self.material_set(device, [texture, normal, orm, emissive_map, WHITE]);
             parts.push(GpuPart {
                 first_index,
                 index_count: m.indices.len() as u32,

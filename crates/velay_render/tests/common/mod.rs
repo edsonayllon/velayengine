@@ -298,3 +298,43 @@ pub fn world_of(ops: Value) -> velay_core::World {
     velay_core::ops::apply_batch(&mut w, &ops).unwrap();
     w
 }
+
+/// A cube with rounded edges, as real things have: `half` its size, `round` the edges' radius.
+pub fn rounded_box_glb(half: f32, round: f32) -> Vec<u8> {
+    let (mut p, mut n, mut idx) = (Vec::new(), Vec::new(), Vec::new());
+    // Grid lines crowd at the edges, where the shape turns.
+    let turn = |k: usize| (k as f32 / 6.0 * std::f32::consts::FRAC_PI_4).tan();
+    let mut lines: Vec<f32> = (0..=6).map(|k| -half + round - round * turn(6 - k)).collect();
+    lines.extend((0..=6).map(|k| half - round + round * turn(k)));
+    let across = lines.len() as u32;
+    for (out, right) in
+        [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)].iter().flat_map(|&(o, r)| [(o, r), (-o, r)])
+    {
+        let up = out.cross(right);
+        let base = (p.len() / 3) as u32;
+        for &v in &lines {
+            for &u in &lines {
+                let flat = out * half + right * u + up * v;
+                let core = flat.clamp(Vec3::splat(round - half), Vec3::splat(half - round));
+                let normal = (flat - core).normalize();
+                p.extend((core + normal * round).to_array());
+                n.extend(normal.to_array());
+            }
+        }
+        for r in 0..across - 1 {
+            for c in 0..across - 1 {
+                let a = base + r * across + c;
+                idx.extend([a, a + 1, a + across + 1, a, a + across + 1, a + across]);
+            }
+        }
+    }
+    let mut g = Glb::default();
+    let (pos, nrm, ind) = (g.f32s(&p, "VEC3", 3, true), g.f32s(&n, "VEC3", 3, false), g.u32s(&idx));
+    g.finish(json!({
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": pos, "NORMAL": nrm}, "indices": ind, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [0.25, 0.32, 0.2, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.7}}],
+    }))
+}

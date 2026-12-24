@@ -98,6 +98,8 @@ const ENV_LEVELS: f32 = 6.0;
 @group(1) @binding(3) var orm_tex: texture_2d<f32>;      // R occlusion, G roughness, B metallic
 @group(1) @binding(4) var emissive_tex: texture_2d<f32>; // sRGB, times the emissive factor
 
+@group(1) @binding(5) var height_tex: texture_2d<f32>;   // bumps (`Surface::relief`), as sRGB
+
 struct VsOut {
     @builtin(position) clip: vec4f,
     @location(0) world_pos: vec3f,
@@ -296,7 +298,178 @@ fn f_schlick(f0: vec3f, vh: f32) -> vec3f {
     return f0 + (1.0 - f0) * (m2 * m2 * m);
 }
 
+// <if surface>
+// ----- finer materials (`Material::surface`) -----
+
+// What this pixel's surface is made of beyond colour, roughness and metal, once `finer` has
+// worked it out: read by `brdf` and the ambient light.
+struct Finer {
+    coat: f32,
+    coat_rough: f32,
+    coat_n: vec3f,     // the lacquer lies smooth over the bumps
+    film: f32,
+    film_nm: f32,
+    sheen: vec3f,
+    sheen_rough: f32,
+    stretch: f32,      // of highlights, across the grain
+    grain: vec3f,      // along the brushing
+    translucent: vec3f,
+    keep: vec3f,       // what rough metal would lose of light that bounces about in it
+    dielectric: f32,   // how much a surface that isn't metal reflects, seen square on
+}
+var<private> made: Finer;
+
+// How a thin film `nm` thick tints what it reflects, seen at the cosine `c`: the light off its
+// top meets the light off its bottom, and colour by colour they add up or cancel.
+fn film_tint(c: f32, nm: f32) -> vec3f {
+    let inside = sqrt(1.0 - (1.0 - c * c) / (1.33 * 1.33));
+    let path = 2.0 * 1.33 * nm * inside;
+    // (Half a wave lost at the top.) Each colour is a band, so a thick film pales.
+    let turn = 2.0 * PI * path / vec3f(620.0, 540.0, 455.0);
+    return 0.5 - 0.5 * cos(turn) * exp(-path * vec3f(1.1e-4, 1.4e-4, 1.8e-4));
+}
+
+fn finer_f0(f0: vec3f, c: f32) -> vec3f {
+    if (made.film <= 0.0) {
+        return f0;
+    }
+    return mix(f0, film_tint(c, made.film_nm) * max(f0 * 1.6, vec3f(0.35)), made.film);
+}
+
+fn d_sheen(nh: f32, rough: f32) -> f32 {
+    let inv = 1.0 / max(rough * rough, 0.005);
+    return (2.0 + inv) * pow(max(1.0 - nh * nh, 0.0078), inv * 0.5) / (2.0 * PI);
+}
+
+// `brdf` for a finer material: the lacquer on top, the sheen under it, then the rest.
+fn finer_brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+    let h = normalize(v + l);
+    let vh = max(dot(v, h), 0.0);
+    let nl_raw = dot(n, l);
+    let nl = max(nl_raw, 0.0);
+    let nv = max(dot(n, v), 1e-4);
+    let nh = max(dot(n, h), 0.0);
+    var sum = vec3f(0.0);
+    if (nl > 0.0) {
+        let a = max(rough * rough, 0.002);
+        let f = f_schlick(finer_f0(mix(vec3f(made.dielectric), base, metallic), vh), vh);
+        var lobe: f32;
+        if (made.stretch != 0.0) {
+            // Burley's stretched GGX: long across the grain, short along it.
+            let along = max(a * (1.0 - made.stretch), 0.002);
+            let across = max(a * (1.0 + made.stretch), 0.002);
+            let side = cross(n, made.grain);
+            let hs = vec3f(dot(made.grain, h) / along, dot(side, h) / across, nh);
+            let d = dot(hs, hs);
+            let vs = length(vec3f(along * dot(made.grain, v), across * dot(side, v), nv));
+            let ls = length(vec3f(along * dot(made.grain, l), across * dot(side, l), nl));
+            lobe = 1.0 / (PI * along * across * d * d) * 0.5 / max(nl * vs + nv * ls, 1e-5);
+        } else {
+            lobe = d_ggx(nh, a) * v_smith(nv, nl, a);
+        }
+        let kd = (1.0 - f) * (1.0 - metallic);
+        sum = (kd * base / PI + lobe * f * made.keep) * nl;
+        let sheen_most = max(made.sheen.r, max(made.sheen.g, made.sheen.b));
+        if (sheen_most > 0.0) {
+            let cloth = d_sheen(nh, made.sheen_rough) * 0.25 / max(nl + nv - nl * nv, 1e-3);
+            sum = sum * (1.0 - 0.157 * sheen_most) + made.sheen * cloth * nl;
+        }
+    }
+    if (made.coat > 0.0) {
+        let cnl = max(dot(made.coat_n, l), 0.0);
+        let a = max(made.coat_rough * made.coat_rough, 0.002);
+        let f = f_schlick(vec3f(0.04), vh).x * made.coat;
+        let lobe = d_ggx(max(dot(made.coat_n, h), 0.0), a) * v_smith(max(dot(made.coat_n, v), 1e-4), max(cnl, 1e-4), a);
+        sum = sum * (1.0 - f) + f * lobe * cnl;
+    }
+    return sum;
+}
+
+// The share of light a rough surface sends back at all, and the part of it that comes at a
+// grazing angle, for light from every side (Karis's fit).
+fn sent_back(rough: f32, nv: f32) -> vec2f {
+    let r = rough * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return vec2f(-1.04, 1.04) * a + r.zw;
+}
+
+// How a pixel's maps are read: by the mesh's own coordinates, from the world's three sides
+// (`triplanar`), or in shifted patches that hide the repeat (`untile`).
+struct Laid {
+    uv: vec2f,
+    dx: vec2f,
+    dy: vec2f,
+    p: vec3f,      // the point, in repeats of the map
+    pdx: vec3f,
+    pdy: vec3f,
+    side: vec3f,   // how much each of the three sides counts
+    how: u32,      // 0 plain, 1 from three sides, 2 in patches
+}
+
+fn hash2(p: vec2f) -> vec2f {
+    var q = fract(p.xyx * vec3f(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.xx + q.yz) * q.zy);
+}
+
+fn laid_read(t: texture_2d<f32>, at: Laid) -> vec4f {
+    if (at.how == 1u) {
+        return textureSampleGrad(t, base_sampler, vec2f(at.p.z, -at.p.y), vec2f(at.pdx.z, -at.pdx.y), vec2f(at.pdy.z, -at.pdy.y)) * at.side.x
+            + textureSampleGrad(t, base_sampler, at.p.xz, at.pdx.xz, at.pdy.xz) * at.side.y
+            + textureSampleGrad(t, base_sampler, vec2f(at.p.x, -at.p.y), vec2f(at.pdx.x, -at.pdx.y), vec2f(at.pdy.x, -at.pdy.y)) * at.side.z;
+    }
+    if (at.how == 2u) {
+        // A grid of triangles, each corner with a shift of its own (Heitz and Neyret 2018).
+        let skew = vec2f(at.uv.x - 0.57735027 * at.uv.y, 1.15470054 * at.uv.y) * 1.7;
+        let cell = floor(skew);
+        let f = fract(skew);
+        let low = f.x + f.y < 1.0;
+        let c0 = select(cell + 1.0, cell, low);
+        let w0 = select(f.x + f.y - 1.0, 1.0 - f.x - f.y, low);
+        let c1 = cell + vec2f(1.0, 0.0);
+        let c2 = cell + vec2f(0.0, 1.0);
+        var w = vec3f(w0, select(1.0 - f.y, f.x, low), select(1.0 - f.x, f.y, low));
+        // Narrow blends, or three patches at once would grey the pattern out.
+        w = pow(w, vec3f(7.0));
+        w /= w.x + w.y + w.z;
+        return textureSampleGrad(t, base_sampler, at.uv + hash2(c0), at.dx, at.dy) * w.x
+            + textureSampleGrad(t, base_sampler, at.uv + hash2(c1), at.dx, at.dy) * w.y
+            + textureSampleGrad(t, base_sampler, at.uv + hash2(c2), at.dx, at.dy) * w.z;
+    }
+    return textureSampleGrad(t, base_sampler, at.uv, at.dx, at.dy);
+}
+
+// The relief's height at `uv` (in its own repeats).
+fn relief_at(uv: vec2f, dx: vec2f, dy: vec2f) -> f32 {
+    return pow(textureSampleGrad(height_tex, base_sampler, uv, dx, dy).r, 1.0 / 2.2);
+}
+
+// Where the eye's way into the surface meets the relief, as a shift of the texture coordinates:
+// `way` is that way across the texture for the whole depth of it.
+fn into_relief(uv: vec2f, way: vec2f, dx: vec2f, dy: vec2f, steep: f32) -> vec2f {
+    let steps = mix(28.0, 10.0, steep);
+    let step = 1.0 / steps;
+    var depth = 0.0;
+    var under = 1.0 - relief_at(uv, dx, dy);
+    var before = under;
+    for (var i = 0; i < 28; i++) {
+        if (depth >= under) {
+            break;
+        }
+        before = under - depth;
+        depth += step;
+        under = 1.0 - relief_at(uv + way * depth, dx, dy);
+    }
+    let past = depth - under;
+    return way * (depth - step * past / max(past + before, 1e-4));
+}
+// </if surface>
+
 fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+    // <if surface>
+    return finer_brdf(n, v, l, base, metallic, rough);
+    // </if surface>
+    // <unless surface>
     let nl = max(dot(n, l), 0.0);
     if (nl <= 0.0) {
         return vec3f(0.0);
@@ -311,11 +484,23 @@ fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) ->
     let spec = d_ggx(nh, a) * v_smith(nv, nl, a) * f;
     let kd = (1.0 - f) * (1.0 - metallic);
     return (kd * base / PI + spec) * nl;
+    // </unless surface>
 }
 
 // What a point or spot light adds to a surface at `world_pos`: nothing beyond its range.
-fn point_light(lt: Light, world_pos: vec3f, n: vec3f, v: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+fn point_light(lt: Light, world_pos: vec3f, facing: vec3f, v: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
     let to_l = lt.pos_range.xyz - world_pos;
+    // <unless surface>
+    let n = facing;
+    // </unless surface>
+    // <if surface>
+    // A lamp behind a thin leaf shines through it: its shadow is looked up on the lamp's side.
+    let behind = dot(facing, to_l) < 0.0;
+    if (behind && all(made.translucent <= vec3f(0.0))) {
+        return vec3f(0.0);
+    }
+    let n = select(facing, -facing, behind);
+    // </if surface>
     let d2 = dot(to_l, to_l);
     let range2 = lt.pos_range.w * lt.pos_range.w;
     if (d2 >= range2) {
@@ -343,6 +528,11 @@ fn point_light(lt: Light, world_pos: vec3f, n: vec3f, v: vec3f, base: vec3f, met
     // <if masks>
     light *= light_mask(lt, -l);
     // </if masks>
+    // <if surface>
+    if (behind) {
+        return made.translucent * dot(n, l) / PI * light;
+    }
+    // </if surface>
     return brdf(n, v, l, base, metallic, rough) * light;
 }
 
@@ -442,7 +632,17 @@ fn area_light(lt: Light, p: vec3f, n: vec3f, v: vec3f, base: vec3f, metallic: f3
     let lobe = mat3x3f(vec3f(a.x, 0.0, a.y), vec3f(0.0, 1.0, 0.0), vec3f(a.z, 0.0, a.w));
     let even = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
     let f0 = mix(vec3f(0.04), base, metallic);
-    let spec = (f0 * b.x + (1.0 - f0) * b.y) * lobe_share(lobe, c0, c1, c2, c3);
+    var spec = (f0 * b.x + (1.0 - f0) * b.y) * lobe_share(lobe, c0, c1, c2, c3);
+    // <if surface>
+    spec *= made.keep;
+    if (made.coat > 0.0) {
+        let cuv = vec2f(made.coat_rough, sqrt(1.0 - nv)) * (63.0 / 64.0) + 0.5 / 64.0;
+        let ca = textureSampleLevel(area_tables, env_sampler, cuv, 0u, 0.0);
+        let cb = textureSampleLevel(area_tables, env_sampler, cuv, 1u, 0.0);
+        let clobe = mat3x3f(vec3f(ca.x, 0.0, ca.y), vec3f(0.0, 1.0, 0.0), vec3f(ca.z, 0.0, ca.w));
+        spec += made.coat * (0.04 * cb.x + 0.96 * cb.y) * lobe_share(clobe, c0, c1, c2, c3);
+    }
+    // </if surface>
     let diffuse = base * (1.0 - metallic) * lobe_share(even, c0, c1, c2, c3);
     var light = lt.color_intensity.rgb * lt.color_intensity.w * fade;
     // <if masks>
@@ -818,6 +1018,17 @@ fn tone_neutral(c_in: vec3f) -> vec3f {
 }
 // </if direct>
 
+// How an instance is shaded: 0 lit, 1 unlit, 2 painted, 3 a panel.
+fn mode_of(inst: u32) -> f32 {
+    let y = instances[inst].params.y;
+    // <if surface>
+    return y - 4.0 * floor(y * 0.25);
+    // </if surface>
+    // <unless surface>
+    return y;
+    // </unless surface>
+}
+
 @fragment
 fn fs_main(i: VsOut) -> @location(0) vec4f {
     // This shader is built in several variants (`scene_variant` in renderer.rs): a block between
@@ -827,20 +1038,72 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // the variant that holds only what it uses.
     //
     // Every map is read up front, in uniform control flow (sampling needs screen derivatives).
+    // <if surface>
+    var tex: vec4f;
+    // </if surface>
+    // <unless surface>
     var tex = textureSample(base_tex, base_sampler, i.uv);
+    // </unless surface>
     // A world-space UI panel (`params.y` 3) is read sharper than a mipmapped surface: text is
     // shrunk 2 to 4 times on its way to an XR eye, and a trilinear tap there reads a level or two
     // down, where thin strokes have already been averaged into grey.
     let uv_dx = dpdx(i.uv);
     let uv_dy = dpdy(i.uv);
-    if (instances[i.inst].params.y > 2.5) {
+    if (mode_of(i.inst) > 2.5) {
         tex = panel_sample(i.uv, uv_dx, uv_dy, instances[i.inst].params.z);
     }
+    // <if surface>
+    // The finer make-up: three matrices (`Finer::place` in renderer.rs).
+    let s_at = u32(instances[i.inst].params.y * 0.25);
+    let s0 = joints[s_at];
+    let s1 = joints[s_at + 1u];
+    let s2 = joints[s_at + 2u];
+    let p_dx = dpdx(i.world_pos);
+    let p_dy = dpdy(i.world_pos);
+    let flat_n = normalize(i.normal);
+    let n_dx = dpdx(flat_n);
+    let n_dy = dpdy(flat_n);
+    var laid: Laid;
+    laid.uv = i.uv;
+    laid.dx = uv_dx;
+    laid.dy = uv_dy;
+    let sides = s1[3].z;
+    if (sides > 0.0) {
+        laid.how = 1u;
+        laid.p = i.world_pos / sides;
+        laid.pdx = p_dx / sides;
+        laid.pdy = p_dy / sides;
+        let w = pow(abs(flat_n), vec3f(6.0));
+        laid.side = w / (w.x + w.y + w.z);
+    } else if (s1[3].w > 0.5) {
+        laid.how = 2u;
+    }
+    let tiles = s2[0].w;
+    if (tiles > 0.0 && s2[1].y > 0.0 && sides <= 0.0) {
+        // Parallax: the maps are read where the eye's way in meets the hollows.
+        let bt = cross(i.normal, i.tangent.xyz) * i.tangent.w;
+        let e = view_dir(i.world_pos);
+        let down = abs(dot(e, flat_n));
+        // A step across the texture's u and v, for a step into the surface.
+        let way = -vec2f(dot(e, normalize(i.tangent.xyz + vec3f(1e-6))), dot(e, normalize(bt + vec3f(1e-6)))) / max(down, 0.2);
+        // (glTF's v runs down the picture, against the bitangent.)
+        let shift = into_relief(laid.uv * tiles, vec2f(way.x, -way.y) * s2[1].y, uv_dx * tiles, uv_dy * tiles, down);
+        laid.uv += shift / tiles;
+    }
+    tex = laid_read(base_tex, laid);
+    // </if surface>
     // <if maps>
+    // <if surface>
+    let emissive_tex_c = laid_read(emissive_tex, laid).rgb;
+    let orm = laid_read(orm_tex, laid).rgb;
+    let nmap = laid_read(normal_tex, laid).xyz * 2.0 - 1.0;
+    // </if surface>
+    // <unless surface>
     let emissive_tex_c = textureSample(emissive_tex, base_sampler, i.uv).rgb;
     // Per pixel: glTF ORM times the material factors.
     let orm = textureSample(orm_tex, base_sampler, i.uv).rgb;
     let nmap = textureSample(normal_tex, base_sampler, i.uv).xyz * 2.0 - 1.0;
+    // </unless surface>
     // </if maps>
     // <unless maps>
     // A material with no maps but its colour: what the blank ones would have read.
@@ -863,7 +1126,55 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
             n = normalize(ts.x * i.tangent.xyz + ts.y * b + ts.z * i.normal);
         }
     }
+    // <if surface>
+    if (strength > 0.0 && sides > 0.0) {
+        // From three sides there is no one tangent: each side bends the normal its own way.
+        let side_x = textureSampleGrad(normal_tex, base_sampler, vec2f(laid.p.z, -laid.p.y), vec2f(laid.pdx.z, -laid.pdx.y), vec2f(laid.pdy.z, -laid.pdy.y)).xy * 2.0 - 1.0;
+        let side_y = textureSampleGrad(normal_tex, base_sampler, laid.p.xz, laid.pdx.xz, laid.pdy.xz).xy * 2.0 - 1.0;
+        let side_z = textureSampleGrad(normal_tex, base_sampler, vec2f(laid.p.x, -laid.p.y), vec2f(laid.pdx.x, -laid.pdx.y), vec2f(laid.pdy.x, -laid.pdy.y)).xy * 2.0 - 1.0;
+        n = normalize(geo_n + strength * (vec3f(0.0, side_x.y, side_x.x) * laid.side.x
+            + vec3f(side_y.x, 0.0, -side_y.y) * laid.side.y + vec3f(side_z.x, side_z.y, 0.0) * laid.side.z));
+    }
+    // </if surface>
     // </if maps>
+    // <if surface>
+    if (tiles > 0.0 && s2[1].x != 0.0) {
+        // Bumps, from how the height changes from this pixel to the next (Mikkelsen 2010), so they
+        // need no tangents.
+        var rise = vec2f(0.0);
+        var repeat = sides / tiles;
+        if (sides > 0.0) {
+            var here = laid;
+            here.p *= tiles;
+            here.pdx *= tiles;
+            here.pdy *= tiles;
+            var right = here;
+            right.p += here.pdx;
+            var below = here;
+            below.p += here.pdy;
+            let h = pow(laid_read(height_tex, here).r, 1.0 / 2.2);
+            rise = vec2f(pow(laid_read(height_tex, right).r, 1.0 / 2.2), pow(laid_read(height_tex, below).r, 1.0 / 2.2)) - h;
+        } else {
+            let uv = laid.uv * tiles;
+            let dx = uv_dx * tiles;
+            let dy = uv_dy * tiles;
+            let h = relief_at(uv, dx, dy);
+            rise = vec2f(relief_at(uv + dx, dx, dy), relief_at(uv + dy, dx, dy)) - h;
+            repeat = sqrt(length(cross(p_dx, p_dy)) / max(abs(dx.x * dy.y - dx.y * dy.x), 1e-12));
+        }
+        // As deep as it is made to look, or a twentieth of a repeat.
+        rise *= repeat * s2[1].x * max(s2[1].y, 0.05);
+        let r1 = cross(p_dy, n);
+        let r2 = cross(n, p_dx);
+        let det = dot(p_dx, r1);
+        let bent = abs(det) * n - sign(det) * (rise.x * r1 + rise.y * r2);
+        if (dot(bent, bent) > 0.0) {
+            n = normalize(bent);
+        }
+    }
+    let bent_dx = dpdx(n);
+    let bent_dy = dpdy(n);
+    // </if surface>
     let v = view_dir(i.world_pos);
     if (dot(geo_n, v) < 0.0) {
         n = -n; // two-sided lighting for planes and open meshes
@@ -910,20 +1221,124 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     }
     let emissive = inst.emissive_metallic.rgb * emissive_tex_c;
     let occlusion = orm.r;
+    // <unless surface>
     let metallic = inst.emissive_metallic.w * orm.b;
     let rough = clamp(inst.params.x * orm.g, 0.03, 1.0);
+    // </unless surface>
+    // <if surface>
+    var metallic = inst.emissive_metallic.w * orm.b;
+    var rough = clamp(inst.params.x * orm.g, 0.03, 1.0);
+    var smooth_n = geo_n;
+    if (dot(geo_n, v) < 0.0) {
+        smooth_n = -geo_n;
+    }
+    made.dielectric = 0.04;
+    var under_cover = 0.0;
+    {
+        // The point as it lies on the model, so wear and dirt go with it when it moves.
+        let away = i.world_pos - vec3f(inst.row0.w, inst.row1.w, inst.row2.w);
+        let ax = vec3f(inst.row0.x, inst.row1.x, inst.row2.x);
+        let ay = vec3f(inst.row0.y, inst.row1.y, inst.row2.y);
+        let az = vec3f(inst.row0.z, inst.row1.z, inst.row2.z);
+        let own = vec3f(dot(away, ax) / length(ax), dot(away, ay) / length(ay), dot(away, az) / length(az));
+        let wear = s1[2].w;
+        let grime = s1[1].w;
+        if (wear > 0.0 || grime > 0.0) {
+            let coarse = textureSampleLevel(vein_noise, vein_sampler, own * 0.9, 0.0);
+            let fine = textureSampleLevel(vein_noise, vein_sampler, own * 4.3, 0.0);
+            let grain = coarse.r * 0.55 + fine.g * 0.45;
+            // How sharply the surface turns outward here, in turns of the normal a metre.
+            let turns = dot(n_dx, p_dx) / max(dot(p_dx, p_dx), 1e-12) + dot(n_dy, p_dy) / max(dot(p_dy, p_dy), 1e-12);
+            let edge = turns / mix(90.0, 9.0, sqrt(wear)) - 0.4 - (grain - 0.5) * 3.0;
+            let worn = select(0.0, smoothstep(0.35, 0.6, edge), wear > 0.0);
+            base = mix(base, s1[2].rgb, worn);
+            metallic = mix(metallic, s1[3].x, worn);
+            rough = mix(rough, max(s1[3].y, 0.03), worn);
+            made.coat = 1.0 - worn;
+            let hollow = smoothstep(0.97, 0.45, occlusion);
+            let dirt = grime * clamp(hollow * 1.3 + smoothstep(0.45, 0.75, grain) * 0.35, 0.0, 1.0);
+            base = mix(base, s2[0].rgb, dirt);
+            metallic *= 1.0 - dirt;
+            rough = mix(rough, 0.92, dirt);
+            made.coat *= 1.0 - dirt;
+        } else {
+            made.coat = 1.0;
+        }
+        let wet = s0[2].w;
+        let puddles = s0[3].w;
+        var pool = 0.0;
+        if (puddles > 0.0) {
+            // Shallow bowls in level ground, that join up as the water rises.
+            let field = textureSampleLevel(vein_noise, vein_sampler, vec3f(i.world_pos.x * 0.13, 0.37, i.world_pos.z * 0.13), 0.0);
+            let bowl = field.r * 0.65 + field.g * 0.35;
+            let level = mix(0.4, 0.6, puddles);
+            pool = smoothstep(level + 0.02, level - 0.02, bowl) * smoothstep(0.96, 0.995, smooth_n.y);
+        }
+        let soaked = max(max(wet, pool), select(0.0, 0.6 * smoothstep(0.0, 0.25, puddles), smooth_n.y > 0.9));
+        if (soaked > 0.0) {
+            // Water in the pores: light goes further in before it comes out, so it comes out darker.
+            let pores = (1.0 - metallic) * smoothstep(0.15, 0.6, rough);
+            base *= mix(vec3f(1.0), mix(vec3f(0.45), base, 0.35), soaked * pores);
+            rough = mix(rough, 0.12, soaked * 0.8);
+        }
+        if (pool > 0.0) {
+            n = normalize(mix(n, smooth_n, pool));
+            rough = mix(rough, 0.03, pool);
+            metallic *= 1.0 - pool;
+            base *= mix(1.0, 0.65, pool);
+        }
+        let amount = s1[0].w;
+        if (amount > 0.0) {
+            let lies = smoothstep(-0.18, 0.18, n.y * 0.4 + smooth_n.y * 0.6 - (1.0 - s1[1].y));
+            let field = textureSampleLevel(vein_noise, vein_sampler, i.world_pos / s1[1].z * 0.35, 0.0);
+            let patches = clamp((field.r * 0.6 + field.g * 0.4 - 0.25) * 2.0, 0.0, 1.0);
+            under_cover = smoothstep(0.0, 0.18, lies * (amount * 1.25 - patches * (1.0 - amount * 0.35)) - 0.02);
+            base = mix(base, s1[0].rgb * (0.94 + 0.12 * field.b), under_cover);
+            rough = mix(rough, max(s1[1].x, 0.05), under_cover);
+            metallic *= 1.0 - under_cover;
+            n = normalize(mix(n, smooth_n, under_cover * 0.8));
+            made.coat *= 1.0 - under_cover;
+        }
+        made.coat *= s0[0].x;
+        let bare = 1.0 - max(under_cover, pool);
+        made.coat_rough = max(s0[0].y, 0.03);
+        made.coat_n = smooth_n;
+        made.film = s0[0].z * bare;
+        made.film_nm = s0[0].w;
+        made.sheen = s0[1].rgb * bare;
+        made.sheen_rough = s0[1].w;
+        made.translucent = s0[3].rgb * (1.0 - under_cover);
+        // Fine bumps far away: what one pixel can't show of them is roughness (Tokuyoshi and
+        // Kaplanyan 2019), which keeps them from glittering.
+        let spread = min(0.5 * (dot(bent_dx, bent_dx) + dot(bent_dy, bent_dy)), 0.18);
+        rough = clamp(pow(pow(rough, 4.0) + spread * 0.5, 0.25), 0.03, 1.0);
+        made.stretch = 0.0;
+        if (s0[2].x != 0.0) {
+            // Along the texture's u, or along the model's own x where it has no coordinates.
+            var along = i.tangent.xyz;
+            if (dot(along, along) < 1e-8) {
+                along = ax;
+            }
+            let t = normalize(along - n * dot(n, along) + vec3f(1e-6));
+            made.grain = normalize(t * s0[2].y + cross(n, t) * s0[2].z);
+            made.stretch = s0[2].x * bare;
+        }
+        let back = sent_back(rough, max(dot(n, v), 1e-4));
+        made.keep = 1.0 + mix(vec3f(0.04), base, metallic) * (1.0 / max(back.x + back.y, 0.1) - 1.0);
+    }
+    // </if surface>
     // <if debug>
     if (debug > 0u) {
         return debug_channel(debug, base, n, rough, metallic, occlusion, curv);
     }
     // </if debug>
     // Unlit (1) and panels (3) show their colour as it is.
-    if ((inst.params.y > 0.5 && inst.params.y < 1.5) || inst.params.y > 2.5) {
+    if ((mode_of(i.inst) > 0.5 && mode_of(i.inst) < 1.5) || mode_of(i.inst) > 2.5) {
         return finish(vec4f(base + emissive, 1.0));
     }
     // Painted (Material::painted): the sun lights it in three flat tones, lit, halftone and
     // shade, with crisp edges; its shadow is the shade tone. Light and shade fall as shapes.
-    let painted = inst.params.y > 1.5;
+    let painted = mode_of(i.inst) > 1.5;
 
     let sss = inst.figure.x;
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
@@ -949,6 +1364,13 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
             let lit = brdf(n, v, l, base, metallic, rough) + scatter(n, l, base, sss);
             color += lit * sunlight * sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x);
         }
+        // <if surface>
+        if (ndl < 0.0 && any(made.translucent > vec3f(0.0))) {
+            // Through a thin leaf from behind. (Rays were cast from its other side.) The shadow is
+            // looked up a little way out, or a leaf with two faces would shade itself.
+            color += made.translucent * -ndl / PI * sunlight * sun_shadow(i.world_pos - n * 0.04, -n, -ndl, 1.0);
+        }
+        // </if surface>
     }
     let slot = u32(inst.figure.y);
     var amb = frame.sky_zenith.w;
@@ -982,13 +1404,29 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // </if lights>
 
     // Ambient: diffuse from the sky hemisphere, specular from the sky in the reflected direction.
-    let f0 = mix(vec3f(0.04), base, metallic);
     let nv = max(dot(n, v), 1e-4);
+    // <unless surface>
+    let f0 = mix(vec3f(0.04), base, metallic);
+    // </unless surface>
+    // <if surface>
+    let f0 = finer_f0(mix(vec3f(0.04), base, metallic), nv);
+    // </if surface>
     let gz = 1.0 - nv;
     let gz2 = gz * gz;
     let fr = f0 + (max(vec3f(1.0 - rough), f0) - f0) * (gz2 * gz2 * gz);
     let hemi = ambient_light(n);
+    // <unless surface>
     let r = reflect(-v, n);
+    // </unless surface>
+    // <if surface>
+    // Brushed metal mirrors what lies across its grain, smeared along it.
+    var off = n;
+    if (made.stretch != 0.0) {
+        let line = select(made.grain, cross(n, made.grain), made.stretch < 0.0);
+        off = normalize(mix(n, normalize(cross(cross(line, v), line)), abs(made.stretch) * 0.5));
+    }
+    let r = reflect(-v, off);
+    // </if surface>
     // Specular light: the sky blurred to this roughness. With an `ambient_color`, rough surfaces
     // lean to that ambient as their diffuse does, so a turquoise sky doesn't tint them.
     // Past where the lens blurs (`soft_far`), a surface rough enough that its reflection is at
@@ -1015,7 +1453,32 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         spec_amb *= mix(1.0, seen, baked.w);
     }
     // </if probes>
+    // <unless surface>
     color += (base * (1.0 - metallic) * diffuse_amb * (1.0 - fr) + spec_amb * fr) * occlusion * traced.y;
+    // </unless surface>
+    // <if surface>
+    // (Snow and water fill the hollows the baked occlusion darkens.)
+    let open = mix(occlusion, 1.0, under_cover * 0.7) * traced.y;
+    var around = base * (1.0 - metallic) * diffuse_amb * (1.0 - fr) + spec_amb * fr * made.keep;
+    around += made.translucent * ambient_light(-n) * amb;
+    let sheen_most = max(made.sheen.r, max(made.sheen.g, made.sheen.b));
+    if (sheen_most > 0.0) {
+        // How much of the light from every side cloth turns toward the eye (Estevez and Kulla's
+        // lobe, by three.js's fit).
+        let sr = made.sheen_rough;
+        let k = select(vec2f(-8.48 * sr * sr + 14.3 * sr - 9.95, 1.97 * sr * sr - 3.27 * sr + 0.72),
+            vec2f(-339.2 * sr * sr + 161.4 * sr - 25.9, 44.0 * sr * sr - 23.7 * sr + 3.26), sr < 0.25);
+        let turned = exp(k.x * nv + k.y) + select(0.1 * (sr - 0.25), 0.0, sr < 0.25);
+        around = around * (1.0 - 0.157 * sheen_most) + made.sheen * diffuse_amb * clamp(turned, 0.0, 1.0);
+    }
+    if (made.coat > 0.0) {
+        let cnv = max(dot(made.coat_n, v), 1e-4);
+        let f = (0.04 + 0.96 * pow(1.0 - cnv, 5.0)) * made.coat;
+        let shine = textureSampleLevel(env_cube, env_sampler, reflect(-v, made.coat_n), made.coat_rough * (ENV_LEVELS - 1.0)).rgb;
+        around = around * (1.0 - f) + mix(shine, hemi, made.coat_rough * made.coat_rough * (1.0 - frame.ambient.w)) * amb * f;
+    }
+    color += around * open;
+    // </if surface>
     color += emissive;
 
     // <if sky>

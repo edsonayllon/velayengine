@@ -289,12 +289,94 @@ struct Bucket {
     /// Its material has a normal, occlusion/roughness/metal or emissive map: the others are
     /// drawn with the shader variant that reads none of them.
     maps: bool,
+    /// Its materials have a finer make-up (`Material::surface`), which another variant shades.
+    surface: bool,
     /// World-space UI panels: unlit, so the trace pass leaves them out and traces the surface
     /// behind them (a label lying on a face would otherwise take the face's light a hair's
     /// breadth above it, and show as a patch).
     panel: bool,
     /// Indices into the frame's instance list.
     items: Vec<u32>,
+}
+
+impl Bucket {
+    /// The part of `LeanKey::frame` that is the bucket's own.
+    fn made(&self) -> u16 {
+        if self.surface { LeanKey::SURFACE } else { 0 }
+    }
+}
+
+/// The finer make-ups (`Material::surface`) met this frame, each packed once into three of the
+/// matrices of `joints`.
+#[derive(Default)]
+struct Finer {
+    met: Vec<(velay_core::Surface, u32)>,
+}
+
+impl Finer {
+    fn clear(&mut self) {
+        self.met.clear();
+    }
+
+    /// Where `f` lies, packed now if it is new. Never 0.
+    fn place(&mut self, joints: &mut Vec<[f32; 16]>, f: &velay_core::Surface) -> u32 {
+        // The last few: things made alike are mostly drawn one after another.
+        if let Some((_, at)) = self.met.iter().rev().take(32).find(|(m, _)| m == f) {
+            return *at;
+        }
+        if joints.is_empty() {
+            joints.push([0.0; 16]);
+        }
+        let at = joints.len() as u32;
+        let cover = f.cover.clone().unwrap_or(velay_core::Cover { amount: 0.0, ..Default::default() });
+        let wear = f.wear.clone().unwrap_or(velay_core::Wear { amount: 0.0, ..Default::default() });
+        let relief = f.relief.clone().filter(|r| !r.map.is_empty());
+        let (sin, cos) = f.grain_deg.to_radians().sin_cos();
+        let unit = |v: f32| v.clamp(0.0, 1.0);
+        let [c, w, g, sh, t] = [cover.color, wear.color, f.grime_color, f.sheen, f.translucent];
+        joints.push([
+            unit(f.coat),
+            unit(f.coat_roughness),
+            unit(f.film),
+            f.film_nm.clamp(0.0, 5000.0),
+            sh[0],
+            sh[1],
+            sh[2],
+            f.sheen_roughness.clamp(0.07, 1.0),
+            f.anisotropy.clamp(-0.95, 0.95),
+            cos,
+            sin,
+            unit(f.wet),
+            t[0],
+            t[1],
+            t[2],
+            unit(f.puddles),
+        ]);
+        joints.push([
+            c[0],
+            c[1],
+            c[2],
+            unit(cover.amount),
+            unit(cover.roughness),
+            unit(cover.slope),
+            cover.breadth.max(0.01),
+            unit(f.grime),
+            w[0],
+            w[1],
+            w[2],
+            unit(wear.amount),
+            unit(wear.metallic),
+            unit(wear.roughness),
+            f.triplanar.max(0.0),
+            f.untile as u32 as f32,
+        ]);
+        let (tiles, bump, depth) = relief.map_or((0.0, 0.0, 0.0), |r| (r.tiles.max(1e-3), r.bump, r.depth));
+        let mut last = [0.0; 16];
+        last[..6].copy_from_slice(&[g[0], g[1], g[2], tiles, bump, depth.clamp(0.0, 0.3)]);
+        joints.push(last);
+        self.met.push((f.clone(), at));
+        at
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -312,7 +394,8 @@ struct Draw {
 #[derive(Default)]
 struct Scratch {
     buckets: Vec<Bucket>,
-    bucket_of: FxHashMap<(u32, u16, u32, bool), u32>,
+    bucket_of: FxHashMap<(u32, u16, u32, u8), u32>,
+    finer: Finer,
     order: Vec<u32>,
     instances: Vec<InstanceData>,
     /// World bounding sphere per instance (xyz center, w radius) and whether it casts shadows.
@@ -668,8 +751,10 @@ impl LeanKey {
     const AREA: u16 = 256;
     /// A light has a profile or a cookie.
     const MASKS: u16 = 512;
+    /// The bucket's materials have a finer make-up (`Bucket::surface`).
+    const SURFACE: u16 = 1024;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
-    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 1007, out: None };
+    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 2031, out: None };
 
     /// The shader this is made from: samples, skinning and the target don't change its text.
     fn shader(self) -> LeanKey {
@@ -688,7 +773,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 12] {
+    fn parts(self) -> [(&'static str, bool); 13] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -700,6 +785,7 @@ impl LeanKey {
             ("painted", self.frame & Self::PAINTED != 0),
             ("area", self.frame & Self::AREA != 0),
             ("masks", self.frame & Self::MASKS != 0),
+            ("surface", self.frame & Self::SURFACE != 0),
             ("sky", self.frame & Self::SKY != 0),
             ("direct", self.frame & Self::DIRECT != 0),
         ]
@@ -1556,6 +1642,12 @@ impl Renderer {
         }
         named.extend(world.view::<velay_core::UiPanel>().iter().map(|(_, p)| p.texture.clone()));
         named.extend(world.view::<MeshRenderer>().iter().filter_map(|(_, m)| m.material.texture.clone()));
+        named.extend(
+            world
+                .view::<MeshRenderer>()
+                .iter()
+                .filter_map(|(_, m)| m.material.surface.as_ref()?.relief.as_ref().map(|r| r.map.clone())),
+        );
         named.extend(world.view::<velay_core::Sprite>().iter().map(|(_, s)| Resources::sprite_slot(&s.texture)));
         self.res.free_unnamed(keep, |key| named.contains(key));
     }
@@ -1667,6 +1759,7 @@ impl Renderer {
         s.casts.clear();
         s.lamp_casts.clear();
         s.joints.clear();
+        s.finer.clear();
         s.parent_cache.clear();
         s.figures.clear();
         s.mirror = None;
@@ -1708,7 +1801,7 @@ impl Renderer {
         let mut last_mesh: Option<(&MeshSource, Option<u32>)> = None;
         let mut last_tex: Option<(&str, u32)> = None;
         let mut last_set: Option<(Maps, u32)> = None;
-        let mut last_bucket: ((u32, u16, u32, bool), u32) = ((u32::MAX, 0, 0, false), 0);
+        let mut last_bucket: ((u32, u16, u32, u8), u32) = ((u32::MAX, 0, 0, 0), 0);
         // Renderers and transforms are usually stored in the same entity order (spawned
         // together), so the transform is found by walking a cursor instead of hashing.
         let t_ents = transforms.entities();
@@ -1788,13 +1881,26 @@ impl Renderer {
             // part loop (creating a set needs the resources mutably).
             s.part_sets.clear();
             let from_asset = res.model(model_id).from_asset;
-            if !(from_asset && r.material.keeps_asset_materials()) {
+            // What it is made of beyond the usual: its place in `joints` (0 = nothing).
+            let finer = r.material.surface.as_deref().filter(|_| r.material.silhouette.is_none());
+            let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
+            let height = match finer.and_then(|f| f.relief.as_ref()) {
+                Some(relief) if !relief.map.is_empty() => res.texture_for(&gpu.device, &gpu.queue, &relief.map),
+                _ => WHITE,
+            };
+            if from_asset && r.material.keeps_asset_materials() {
+                for pi in (0..res.model(model_id).full_parts).filter(|_| height != WHITE) {
+                    let mut maps = res.set_maps(res.model(model_id).parts[pi].material.set);
+                    maps[4] = height;
+                    s.part_sets.push(res.material_set(&gpu.device, maps));
+                }
+            } else {
                 for pi in 0..res.model(model_id).full_parts {
                     let pm = &res.model(model_id).parts[pi].material;
                     // An explicit texture wins; otherwise the asset's own texture (tinted by the
                     // color). The part keeps its normal map (shape, not stuff) but not its ORM or
                     // emissive maps, which would fight the replacing material's own factors.
-                    let maps = [tex_override.unwrap_or(pm.texture), pm.normal, WHITE, WHITE];
+                    let maps = [tex_override.unwrap_or(pm.texture), pm.normal, WHITE, WHITE, height];
                     let id = match last_set {
                         Some((m, id)) if m == maps => id,
                         _ => {
@@ -2028,7 +2134,7 @@ impl Renderer {
                 };
                 let base_color = std::array::from_fn(|c| base_color[c] * tint[c]);
                 let pm = &part.material;
-                let set = if use_asset { pm.set } else { s.part_sets[pi] };
+                let set = if use_asset && s.part_sets.is_empty() { pm.set } else { s.part_sets[pi] };
                 let normal_scale = if pm.normal == FLAT_NORMAL { 0.0 } else { pm.normal_scale };
                 let cut = cutoff > 0.0 || left_out > 0.0;
                 let level = if part.morphed && morph_header > 0 {
@@ -2037,7 +2143,7 @@ impl Renderer {
                     part.levels.iter().rev().find(|(_, error)| *error < unseen)
                 };
                 let drawn = level.map_or(pi as u16, |l| l.0);
-                let key = (model_id, drawn, set, cut);
+                let key = (model_id, drawn, set, cut as u8 | ((surface > 0) as u8) << 1);
                 let b = if last_bucket.0 == key {
                     last_bucket.1
                 } else if let Some(&b) = s.bucket_of.get(&key) {
@@ -2050,6 +2156,7 @@ impl Renderer {
                         skinned: part.skinned,
                         cut,
                         maps: res.set_has_maps(set),
+                        surface: surface > 0,
                         panel: false,
                         items: Vec::new(),
                     });
@@ -2067,6 +2174,7 @@ impl Renderer {
                     params: [
                         roughness,
                         // 1 unlit, 2 painted (three flat tones), 0 lit.
+                        // (Plus 4 times where its finer make-up lies.)
                         if unlit {
                             1.0
                         } else if r.material.painted {
@@ -2074,7 +2182,7 @@ impl Renderer {
                             2.0
                         } else {
                             0.0
-                        },
+                        } + (surface * 4) as f32,
                         if morph_header > 0 && part.morphed { -(morph_header as f32) } else { joint_base as f32 },
                         cutoff,
                     ],
@@ -2142,7 +2250,7 @@ impl Renderer {
                 Some(&(l, (lw, lh), mode)) => (res.render_target(&gpu.device, l.0, lw, lh), mode),
                 None => (WHITE, 0.0),
             };
-            let set = res.material_set(&gpu.device, [tex, FLAT_NORMAL, WHITE, layer]);
+            let set = res.material_set(&gpu.device, [tex, FLAT_NORMAL, WHITE, layer, WHITE]);
             let m = global_matrix(e, &transforms, &parents, &mut s.parent_cache)
                 * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
                 * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -2151,7 +2259,7 @@ impl Renderer {
             lo = lo.min(center - radius);
             hi = hi.max(center + radius);
             // A panel's picture is cut out along its alpha.
-            let key = (model_id, 0u16, set, true);
+            let key = (model_id, 0u16, set, 1u8);
             let b = match s.bucket_of.get(&key) {
                 Some(&b) => b,
                 None => {
@@ -2162,6 +2270,7 @@ impl Renderer {
                         skinned: false,
                         cut: true,
                         maps: false,
+                        surface: false,
                         panel: true,
                         items: Vec::new(),
                     });
@@ -2207,7 +2316,7 @@ impl Renderer {
             s.buckets = keep;
             s.bucket_of.clear();
             for (i, b) in s.buckets.iter().enumerate() {
-                s.bucket_of.insert((b.model, b.part, b.set, b.cut), i as u32);
+                s.bucket_of.insert((b.model, b.part, b.set, b.cut as u8 | (b.surface as u8) << 1), i as u32);
             }
             s.order = (0..s.buckets.len() as u32).collect();
         }
@@ -2889,7 +2998,14 @@ impl Renderer {
             for d in &self.scratch.pass_draws[pass] {
                 let b = &self.scratch.buckets[d.bucket as usize];
                 let frame = if out.is_some() { features } else { features & !LeanKey::DIRECT };
-                let key = LeanKey { samples, skinned: b.skinned, cut: b.cut || d.clipped, maps: b.maps, frame, out };
+                let key = LeanKey {
+                    samples,
+                    skinned: b.skinned,
+                    cut: b.cut || d.clipped,
+                    maps: b.maps,
+                    frame: frame | b.made(),
+                    out,
+                };
                 if !self.lean.contains_key(&key) && !unmade.contains(&key) {
                     unmade.push(key);
                 }
@@ -3354,7 +3470,7 @@ impl Renderer {
                         skinned: b.skinned,
                         cut,
                         maps: b.maps,
-                        frame: features & !LeanKey::DIRECT,
+                        frame: features & !LeanKey::DIRECT | b.made(),
                         out: None,
                     };
                     if pipeline_bound != Some(key) {
@@ -3486,7 +3602,7 @@ impl Renderer {
                     skinned: b.skinned,
                     cut: b.cut,
                     maps: b.maps,
-                    frame: features,
+                    frame: features | b.made(),
                     out,
                 };
                 if pipeline_bound != Some(key) {
@@ -4735,7 +4851,17 @@ fn release_geometry(res: &mut Resources, users: &mut FxHashMap<u64, u32>, print:
 }
 
 fn empty_bucket() -> Bucket {
-    Bucket { model: 0, part: 0, set: 0, skinned: false, cut: false, maps: false, panel: false, items: Vec::new() }
+    Bucket {
+        model: 0,
+        part: 0,
+        set: 0,
+        skinned: false,
+        cut: false,
+        maps: false,
+        panel: false,
+        surface: false,
+        items: Vec::new(),
+    }
 }
 
 /// The shader's code for a debug view (`frame.sky_params.z`; see `debug_channel` in scene.wgsl).
@@ -4912,19 +5038,25 @@ mod variant_tests {
         ];
         let mut seen = 0;
         for (enable, tail) in &tails {
-            for bits in 0..2048u16 {
+            // Every choice of the older parts, each with none of the newer ones and with some, which
+            // go round: all of them together with all of those would take minutes.
+            for bits in 0..1024u16 {
+                let extra = if bits & 1 == 0 { 0 } else { (bits >> 1) % 7 + 1 };
+                let old = bits >> 1 | (bits & 1) << 9;
+                let on = |bit: u16, flag: u16| if old & bit != 0 { flag } else { 0 };
+                let also = |bit: u16, flag: u16| if extra & bit != 0 { flag } else { 0 };
                 let key = LeanKey {
                     samples: 0,
                     skinned: false,
-                    cut: bits & 16 != 0,
-                    maps: bits & 32 != 0,
-                    frame: (bits & 15)
-                        | if bits & 256 != 0 { LeanKey::PROBES } else { 0 }
-                        | if bits & 512 != 0 { LeanKey::SKY } else { 0 }
-                        // (Two that never meet in the text take a bit between them.)
-                        | if bits & 1024 != 0 { LeanKey::AREA | LeanKey::MASKS } else { 0 }
-                        | if bits & 64 != 0 { LeanKey::DIRECT } else { 0 }
-                        | if bits & 128 != 0 { LeanKey::LAMP_SHADOWS } else { 0 },
+                    cut: old & 16 != 0,
+                    maps: old & 32 != 0,
+                    frame: (old & 15)
+                        | on(256, LeanKey::PROBES)
+                        | on(64, LeanKey::DIRECT)
+                        | on(128, LeanKey::LAMP_SHADOWS)
+                        | also(1, LeanKey::SKY)
+                        | also(2, LeanKey::AREA | LeanKey::MASKS)
+                        | also(4, LeanKey::SURFACE),
                     out: None,
                 };
                 let text = format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key));
@@ -4940,7 +5072,7 @@ mod variant_tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 4096);
+        assert_eq!(seen, 2048);
         // The whole shader has every part, and a variant without a part has none of its code.
         let all = scene_variant(scene, LeanKey::ALL);
         let none =
