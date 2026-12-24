@@ -335,30 +335,36 @@ fn what_lies_on_a_surface_goes_by_its_height_map() {
     assert!(moved(&all, &all_low) < 0.5, "all of it is covered whichever way");
 }
 
-/// A low sun leaves the hollows of the occlusion map dark, and one overhead reaches them.
-#[test]
-fn fine_hollows_keep_a_low_sun_out() {
-    let Some(gpu) = gpu() else { return };
-    let dir = std::env::temp_dir().join(format!("velay_micro_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// A slab lying flat, its left half open and its right half in hollows by its occlusion map.
+fn hollowed_slab(path: &std::path::Path, rough: u8, metal: u8) {
     let mut g = Glb::default();
     let p = g.f32s(&[-1.5, 0.0, -1.5, 1.5, 0.0, -1.5, 1.5, 0.0, 1.5, -1.5, 0.0, 1.5], "VEC3", 3, true);
     let n = g.f32s(&[0.0, 1.0, 0.0].repeat(4), "VEC3", 3, false);
     let uv = g.f32s(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], "VEC2", 2, false);
     let i = g.u32s(&[0, 2, 1, 0, 3, 2]);
-    // One half open, one in hollows: occlusion is the red channel, roughness the green.
-    let img = RgbaImage::from_fn(16, 16, |x, _| Rgba([if x < 8 { 255 } else { 150 }, 255, 0, 255]));
+    // Occlusion is the red channel, roughness the green, metal the blue.
+    let img = RgbaImage::from_fn(16, 16, |x, _| Rgba([if x < 8 { 255 } else { 150 }, rough, metal, 255]));
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
     let view = g.image_view(&png);
     let glb = g.finish(json!({
         "images": [{"bufferView": view, "mimeType": "image/png"}],
         "textures": [{"source": 0}],
-        "materials": [{"pbrMetallicRoughness": {"metallicFactor": 0, "metallicRoughnessTexture": {"index": 0}}, "occlusionTexture": {"index": 0}}],
+        "materials": [{"pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}}, "occlusionTexture": {"index": 0}}],
         "meshes": [{"primitives": [{"attributes": {"POSITION": p, "NORMAL": n, "TEXCOORD_0": uv}, "indices": i, "material": 0}]}],
         "nodes": [{"mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0,
     }));
-    std::fs::write(dir.join("slab.glb"), glb).unwrap();
+    std::fs::write(path, glb).unwrap();
+}
+
+/// A low sun leaves the hollows of the occlusion map dark, and one overhead reaches them.
+#[test]
+fn fine_hollows_keep_a_low_sun_out() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_micro_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    hollowed_slab(&dir.join("slab.glb"), 255, 0);
+    hollowed_slab(&dir.join("mirror.glb"), 40, 255);
     let mut r = Renderer::new(&gpu);
     r.set_asset_root(dir.clone());
     // How dark the hollow half is beside the open one.
@@ -370,7 +376,21 @@ fn fine_hollows_keep_a_low_sun_out() {
     };
     let (low, low_plain) = (ratio(-20.0, 1.0), ratio(-20.0, 0.0));
     let (high, high_plain) = (ratio(-88.0, 1.0), ratio(-88.0, 0.0));
+    // A polished one, with the sun gone and only the sky to mirror: seen from the side its hollows are darker
+    // still, and looked straight into they give more of it back.
+    let at = Vec3::new(0.0, 0.8, 0.0);
+    let mut mirrors = |eye: Vec3, micro: f32| {
+        let m = json!({"surface": {"micro_shadow": micro}});
+        let w = lit_from(json!({"asset": "mirror.glb"}), m, [40.0, 0.0, 0.0]);
+        let img = r.capture(&gpu, &w, &View::look_at(at + eye, at, 30.0), 240, 240).unwrap();
+        bright(&img, [135, 115, 150, 125]) / bright(&img, [90, 115, 105, 125])
+    };
+    let (side, above) = (Vec3::new(0.0, 0.9, 6.0), Vec3::new(0.0, 6.0, 0.6));
+    let (glance, glance_plain) = (mirrors(side, 1.0), mirrors(side, 0.0));
+    let (into, into_plain) = (mirrors(above, 1.0), mirrors(above, 0.0));
     std::fs::remove_dir_all(&dir).ok();
+    assert!(glance < glance_plain - 0.05, "{glance} {glance_plain}");
+    assert!(into > into_plain + 0.05, "{into} {into_plain}");
     assert!(low < low_plain - 0.12, "{low} {low_plain}");
     assert!(high_plain - high < (low_plain - low) * 0.7, "{high} {high_plain} against {low} {low_plain}");
 }

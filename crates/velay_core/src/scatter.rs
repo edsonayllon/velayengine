@@ -59,6 +59,15 @@ pub struct Scatter {
     /// Only where the terrain is this high, in its own metres, from and to. Unset, at any height.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<[f32; 2]>,
+    /// Only where these covers of the terrain lie, by their places in its `paint` from 0 (with none given: 0
+    /// grass, 1 earth, 2 rock), and as thickly as the cover does. Flowers in the meadow, ferns on the wood's floor,
+    /// pebbles on the shore: paint the land, or change how it is painted, and what grows there follows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_paint: Vec<u32>,
+    /// By how far it is to the nearest thing that another `Scatter` sets out: mushrooms under the trees,
+    /// grass out of their shade, stones at a boulder's foot.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub near: Vec<Near>,
     /// How much they gather in groups with clearings between, 0 to 1.
     #[serde(skip_serializing_if = "is_zero")]
     pub clumps: f32,
@@ -106,6 +115,8 @@ impl Default for Scatter {
             sink: 0.0,
             slope_deg: [0.0, 90.0],
             height: None,
+            on_paint: Vec::new(),
+            near: Vec::new(),
             clumps: 0.0,
             clump_size: 12.0,
             off_road: 1.0,
@@ -121,17 +132,46 @@ impl Default for Scatter {
     }
 }
 
+/// How far from what another [`Scatter`] sets out, in [`Scatter::near`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Near {
+    /// The name of the entity with that `Scatter`. (Its own `near` counts too, but two can't wait on each other.)
+    pub scatter: String,
+    /// Metres on the ground from the middle of the nearest of them, from and to: `[0, 3]` keeps to within 3 m,
+    /// `[3, 0]` keeps 3 m off, with no end.
+    pub metres: [f32; 2],
+}
+
+impl Default for Near {
+    fn default() -> Self {
+        Near { scatter: String::new(), metres: [0.0, 3.0] }
+    }
+}
+
 impl Component for Scatter {
     const NAME: &'static str = "Scatter";
 }
 
 /// What a scatter's places depend on. The matrices lead from its own space to the ground's and
 /// from its line's space to its own.
-type Key = (Scatter, Option<(Same<Ground>, Mat4)>, Option<(Line, Mat4)>, Vec<(u64, f32)>, Vec<(Same<Laid>, Mat4, f32)>);
+type Key = (
+    Scatter,
+    Option<(Same<Ground>, Mat4)>,
+    Option<(Line, Mat4)>,
+    Vec<(u64, f32)>,
+    Vec<(Same<Laid>, Mat4, f32)>,
+    Vec<(Near, Same<Vec<Mat4>>, Mat4)>,
+);
 
 /// Where each of the things entity `e` scatters stands, in `e`'s own space, or `None` where it has
 /// no [`Scatter`].
 pub fn scattered(world: &World, e: EntityId) -> Option<Arc<Vec<Mat4>>> {
+    set_out_in(world, e, &mut Vec::new())
+}
+
+/// `asking` are those whose places wait on this one's: a ring of them would never end.
+fn set_out_in(world: &World, e: EntityId, asking: &mut Vec<EntityId>) -> Option<Arc<Vec<Mat4>>> {
     static PLACES: Kept<Key, Vec<Mat4>> = Kept::new();
     let s = world.get::<Scatter>(e)?;
     let here = place_of(world, e);
@@ -162,7 +202,44 @@ pub fn scattered(world: &World, e: EntityId) -> Option<Arc<Vec<Mat4>>> {
         let of = |r| Some((Same(road(world, r)?), back * place_of(world, r), world.get::<crate::Road>(r)?.width * 0.5));
         others.into_iter().filter_map(of).collect()
     };
-    Some(PLACES.get(world, e, (Scatter { reach: 0.0, ..s }, under, line, roads, others), set_out))
+    asking.push(e);
+    let near = (s.near.iter())
+        .map(|n| {
+            let other = world.find(&n.scatter).filter(|o| !asking.contains(o));
+            let theirs = other.and_then(|o| Some((set_out_in(world, o, asking)?, here.inverse() * place_of(world, o))));
+            let (places, into) = theirs.unwrap_or_default();
+            (n.clone(), Same(places), into)
+        })
+        .collect();
+    asking.pop();
+    Some(PLACES.get(world, e, (Scatter { reach: 0.0, ..s }, under, line, roads, others, near), set_out))
+}
+
+/// Things on the ground plane, by squares of a size to ask within.
+struct About {
+    size: f32,
+    squares: std::collections::HashMap<(i32, i32), Vec<Vec2>>,
+}
+
+impl About {
+    fn new(points: impl Iterator<Item = Vec2>, size: f32) -> About {
+        let size = size.max(0.1);
+        let mut squares: std::collections::HashMap<_, Vec<Vec2>> = Default::default();
+        for p in points {
+            squares.entry(((p.x / size).floor() as i32, (p.y / size).floor() as i32)).or_default().push(p);
+        }
+        About { size, squares }
+    }
+
+    /// Whether any is within `far` of `p`, which is at most the size asked for.
+    fn any(&self, p: Vec2, far: f32) -> bool {
+        let (x, y) = ((p.x / self.size).floor() as i32, (p.y / self.size).floor() as i32);
+        far > 0.0
+            && (-1..=1).any(|i| {
+                (-1..=1)
+                    .any(|j| self.squares.get(&(x + i, y + j)).is_some_and(|s| s.iter().any(|q| q.distance(p) <= far)))
+            })
+    }
 }
 
 /// Whether `q` is nearer than `far` to `line` on the ground plane.
@@ -175,7 +252,16 @@ fn beside(line: &[Vec3], q: Vec3, far: f32) -> bool {
     })
 }
 
-fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
+fn set_out((s, under, line, roads, others, near): &Key) -> Vec<Mat4> {
+    let near: Vec<([f32; 2], About)> = (near.iter())
+        .map(|(n, places, into)| {
+            let [from, to] = n.metres.map(|m| if m.is_finite() { m.max(0.0) } else { 0.0 });
+            let on_ground = |m: &Mat4| into.transform_point3(m.w_axis.truncate());
+            let points = places.0.iter().map(on_ground).map(|p| Vec2::new(p.x, p.z));
+            ([from, to], About::new(points, from.max(to)))
+        })
+        .collect();
+    let mut shares = Vec::new();
     let others: Vec<(Vec<Vec3>, f32)> = others
         .iter()
         .map(|(laid, into, half)| (laid.0.line.points.iter().map(|p| into.transform_point3(*p)).collect(), *half))
@@ -183,15 +269,21 @@ fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
     let mut chance = Chance::new(s.seed, 0x7363_6174);
     let most = s.count.min(MOST) as usize;
     let mut out: Vec<Mat4> = Vec::new();
-    let place = |p: Vec3, facing: Quat, chance: &mut Chance, out: &mut Vec<Mat4>| -> bool {
+    let mut place = |p: Vec3, facing: Quat, chance: &mut Chance, out: &mut Vec<Mat4>| -> bool {
         // Drawn whether or not it is used, so that a rule that takes one away leaves the others.
         let turn = Quat::from_rotation_y(chance.between(-1.0, 1.0) * s.turn_deg.to_radians());
         let [lo, hi] = s.scale;
         let size = chance.between(lo.min(hi), hi.max(lo)).max(1e-3);
+        // (Only with paint to go by: another drawing would set out all that there is anew.)
+        let lot = if s.on_paint.is_empty() { 0.0 } else { chance.unit() };
         if s.keep_out.iter().any(|k| Vec2::new(p.x - k[0], p.z - k[1]).length() < k[2]) {
             return false;
         }
         if others.iter().any(|(line, half)| beside(line, p, half + s.off_road)) {
+            return false;
+        }
+        let flat = Vec2::new(p.x, p.z);
+        if near.iter().any(|([from, to], them)| them.any(flat, *from) || (*to > 0.0 && !them.any(flat, *to))) {
             return false;
         }
         let (mut at, mut up) = (p, Vec3::Y);
@@ -205,6 +297,13 @@ fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
             let steep = steepness(n.y);
             if steep < s.slope_deg[0] || steep > s.slope_deg[1] {
                 return false;
+            }
+            if !s.on_paint.is_empty() {
+                g.0.covered(q.x, q.z, &mut shares);
+                let share: f32 = s.on_paint.iter().filter_map(|i| shares.get(*i as usize)).sum();
+                if lot >= share {
+                    return false;
+                }
             }
             if line.is_none() {
                 let on_road =
@@ -253,7 +352,8 @@ fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
     let mut taken: std::collections::HashMap<(i32, i32), Vec<Vec2>> = Default::default();
     let square = |p: Vec2| ((p.x / spacing).floor() as i32, (p.y / spacing).floor() as i32);
     // Where there is less room than that it gives up rather than looking for ever.
-    for _ in 0..most * if spacing > 0.0 || s.clumps > 0.0 { 30 } else { 2 } {
+    let choosy = spacing > 0.0 || s.clumps > 0.0 || !s.on_paint.is_empty() || !near.is_empty();
+    for _ in 0..most * if choosy { 30 } else { 2 } {
         if out.len() >= most {
             break;
         }
@@ -288,7 +388,7 @@ fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Hills, Road, Spline, Terrain, Transform};
+    use crate::{Hills, Paint, Road, Spline, Terrain, Transform};
 
     fn at(s: Scatter, w: &mut World) -> Vec<Vec3> {
         let e = w.spawn();
@@ -376,6 +476,62 @@ mod tests {
         let front = |m: &Mat4| m.transform_vector3(Vec3::NEG_Z).normalize();
         assert!(front(&m[0]).z < -0.99 && front(&m[1]).z > 0.99);
         assert!(at(Scatter { along: "nowhere".into(), ..s }, &mut w).is_empty());
+    }
+
+    #[test]
+    fn they_grow_where_their_ground_is() {
+        let mut w = World::new();
+        let t = w.spawn();
+        // Meadow, and earth where a stroke puts it.
+        let paint = vec![Paint::default(), Paint { by_hand: true, ..Default::default() }];
+        let strokes =
+            serde_json::from_value(serde_json::json!([{"tool": "paint", "at": [0, 0], "radius": 12, "layer": 1}]));
+        w.insert(
+            t,
+            Terrain { size: [100.0; 2], hills: vec![], paint, strokes: strokes.unwrap(), ..Default::default() },
+        );
+        let g = ground(&w, t).unwrap();
+        let mut shares = Vec::new();
+        let mut on = |i: u32, w: &mut World| {
+            let p = at(Scatter { count: 300, area: [80.0; 2], on_paint: vec![i], ..Default::default() }, w);
+            assert_eq!(p.len(), 300);
+            for p in &p {
+                g.covered(p.x, p.z, &mut shares);
+                assert!(shares[i as usize] > 0.0, "{p} is on another cover");
+            }
+            p.iter().map(|p| Vec2::new(p.x, p.z).length()).sum::<f32>() / 300.0
+        };
+        assert!(on(1, &mut w) < 12.0 && on(0, &mut w) > 25.0);
+        let none = at(Scatter { count: 50, on_paint: vec![7], ..Default::default() }, &mut w);
+        assert!(none.is_empty(), "there is no such cover");
+    }
+
+    #[test]
+    fn they_stand_by_what_another_sets_out() {
+        let mut w = World::new();
+        let wood = w.spawn();
+        w.set_name(wood, Some("wood".into())).unwrap();
+        w.insert(wood, Transform { translation: Vec3::new(10.0, 0.0, 0.0), ..Default::default() });
+        w.insert(wood, Scatter { count: 12, spacing: 8.0, ..Default::default() });
+        let trees: Vec<Vec3> =
+            (scattered(&w, wood).unwrap().iter()).map(|m| m.w_axis.truncate() + Vec3::new(10.0, 40.0, 0.0)).collect();
+        let nearest =
+            |p: &Vec3| trees.iter().map(|t| Vec2::new(t.x - p.x, t.z - p.z).length()).fold(f32::MAX, f32::min);
+        let by = |metres, name: &str| {
+            let near = vec![Near { scatter: name.into(), metres }];
+            Scatter { count: 200, area: [60.0; 2], near, ..Default::default() }
+        };
+        let under = at(by([1.0, 3.0], "wood"), &mut w);
+        assert!(under.len() > 150 && under.iter().all(|p| (0.999..=3.001).contains(&nearest(p))));
+        let off = at(by([4.0, 0.0], "wood"), &mut w);
+        assert!(off.len() > 150 && off.iter().all(|p| nearest(p) >= 3.999));
+        assert!(at(by([0.0, 3.0], "nobody"), &mut w).is_empty());
+        // Two that wait on each other come to an end.
+        let moss = w.spawn();
+        w.set_name(moss, Some("moss".into())).unwrap();
+        w.insert(moss, by([0.0, 3.0], "wood"));
+        w.insert(wood, by([0.0, 3.0], "moss"));
+        assert!(scattered(&w, wood).unwrap().is_empty());
     }
 
     #[test]

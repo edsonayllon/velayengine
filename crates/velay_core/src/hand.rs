@@ -125,7 +125,14 @@ impl HandMesh {
             positions.push(sp.to_array());
             normals.push(sn.normalize_or(Vec3::Y).to_array());
         }
-        MeshGeometry { positions, normals, uvs: self.uvs.clone(), indices: self.indices.clone(), version: 0 }
+        MeshGeometry {
+            positions,
+            normals,
+            uvs: self.uvs.clone(),
+            indices: self.indices.clone(),
+            version: 0,
+            smooth_deg: 0.0,
+        }
     }
 }
 

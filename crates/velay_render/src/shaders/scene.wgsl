@@ -1713,6 +1713,33 @@ fn fs_main(i: VsOut) -> Gathered {
             n = normalize(mix(n, smooth_n, under_cover * 0.8));
             made.coat *= 1.0 - under_cover;
         }
+        if (s2[3].y > 0.0) {
+            // What it stands on creeps up it (`land::Settled`): three heights by three, and a colour at each corner.
+            var ground = joints[u32(s2[3].z)];
+            var colors = joints[u32(s2[3].z) + 1u];
+            let q = clamp((i.world_pos.xz - ground[0].xy) * ground[0].z, vec2f(0.0), vec2f(1.9999));
+            let cell = floor(q);
+            let f = q - cell;
+            let k = u32(cell.y) * 3u + u32(cell.x) + 4u;
+            let a = ground[k / 4u][k % 4u];
+            let b = ground[(k + 1u) / 4u][(k + 1u) % 4u];
+            let c = ground[(k + 3u) / 4u][(k + 3u) % 4u];
+            let d = ground[(k + 4u) / 4u][(k + 4u) % 4u];
+            let above = i.world_pos.y - mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+            let slope = vec2f(mix(b - a, d - c, f.y), mix(c - a, d - b, f.x)) * ground[0].z;
+            let rag = textureSampleLevel(vein_noise, vein_sampler, i.world_pos * 0.7, 0.0).r * 0.6
+                + textureSampleLevel(vein_noise, vein_sampler, i.world_pos * 2.9, 0.0).g * 0.4;
+            // (More of it on what leans back than on what stands upright.)
+            let share = s2[3].w * (1.0 - smoothstep(0.1, 1.0,
+                above / (s2[3].y * (0.75 + 0.5 * max(smooth_n.y, 0.0))) + (rag - 0.5) * 1.6));
+            let earth = mix(mix(colors[0].rgb, colors[1].rgb, q.x * 0.5), mix(colors[2].rgb, colors[3].rgb, q.x * 0.5), q.y * 0.5);
+            base = mix(base, earth * (0.8 + 0.4 * rag), share);
+            rough = mix(rough, 0.95, share);
+            metallic *= 1.0 - share;
+            n = normalize(mix(n, normalize(vec3f(-slope.x, 1.0, -slope.y)), share * 0.75));
+            made.coat *= 1.0 - share;
+            under_cover = max(under_cover, share);
+        }
         made.coat *= s0[0].x;
         let bare = 1.0 - max(under_cover, pool);
         made.coat_rough = max(s0[0].y, 0.03);
@@ -1999,6 +2026,15 @@ fn fs_main(i: VsOut) -> Gathered {
     let room = room_light(i.world_pos, r, rough);
     spec_amb = room.rgb * own_share + spec_amb * room.w;
     // </if mirrors>
+    // <if surface>
+    if (made.micro > 0.0) {
+        // What a polished hollow mirrors comes from one way: out through its mouth where it is looked straight
+        // into, off its own wall where it is seen from the side (Lagarde and de Rousiers' fit). `occlusion` itself
+        // follows below.
+        let way_out = clamp(pow(nv + occlusion, exp2(-16.0 * rough * rough - 1.0)) - 1.0 + occlusion, 0.0, 1.0);
+        spec_amb *= mix(1.0, way_out / max(occlusion, 1e-3), made.micro);
+    }
+    // </if surface>
     // <if gather>
     var g = Gathered(vec4f(r, rough), vec4f(fr * occlusion * traced.y, 1.0), vec4f(spec_amb, 1.0));
     // <if surface>

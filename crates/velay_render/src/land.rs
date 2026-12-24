@@ -3,7 +3,7 @@
 
 use crate::assets::{AssetImage, AssetMaterial, ModelData, ModelPart, load_image};
 use crate::resources::Resources;
-use glam::Vec2;
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use image::{Rgba, RgbaImage};
 use rustc_hash::{FxHashMap, FxHasher};
 use std::hash::Hasher;
@@ -229,6 +229,135 @@ impl Of {
     }
 }
 
+/// The ground under things that are blended into it (`Surface::into_ground`): for each place one stands at, its
+/// heights and colours in a small square, as the shader reads them.
+#[derive(Default)]
+pub(crate) struct Settled {
+    /// This frame's ground, looked up when first asked for.
+    now: Option<Option<Lies>>,
+    /// The one the squares were made for.
+    was: Option<Lies>,
+    /// What each entity's things stood at, in the order they are drawn, and what is under them there.
+    under: FxHashMap<EntityId, (bool, Vec<Under>)>,
+}
+
+/// Where a thing stood, and what is under it there: nothing past the ground's edge.
+type Under = (Vec4, Option<[[f32; 16]; 2]>);
+
+struct Lies {
+    ground: Arc<Ground>,
+    place: Mat4,
+    /// The mean colour of each of its covers.
+    colors: Vec<Vec3>,
+    tint: Vec3,
+}
+
+impl Lies {
+    fn find(world: &World, root: Option<&std::path::Path>, was: Option<&Lies>) -> Option<Lies> {
+        let t = velay_core::terrain_named(world, "")?;
+        let ground = velay_core::ground(world, t)?;
+        let tint = world.get::<MeshRenderer>(t).map_or(Vec3::ONE, |r| {
+            let own = !r.material.keeps_asset_materials();
+            Vec3::from_slice(&r.material.tint) * if own { Vec3::from_slice(&r.material.base_color) } else { Vec3::ONE }
+        });
+        let colors = match was.filter(|w| Arc::ptr_eq(&w.ground, &ground)) {
+            Some(w) => w.colors.clone(),
+            None => (Pictures::of(&ground.covers, root).0.iter())
+                .map(|(paint, picture)| {
+                    let mean = picture.as_ref().filter(|p| !p.texels.is_empty()).map_or(Vec3::ONE, |p| {
+                        p.texels.iter().map(|t| Vec3::from(*t)).sum::<Vec3>() / p.texels.len() as f32
+                    });
+                    Vec3::from(paint.color) * mean
+                })
+                .collect(),
+        };
+        Some(Lies { ground, place: velay_core::place_of(world, t), colors, tint })
+    }
+
+    /// What lies under a thing in the ball `at`, in the world.
+    fn under(&self, at: Vec4) -> Option<[[f32; 16]; 2]> {
+        let (g, into) = (&self.ground, self.place.inverse());
+        let half = Vec2::from(g.size) * 0.5;
+        let own = |p: Vec3| into.transform_point3(p);
+        let middle = own(at.truncate());
+        if middle.x.abs() > half.x || middle.z.abs() > half.y {
+            return None;
+        }
+        let r = at.w.max(0.05);
+        let (mut heights, mut colors, mut shares) = ([0.0f32; 9], [[0.0f32; 4]; 4], Vec::new());
+        for (k, h) in heights.iter_mut().enumerate() {
+            let q = own(at.truncate() + Vec3::new((k % 3) as f32 - 1.0, 0.0, (k / 3) as f32 - 1.0) * r);
+            let (x, z) = (q.x.clamp(-half.x, half.x), q.z.clamp(-half.y, half.y));
+            *h = self.place.transform_point3(Vec3::new(x, g.height(x, z)?, z)).y;
+            if k % 3 != 1 && k / 3 != 1 {
+                g.covered(x, z, &mut shares);
+                let seed = |k: usize| (k as u32 * 7).wrapping_add(g.seed());
+                let c: Vec3 = (shares.iter().zip(&self.colors).enumerate())
+                    .map(|(k, (s, c))| *c * *s * broad(seed(k), Vec2::new(x, z)))
+                    .sum();
+                colors[k / 3 / 2 * 2 + k % 3 / 2] = (c * self.tint).extend(0.95).to_array();
+            }
+        }
+        let mut first = [0.0; 16];
+        first[..3].copy_from_slice(&[at.x - r, at.z - r, 1.0 / r]);
+        first[4..13].copy_from_slice(&heights);
+        Some([first, bytemuck::cast(colors)])
+    }
+}
+
+impl Settled {
+    /// Call before a frame's entities are gone through, and [`Settled::sweep`] after.
+    pub fn begin(&mut self) {
+        self.now = None;
+        for u in self.under.values_mut() {
+            u.0 = false;
+        }
+    }
+
+    /// What is under the `nth` thing of `e`, which fills the ball `at`.
+    pub fn under(
+        &mut self,
+        world: &World,
+        root: impl FnOnce() -> std::path::PathBuf,
+        (e, nth): (EntityId, usize),
+        at: Vec4,
+    ) -> Option<[[f32; 16]; 2]> {
+        if self.now.is_none() {
+            let now = Lies::find(world, Some(&root()), self.was.as_ref());
+            let same = |a: &Lies, b: &Lies| Arc::ptr_eq(&a.ground, &b.ground) && a.place == b.place && a.tint == b.tint;
+            if !matches!((&now, &self.was), (Some(a), Some(b)) if same(a, b)) {
+                self.under.clear();
+            }
+            self.was = None;
+            self.now = Some(now);
+        }
+        let lies = self.now.as_ref()?.as_ref()?;
+        let (seen, all) = self.under.entry(e).or_default();
+        *seen = true;
+        if all.len() <= nth {
+            all.resize(nth + 1, (Vec4::NAN, None));
+        }
+        if all[nth].0 != at {
+            all[nth] = (at, lies.under(at));
+        }
+        all[nth].1
+    }
+
+    pub fn sweep(&mut self) {
+        self.under.retain(|_, u| u.0);
+        if let Some(now) = self.now.take() {
+            self.was = now;
+        } else {
+            self.was = None;
+        }
+    }
+}
+
+/// How the light and dark of a cover go over the ground from afar.
+fn broad(seed: u32, p: Vec2) -> f32 {
+    1.0 + 0.16 * noise(seed ^ 0x11, p.x / 9.0, p.y / 9.0)
+}
+
 /// Does `work` for each of `items`, several at a time.
 #[cfg(not(target_arch = "wasm32"))]
 fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -382,8 +511,7 @@ fn piece(g: &Ground, at: &[Range<usize>; 2], texels: usize, pictures: &Pictures)
             // No ground is one even colour, near or from afar.
             let grain = if picture.is_some() { 0.1 } else { 0.3 };
             let k = (k as u32 * 7).wrapping_add(seed);
-            let light = 1.0
-                + 0.16 * noise(k ^ 0x11, p.x / 9.0, p.y / 9.0)
+            let light = broad(k, p)
                 + grain * noise(k ^ 0x12, p.x * 1.3, p.y * 1.3)
                 + if fine < 0.12 { grain * noise(k ^ 0x13, p.x * 4.1, p.y * 4.1) } else { 0.0 };
             (0..3).for_each(|i| c[i] += s * paint.color[i] * own[i] * light);

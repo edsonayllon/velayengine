@@ -413,6 +413,7 @@ impl Finer {
             cover.hollows.clamp(-1.0, 1.0),
             micro,
         ]);
+        // (After it: `Finer::settle`.)
         last[12] = f.eye.is_some() as u32 as f32;
         if let Some(g) = &f.glass {
             last[8..12].copy_from_slice(&[
@@ -431,6 +432,19 @@ impl Finer {
         }
         self.met.push((f.clone(), at));
         at
+    }
+
+    /// The make-up at `at` again for one thing, with what is `under` it (`crate::land::Settled`), up to `height`
+    /// metres of which it takes on, `share` as much as it would close by.
+    fn settle(joints: &mut Vec<[f32; 16]>, at: u32, under: [[f32; 16]; 2], height: f32, share: f32) -> u32 {
+        let first = at as usize;
+        let eye = joints[first + 2][12] > 0.5;
+        let ground = joints.len() as f32;
+        joints.extend(under);
+        let own = joints.len();
+        joints.extend_from_within(first..first + 3 + eye as usize);
+        joints[own + 2][13..].copy_from_slice(&[height, ground, share]);
+        own as u32
     }
 }
 
@@ -493,6 +507,7 @@ struct Scratch {
     sheets: FxHashMap<EntityId, std::sync::Arc<MeshData>>,
     /// Terrains and roads as they are drawn.
     lands: crate::land::Lands,
+    settled: crate::land::Settled,
     decals: crate::decals::Decals,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
     /// fingerprint of its arrays). Entities whose arrays are the same share one uploaded model
@@ -2279,6 +2294,7 @@ impl Renderer {
         // A terrain and a road are drawn whether or not they have a renderer.
         let bare = crate::land::without_renderer(world);
         s.lands.begin();
+        s.settled.begin();
         let scatters = world.view::<velay_core::Scatter>();
         let any_land = !bare.is_empty()
             || !world.view::<velay_core::Terrain>().is_empty()
@@ -2370,6 +2386,7 @@ impl Renderer {
                                 indices: g.indices.clone(),
                                 ..Default::default()
                             };
+                            let mesh = if g.smooth_deg > 0.0 { mesh.shaded(g.smooth_deg) } else { mesh };
                             res.register(&gpu.device, &gpu.queue, &key, &mesh);
                         }
                         s.geometry.insert(e, (g.version, true, print));
@@ -2546,7 +2563,7 @@ impl Renderer {
                 let (one, whole) = ([Mat4::IDENTITY], world_m);
                 // How fine its pictures are seen where it is nearest: pixels to a metre, and to one of its own.
                 let (mut to_metre, mut to_own, mut in_view) = (0.0f32, 0.0f32, false);
-                for place in places.as_ref().map_or(&one[..], |p| &p[..]) {
+                for (which, place) in places.as_ref().map_or(&one[..], |p| &p[..]).iter().enumerate() {
                     let mut world_m = whole * *place;
                     let mut shown = shown;
                     if let Some(r) = scattered {
@@ -2666,6 +2683,18 @@ impl Renderer {
                         _ => [0.0; 4],
                     };
                     let swaying = wind[0] != 0.0 || wind[1] != 0.0;
+                    let mut surface = surface;
+                    if let Some(up) = finer.map(|f| f.into_ground).filter(|up| *up > 0.0 && land.is_none()) {
+                        // Out where its foot is a few pixels it isn't worth the looking up.
+                        let near = 60.0 + up * 100.0;
+                        let share = 1.0 - ((viewer.distance(center) - radius) / near * 4.0 - 3.0).clamp(0.0, 1.0);
+                        let under = (share > 0.0)
+                            .then(|| s.settled.under(world, || res.resolve(""), (e, which), center.extend(radius)))
+                            .flatten();
+                        if let Some(under) = under {
+                            surface = Finer::settle(&mut s.joints, surface, under, up, share);
+                        }
+                    }
                     let silhouette = r.material.silhouette.clone();
                     // A silhouette, like a catcher, is no solid surface: no shadow, no rays.
                     let catcher = r.material.shadow_catcher > 0.0 || silhouette.is_some();
@@ -2938,6 +2967,7 @@ impl Renderer {
             }
         }
         s.lands.sweep(res);
+        s.settled.sweep();
 
         // Geometry whose entity is gone (or no longer drawn) is dropped.
         if s.geometry.values().any(|seen| !seen.1) {
@@ -6707,6 +6737,9 @@ fn geometry_print(g: &MeshGeometry) -> u64 {
     ] {
         h.write_usize(len);
         h.write(bytes);
+    }
+    if g.smooth_deg > 0.0 {
+        h.write_u32(g.smooth_deg.to_bits());
     }
     h.finish()
 }

@@ -55,7 +55,7 @@ pub use game::{
     PointerRay, Scenario, XrHand, XrJoint, XrPose, input_runs, is_web_url,
 };
 pub use history::{CodeSnapshot, Step};
-pub use land::{Ground, Hills, Paint, Stroke, StrokeTool, Terrain, ground};
+pub use land::{Ground, Hills, Paint, Stroke, StrokeTool, Terrain, ground, terrain_named};
 pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};
 pub use ops::{Op, OpError, OpOutcome};
 pub use scatter::{Scatter, scattered};

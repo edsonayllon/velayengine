@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 161 |
-| Partly | Some of it works; the note says what doesn't | 22 |
+| **New** | Just added | 167 |
+| Partly | Some of it works; the note says what doesn't | 18 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 45 |
+| Not yet | Not built | 43 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -85,7 +85,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Ray-Traced AO (RTAO) | Yes |  |
 | Distance Field AO | Not yet |  |
 | Baked AO | Yes | The forge bakes it into a model's maps |
-| Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light; in a `ReflectionProbe` room the open sky no longer shows at all |
+| Specular Occlusion | **New** | `surface.micro_shadow`: by the occlusion map, the roughness and the angle; in a `ReflectionProbe` room the open sky no longer shows at all |
 | Micro-Shadowing | **New** | `surface.micro_shadow`, by the occlusion map |
 | Horizon-Based Occlusion | **New** | `near_light` |
 
@@ -193,8 +193,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Billboards | **New** | `Billboard` turns any mesh to the camera; particles always do |
 | Mesh Simplification | Yes |  |
 | Bevel / Chamfer Edges | Yes | Forge: `round_box` and smooth joins |
-| Weighted Normals | Not yet |  |
-| Smoothing Groups | Partly | A forged or imported mesh keeps its own normals |
+| Weighted Normals | **New** | `MeshGeometry.smooth_deg`: broad faces count for more, so a bevelled block stays flat |
+| Smoothing Groups | **New** | `MeshGeometry.smooth_deg`: edges sharper than that stay edges; a forged or imported mesh keeps its own normals |
 | Silhouette Detail | Yes | `forge.model`, checked by its silhouette sheet |
 | Kitbashing | Yes | `forge.def` parts, joined with `{use}` |
 | Modular Assets | Yes | `forge.def` |
@@ -265,10 +265,10 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Alpha-to-Coverage | Yes |  |
 | Dithered LOD Transition | **New** | `DrawDistance {fade}`: one version melts into the next |
 | Procedural Scattering | **New** | `Scatter`: by slope, height, clumps, along a path |
-| Biome Rules | Not yet |  |
-| Ground Cover | Partly | `surface.cover`; no scattered plants |
+| Biome Rules | **New** | `Scatter`: `on_paint` for the kind of ground, `slope_deg`, `height`, and `near` to grow by another scatter's things or keep away from them |
+| Ground Cover | **New** | `Scatter {on_paint}` of tufts and flowers with `DrawDistance`, over `surface.cover` |
 | Rocks & Debris Scattering | **New** | `Scatter` with `lean`, `sink` and `clumps` |
-| Terrain Blending | Partly | `Terrain.paint` blends its own covers; meshes standing on it don't blend into it |
+| Terrain Blending | **New** | `Terrain.paint` blends its own covers, and `surface.into_ground` blends what stands on it into it |
 | Landscape Layers | **New** | `Terrain.paint` by slope, height and patches, or by hand |
 
 ## Post-Processing & Camera
@@ -412,7 +412,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 |---|---|---|
 | World Partition / Streaming | **New** | `level.partition` cuts a world into squares that come as the camera nears |
 | Open World Streaming | Partly | `LevelInstance {near}`; a file comes in whole within a tick, and the ground itself doesn't stream |
-| Procedural Content Generation (PCG) | Partly | `Terrain`, `Road`, `Scatter` from a seed; no general rule graph |
+| Procedural Content Generation (PCG) | Partly | `Terrain`, `Road`, `Scatter` from a seed, with rules between scatters; no general rule graph |
 | Data Layers | Partly | `LevelInstance {loaded}`, `Tags`, and branches of the world |
 | Level Instances | **New** | `LevelInstance` and `level.save`; they nest |
 | Landscape Sculpting | **New** | `Terrain.strokes`: raise, flatten, smooth, roughen, paint; and erosion |

@@ -605,7 +605,7 @@ pub fn soft_write(world: &mut World) {
             };
             let version = world.get::<MeshGeometry>(e).map_or(1, |g| g.version + 1);
             let MeshData { positions, normals, uvs, indices, .. } = mesh;
-            world.insert(e, MeshGeometry { positions, normals, uvs, indices, version });
+            world.insert(e, MeshGeometry { positions, normals, uvs, indices, version, smooth_deg: 0.0 });
             let (_, r, t) = place.to_scale_rotation_translation();
             let state = SoftState {
                 at: now.iter().map(|p| p.to_array()).collect(),
