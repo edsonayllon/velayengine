@@ -702,11 +702,11 @@ fn fog_between(a: f32, b: f32, len: f32, base: f32, falloff: f32) -> f32 {
 
 /// Evens the light out between neighbours that lie the same way at the same depth, wherever they differ by
 /// no more than their own paths did: five rounds, each reaching twice as far as the last.
-fn clean(sums: &mut Vec<Sum>, width: usize) {
+fn clean(sums: &mut [Sum], width: usize) {
     let height = sums.len() / width;
     const KERNEL: [f32; 3] = [0.375, 0.25, 0.0625];
     // One pixel's paths may have agreed by luck: what its neighbours differed by counts as well.
-    let near = sums.clone();
+    let near = sums.to_vec();
     by_rows(sums, width, |y, row| {
         for (x, p) in row.iter_mut().enumerate() {
             let (mut sum, mut weight) = (0.0, 0.0);
@@ -723,7 +723,7 @@ fn clean(sums: &mut Vec<Sum>, width: usize) {
     });
     for round in 0..5 {
         let step = 1i64 << round;
-        let from = sums.clone();
+        let from = sums.to_vec();
         by_rows(sums, width, |y, row| {
             for (x, out) in row.iter_mut().enumerate() {
                 let p = &from[y * width + x];
@@ -979,7 +979,7 @@ mod tests {
         let w = |lamp: f32| {
             world(json!([
                 {"op": "spawn", "components": {"Environment": night()}},
-                {"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 1, "segments": 64}, "material": {"base_color": [1, 1, 1, 1], "roughness": 0.2, "surface": {"glass": {"thickness": 1}}}}}},
+                {"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 1}, "material": {"base_color": [1, 1, 1, 1], "roughness": 0.2, "surface": {"glass": {"thickness": 1}}}}}},
                 {"op": "spawn", "components": {"Transform": {"translation": [0, 0, 6]}, "Light": {"kind": "point", "intensity": lamp, "range": 50}}}]))
         };
         let view = View::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 30.0);
@@ -1000,9 +1000,11 @@ mod tests {
     /// A ball of few faces, smoothed over, is as bright at its outline as its light has it.
     #[test]
     fn a_smoothed_ball_has_no_black_rim() {
+        let ball = velay_core::mesh::uv_sphere(1.0, 9, 6);
+        let ball = json!({"positions": ball.positions, "normals": ball.normals, "indices": ball.indices});
         let w = world(json!([
             {"op": "spawn", "components": {"Environment": {"ambient_color": [1, 1, 1], "ambient_sky_mix": 0}}},
-            {"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 1, "segments": 10}, "material": {"base_color": [0.8, 0.8, 0.8, 1], "roughness": 1}}}}]));
+            {"op": "spawn", "components": {"Transform": {}, "MeshGeometry": ball, "MeshRenderer": {"mesh": {"shape": "sphere"}, "material": {"base_color": [0.8, 0.8, 0.8, 1], "roughness": 1}}}}]));
         let view = View::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 30.0);
         let t = trace(&w, None, &view, (61, 61), TraceSettings { samples: 64, bounces: 1, clean: false, seconds: 0.0 })
             .unwrap();
