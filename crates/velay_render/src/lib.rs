@@ -6,11 +6,13 @@
 mod assets;
 mod dof;
 mod film;
+mod glance;
 mod gpu;
 mod ibl;
 mod ktx2;
 mod lod;
 mod masks;
+mod mirrors;
 mod mist;
 mod motion;
 mod particles;
@@ -29,6 +31,7 @@ mod ui;
 mod view;
 
 pub use gpu::Gpu;
+pub use mirrors::MirrorCube;
 pub use probes::{BakeSettings, ProbeGrid, bake as bake_probes};
 pub use renderer::{DebugView, FrameStats, IdBuffer, PixelStats, Renderer};
 pub use timing::{GpuTimes, StageTime};

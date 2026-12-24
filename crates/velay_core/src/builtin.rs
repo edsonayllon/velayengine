@@ -47,6 +47,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiSettings>();
     w.register::<Reflection>();
     w.register::<LightProbes>();
+    w.register::<ReflectionProbe>();
     w.register::<Sway>();
     w.register::<CameraShake>();
     w.register::<HitStop>();
@@ -1115,6 +1116,14 @@ pub struct Environment {
     /// A photographed sky, in place of the sky colours and of `atmosphere` ([`crate::Hdri`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hdri: Option<crate::Hdri>,
+    /// Polished surfaces mirror what is on the screen, as it stands this frame and moving things
+    /// too: 0 is off, 1 mirrors them in full. It takes the place of a baked room's reflections
+    /// ([`ReflectionProbe`]) and the sky's wherever it finds something, and only finds what the
+    /// picture shows: nothing past its edges, nor the back of a thing. Costs drawing the scene's
+    /// surfaces once more. Surfaces rougher than about 0.6 are left out, and so is a world with
+    /// splats, and a mesh with a [`Reflection`] of its own.
+    #[serde(skip_serializing_if = "is_nothing")]
+    pub screen_reflections: f32,
     /// Frames laid over the ones before them, for smooth edges and a steady picture, and for
     /// drawing a small scene large ([`Temporal`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1390,6 +1399,37 @@ impl Default for LightProbes {
 }
 component!(LightProbes, "LightProbes");
 
+/// A room as its polished surfaces mirror it: a marble floor shows the walls and lamps around it,
+/// where without this it mirrors the open sky, indoors as out.
+///
+/// Add it to an entity in the middle of the room, at about eye height, set `size` to the room, then
+/// call `reflection.bake`, which looks around from there and writes the file `asset` names. Every
+/// surface in the box mirrors it, blurred as rough as the surface is. Each reflection is placed as
+/// if what it shows stood on the box's sides, so it is exact for walls there and near enough for
+/// furniture. It is baked: things that move aren't in it (as `light.bake` leaves them out), and it
+/// is baked again after changing the room or its light. A frame uses the four whose boxes are
+/// nearest the camera; where they overlap, the smallest is seen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ReflectionProbe {
+    /// The room's width, height and depth in metres, centred on the entity (the box isn't turned or
+    /// scaled). Bake again after changing it or moving the entity.
+    pub size: [f32; 3],
+    /// Metres past the box's sides over which its reflections give way to the sky's.
+    pub fade: f32,
+    /// The baked reflections, a project path. `reflection.bake` writes it and fills this in.
+    pub asset: String,
+    /// Scales the light (1 = as baked; 0 turns it off).
+    pub intensity: f32,
+}
+
+impl Default for ReflectionProbe {
+    fn default() -> Self {
+        ReflectionProbe { size: [6.0, 3.0, 6.0], fade: 0.5, asset: String::new(), intensity: 1.0 }
+    }
+}
+component!(ReflectionProbe, "ReflectionProbe");
+
 /// Ray-traced light ([`Environment::ray_tracing`]). Rays are cast per pixel against the meshes
 /// that cast shadows, so shadows meet their casters exactly at any distance and scale, soften
 /// with distance from the caster, and occlusion reaches into every gap. It needs a GPU with ray
@@ -1541,6 +1581,7 @@ impl Default for Environment {
             room_blur: None,
             atmosphere: None,
             hdri: None,
+            screen_reflections: 0.0,
             temporal: None,
             motion_blur: 0.0,
             film: crate::Film::default(),

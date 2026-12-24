@@ -782,6 +782,7 @@ impl Engine {
             "world.query" => self.query(p),
             "assets.info" => self.assets_info(p),
             "light.bake" => self.light_bake(p),
+            "reflection.bake" => self.reflection_bake(p),
             "sim.input" => self.sim_input(p),
             "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
                 Some(me) => me.sim_run(p),
@@ -1314,9 +1315,9 @@ impl Engine {
     /// [`velay_core::LightProbes`] volume from the world as it stands, writes it under
     /// `assets/probes/` and points the volume at it (an op, like any other change).
     fn light_bake(&self, p: Value) -> Result<Value> {
-        use velay_core::{LightProbes, Parent, Tags};
+        use velay_core::LightProbes;
         let t: Target = serde_json::from_value(p.clone())?;
-        let root = self.project.as_ref().map(|p| p.root.clone()).context("light.bake needs a project")?;
+        self.project.as_ref().context("light.bake needs a project")?;
         let world = self.clone_world(&t)?;
         let (entity, volume) = match p.get("entity") {
             Some(v) => {
@@ -1341,25 +1342,8 @@ impl Engine {
             }
         };
         // What will move is lit by this light but mustn't leave its own mark where it stands now.
-        const MOVERS: [&str; 8] =
-            ["CharacterController", "Waypoints", "Spin", "Bob", "Tween", "Follow", "Velocity", "Animator"];
-        let parents = world.view::<Parent>();
-        let moves = |e: velay_core::EntityId| {
-            let mut at = Some(e);
-            // (Bounded, in case of a ring of parents.)
-            for _ in 0..64 {
-                let Some(e) = at else { break };
-                let body = world.get_json(e, "RigidBody");
-                if body.is_some_and(|b| b.get("kind").and_then(Value::as_str) != Some("fixed"))
-                    || MOVERS.iter().any(|m| world.get_json(e, m).is_some())
-                    || world.get::<Tags>(e).is_some_and(|t| t.0.iter().any(|t| t == "no_bake"))
-                {
-                    return true;
-                }
-                at = parents.get(e).map(|p| p.entity);
-            }
-            false
-        };
+        let movers = movers(&world);
+        let moves = |e: velay_core::EntityId| movers.contains(&e);
         let left_out: Vec<String> = world
             .view::<velay_core::MeshRenderer>()
             .iter()
@@ -1376,23 +1360,52 @@ impl Engine {
         };
         let t0 = Instant::now();
         let grid = velay_render::bake_probes(&world, self.asset_root.as_deref(), &volume, center, settings, &moves)?;
+        let bytes = grid.to_bytes();
+        let asset = self.keep_bake(&p, &t, &world, entity, ("probes", "probes"), "LightProbes", &bytes)?;
+        Ok(json!({
+            "asset": asset, "bytes": bytes.len(), "probes": grid.light.len(), "counts": grid.counts,
+            "min": grid.min.to_array(), "size": grid.size.to_array(), "inside_something": grid.buried,
+            "rays": settings.rays, "bounces": settings.bounces, "left_out": left_out,
+            "ms": round3(t0.elapsed().as_secs_f64() * 1000.0),
+        }))
+    }
+
+    /// Writes what was baked for `entity` to `assets/<folder>/<its name>.<ending>` and points its
+    /// `component` at the file. Returns the asset path.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_bake(
+        &self,
+        p: &Value,
+        t: &Target,
+        world: &World,
+        entity: velay_core::EntityId,
+        (folder, ending): (&str, &str),
+        component: &str,
+        bytes: &[u8],
+    ) -> Result<String> {
+        let root = self.project.as_ref().map(|p| p.root.clone()).context("baking needs a project")?;
         // A branch's or a session's bake keeps to a file of its own: the trunk goes on reading its.
-        let mut name = world.name(entity).map_or_else(|| format!("probes_{}", entity.0), String::from);
+        let mut name = world.name(entity).map_or_else(|| format!("{folder}_{}", entity.0), String::from);
         if let Some(b) = t.session.as_ref().or(t.branch.as_ref()) {
             name = format!("{name}-{b}");
         }
-        let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-        let asset = format!("assets/probes/{name}.probes");
+        let mut file: String =
+            name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' }).collect();
+        if file != name {
+            // Another's name may come out the same once its spaces or its letters are gone.
+            file = format!("{file}-{}", entity.0);
+        }
+        let name = file;
+        let asset = format!("assets/{folder}/{name}.{ending}");
         let file = root.join(&asset);
         std::fs::create_dir_all(file.parent().unwrap())?;
-        let bytes = grid.to_bytes();
         // Whole or not at all: a view that is open may be reading it.
         let part = file.with_extension("part");
-        std::fs::write(&part, &bytes)
+        std::fs::write(&part, bytes)
             .and_then(|_| std::fs::rename(&part, &file))
             .with_context(|| format!("writing {asset}"))?;
         let mut set = json!({
-            "ops": [{"op": "patch", "entity": entity, "component": "LightProbes", "value": {"asset": asset}}]
+            "ops": [{"op": "patch", "entity": entity, "component": component, "value": {"asset": asset}}]
         });
         for k in ["author", "branch", "session"] {
             if let Some(v) = p.get(k) {
@@ -1400,12 +1413,65 @@ impl Engine {
             }
         }
         self.apply_ops(set)?;
-        Ok(json!({
-            "asset": asset, "bytes": bytes.len(), "probes": grid.light.len(), "counts": grid.counts,
-            "min": grid.min.to_array(), "size": grid.size.to_array(), "inside_something": grid.buried,
-            "rays": settings.rays, "bounces": settings.bounces, "left_out": left_out,
-            "ms": round3(t0.elapsed().as_secs_f64() * 1000.0),
-        }))
+        Ok(asset)
+    }
+
+    /// `reflection.bake {entity?, branch?|session?}`: looks around from a
+    /// [`velay_core::ReflectionProbe`] (or, with no `entity`, from each one in the world), writes
+    /// what it sees under `assets/reflections/` and points the probe at it.
+    fn reflection_bake(&self, p: Value) -> Result<Value> {
+        use velay_core::ReflectionProbe;
+        let t: Target = serde_json::from_value(p.clone())?;
+        self.project.as_ref().context("reflection.bake needs a project")?;
+        let mut world = self.clone_world(&t)?;
+        let probes: Vec<(velay_core::EntityId, ReflectionProbe)> = match p.get("entity") {
+            Some(v) => {
+                let r: velay_core::EntityRef =
+                    serde_json::from_value(v.clone()).context("entity is a name or an id")?;
+                let e = world.resolve(&r)?;
+                let probe = world.get::<ReflectionProbe>(e).with_context(|| {
+                    format!(
+                        "{v} has no ReflectionProbe: add one with {{op: \"set\", component: \"ReflectionProbe\", \
+                         value: {{size: [width, height, depth]}}}}"
+                    )
+                })?;
+                vec![(e, probe)]
+            }
+            None => world.view::<ReflectionProbe>().iter().map(|(e, r)| (e, r.clone())).collect(),
+        };
+        anyhow::ensure!(
+            !probes.is_empty(),
+            "no ReflectionProbe in the world: spawn {{components: {{Transform: {{translation: the room's middle}}, \
+             ReflectionProbe: {{size: [width, height, depth]}}}}}} first"
+        );
+        let places = velay_core::global_transforms(&world);
+        let mut left_out: Vec<String> = Vec::new();
+        let mut movers: Vec<velay_core::EntityId> = movers(&world).into_iter().collect();
+        movers.sort_by_key(|e| e.0);
+        for e in movers {
+            if world.remove::<velay_core::MeshRenderer>(e).is_some() {
+                left_out.push(world.name(e).map_or_else(|| e.0.to_string(), String::from));
+            }
+        }
+        let gpu = self.gpu()?;
+        let mut baked = Vec::new();
+        for (e, probe) in probes {
+            let t0 = Instant::now();
+            let at = places.get(&e).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+            let (cube, skipped) = gpu.bake_reflection(world.clone(), probe, at)?;
+            let bytes = cube.to_bytes();
+            for name in skipped.into_iter().map(|e| world.name(e).map_or_else(|| e.0.to_string(), String::from)) {
+                if !left_out.contains(&name) {
+                    left_out.push(name);
+                }
+            }
+            let asset = self.keep_bake(&p, &t, &world, e, ("reflections", "mirror"), "ReflectionProbe", &bytes)?;
+            baked.push(json!({
+                "entity": world.name(e).map_or_else(|| json!(e.0), |n| json!(n)), "asset": asset, "bytes": bytes.len(),
+                "ms": round3(t0.elapsed().as_secs_f64() * 1000.0),
+            }));
+        }
+        Ok(json!({"baked": baked, "left_out": left_out}))
     }
 
     /// `sim.input {session, events, held?, text?, screen?}`: a person's device input for a
@@ -2019,4 +2085,29 @@ impl Engine {
             "uptime_s": self.started.elapsed().as_secs(),
         })
     }
+}
+
+/// Everything that will move, or hangs on something that does, or is tagged `no_bake`: what a bake
+/// leaves out.
+fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
+    const MOVERS: [&str; 8] =
+        ["CharacterController", "Waypoints", "Spin", "Bob", "Tween", "Follow", "Velocity", "Animator"];
+    let parents = world.view::<velay_core::Parent>();
+    let moves = |e: velay_core::EntityId| {
+        let mut at = Some(e);
+        // (Bounded, in case of a ring of parents.)
+        for _ in 0..64 {
+            let Some(e) = at else { break };
+            let body = world.get_json(e, "RigidBody");
+            if body.is_some_and(|b| b.get("kind").and_then(Value::as_str) != Some("fixed"))
+                || MOVERS.iter().any(|m| world.get_json(e, m).is_some())
+                || world.get::<velay_core::Tags>(e).is_some_and(|t| t.0.iter().any(|t| t == "no_bake"))
+            {
+                return true;
+            }
+            at = parents.get(e).map(|p| p.entity);
+        }
+        false
+    };
+    world.view::<velay_core::MeshRenderer>().iter().map(|(e, _)| e).filter(|e| moves(*e)).collect()
 }
