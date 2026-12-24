@@ -50,7 +50,8 @@ pub struct Traced {
     pub samples: u32,
     /// The entities that rays can meet, by the low 32 bits of their ids.
     pub(crate) met: BTreeSet<u32>,
-    /// Entities whose material has parts that aren't traced (`Surface`, all but its glass; veins; a painted look).
+    /// Entities whose material has parts that aren't traced (`Surface`, all but its glass; veins; a painted look), and
+    /// weather that has wet the ground or snowed on it.
     pub simplified: Vec<EntityId>,
 }
 
@@ -166,13 +167,15 @@ impl Scene {
         let [a, b, c] = std::array::from_fn(|k| mesh.indices[h.triangle as usize * 3 + k] as usize);
         let uvs = [a, b, c].map(|k| Vec2::from(mesh.uvs.get(k).copied().unwrap_or([0.0; 2])));
         let uv = uvs[0] * (1.0 - h.u - h.v) + uvs[1] * h.u + uvs[2] * h.v;
-        let map = |m: Option<usize>| m.map(|m| read(&model.images[m].pixels, uv));
+        let map = |m: Option<usize>| m.map(|m| read(self.image(part, m), uv));
         let orm = map(i.orm).unwrap_or([1.0; 4]);
         let mut glow = inst.look.emissive;
         if let Some(g) = map(i.glow) {
             glow = (glow - i.added) * Vec3::new(linear_of(g[0]), linear_of(g[1]), linear_of(g[2])) + i.added;
         }
-        let mut n = h.normal;
+        // (Smoothed over, it may look away from the eye near an outline though its triangle doesn't.)
+        let facing = if h.normal.dot(h.face) < 0.0 { -h.normal } else { h.normal };
+        let mut n = facing;
         if let Some(t) = map(i.normal) {
             // The way the picture runs over this triangle. (glTF's v runs down it.)
             let p = [a, b, c].map(|k| Vec3::from(mesh.positions[k]));
@@ -193,7 +196,7 @@ impl Scene {
         // Bent so far that it looks away from the eye, it would be black: turned back to edge on.
         let away = n.dot(-d);
         if away < 0.02 {
-            n = (n - d * (0.02 - away)).normalize_or(h.normal);
+            n = (n - d * (0.02 - away)).normalize_or(h.face);
         }
         let base = match self.picture(inst) {
             Some(p) => {
@@ -203,7 +206,8 @@ impl Scene {
             None => inst.look.color,
         };
         Met {
-            base: base.clamp(Vec3::ZERO, Vec3::ONE),
+            // (A lit thing can't send back more than it gets; one that isn't is as bright as it says.)
+            base: if inst.look.unlit { base.max(Vec3::ZERO) } else { base.clamp(Vec3::ZERO, Vec3::ONE) },
             metal: (i.metal * orm[2]).clamp(0.0, 1.0),
             rough: (i.rough * orm[1]).clamp(0.0, 1.0),
             glow,
@@ -212,8 +216,9 @@ impl Scene {
     }
 
     /// What is left of light on its way from `o` along `d` for `max` metres: glass tints it (and doesn't
-    /// bend it: that would leave every lamp behind a window dark), what glows or is part see-through lets it by.
-    fn left(&self, mut o: Vec3, d: Vec3, mut max: f32) -> Vec3 {
+    /// bend it: that would leave every lamp behind a window dark), what is part see-through lets it by, and what
+    /// glows around a `lamp` lets that lamp's out.
+    fn left(&self, mut o: Vec3, d: Vec3, mut max: f32, lamp: Option<&Lamp>) -> Vec3 {
         let mut left = Vec3::ONE;
         for _ in 0..24 {
             let Some(h) = self.hit(o, d, max) else { return left };
@@ -221,8 +226,11 @@ impl Scene {
             let (l, f) = (&inst.look, &inst.finish);
             if let Some(g) = f.glass {
                 left *= l.color.max(Vec3::ZERO).powf(f.each) * g.clear.clamp(0.0, 1.0);
-            } else if f.casts && !l.unlit && l.emissive == Vec3::ZERO && f.opacity >= 1.0 {
-                return Vec3::ZERO;
+            } else if f.casts && f.opacity >= 1.0 {
+                let own = |l: &Lamp| l.entity == f.entity || f.shell.is_some_and(|(c, r)| l.pos.distance(c) < r);
+                if !lamp.is_some_and(own) {
+                    return Vec3::ZERO;
+                }
             }
             if left.max_element() < 1e-3 {
                 return Vec3::ZERO;
@@ -274,17 +282,18 @@ impl Scene {
             let sent = m.sends(v, to);
             if sent != Vec3::ZERO {
                 let mask = self.sun_mask.as_ref().map_or(Vec3::ONE, |s| s.at(p, dir));
-                sum += sent * color * mask * self.left(p, to, 1e4);
+                let clouds = self.clouds.as_ref().map_or(1.0, |c| c.sun_at(p, -dir));
+                sum += sent * color * mask * clouds * self.left(p, to, 1e4, None);
             }
         }
         if self.lamps.is_empty() {
             return sum;
         }
         let u = Vec2::new(dice.roll(), dice.roll());
-        let given = |l: &Lamp| self.throws(l, p, u).map(|(to, d, light)| (to, d, light * m.sends(v, to)));
+        let given = |l| self.throws(l, p, u).map(|(to, d, light)| (to, d, light * m.sends(v, to), l));
         if self.lamps.len() <= ask {
-            for (to, d, light) in self.lamps.iter().filter_map(given).filter(|g| g.2 != Vec3::ZERO) {
-                sum += light * self.left(p, to, d - 4e-3);
+            for (to, d, light, l) in self.lamps.iter().filter_map(given).filter(|g| g.2 != Vec3::ZERO) {
+                sum += light * self.left(p, to, d - 4e-3, Some(l));
             }
             return sum;
         }
@@ -296,21 +305,21 @@ impl Scene {
         let first = dice.roll();
         for k in 0..ask {
             let mut at = (k as f32 + first) / ask as f32 * all;
-            let (to, d, light) = *each
+            let (to, d, light, l) = *each
                 .iter()
                 .find(|g| {
                     at -= g.2.max_element();
                     at < 0.0
                 })
                 .unwrap_or(each.last().unwrap());
-            sum += light * (all / (light.max_element() * ask as f32)) * self.left(p, to, d - 4e-3);
+            sum += light * (all / (light.max_element() * ask as f32)) * self.left(p, to, d - 4e-3, Some(l));
         }
         sum
     }
 
     /// One path from the eye. `bright` is as bright as light that came by a detour may be.
     fn path(&self, mut o: Vec3, mut d: Vec3, s: &TraceSettings, bright: f32, dice: &mut Dice) -> Seen {
-        let mut seen = Seen { light: Vec3::ZERO, shown: 0.0, base: Vec3::ONE, n: Vec3::ZERO, far: 0.0 };
+        let mut seen = Seen { light: Vec3::ZERO, shown: 0.0, base: Vec3::ONE, n: Vec3::ZERO, far: 0.0, unlit: false };
         let mut through = Vec3::ONE;
         // Straight from the eye; straight but for glass; and nothing on the way yet but what mirrors or is clear.
         let (mut straight, mut direct, mut clear, mut told) = (true, true, true, false);
@@ -323,7 +332,11 @@ impl Scene {
             let Some(h) = self.hit(o, d, 1e5) else {
                 if !straight {
                     // (A thing mirrors as much of the sky as lights the scene, as the renderer has it.)
-                    let sky = if direct { self.sky.at(d) } else { self.open(d) };
+                    let mut sky = if direct { self.sky.at(d) } else { self.open(d) };
+                    if let Some(c) = &self.clouds {
+                        let (dir, sun) = self.sun.unwrap_or_default();
+                        sky = c.grey(sky, sun, -dir.y);
+                    }
                     add(&mut seen, through * sky, clear);
                 }
                 break;
@@ -332,6 +345,15 @@ impl Scene {
             let f = &inst.finish;
             let p = o + d * h.t;
             gone += h.t;
+            // Nothing solid is drawn from behind, so an eye outside a room looks in through its wall.
+            if straight && h.back && f.glass.is_none() {
+                passes += 1;
+                if passes > 32 {
+                    break;
+                }
+                o = p + d * 1e-3;
+                continue;
+            }
             // Part see-through, some paths go by.
             if f.opacity < 1.0 && dice.roll() >= f.opacity {
                 passes += 1;
@@ -342,14 +364,14 @@ impl Scene {
                 continue;
             }
             if straight {
-                (seen.shown, seen.far) = (1.0, gone);
+                (seen.shown, seen.far, seen.unlit) = (1.0, gone, inst.look.unlit);
             }
             straight = false;
             let m = self.met(&h, d);
             if inst.look.unlit {
                 add(&mut seen, through * (m.base + m.glow), clear);
                 if !told {
-                    (seen.base, seen.n) = (Vec3::ONE, h.normal);
+                    (seen.base, seen.n) = (Vec3::ONE, m.n);
                 }
                 break;
             }
@@ -366,6 +388,14 @@ impl Scene {
                     told = true;
                     (seen.base, seen.n) = ((through * inst.look.color).max(Vec3::splat(0.05)), m.n);
                 }
+                // Lamps and the sun aren't there for a ray to meet: what the glass mirrors of them is worked out.
+                if !h.back {
+                    let f0 = ((bend - 1.0) / (bend + 1.0)).powi(2);
+                    let rough = g.frost.max(m.rough).clamp(0.045, 1.0);
+                    let polish = Met { base: Vec3::splat(f0), metal: 1.0, rough, glow: Vec3::ZERO, n: m.n };
+                    let lit = self.lit(&polish, p + h.face * 2e-3, -d, if clear { 8 } else { 1 }, dice);
+                    add(&mut seen, through * lit, clear);
+                }
                 let own = cross_frame(m.n);
                 let v = own.transpose() * -d;
                 let u = Vec2::new(dice.roll(), dice.roll());
@@ -373,12 +403,12 @@ impl Scene {
                 let c = face.dot(-d).clamp(1e-4, 1.0);
                 // A pane sends back from both its faces, and what goes through goes straight on.
                 let pane = g.thickness <= 0.02;
-                let eta = if h.behind && !pane { 1.0 / bend } else { bend };
+                let eta = if h.back && !pane { 1.0 / bend } else { bend };
                 let r = mirrors(c, eta);
                 let r = if pane && f.each >= 1.0 { 2.0 * r / (1.0 + r) } else { r };
                 if dice.roll() < r {
                     d = d.reflect(face).normalize();
-                    o = p + h.normal * 2e-3;
+                    o = p + h.face * 2e-3;
                     direct = false;
                     continue;
                 }
@@ -392,7 +422,7 @@ impl Scene {
                 } else {
                     d = d.refract(face, 1.0 / eta).normalize_or(d);
                 }
-                o = p - h.normal * 2e-3;
+                o = p - h.face * 2e-3;
                 continue;
             }
             // What the filter goes by: the first thing that isn't a mirror, in the colour the mirrors before it leave.
@@ -400,7 +430,7 @@ impl Scene {
                 told = true;
                 (seen.base, seen.n) = ((through * m.base).max(Vec3::splat(0.05)), m.n);
             }
-            let start = p + h.normal * 2e-3;
+            let start = p + h.face * 2e-3;
             let lit = self.lit(&m, start, -d, if clear { 8 } else { 1 }, dice);
             add(&mut seen, through * lit, clear && bounces == 1);
             if bounces > s.bounces {
@@ -421,7 +451,7 @@ impl Scene {
                 let face = own * facet(own.transpose() * v, a, u);
                 d = (-v).reflect(face).normalize();
                 let nl = m.n.dot(d);
-                if nl <= 0.0 || h.normal.dot(d) <= 0.0 {
+                if nl <= 0.0 || h.face.dot(d) <= 0.0 {
                     break;
                 }
                 through *= fresnel(m.f0(), v.dot(face).max(0.0)) * masked(nl, a) / share;
@@ -430,7 +460,7 @@ impl Scene {
                 let r = u.x.sqrt();
                 let (s, c) = (TAU * u.y).sin_cos();
                 d = (own * Vec3::new(r * c, r * s, (1.0 - u.x).max(1e-6).sqrt())).normalize();
-                if h.normal.dot(d) <= 0.0 {
+                if h.face.dot(d) <= 0.0 {
                     break;
                 }
                 let f = fresnel(m.f0(), v.dot((v + d).normalize_or(m.n)).max(0.0));
@@ -463,6 +493,8 @@ struct Seen {
     base: Vec3,
     n: Vec3,
     far: f32,
+    /// What it showed isn't lit, which no haze lies over either.
+    unlit: bool,
 }
 
 /// A picture between its texels, as it is stored.
@@ -502,6 +534,10 @@ struct Sum {
     n: Vec3,
     far: f32,
     shown: f32,
+    /// The share of those that showed something unlit.
+    unlit: f32,
+    /// How many paths went out.
+    sent: u32,
 }
 
 /// Does `work` for each row of `rows`, several at a time.
@@ -538,16 +574,32 @@ pub fn trace(world: &World, root: Option<&Path>, view: &View, size: (u32, u32), 
     }
     let most = s.samples.min(4096);
     let started = web_time::Instant::now();
-    let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
+    let mut env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
     let viewer = velay_core::Viewer { eye: view.eye, forward: view.rotation * Vec3::NEG_Z, ortho: view.is_ortho() };
-    let scene = Scene::for_eye(world, root, viewer)?;
+    let mut scene = Scene::for_eye(world, root, viewer)?;
+    // The weather, where the renderer has any: its fog, its shade and the grey of its sky.
+    let splats = world.view::<velay_core::Splat>().iter().any(|(_, s)| s.visible && !s.asset.is_empty());
+    let weather = world.view::<velay_core::Weather>();
+    if let Some((e, w)) = weather.iter().next().filter(|_| !view.is_ortho() && !env.passthrough && !splats) {
+        scene.clouds = crate::weather::Now::of(w, &mut env);
+        if scene.clouds.as_ref().is_some_and(|c| c.lies()) {
+            scene.simplified.push(e);
+        }
+    }
+    let scene = scene;
     let bright = FIREFLY / (env.exposure * view.exposure).max(1e-9);
     let from_screen = (view.proj_matrix(width as f32 / height as f32) * view.view_matrix()).inverse();
     let mut sums = vec![Sum::default(); (width * height) as usize];
+    let late = || s.seconds > 0.0 && started.elapsed().as_secs_f32() > s.seconds;
     let by_pixel = |from: u32, to: u32| {
-        let (scene, s) = (&scene, &s);
+        let (scene, s, late) = (&scene, &s, &late);
         move |y: usize, row: &mut [Sum]| {
+            // (Every pixel gets one path, however long that takes.)
+            if from > 0 && late() {
+                return;
+            }
             for (x, out) in row.iter_mut().enumerate() {
+                out.sent += to - from;
                 let pixel = (y as u32 * width + x as u32).wrapping_mul(0x9E37_79B9) ^ 0x5bd1_e995;
                 for path in from..to {
                     let chance = pixel.wrapping_add(path.wrapping_mul(0x85EB_CA6B)) ^ (path << 16);
@@ -565,19 +617,22 @@ pub fn trace(world: &World, root: Option<&Path>, view: &View, size: (u32, u32), 
                     out.n += seen.n;
                     out.far += seen.far;
                     out.shown += 1.0;
+                    out.unlit += seen.unlit as u32 as f32;
                     let l = seen.light.element_sum() / 3.0;
                     out.spread += l * l;
                 }
             }
         }
     };
-    // A few paths from every pixel at a time, so that it can stop anywhere.
-    let mut samples = 0;
-    while samples < most && !(s.seconds > 0.0 && samples > 0 && started.elapsed().as_secs_f32() > s.seconds) {
-        let to = (samples + 8).min(most);
-        by_rows(&mut sums, width as usize, by_pixel(samples, to));
-        samples = to;
+    // One path from every pixel, then twice as many, to eight at a time: it can stop between any two rows.
+    let mut sent = 0;
+    while sent < most && (sent == 0 || !late()) {
+        let to = (sent + sent.clamp(1, 8)).min(most);
+        by_rows(&mut sums, width as usize, by_pixel(sent, to));
+        sent = to;
     }
+    // (As many as all of them got, where time ran out on the way down the picture.)
+    let samples = sums.iter().map(|p| p.sent).min().unwrap_or(sent);
     for out in sums.iter_mut().filter(|p| p.shown > 0.0) {
         let k = 1.0 / out.shown;
         out.light *= k;
@@ -586,12 +641,14 @@ pub fn trace(world: &World, root: Option<&Path>, view: &View, size: (u32, u32), 
         out.spread = (out.spread * k - mean * mean).max(0.0) * k / (bright * bright);
         // (Its colour is laid back over it once it is clean, so patterns stay sharp.)
         out.light /= out.base;
-        out.shown /= samples as f32;
+        (out.unlit, out.shown) = (out.unlit * k, out.shown / out.sent as f32);
     }
     if s.clean {
         clean(&mut sums, width as usize);
     }
-    let aerial = env.atmosphere.as_ref().filter(|_| !view.is_ortho()).map_or(0.0, |a| a.aerial.max(0.0));
+    // (A photo in place of the sky has no haze, whatever else is set.)
+    let photo = env.hdri.as_ref().is_some_and(|h| !h.asset.is_empty());
+    let aerial = env.atmosphere.as_ref().filter(|_| !view.is_ortho() && !photo).map_or(0.0, |a| a.aerial.max(0.0));
     let mut light = vec![[0.0; 4]; sums.len()];
     by_rows(&mut light, width as usize, |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
@@ -607,7 +664,11 @@ pub fn trace(world: &World, root: Option<&Path>, view: &View, size: (u32, u32), 
             let mut c = p.light * p.base;
             if aerial > 0.0 {
                 let seen = (-Vec3::new(1.02e-5, 1.8e-5, 3.75e-5) * p.far * aerial).exp();
-                let air = scene.sky.at(way.with_y(way.y.max(0.03)).normalize());
+                let mut air = scene.sky.at(way.with_y(way.y.max(0.03)).normalize());
+                if let Some(w) = &scene.clouds {
+                    let (dir, sun) = scene.sun.unwrap_or_default();
+                    air = w.grey(air, sun, -dir.y);
+                }
                 c = air + (c - air) * seen;
             }
             if env.fog_density > 0.0 {
@@ -616,6 +677,7 @@ pub fn trace(world: &World, root: Option<&Path>, view: &View, size: (u32, u32), 
                 let fog = Vec3::from_array(env.fog_color);
                 c = fog + (c - fog) * (-env.fog_density * thick).exp();
             }
+            c = c.lerp(p.light * p.base, p.unlit);
             // (No more than half a float holds.)
             let c = (c * p.shown).clamp(Vec3::ZERO, Vec3::splat(6e4));
             *out = [c.x, c.y, c.z, p.shown];
@@ -829,5 +891,146 @@ mod tests {
         assert!(off(&cleaned) < off(&raw) * 0.4, "{} {}", off(&cleaned), off(&raw));
         // The same again, the same picture.
         assert_eq!(take(8, true).light, cleaned.light);
+    }
+
+    fn quick(w: &World, view: &View, size: (u32, u32)) -> Traced {
+        trace(w, None, view, size, TraceSettings { samples: 16, bounces: 2, clean: false, seconds: 0.0 }).unwrap()
+    }
+
+    fn down() -> View {
+        View::look_at(Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, -0.001), 60.0)
+    }
+
+    /// A floor under a sun from straight above, and `more`.
+    fn floor(env: serde_json::Value, more: serde_json::Value) -> World {
+        let mut ops = json!([
+            {"op": "spawn", "components": {"Environment": env}},
+            {"op": "spawn", "components": {"Transform": {"rotation": [-90, 0, 0]}, "Light": {"kind": "directional", "intensity": 3}}},
+            {"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [20, 20]}, "material": {"base_color": [0.5, 0.5, 0.5, 1], "roughness": 1}}}}]);
+        ops.as_array_mut().unwrap().extend(more.as_array().unwrap().iter().cloned());
+        world(ops)
+    }
+
+    fn night() -> serde_json::Value {
+        json!({"ambient_color": [0, 0, 0], "ambient_sky_mix": 0})
+    }
+
+    /// Cloud cover shades the ground and fogs it, and what lies on it is owned up to.
+    #[test]
+    fn the_weather_is_in_it() {
+        let clear = at(&quick(&floor(night(), json!([])), &down(), (9, 9)), 4, 4);
+        let shut =
+            floor(night(), json!([{"op": "spawn", "components": {"Weather": {"now": {"clouds": 1.0}, "wet": 0.5}}}]));
+        let t = quick(&shut, &down(), (9, 9));
+        assert!(at(&t, 4, 4).x < clear.x * 0.35, "{} {clear}", at(&t, 4, 4));
+        assert_eq!(t.simplified.len(), 1);
+        let fog = json!([{"op": "spawn", "components": {"Weather": {"now": {"fog": 1.0}}}}]);
+        let foggy = at(&quick(&floor(night(), fog), &down(), (9, 9)), 4, 4);
+        assert!((foggy - clear).abs().max_element() > 0.05, "{foggy} {clear}");
+    }
+
+    /// What glows shades the sun like anything else, and lets out only the lamp that is in it.
+    #[test]
+    fn what_glows_still_casts_a_shadow() {
+        let globe = |y: f32| json!({"op": "spawn", "components": {"Transform": {"translation": [0, y, 0]}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 1}, "material": {"base_color": [0, 0, 0, 1], "emissive": [0.01, 0.01, 0.01]}}}});
+        let up = View::look_at(Vec3::new(6.0, 1.0, 0.0), Vec3::ZERO, 20.0);
+        let mid = |w: &World| at(&quick(w, &up, (9, 9)), 4, 4).x;
+        let (open, under) = (mid(&floor(night(), json!([]))), mid(&floor(night(), json!([globe(3.0)]))));
+        assert!(under < open * 0.1, "{under} of {open}");
+        let lamp = json!({"op": "spawn", "components": {"Transform": {"translation": [0, 4, 0]}, "Light": {"kind": "point", "intensity": 200, "range": 50}}});
+        let (inside, behind) =
+            (mid(&floor(night(), json!([globe(4.0), lamp]))), mid(&floor(night(), json!([globe(2.0), lamp]))));
+        assert!(inside > open && behind < inside * 0.1, "{inside} {behind} {open}");
+    }
+
+    /// A wall seen from behind isn't there for the eye, as it isn't in the renderer's picture.
+    #[test]
+    fn an_eye_looks_in_through_the_back_of_a_wall() {
+        let card = |z: f32, turn: f32, c: [f32; 4]| json!({"op": "spawn", "components": {"Transform": {"translation": [0, 0, z], "rotation": [turn, 0, 0]}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [9, 9]}, "material": {"base_color": c, "unlit": true}}}});
+        let view = View::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 30.0);
+        let see = |turn| {
+            at(
+                &quick(
+                    &world(json!([card(0.0, 90.0, [0.0, 0.0, 1.0, 1.0]), card(2.0, turn, [1.0, 0.0, 0.0, 1.0])])),
+                    &view,
+                    (5, 5),
+                ),
+                2,
+                2,
+            )
+        };
+        assert_eq!((see(90.0), see(-90.0)), (Vec3::X, Vec3::Z));
+    }
+
+    /// An unlit sign is as bright as it says, and neither haze nor fog lies over it.
+    #[test]
+    fn an_unlit_sign_keeps_its_brightness_and_its_colour() {
+        let w = world(json!([
+            {"op": "spawn", "components": {"Environment": {"fog_density": 0.05}}},
+            {"op": "spawn", "components": {"Transform": {"translation": [0, 0, -100]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [90, 90, 1]}, "material": {"base_color": [6, 1, 0.5, 1], "unlit": true}}}}]));
+        let view = View::look_at(Vec3::ZERO, Vec3::NEG_Z, 30.0);
+        let c = at(&quick(&w, &view, (5, 5)), 2, 2);
+        assert!((c - Vec3::new(6.0, 1.0, 0.5)).abs().max_element() < 1e-3, "{c}");
+    }
+
+    /// Glass shows the lamps it mirrors.
+    #[test]
+    fn a_lamp_shines_in_glass() {
+        let w = |lamp: f32| {
+            world(json!([
+                {"op": "spawn", "components": {"Environment": night()}},
+                {"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 1, "segments": 64}, "material": {"base_color": [1, 1, 1, 1], "roughness": 0.2, "surface": {"glass": {"thickness": 1}}}}}},
+                {"op": "spawn", "components": {"Transform": {"translation": [0, 0, 6]}, "Light": {"kind": "point", "intensity": lamp, "range": 50}}}]))
+        };
+        let view = View::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 30.0);
+        let see = |lamp| at(&quick(&w(lamp), &view, (31, 31)), 15, 15).x;
+        assert!(see(40.0) > see(0.0) + 0.5, "{} {}", see(40.0), see(0.0));
+    }
+
+    /// No row is begun once the time is up, but every pixel has a path by then.
+    #[test]
+    fn it_stops_when_its_time_is_up() {
+        let w = floor(night(), json!([]));
+        let s = TraceSettings { samples: 4096, bounces: 2, clean: true, seconds: 1e-6 };
+        let t = trace(&w, None, &down(), (64, 64), s).unwrap();
+        assert_eq!(t.samples, 1);
+        assert!(t.light.iter().all(|c| c[3] == 1.0));
+    }
+
+    /// A ball of few faces, smoothed over, is as bright at its outline as its light has it.
+    #[test]
+    fn a_smoothed_ball_has_no_black_rim() {
+        let w = world(json!([
+            {"op": "spawn", "components": {"Environment": {"ambient_color": [1, 1, 1], "ambient_sky_mix": 0}}},
+            {"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 1, "segments": 10}, "material": {"base_color": [0.8, 0.8, 0.8, 1], "roughness": 1}}}}]));
+        let view = View::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 30.0);
+        let t = trace(&w, None, &view, (61, 61), TraceSettings { samples: 64, bounces: 1, clean: false, seconds: 0.0 })
+            .unwrap();
+        let dark = t.light.iter().filter(|c| c[3] == 1.0 && c[1] < 0.2).count();
+        assert_eq!(dark, 0);
+    }
+
+    /// The leaves' shade that drifts over the ground stands where it is by now.
+    #[test]
+    fn a_drifting_cookie_is_where_it_has_drifted_to() {
+        let dir = std::env::temp_dir().join(format!("velay_cookie_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_fn(16, 16, |x, _| image::Rgba(if x < 8 { [255; 4] } else { [0, 0, 0, 255] }))
+            .save(dir.join("half.png"))
+            .unwrap();
+        let look = |seconds: f64| {
+            let mut w = world(json!([
+                {"op": "spawn", "components": {"Environment": night()}},
+                {"op": "spawn", "components": {"Transform": {"rotation": [-90, 0, 0]}, "Light": {"kind": "directional", "intensity": 3, "cookie": "half.png", "cookie_size": 8, "cookie_drift": [1, 0]}}},
+                {"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [20, 20]}}}}]));
+            w.insert_resource(velay_core::Time { elapsed: seconds, ..Default::default() });
+            let s = TraceSettings { samples: 8, bounces: 0, clean: false, seconds: 0.0 };
+            let t = trace(&w, Some(&dir), &down(), (21, 21), s).unwrap();
+            (at(&t, 12, 10).x, at(&t, 6, 10).x)
+        };
+        let (now, later) = (look(0.0), look(4.0));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(now.0.max(now.1) > 0.3 && now.0.min(now.1) < 0.05, "{now:?}");
+        assert!((now.0 > now.1) != (later.0 > later.1), "{now:?} {later:?}");
     }
 }

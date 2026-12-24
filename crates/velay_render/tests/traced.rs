@@ -66,3 +66,47 @@ fn a_room_is_lit_by_what_its_walls_send_on() {
     let after = r.capture(&gpu, &w, &view, width, height).unwrap();
     assert!(after == quick);
 }
+
+/// What leaves no id behind, a silhouette here, is drawn over the traced wall; and a world shown over the room the
+/// player stands in, with nothing done to its picture, has its things traced as well.
+#[test]
+fn what_no_path_meets_lies_over_the_traced_picture() {
+    let Some(gpu) = gpu() else { return };
+    let make = |env: Value, more: Value| {
+        let mut ops = json!([
+            {"op": "spawn", "components": {"Environment": env}},
+            {"op": "spawn", "name": "camera", "components": {"Transform": {"translation": [0, 0, 5]}, "Camera": {"fov_y_deg": 40}}},
+            {"op": "spawn", "components": {"Transform": {"translation": [0, 0, -1]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [3, 3, 0.2]}, "material": {"base_color": [0.5, 0.5, 0.5, 1]}}}}
+        ]);
+        ops.as_array_mut().unwrap().extend(more.as_array().unwrap().iter().cloned());
+        world(ops)
+    };
+    let ghost = json!([{"op": "spawn", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 0.6},
+        "material": {"silhouette": {"fill": [1, 0, 0, 1], "outline": [1, 0, 0, 1]}, "base_color": [1, 0, 0, 1]}}}}]);
+    let mut r = Renderer::new(&gpu);
+    let (width, height) = (96, 96);
+    let s = TraceSettings { samples: 2, bounces: 1, clean: true, seconds: 0.0 };
+    let red = |p: &image::Rgba<u8>| p[0] as i32 > p[1] as i32 + 60;
+    let w = make(json!({"bloom": 0}), ghost);
+    let view = View::for_world(&w);
+    let quick = r.capture(&gpu, &w, &view, width, height).unwrap();
+    let still =
+        r.capture_over(&gpu, &w, &view, width, height, &trace(&w, None, &view, (width, height), s).unwrap()).unwrap();
+    let count = |i: &image::RgbaImage| i.pixels().filter(|p| red(p)).count();
+    assert!(count(&quick) > 100 && count(&still).abs_diff(count(&quick)) < 40, "{} {}", count(&still), count(&quick));
+
+    let bare = json!({"passthrough": true, "bloom": 0, "ssao": 0, "vignette": 0});
+    let w = make(bare, json!([]));
+    // A picture that can't be mistaken for the renderer's.
+    let lit = |c: [f32; 3]| {
+        let mut own = make(json!({"passthrough": true}), json!([]));
+        let ops: Vec<Op> =
+            serde_json::from_value(json!([{"op": "spawn", "components": {"Transform": {"translation": [0, 0, 3]},
+            "Light": {"kind": "point", "intensity": 60, "range": 50, "color": c}}}]))
+            .unwrap();
+        apply_batch(&mut own, &ops).unwrap();
+        trace(&own, None, &view, (width, height), s).unwrap()
+    };
+    let still = r.capture_over(&gpu, &w, &view, width, height, &lit([1.0, 0.0, 0.0])).unwrap();
+    assert!(red(still.get_pixel(48, 48)), "{:?}", still.get_pixel(48, 48));
+}

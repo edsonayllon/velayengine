@@ -1842,8 +1842,7 @@ impl Engine {
             seconds: if asked.seconds.is_finite() { asked.seconds.max(0.0) } else { 0.0 },
         };
         let t0 = Instant::now();
-        let root = self.project.as_ref().map(|p| p.root.clone());
-        let traced = velay_render::trace(&world, root.as_deref(), &view, (width, height), settings)?;
+        let traced = velay_render::trace(&world, self.asset_root.as_deref(), &view, (width, height), settings)?;
         let took = t0.elapsed().as_secs_f64();
         let name = |e: &velay_core::EntityId| world.name(*e).map_or_else(|| json!(e.0), |n| json!(n));
         let simplified: Vec<Value> = traced.simplified.iter().map(name).collect();

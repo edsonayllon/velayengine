@@ -257,6 +257,15 @@ fn view_trace_shows_the_scene_as_light_would() {
     assert_eq!(r["images"].as_array().unwrap().len(), 1);
     let none = e.call("view.trace", json!({"samples": 0})).unwrap_err();
     assert!(format!("{none:#}").contains("samples is 0"), "{none:#}");
+    // A game on a device has no project, only the folder its files were unpacked in.
+    let bundle = dir.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 40, 40, 255])).save(bundle.join("red.png")).unwrap();
+    let e = Engine::with_assets(velay_core::Game::empty(), bundle).unwrap();
+    let wall = json!({"mesh": {"shape": "cube"}, "material": {"texture": "red.png"}});
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "components": {"Transform": {}, "MeshRenderer": wall}}]}))
+        .unwrap();
+    e.call("view.trace", json!({"cameras": from, "width": 32, "height": 24, "samples": 1, "beside": false})).unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 

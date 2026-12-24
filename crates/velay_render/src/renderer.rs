@@ -1353,7 +1353,7 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, dynamic: bool) ->
 
 /// How many texels across the vein noise is, and how far it reaches in the stone's own
 /// measure before it repeats (`scene.wgsl` has the same reach).
-const VEIN_NOISE_SIZE: u32 = 64;
+pub(crate) const VEIN_NOISE_SIZE: u32 = 64;
 
 /// The four slow fields veined stone is drawn from, in one 3D texture that repeats: in red how
 /// far the main veins wander, in green how far the fine ones do, in blue where veins show and
@@ -1365,6 +1365,48 @@ const VEIN_NOISE_SIZE: u32 = 64;
 /// without a seam. The lattice sizes are whole numbers of cells across the texture, chosen
 /// close to the frequencies the shader used.
 fn vein_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, wgpu::Sampler) {
+    let (n, texels) = (VEIN_NOISE_SIZE, vein_texels());
+    let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vein noise"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        texels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
+        size,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("vein noise"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    (texture.create_view(&Default::default()), sampler)
+}
+
+/// What that texture holds: four fields a texel, `VEIN_NOISE_SIZE` a side.
+pub(crate) fn vein_texels() -> &'static [u8] {
+    static MADE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    MADE.get_or_init(make_vein_texels)
+}
+
+fn make_vein_texels() -> Vec<u8> {
     let n = VEIN_NOISE_SIZE;
     // A random value at a lattice point; the lattice is `cells` across and wraps.
     let at = |x: i32, y: i32, z: i32, cells: i32, seed: u32| -> f32 {
@@ -1414,38 +1456,7 @@ fn vein_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView,
             }
         }
     }
-    let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("vein noise"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D3,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &texels,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
-        size,
-    );
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("vein noise"),
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::Repeat,
-        address_mode_w: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
-    (texture.create_view(&Default::default()), sampler)
+    texels
 }
 
 impl Renderer {
@@ -4045,11 +4056,14 @@ impl Renderer {
         // mirror, a UI backdrop, splats) or a scaled render keeps the HDR path. Passthrough
         // only, for now: the sky has no direct variant yet.
         // (Splats lie over the surfaces without being any: a ray would find what is behind them.)
-        let glancing = env.screen_reflections > 0.0 && self.debug == DebugView::Lit && self.splats.is_empty();
+        // (A traced picture has all of its own light in it already.)
+        let traced = self.over.is_some();
+        let glancing =
+            env.screen_reflections > 0.0 && !traced && self.debug == DebugView::Lit && self.splats.is_empty();
         let wet = !waters.is_empty();
         let near_light = env.near_light.filter(|n| {
             let does = n.occlusion > 0.0 || n.bounce > 0.0 || n.contact > 0.0;
-            does && self.debug == DebugView::Lit && !passthrough && self.splats.is_empty()
+            does && !traced && self.debug == DebugView::Lit && !passthrough && self.splats.is_empty()
         });
         let air = foggy
             .then(|| {
@@ -4067,6 +4081,7 @@ impl Renderer {
             .filter(|_| self.debug == DebugView::Lit && !view.is_ortho() && !passthrough && self.splats.is_empty());
         let glass_fogged = air.is_some() && self.kit.glass_fog_pl.is_some();
         let direct = passthrough
+            && !traced
             && !backdrop
             && self.debug == DebugView::Lit
             && format.is_srgb()
@@ -4419,7 +4434,8 @@ impl Renderer {
         // ----- the still scene: is this frame's the one kept? -----
         // Kept only for a lit, flat frame that draws through the HDR image, with every mesh
         // loaded, no splats (sorted per frame) and no world-space panel drawn again this frame.
-        let ssao_on = env.ssao > 0.0 && near_light.is_none() && self.debug == DebugView::Lit && !view.is_ortho();
+        let ssao_on =
+            env.ssao > 0.0 && !traced && near_light.is_none() && self.debug == DebugView::Lit && !view.is_ortho();
         // With the sun's shadow traced, the shadow maps lack what the rays see to.
         let shafts_on = env.light_shafts > 0.0
             && self.debug == DebugView::Lit
@@ -5137,6 +5153,10 @@ impl Renderer {
                     stats.draw_calls += 1;
                 }
             }
+            // A picture made elsewhere, under all that has no place in it.
+            if let Some(over) = &self.over {
+                over.draw(&mut pass);
+            }
             // Splats blend over everything opaque (and the sky), hidden where meshes are nearer.
             self.splats.draw(&mut pass);
             // Shadow catchers last: they darken whatever is drawn where the sun is blocked,
@@ -5279,11 +5299,6 @@ impl Renderer {
             near.run(device, &gpu.queue, &mut enc, near_parts, frame_bg, hdr, &targets.depth, &uniform, &self.timer);
         }
 
-        // ----- a picture made elsewhere -----
-        if let Some(over) = &self.over {
-            over.draw(&mut enc, &targets.hdr_resolve);
-        }
-
         // ----- the weather in the sky -----
         // (Before water, which mirrors it.)
         let under_water = wet && self.water.as_ref().is_some_and(|w| w.holds_eye());
@@ -5381,7 +5396,7 @@ impl Renderer {
         }
 
         // ----- clear things, over all that shows through them -----
-        if s.glass && !reuse && self.over.is_none() {
+        if s.glass && !reuse && !traced {
             let (kit, layout) = (&self.lean, &self.glass_layout);
             let fog = self.fog.as_ref().filter(|_| glass_fogged && !under_water).and_then(|f| f.before());
             let glass = self.glass.get_or_insert_with(|| crate::glass::GlassPass::new(device, HDR_FORMAT, layout));
@@ -6000,6 +6015,19 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<image::RgbaImage> {
+        // (One is left here if the capture it was for panicked and was caught.)
+        self.over = None;
+        self.capture_whole(gpu, world, view, width, height)
+    }
+
+    fn capture_whole(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        view: &View,
+        width: u32,
+        height: u32,
+    ) -> Result<image::RgbaImage> {
         let device = &gpu.device;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -6074,8 +6102,10 @@ impl Renderer {
         // A pixel that shows something no path could meet keeps it.
         let ids = self.capture_ids(gpu, world, view, traced.width, traced.height, None)?;
         let keep = |i: usize| ids.ids[i] != 0 && !traced.met.contains(&ids.ids[i]);
-        self.over = Some(crate::over::Over::new(gpu, HDR_FORMAT, traced, keep));
-        let image = self.capture(gpu, world, view, width, height);
+        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
+        self.set_samples(env.edge_samples);
+        self.over = Some(crate::over::Over::new(gpu, (HDR_FORMAT, DEPTH_FORMAT, self.samples), traced, keep));
+        let image = self.capture_whole(gpu, world, view, width, height);
         self.over = None;
         image
     }
@@ -6108,6 +6138,7 @@ impl Renderer {
         let view_tex = tex.create_view(&Default::default());
         let mut times = Vec::new();
         self.measuring = true;
+        self.over = None;
         for _ in 0..frames {
             // Each frame draws its shadow maps, as a frame does while anything moves: a run of
             // one still frame would otherwise be timed without them.

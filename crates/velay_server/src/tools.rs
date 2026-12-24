@@ -267,7 +267,7 @@ fn builtin_json() -> Value {
     glass show what is really there, lamps with a size and a sun with a width throw soft shadows. Use it to judge the game's own lighting \
     (both pictures come back, each with its brightness 0..1, and differs_by 0..1), to see what baked or live light should add up to, or for a still \
     to keep. The game itself never draws this way. The sky, particles, splats, water, weather, panels, the UI and the lens are the game's own. simplified lists \
-    things whose material has parts that aren't traced (all of surface but glass, veins, a painted look); decals and bending plants aren't either. \
+    things whose material has parts that aren't traced (all of surface but glass, veins, a painted look), and the weather where it has wet or snowed on the ground; decals and bending plants aren't either. \
     About 10 s at the default size in a simple scene; the time goes with width x height x samples.",
             "inputSchema": {"type": "object", "properties": with_target(json!({
                 "cameras": cameras.clone(),

@@ -179,10 +179,51 @@ impl Now {
             + Vec3::new(0.6, 0.7, 0.95) * self.w.flash
     }
 
+    /// How much of the sun the clouds over `p` leave it, whose light comes from `to_sun` (`cloud_sun` in scene.wgsl).
+    pub fn sun_at(&self, p: Vec3, to_sun: Vec3) -> f32 {
+        let shade = self.uniform(None).cloud_shade;
+        let up = shade[0] - p.y;
+        if self.w.now.clouds <= 0.0 || up <= 0.0 {
+            return 1.0;
+        }
+        let k = up / to_sun.y.max(0.12);
+        let (at, (sky, drift)) = (p + to_sun * k, self.map());
+        // As cloud_map.wgsl.
+        let a = noise([at.x - drift[0], at.z - drift[1]].map(|v| v / sky[1]), sky[3], 0);
+        let b = noise([at.z - drift[3], at.x - drift[2]].map(|v| v / sky[2]), sky[3] + 0.5, 1);
+        let ramp = |lo: f32, hi: f32, v: f32| {
+            let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let low = 0.74 - 0.62 * sky[0] - 0.25 * sky[0].powi(6);
+        let over = ramp(low, low + 0.24, a * 0.6 + b * 0.4) * (sky[0] * 8.0).min(1.0);
+        1.0 - shade[1] * ramp(0.0, 0.7, over)
+    }
+
+    /// Whether it has changed what surfaces look like: wet, or under snow.
+    pub fn lies(&self) -> bool {
+        self.w.wet > 0.0 || self.w.lying > 0.0
+    }
+
     /// How much of the sun is left, over all of the ground.
     pub fn sun_left(&self) -> f32 {
         1.0 - 0.9 * self.overcast
     }
+}
+
+/// Field `c` of the noise clouds are made of, read between its texels as the GPU does.
+fn noise(at: [f32; 2], z: f32, c: usize) -> f32 {
+    let (n, texels) = (crate::renderer::VEIN_NOISE_SIZE as i32, crate::renderer::vein_texels());
+    let q = Vec3::new(at[0], at[1], z) * n as f32 - 0.5;
+    let (low, f) = (q.floor(), q - q.floor());
+    let mut out = 0.0;
+    for k in 0..8 {
+        let o = Vec3::new((k & 1) as f32, (k >> 1 & 1) as f32, (k >> 2 & 1) as f32);
+        let [x, y, z] = (low + o).to_array().map(|v| (v as i32).rem_euclid(n));
+        let weight = (o * f + (1.0 - o) * (1.0 - f)).element_product();
+        out += weight * texels[((z * n + y) * n + x) as usize * 4 + c] as f32 / 255.0;
+    }
+    out
 }
 
 /// What the frame knows that the weather is drawn from.

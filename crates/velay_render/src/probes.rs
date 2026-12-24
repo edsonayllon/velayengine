@@ -234,6 +234,8 @@ impl Bvh {
 pub(crate) struct Part {
     pub model: usize,
     pub part: usize,
+    /// Which of the scene's `images` are its model's.
+    images: usize,
     bvh: Bvh,
 }
 
@@ -283,9 +285,13 @@ pub(crate) struct Finish {
     pub each: f32,
     pub opacity: f32,
     pub casts: bool,
+    /// It glows or isn't lit, and what a lamp must stand within to shine through it (`LampCaster::Glows`).
+    pub shell: Option<(Vec3, f32)>,
 }
 
 pub(crate) struct Lamp {
+    /// Its light: what it is a part of doesn't stand in its way.
+    pub entity: EntityId,
     pub pos: Vec3,
     pub dir: Vec3,
     /// Cosine of a spot's half-angle; below -1 for a point light.
@@ -337,19 +343,24 @@ pub(crate) struct SunMask {
     size: f32,
     /// What it lets through on the whole, for one that drifts: baked light can't follow it.
     mean: Option<Vec3>,
+    /// How far it has drifted by now.
+    drifted: glam::Vec2,
 }
 
 impl SunMask {
     pub fn at(&self, p: Vec3, dir: Vec3) -> Vec3 {
         self.mean.unwrap_or_else(|| {
             let k = p.y / dir.y.min(-0.05);
-            self.mask.at((p.x - dir.x * k) / self.size, (p.z - dir.z * k) / self.size)
+            let at = (glam::Vec2::new(p.x - dir.x * k, p.z - dir.z * k) - self.drifted) / self.size;
+            self.mask.at(at.x, at.y)
         })
     }
 }
 
 pub(crate) struct Scene {
+    /// (Without their pictures, which are in `images`: one figure in fifty poses has its pictures once.)
     pub models: Vec<ModelData>,
+    images: Vec<Vec<assets::AssetImage>>,
     pictures: Vec<image::RgbaImage>,
     pub parts: Vec<Part>,
     pub instances: Vec<Instance>,
@@ -359,6 +370,8 @@ pub(crate) struct Scene {
     /// The tangent of half the sun's width.
     pub sun_wide: f32,
     pub sun_mask: Option<SunMask>,
+    /// The weather over it, for an eye.
+    pub clouds: Option<crate::weather::Now>,
     pub lamps: Vec<Lamp>,
     pub sky: Sky,
     ambient: Option<(Vec3, f32)>,
@@ -372,8 +385,11 @@ pub(crate) struct Hit {
     pub instance: usize,
     pub normal: Vec3,
     color: Vec3,
-    /// The ray came from behind the surface.
+    /// The ray came from behind the surface, by the way it is smoothed.
     pub behind: bool,
+    /// The triangle's own normal, on the side the ray came from, and whether that is its back.
+    pub face: Vec3,
+    pub back: bool,
     /// Which triangle of its part, and where on it.
     pub triangle: u32,
     pub u: f32,
@@ -406,6 +422,7 @@ impl Scene {
         let at = global_transforms(world);
         let mut s = Scene {
             models: Vec::new(),
+            images: Vec::new(),
             pictures: Vec::new(),
             parts: Vec::new(),
             instances: Vec::new(),
@@ -414,6 +431,7 @@ impl Scene {
             sun: None,
             sun_wide: 0.0,
             sun_mask: None,
+            clouds: None,
             lamps: Vec::new(),
             sky: Sky::Colors(crate::ibl::SkyColors::of(&env)),
             ambient: env.ambient_color.map(|c| (c.into(), env.ambient_sky_mix.clamp(0.0, 1.0))),
@@ -448,10 +466,14 @@ impl Scene {
                 LightKind::Directional if s.sun.is_none() => {
                     s.sun = Some((dir, color));
                     s.sun_wide = (l.width_deg.clamp(0.0, 30.0) * 0.5).to_radians().tan();
+                    let size = l.cookie_size.max(0.01);
+                    let seconds = world.resource::<velay_core::Time>().map_or(0.0, |t| t.elapsed);
+                    let drifted = l.cookie_drift.map(|v| (v as f64 * seconds).rem_euclid(size as f64) as f32);
                     s.sun_mask = mask(&l.cookie, false)?.map(|mask| SunMask {
-                        mean: (l.cookie_drift != [0.0; 2]).then(|| mask.mean()),
+                        mean: (viewer.is_none() && l.cookie_drift != [0.0; 2]).then(|| mask.mean()),
                         mask,
-                        size: l.cookie_size.max(0.01),
+                        size,
+                        drifted: drifted.into(),
                     });
                 }
                 LightKind::Rect if l.range > 0.0 => {
@@ -460,6 +482,7 @@ impl Scene {
                     if viewer.is_some() {
                         // An eye's paths each go to a place of their own on it.
                         s.lamps.push(Lamp {
+                            entity: e,
                             pos,
                             dir,
                             cone: -2.0,
@@ -476,6 +499,7 @@ impl Scene {
                     }
                     for (x, y) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
                         s.lamps.push(Lamp {
+                            entity: e,
                             pos: pos + rot * Vec3::new(x * w, y * h, 0.0),
                             dir,
                             cone: -2.0,
@@ -491,6 +515,7 @@ impl Scene {
                     }
                 }
                 LightKind::Point | LightKind::Spot if l.range > 0.0 => s.lamps.push(Lamp {
+                    entity: e,
                     pos,
                     dir,
                     cone: if l.kind == LightKind::Spot { l.spot_angle_deg.to_radians().cos() } else { -2.0 },
@@ -512,6 +537,8 @@ impl Scene {
         let geometry = world.view::<MeshGeometry>();
         let mut loaded: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut pictures: FxHashMap<String, usize> = FxHashMap::default();
+        // Models that are there in several poses, as their files have them, and where their pictures are.
+        let mut files: FxHashMap<String, (ModelData, usize)> = FxHashMap::default();
         let mut boxes = Vec::new();
         let bare = crate::land::without_renderer(world);
         let (ranges, parents) = (world.view::<velay_core::DrawDistance>(), world.view::<velay_core::Parent>());
@@ -547,6 +574,7 @@ impl Scene {
             let key = if from_land { format!("land {}", e.0) } else { key };
             // What an eye sees of a figure is the pose it is in.
             let posed = viewer.is_some() && !from_land && (poses.contains(e) || morphs.contains(e));
+            let file = key.clone();
             let key = if posed { format!("posed {} {key}", e.0) } else { key };
             if !loaded.contains_key(&key) {
                 let one = || -> Result<ModelData> {
@@ -567,16 +595,24 @@ impl Scene {
                         }
                     })
                 };
-                let models = match land {
-                    Some(l) => l,
-                    None => vec![one()?],
+                let mut taken = |mut m: ModelData| {
+                    s.images.push(std::mem::take(&mut m.images));
+                    (m, s.images.len() - 1)
                 };
-                let models: Vec<ModelData> = match viewer {
-                    Some(_) => models.into_iter().map(|m| assets::posed(m, poses.get(e), morphs.get(e))).collect(),
-                    None => models,
+                let models: Vec<(ModelData, usize)> = match land {
+                    Some(l) => l.into_iter().map(taken).collect(),
+                    None if posed => {
+                        if !files.contains_key(&file) {
+                            files.insert(file.clone(), taken(one()?));
+                        }
+                        vec![files[&file].clone()]
+                    }
+                    None => vec![taken(one()?)],
                 };
+                let pose =
+                    |(m, i)| (if viewer.is_some() { assets::posed(m, poses.get(e), morphs.get(e)) } else { m }, i);
                 let mut ids = Vec::new();
-                for model in models {
+                for (model, images) in models.into_iter().map(pose) {
                     let model_id = s.models.len();
                     for (pi, part) in model.parts.iter().enumerate() {
                         // A skinned part moves: it takes this light and doesn't shape it.
@@ -597,7 +633,7 @@ impl Scene {
                             continue;
                         }
                         ids.push(s.parts.len());
-                        s.parts.push(Part { model: model_id, part: pi, bvh: Bvh::new(&tris) });
+                        s.parts.push(Part { model: model_id, part: pi, images, bvh: Bvh::new(&tris) });
                     }
                     s.models.push(model);
                 }
@@ -651,7 +687,11 @@ impl Scene {
                     let part = &s.models[s.parts[p].model].parts[s.parts[p].part].material;
                     let (own, thin) =
                         ((from_file || from_land) && m.keeps_asset_materials(), (b.hi - b.lo).min_element() <= 1e-5);
+                    let glows = look.unlit || look.emissive.max_element() > 0.0;
                     let finish = Finish {
+                        shell: glows.then(|| {
+                            ((world_box.lo + world_box.hi) * 0.5, (world_box.hi - world_box.lo).length() * 0.5)
+                        }),
                         entity: e,
                         rough: match mirrored.get(e) {
                             Some(r) if r.visible => 0.02,
@@ -771,17 +811,27 @@ impl Scene {
         if behind {
             normal = -normal;
         }
+        let mut face = (inst.normals * face).normalize_or(normal);
+        let back = face.dot(d) > 0.0;
+        if back {
+            face = -face;
+        }
         let color = self.texel(inst, mesh, tri, u, v).0;
-        Some(Hit { t, instance: i, normal, color, behind, triangle: tri, u, v })
+        Some(Hit { face, back, t, instance: i, normal, color, behind, triangle: tri, u, v })
     }
 
     /// The picture of a surface's colour, if it has one.
     pub fn picture(&self, inst: &Instance) -> Option<&image::RgbaImage> {
         match inst.look.picture {
             Picture::None => None,
-            Picture::Model(i) => Some(&self.models[self.parts[inst.part].model].images[i].pixels),
+            Picture::Model(i) => Some(&self.images[self.parts[inst.part].images][i].pixels),
             Picture::Scene(i) => Some(&self.pictures[i]),
         }
+    }
+
+    /// One of the model's own pictures.
+    pub fn image(&self, part: &Part, i: usize) -> &image::RgbaImage {
+        &self.images[part.images][i].pixels
     }
 
     /// A surface's colour and alpha at a point of triangle `t`.

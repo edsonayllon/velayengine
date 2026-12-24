@@ -1,5 +1,5 @@
-//! Lays a picture made elsewhere (a traced one, path.rs) over the scene as drawn, before the lens and the
-//! interface.
+//! Lays a picture made elsewhere (a traced one, path.rs) over the solid things of the scene as drawn, before
+//! splats, silhouettes and shadow catchers, the weather, the lens and the interface.
 
 use crate::path::Traced;
 use wgpu::util::DeviceExt;
@@ -11,9 +11,15 @@ pub(crate) struct Over {
 }
 
 impl Over {
-    /// `keep` says which pixels stay as they are drawn.
-    pub fn new(gpu: &crate::Gpu, format: wgpu::TextureFormat, t: &Traced, keep: impl Fn(usize) -> bool) -> Over {
+    /// `keep` says which pixels stay as they are drawn, `into` the formats and samples of the pass it is drawn in.
+    pub fn new(
+        gpu: &crate::Gpu,
+        into: (wgpu::TextureFormat, wgpu::TextureFormat, u32),
+        t: &Traced,
+        keep: impl Fn(usize) -> bool,
+    ) -> Over {
         let device = &gpu.device;
+        let (format, depth, samples) = into;
         let none = [0u16; 4];
         let texels: Vec<[u16; 4]> =
             (t.light.iter().enumerate()).map(|(i, c)| if keep(i) { none } else { c.map(crate::ibl::f16) }).collect();
@@ -53,8 +59,14 @@ impl Over {
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             multiview_mask: None,
             cache: None,
         });
@@ -77,20 +89,7 @@ impl Over {
         Over { pipeline, group }
     }
 
-    pub fn draw(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("traced over"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.draw(0..3, 0..1);
