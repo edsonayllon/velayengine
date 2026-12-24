@@ -45,6 +45,10 @@ impl Seat {
     }
 }
 
+/// The furthest past this machine's own tick an input is taken. Nobody who plays fair can be that far
+/// ahead, and what is taken is kept until its tick comes.
+const MOST_EARLY: u32 = 600;
+
 /// A hash of where everything is, and of all there is to know about a part of the entities: the
 /// part moves on with every check, so a difference anywhere is found within [`PARTS`] of them.
 /// (All of a large world at once takes longer than a tick.)
@@ -222,6 +226,9 @@ impl Rollback {
         let known = (self.seats[seat].next() - start) as usize;
         for input in inputs.into_iter().skip(known) {
             let t = self.seats[seat].next();
+            if t > self.tick + MOST_EARLY {
+                break;
+            }
             self.seats[seat].known.push_back(input);
             self.compare(seat, t);
         }
@@ -396,5 +403,19 @@ impl Rollback {
         world.resource_or_default::<Events>().events.extend(late);
         schedule.run_only(world, SHOWS);
         world.insert_resource(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_player_cannot_fill_the_memory_with_a_far_future() {
+        let mut r = Rollback::new(&World::new(), 2, 0, 2, 8, 1.0 / 60.0);
+        for n in 0..100 {
+            r.arrived(1, n * 100, vec![Pressed::default(); 100]);
+        }
+        assert_eq!(r.have(1), MOST_EARLY + 1);
     }
 }

@@ -163,6 +163,10 @@ impl Embedded {
         let on = world.view::<velay_core::UiSettings>().values().first().is_none_or(|s| s.haptics);
         let Some(ev) = world.resource::<velay_sim::Events>() else { return };
         let now = world.resource::<velay_core::Time>().map_or(0, |t| t.tick);
+        if now < self.haptic_tick {
+            // A match began or ended, and the world it left counts its own ticks.
+            self.haptic_tick = 0;
+        }
         let (taps, last) = haptic_requests(ev, self.haptic_tick, now, on);
         self.haptic_tick = last;
         if let Some(c) = self.session.store_channel() {

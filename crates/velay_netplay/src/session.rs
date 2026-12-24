@@ -49,6 +49,8 @@ impl Default for Rules {
 }
 
 /// How often a waiting machine says it is there.
+/// The most ticks one call runs to catch up with the clock.
+const MOST_AT_ONCE: u32 = 4;
 const NUDGE: Duration = Duration::from_millis(200);
 /// How long to go on asking a host that doesn't answer.
 const ASK_FOR: Duration = Duration::from_secs(10);
@@ -145,7 +147,8 @@ struct Loading {
 enum Stage {
     /// A guest asks the host to play.
     Asking {
-        since: Duration,
+        /// When it first asked.
+        since: Option<Duration>,
     },
     /// Waiting for everyone to be there.
     Gathering {
@@ -172,6 +175,10 @@ struct Table {
     /// The packed world of this start (host).
     packed: Vec<u8>,
     nudged: Option<Duration>,
+    /// When the next tick is due. `None` until the first of this start.
+    due: Option<Duration>,
+    /// What was pressed since the last tick ran.
+    pending: Option<Pressed>,
     /// Ticks to go before the clock may be held back again.
     settle: u32,
     /// Once a match has started, the world of the lobby, which is put back at the end.
@@ -233,8 +240,6 @@ pub struct Netplay {
     clock: web_time::Instant,
     /// The time by that clock (or a test's) when it last ticked.
     now: Duration,
-    /// The last tick whose requests were read.
-    read_until: u64,
     /// For tests and tools: keep the world of each check.
     pub(crate) keep_checked: bool,
 }
@@ -247,15 +252,7 @@ impl Netplay {
     pub fn new(game: &str, world: &World) -> Netplay {
         let game = game.chars().take(60).collect();
         let fresh = world.save_state();
-        Netplay {
-            game,
-            fresh,
-            table: None,
-            clock: web_time::Instant::now(),
-            now: Duration::ZERO,
-            read_until: 0,
-            keep_checked: false,
-        }
+        Netplay { game, fresh, table: None, clock: web_time::Instant::now(), now: Duration::ZERO, keep_checked: false }
     }
 
     /// Whether a match runs or its world is on its way. What the host of a game does to its world
@@ -291,7 +288,7 @@ impl Netplay {
     /// [`Netplay::join`] over a link of your own.
     pub fn join_on(&mut self, link: Box<dyn Link>, host: SocketAddr, rules: Rules) -> Result<(), String> {
         let now = self.now;
-        self.sit(link, rules, 1, Stage::Asking { since: now })?;
+        self.sit(link, rules, 1, Stage::Asking { since: None })?;
         if let Some(t) = &mut self.table {
             t.lines.insert(0, Line::new(host, 0, now));
         }
@@ -311,6 +308,8 @@ impl Netplay {
             epoch: 0,
             packed: Vec::new(),
             nudged: None,
+            due: None,
+            pending: None,
             settle: 0,
             lobby: None,
             repairs: Vec::new(),
@@ -354,14 +353,16 @@ impl Netplay {
         }
     }
 
-    /// Runs one tick, alone or in a match, with this machine's input. Returns whether the game moved
-    /// on: in a match it now and then waits for the others.
-    pub fn tick(&mut self, world: &mut World, schedule: &mut Schedule, input: Input) -> bool {
+    /// Runs the game's next tick with this machine's input, and returns how many ticks ran. Alone
+    /// that is one. A match keeps its own time, the same on every machine however often each draws:
+    /// a call may be too early for a tick, or late enough for several, and now and then the game
+    /// waits for the others. What is pressed meanwhile counts for the next tick.
+    pub fn tick(&mut self, world: &mut World, schedule: &mut Schedule, input: Input) -> u32 {
         self.tick_at(self.clock.elapsed(), world, schedule, input)
     }
 
     /// [`Netplay::tick`] by a clock of your own (time since any fixed moment), for tests.
-    pub fn tick_at(&mut self, now: Duration, world: &mut World, schedule: &mut Schedule, input: Input) -> bool {
+    pub fn tick_at(&mut self, now: Duration, world: &mut World, schedule: &mut Schedule, input: Input) -> u32 {
         self.now = now;
         let ended = self.table.as_mut().and_then(|t| t.listen(&self.game, now, world, &self.fresh).err());
         if let Some(why) = ended {
@@ -371,7 +372,7 @@ impl Netplay {
             world.insert_resource(input);
             schedule.step(world);
             self.requests(world, now);
-            return true;
+            return 1;
         };
         if self.keep_checked
             && let Stage::Playing(r) | Stage::Sharing(r) = &mut table.stage
@@ -379,10 +380,10 @@ impl Netplay {
             r.keep_checked.get_or_insert_default();
         }
         match table.play(now, world, schedule, &input, &self.fresh) {
-            Ok(moved) => moved,
+            Ok(ran) => ran,
             Err(why) => {
                 self.end(world, why);
-                false
+                0
             }
         }
     }
@@ -397,10 +398,6 @@ impl Netplay {
                 new.map(|e| (e.kind.clone(), e.data.clone())).collect()
             })
             .unwrap_or_default();
-        if tick == self.read_until {
-            return;
-        }
-        self.read_until = tick;
         for (kind, data) in asked {
             let mut rules = Rules::default();
             if let Some(d) = data["delay"].as_u64() {
@@ -432,7 +429,11 @@ impl Netplay {
             };
             if let Err(message) = done {
                 log::warn!("netplay: {message}");
-                emit_next(world, "netplay_ended", None, ended(("failed", message, Value::Null)));
+                match &self.table {
+                    // The lobby is still open, and the game should go on showing it.
+                    Some(t) => t.tell_waiting(world),
+                    None => emit_next(world, "netplay_ended", None, ended(("failed", message, Value::Null))),
+                }
             }
             if self.in_match() {
                 return;
@@ -451,6 +452,11 @@ impl Netplay {
         }
         if let Some(lobby) = &t.lobby {
             world.restore_state(lobby);
+            // Its clock has gone back, and what it asked before the match has been done.
+            let tick = world.resource::<velay_core::Time>().map_or(0, |t| t.tick);
+            if let Some(events) = world.resource_mut::<velay_sim::Events>() {
+                events.events.retain(|e| e.tick > tick);
+            }
             world.take_resource::<velay_sim::PlayerInputs>();
         }
         log::info!("netplay: ended ({}) {}", why.0, why.1);
@@ -514,7 +520,10 @@ impl Table {
             let Some((from, bytes)) = self.link.recv() else { break };
             match Packet::decode(&bytes) {
                 Ok(p) => self.take(game, from, p, now, world, fresh)?,
-                Err(Some(v)) if self.lines.get(&0).is_some_and(|l| l.at == from) => {
+                Err(Some(v))
+                    if matches!(self.stage, Stage::Asking { .. })
+                        && self.lines.get(&0).is_some_and(|l| l.at == from) =>
+                {
                     return Err(("refused", format!("the host speaks version {v}, this game {VERSION}"), Value::Null));
                 }
                 // Only what looks like a question gets an answer, and a smaller one.
@@ -682,9 +691,9 @@ impl Table {
     /// Gives up on whoever has been silent too long.
     fn miss(&mut self, now: Duration, world: &mut World) -> Result<(), Ended> {
         let silent = |l: &Line| now.saturating_sub(l.heard);
-        let patience = match self.stage {
+        let patience = match &mut self.stage {
             Stage::Asking { since } => {
-                if now.saturating_sub(since) > ASK_FOR {
+                if now.saturating_sub(*since.get_or_insert(now)) > ASK_FOR {
                     let at = self.lines[&0].at;
                     return Err(("no_answer", format!("nobody answers at {at}"), Value::Null));
                 }
@@ -788,6 +797,8 @@ impl Table {
             self.before = add(self.before, stats);
         }
         self.settle = 0;
+        self.due = None;
+        self.pending = None;
         let Rules { delay, max_ahead, check_every, .. } = self.rules;
         let players = start.players as usize;
         let mut r = Rollback::new(world, players, self.seat as usize, delay, max_ahead, 1.0 / start.hz);
@@ -824,7 +835,7 @@ impl Table {
         }
         if self.lines.values().all(|l| l.loaded)
             && let Stage::Sharing(_) = self.stage
-            && let Stage::Sharing(r) = std::mem::replace(&mut self.stage, Stage::Asking { since: now })
+            && let Stage::Sharing(r) = std::mem::replace(&mut self.stage, Stage::Asking { since: None })
         {
             self.stage = Stage::Playing(r);
         }
@@ -958,7 +969,7 @@ impl Table {
         apart
     }
 
-    /// One tick of the match, if it is time for one. Returns whether the game moved on.
+    /// The ticks of the match that are due. Returns how many ran.
     fn play(
         &mut self,
         now: Duration,
@@ -966,48 +977,71 @@ impl Table {
         schedule: &mut Schedule,
         input: &Input,
         fresh: &World,
-    ) -> Result<bool, Ended> {
+    ) -> Result<u32, Ended> {
         let seat = self.seat;
         if !matches!(self.stage, Stage::Playing(_)) {
-            return Ok(false);
+            return Ok(0);
         }
         // Read while this player's own camera is still the one in use.
         let pressed = Pressed::read(input, world, seat);
-        self.eyes.take_off(world);
-        let ahead = self.ahead();
-        let Stage::Playing(r) = &mut self.stage else { return Ok(false) };
-        r.correct(world, schedule);
-        if self.apart() {
-            self.repair(now, world, fresh)?;
-            self.eyes.put_on(world, seat);
-            return Ok(false);
+        let mut pressed = match self.pending.take() {
+            Some(before) => pressed.after(before),
+            None => pressed,
+        };
+        let tick = Duration::from_secs_f32(1.0 / self.rules.hz);
+        let mut due = self.due.unwrap_or(now);
+        // Frames don't come on the dot: one a little early is the one the tick belongs to.
+        let until = now + tick.mul_f32(0.3);
+        if until < due {
+            self.pending = Some(pressed);
+            return Ok(0);
         }
-        let Stage::Playing(r) = &mut self.stage else { return Ok(false) };
+        self.eyes.take_off(world);
+        let Stage::Playing(r) = &mut self.stage else { return Ok(0) };
+        r.correct(world, schedule);
         // The host ends the match and says so, so that nobody who still lacks an input is left out.
+        // (Before any repair: a new start would not see it.)
         if let Some(over) = r.settled_event(world, "netplay_finish") {
             if seat == 0 {
                 return Err(("finished", String::new(), over.data));
             }
             self.over = Some(over.data);
         }
-        // Whoever runs ahead waits a tick now and then, so that everyone guesses equally little.
-        let early = self.settle == 0 && ahead > 0.75;
-        self.settle = if early { 8 } else { self.settle.saturating_sub(1) };
-        let moves = !early && r.ready();
-        if moves {
-            r.press(pressed);
-            r.advance(world, schedule);
-        } else {
-            self.waited += 1;
+        if self.apart() {
+            self.repair(now, world, fresh)?;
+            self.eyes.put_on(world, seat);
+            return Ok(0);
         }
-        if early {
-            for l in self.lines.values_mut() {
-                l.ahead -= 1.0;
+        let (mut slots, mut ran) = (0, 0);
+        while due <= until && slots < MOST_AT_ONCE {
+            slots += 1;
+            due += tick;
+            // Whoever runs ahead waits a tick now and then, so that everyone guesses equally little.
+            let early = self.settle == 0 && self.ahead() > 0.75;
+            self.settle = if early { 8 } else { self.settle.saturating_sub(1) };
+            let Stage::Playing(r) = &mut self.stage else { break };
+            if !early && r.ready() {
+                let next = pressed.carried_on();
+                r.press(std::mem::replace(&mut pressed, next));
+                r.advance(world, schedule);
+                ran += 1;
+            } else {
+                self.waited += 1;
+            }
+            if early {
+                for l in self.lines.values_mut() {
+                    l.ahead -= 1.0;
+                }
             }
         }
+        if ran == 0 {
+            self.pending = Some(pressed);
+        }
+        // After a long stop the game goes on from here; the others wait for it.
+        self.due = Some(if now > due + tick * 8 { now } else { due });
         self.eyes.put_on(world, seat);
         self.send(now);
-        Ok(moves)
+        Ok(ran)
     }
 
     /// The worlds have come apart: everyone starts over from the host's.
@@ -1019,15 +1053,17 @@ impl Table {
             return Err(("out_of_sync", why.into(), Value::Null));
         }
         let r = self.rollback().expect("a match runs");
-        let (_, settled) = r.settled(world);
+        let (settled_at, settled) = r.settled(world);
         let from = settled.save_state();
-        let gone: Vec<bool> = (0..self.rules.seats as usize)
-            .map(|s| {
-                let r = self.rollback().expect("a match runs");
-                r.left(s) != NEVER
-            })
-            .collect();
-        self.deal(&from, &gone, now, world, fresh).map_err(|e| ("failed", e, Value::Null))
+        let left: Vec<u32> = (0..r.players()).map(|s| r.left(s)).collect();
+        let gone: Vec<bool> = left.iter().map(|at| *at < settled_at).collect();
+        self.deal(&from, &gone, now, world, fresh).map_err(|e| ("failed", e, Value::Null))?;
+        // Whoever left after that tick is still in this world, and leaves it as it starts.
+        let r = self.rollback().expect("just dealt");
+        for seat in (0..left.len()).filter(|s| left[*s] != NEVER && !gone[*s]) {
+            r.leaves(seat, 0);
+        }
+        Ok(())
     }
 
     /// Sends everyone what they lack.

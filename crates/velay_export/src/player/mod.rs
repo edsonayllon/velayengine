@@ -143,6 +143,8 @@ pub struct Session {
     net: velay_net::LiveNet,
     /// Runs the ticks, alone or in a match the game asked for (`velay_netplay::Netplay`).
     netplay: velay_netplay::Netplay,
+    /// How many ticks the last [`Session::step`] ran: in a match not always one.
+    ran: u32,
     /// The game's `LocalSave`, in the platform's per-user data folder.
     save: velay_net::SaveFile,
     /// Sign-in where it isn't the store channel's (Steam).
@@ -190,16 +192,26 @@ impl Session {
             store: None,
             net: Default::default(),
             netplay,
+            ran: 0,
             save: velay_net::SaveFile::for_game(game.name),
             auth: auth::take(),
         })
+    }
+
+    fn tick(&mut self, input: Input) {
+        let matched = self.netplay.in_match();
+        self.ran = self.netplay.tick(&mut self.world, &mut self.schedule, input);
+        if matched && !self.netplay.in_match() {
+            // The world from before the match is back, and the screen's rate may have changed.
+            self.apply_tick_hz();
+        }
     }
 
     /// One tick of the game's schedule. A tick that runs over [`SLOW_TICK_MS`] keeps its three
     /// slowest systems for the frame log (the slowest such tick of the frame).
     fn step_timed(&mut self, input: Input) {
         let started = Instant::now();
-        self.netplay.tick(&mut self.world, &mut self.schedule, input);
+        self.tick(input);
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         if ms >= SLOW_TICK_MS && self.slow_tick.as_ref().is_none_or(|(worst, _)| ms > *worst) {
             // The slowest systems, then the slowest steps timed inside them (`velay_core::span`),
@@ -317,7 +329,7 @@ impl Session {
         self.dev_before();
         let input = stamped(input);
         self.dev_record(&input);
-        self.netplay.tick(&mut self.world, &mut self.schedule, input);
+        self.tick(input);
         self.dev_after();
         // The last tick before the background: what it saved is written now, as the next
         // tick (which would write it) may never come.
@@ -862,8 +874,8 @@ pub fn xr_main(
                 .events
                 .iter()
                 .rev()
-                .take_while(|e| e.tick >= tick)
-                .filter(|e| e.tick == tick)
+                .take_while(|e| e.tick + self.session.ran as u64 > tick)
+                .filter(|e| e.tick <= tick)
                 .filter_map(|e| velay_core::HostRequest::from_event(&e.kind, &e.data))
                 .collect();
             out.reverse();

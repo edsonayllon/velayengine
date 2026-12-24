@@ -88,15 +88,34 @@ impl Pressed {
             axes: axes.filter(|(_, v)| *v != 0).collect(),
             text,
         };
-        while p.bytes() > MAX_BYTES {
+        p.trim();
+        p
+    }
+
+    /// Lets go of what is too much to send.
+    fn trim(&mut self) {
+        while self.bytes() > MAX_BYTES {
             // More keys than anyone holds: names the engine doesn't know go first.
-            let long = p.held.iter().rev().max_by_key(|n| NAMES.iter().all(|k| k != n)).cloned();
+            let long = self.held.iter().rev().max_by_key(|n| NAMES.iter().all(|k| k != n)).cloned();
             match long {
-                Some(n) => drop(p.held.remove(&n)),
-                None => drop(p.axes.pop_last()),
+                Some(n) => drop(self.held.remove(&n)),
+                None => drop(self.axes.pop_last()),
             }
         }
-        p
+    }
+
+    /// This input with what was pressed and typed in `before`, which no tick has run with yet: a
+    /// quick tap must reach one.
+    pub(crate) fn after(mut self, before: Pressed) -> Pressed {
+        self.held.extend(before.held);
+        let mut text = before.text;
+        text.extend(self.text.chars());
+        while text.len() > MAX_TEXT {
+            text.pop();
+        }
+        self.text = text;
+        self.trim();
+        self
     }
 
     fn bytes(&self) -> usize {
@@ -155,7 +174,8 @@ impl Pressed {
             p.axes.insert(n, r.u16()? as i16);
         }
         p.text = r.text(MAX_TEXT)?;
-        Some(p)
+        // The host passes it on, and one too big to send would hold everybody up.
+        (p.bytes() <= MAX_BYTES).then_some(p)
     }
 }
 
@@ -191,5 +211,26 @@ mod tests {
         few.held.extend((0..12).map(|n| format!("some_long_action_{n}")));
         few.held.insert("jump".into());
         assert!(Pressed::from_input(&few).held.contains("jump"), "a name the engine knows stays");
+    }
+
+    #[test]
+    fn an_input_too_big_to_pass_on_is_refused() {
+        let mut p = Pressed::default();
+        p.held.extend((0..40).map(|n| format!("some_long_action_{n}")));
+        let mut w = Writer::default();
+        p.write(&mut w);
+        assert_eq!(Pressed::read_from(&mut Reader::new(&w.0)), None);
+    }
+
+    #[test]
+    fn what_waited_for_a_tick_goes_with_the_next_input() {
+        let of = |held: &str, text: &str| {
+            let mut i = Input { text: text.into(), ..Default::default() };
+            i.held.insert(held.into());
+            Pressed::from_input(&i)
+        };
+        let both = of("run", "b").after(of("jump", "a")).to_input();
+        assert!(both.held("jump") && both.held("run"));
+        assert_eq!(both.text, "ab");
     }
 }

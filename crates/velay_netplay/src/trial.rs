@@ -106,12 +106,12 @@ pub fn run(
             let input = press(i as u8, frame);
             let started = web_time::Instant::now();
             let was = p.net.in_match();
-            let moved = p.net.tick_at(now, &mut p.world, &mut p.schedule, input);
+            let ran_now = p.net.tick_at(now, &mut p.world, &mut p.schedule, input);
             if was && !p.net.in_match() {
                 report.stopped = Some(why_ended(&p.world));
-            } else if was && moved {
+            } else if was && ran_now > 0 {
                 let ms = started.elapsed().as_secs_f32() * 1000.0;
-                (worst, spent, ran) = (worst.max(ms), spent + ms as f64, ran + 1);
+                (worst, spent, ran) = (worst.max(ms), spent + ms as f64, ran + ran_now as u64);
             }
             if let Some((t, w)) = p.net.rollback().and_then(|r| r.keep_checked.as_ref()?.as_ref())
                 && kept[i].last().is_none_or(|(last, _)| last != t)

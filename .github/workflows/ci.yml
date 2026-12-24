@@ -1,5 +1,6 @@
 # Cheap Linux checks on pull requests only. Nothing runs on pushes to main.
-# Cost: one ubuntu job, ~5–8 minutes with a warm cache (~12 cold).
+# Cost: one ubuntu job, ~5–8 minutes with a warm cache, 15–20 cold. A new pull request always
+# starts cold: caches are kept per pull request, and nothing runs on main to share one.
 name: ci
 
 on:
@@ -13,7 +14,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         timeout-minutes: 2
@@ -33,7 +34,7 @@ jobs:
         timeout-minutes: 12
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests (GPU tests skip without an adapter)
-        timeout-minutes: 10
+        timeout-minutes: 18
         run: cargo test --workspace
       - name: Player tests (dev endpoint, store, Meta SDK loader)
         timeout-minutes: 6

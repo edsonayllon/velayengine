@@ -360,3 +360,62 @@ fn a_game_hosts_and_joins_with_events_over_real_sockets() {
     }
     assert_eq!(guest.net.status().stage, "off");
 }
+
+#[test]
+fn a_match_keeps_its_pace_however_often_each_machine_draws() {
+    let mut room = Room::new(GAME, 2, 2);
+    room.frames(60, idle);
+    assert_eq!(room.stages(), ["playing", "playing"]);
+    let ticks = |m: &Machine| m.world.resource::<Time>().unwrap().tick;
+    let from = ticks(&room.machines[0]);
+    // The host draws 120 times a second, the guest 30. Both play for five seconds.
+    let start = room.frame as f64 / 60.0;
+    for i in 1..=600 {
+        let now = Duration::from_secs_f64(start + i as f64 / 120.0);
+        room.air.set_time(now);
+        for (n, m) in room.machines.iter_mut().enumerate() {
+            if n == 0 || i % 4 == 0 {
+                m.net.tick_at(now, &mut m.world, &mut m.schedule, Input::default());
+            }
+        }
+    }
+    for m in &room.machines {
+        assert!((285..=305).contains(&(ticks(m) - from)), "{} ticks in five seconds", ticks(m) - from);
+        assert_eq!(m.net.status().repairs, 0);
+    }
+}
+
+#[test]
+fn a_quick_tap_between_two_ticks_is_not_lost() {
+    let mut room = Room::new(GAME, 2, 2);
+    room.frames(60, idle);
+    let start = room.frame as f64 / 60.0;
+    let mut highest = 0.0f32;
+    for i in 1..=120 {
+        let now = Duration::from_secs_f64(start + i as f64 / 240.0);
+        room.air.set_time(now);
+        for m in &mut room.machines {
+            let mut input = Input::default();
+            // For one call of the four that make a tick.
+            if i == 10 {
+                input.held.insert("jump".into());
+            }
+            m.net.tick_at(now, &mut m.world, &mut m.schedule, input);
+        }
+        highest = highest.max(at(&room.machines[0].world, "p0").y);
+    }
+    assert!(highest > 0.4, "it jumped: {highest}");
+}
+
+#[test]
+fn a_start_with_nobody_there_keeps_the_lobby_open() {
+    let mut room = Room::new(GAME, 1, 2);
+    room.frames(5, idle);
+    let m = &mut room.machines[0];
+    velay_sim::emit_next(&mut m.world, "netplay_start", None, json!({}));
+    room.frames(5, idle);
+    let m = &room.machines[0];
+    assert_eq!(m.net.status().stage, "gathering");
+    let (kind, data) = m.heard.last().unwrap();
+    assert_eq!((kind.as_str(), &data["joined"]), ("netplay_waiting", &json!(1)));
+}

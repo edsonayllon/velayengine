@@ -132,8 +132,8 @@ fn player_cameras(world: &World) -> Vec<(u8, EntityId)> {
 }
 
 /// What one player's machine shows differently from the others': their own camera, and their own
-/// part of the UI (panels, text and pictures with a `PlayerSlot`). It is put on after a tick and taken off before the next, so the
-/// world everyone simulates never holds it.
+/// part of the UI (panels, text and pictures with a `PlayerSlot`). It is put on after a tick and
+/// taken off before the next, so the world everyone simulates never holds it.
 #[derive(Default)]
 pub struct Eyes {
     cameras: Vec<(EntityId, bool)>,

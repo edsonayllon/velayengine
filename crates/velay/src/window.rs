@@ -86,16 +86,16 @@ pub(crate) fn parse_frame(s: &str) -> Option<(i32, i32, u32, u32)> {
     (it.next().is_none() && frame.2 > 0 && frame.3 > 0).then_some(frame)
 }
 
-/// What the game in `world` asked of its host on the tick it just ran, in order.
-pub(crate) fn host_requests(world: &World) -> Vec<HostRequest> {
+/// What the game in `world` asked of its host on the last `ticks` ticks it ran, in order.
+pub(crate) fn host_requests(world: &World, ticks: u32) -> Vec<HostRequest> {
     let Some(events) = world.resource::<velay_sim::Events>() else { return Vec::new() };
     let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
     let mut out: Vec<HostRequest> = events
         .events
         .iter()
         .rev()
-        .take_while(|e| e.tick >= tick)
-        .filter(|e| e.tick == tick)
+        .take_while(|e| e.tick + ticks as u64 > tick)
+        .filter(|e| e.tick <= tick)
         .filter_map(|e| HostRequest::from_event(&e.kind, &e.data))
         .collect();
     out.reverse();
@@ -571,8 +571,8 @@ impl App {
                         velay_net::pump(&mut self.world, &mut self.net);
                         self.save.pump(&mut self.world);
                     }
-                    let moved = self.netplay.tick(&mut self.world, schedule, input);
-                    for request in moved.then(|| host_requests(&self.world)).into_iter().flatten() {
+                    let ran = self.netplay.tick(&mut self.world, schedule, input);
+                    for request in host_requests(&self.world, ran) {
                         answer(request, window);
                     }
                     self.sim_accum += dt;
@@ -1026,7 +1026,7 @@ mod tests {
         velay_sim::emit(&mut w, "tap", None, json!({}));
         velay_sim::emit(&mut w, "open_url", None, json!({"url": "https://example.com"}));
         assert_eq!(
-            host_requests(&w),
+            host_requests(&w, 1),
             [
                 HostRequest::Rumble { strength: 1.0, seconds: 0.5, hand: None },
                 HostRequest::OpenUrl("https://example.com".into())
