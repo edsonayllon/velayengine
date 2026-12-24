@@ -265,7 +265,8 @@ pub fn character_move(world: &mut World) {
 
             // Desired horizontal motion from input.
             let (pos, rot) = entry.last_pose;
-            let filter = QueryFilter::new().exclude_rigid_body(entry.handle).exclude_sensors();
+            let counts = |_, c: &rapier3d::prelude::Collider| crate::physics::solid(c);
+            let filter = QueryFilter::new().exclude_rigid_body(entry.handle).exclude_sensors().predicate(&counts);
             let walkable = cc.max_slope_deg.to_radians().cos().max(1e-3);
             // Standing: on the ground last tick, or within a whisker of walkable ground now (the
             // first tick, or after a teleport), and not on the way up.

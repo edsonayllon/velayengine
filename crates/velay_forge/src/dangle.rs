@@ -123,6 +123,10 @@ impl BoneSprings {
     }
 }
 
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Lets a figure go limp: it falls where it is, with the speed it had, and lies over whatever is
 /// solid. Set `limp` when it is knocked out, with a `push` for the blow; set it back and the figure
 /// returns to its clip over `recover` seconds. The entity itself stays where it is: to get up in
@@ -135,6 +139,13 @@ pub struct Ragdoll {
     pub push: [f32; 3],
     /// The bone the push hits. Empty pushes all of it alike.
     pub push_at: String,
+    /// How strongly its muscles hold it to its clip while it is `limp`: 0 not at all (knocked out),
+    /// 0.15 it sinks to the ground, 0.4 it gives way and staggers, 0.8 it takes a blow and swings
+    /// back. Leave `limp` on with 0.4 or more and the figure goes on moving by its clips, but its body
+    /// gives where it is hit and at what is solid; every `push` lands as it is set, and is then set
+    /// back to 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub hold: f32,
     /// How thick its limbs are, in meters.
     pub thickness: f32,
     /// Seconds to come back to the clip.
@@ -161,6 +172,7 @@ impl Default for Ragdoll {
             limp: false,
             push: [0.0; 3],
             push_at: String::new(),
+            hold: 0.0,
             thickness: 0.07,
             recover: 0.6,
             hips: [0.0; 3],
@@ -303,12 +315,16 @@ impl Ragdoll {
         }
         let mut now: Vec<Vec3> = self.joints.iter().map(|j| Vec3::from_slice(&j[..3])).collect();
         let mut was: Vec<Vec3> = self.joints.iter().map(|j| Vec3::from_slice(&j[3..])).collect();
-        if first {
+        let hold_on = if self.limp { self.hold.clamp(0.0, 1.0) } else { 0.0 };
+        if first || hold_on > 0.0 {
             let blow = Vec3::from_array(self.push);
             let hit = find(skel, &self.push_at).map(|i| now[i]);
             for (n, w) in now.iter().zip(&mut was) {
                 let share = hit.map_or(1.0, |h| 1.0 / (1.0 + (n.distance(h) / 0.35).powi(2)));
                 *w -= blow * share * dt;
+            }
+            if hold_on > 0.0 {
+                self.push = [0.0; 3];
             }
         }
         let size = own.transform_vector3(Vec3::Y).length();
@@ -317,6 +333,8 @@ impl Ragdoll {
             // The last tick's movement, as it is in one part of a tick.
             *w.0 = *w.1 - (*w.1 - *w.0) / PARTS as f32;
         }
+        // Half its strength bears its weight; what is over holds its shape.
+        let weight = PULL * (1.0 - 2.0 * hold_on).max(0.0);
         for part in 0..PARTS {
             // Where each joint is known to be on the right side of what is solid: where it was, or,
             // as it begins to fall, at the hips, for a foot may stand in the ground.
@@ -324,7 +342,16 @@ impl Ragdoll {
             for (n, w) in now.iter_mut().zip(&mut was) {
                 let v = (*n - *w) * (1.0 - 0.4 * step);
                 *w = *n;
-                *n += v - Vec3::Y * PULL * step * step;
+                *n += v - Vec3::Y * weight * step * step;
+            }
+            if hold_on > 0.0 {
+                // Muscles: springs to where the clip has each joint, damped so that they don't ring.
+                let pull = 0.02 * hold_on.powi(4);
+                let calm = pull.sqrt();
+                for ((n, w), c) in now.iter_mut().zip(&mut was).zip(&clip) {
+                    *w += (*n - *w) * calm;
+                    *n += (*c - *n) * pull;
+                }
             }
             let had = energy(&now, &was, PULL * step * step);
             for _ in 0..ROUNDS / PARTS {

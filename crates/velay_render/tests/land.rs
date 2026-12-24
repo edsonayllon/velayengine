@@ -141,3 +141,42 @@ fn a_picture_that_comes_late_is_laid_on_the_ground() {
     std::thread::sleep(std::time::Duration::from_millis(700));
     assert!(count(&draw(&mut r, &gpu, &w), red) > 40_000);
 }
+
+#[test]
+fn a_cloth_is_seen_from_both_sides_before_and_while_it_runs() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = world(json!([{"op": "spawn", "name": "banner", "components": {
+        "Transform": {"translation": [0, 2, 0]}, "Cloth": {"size": [4, 4]},
+        "MeshRenderer": {"mesh": {"shape": "sphere", "radius": 0.1}, "material": {"base_color": [1, 0.05, 0.05, 1]}}}}]));
+    let red = |[r, g, b]: [i32; 3]| r > g + 25 && r > b + 25;
+    let banner = w.find("banner").unwrap();
+    let mut from = |w: &World, z: f32| {
+        let v = View::look_at(glam::Vec3::new(0.0, 0.0, z), glam::Vec3::ZERO, 50.0);
+        count(&r.capture(&gpu, w, &v, 320, 320).unwrap(), red)
+    };
+    let (front, back) = (from(&w, 10.0), from(&w, -10.0));
+    assert!((12_000..24_000).contains(&front) && front.abs_diff(back) < 600, "{front} and {back} red pixels");
+    // Half of it, as the simulation would write it.
+    let cloth = w.get::<velay_core::Cloth>(banner).unwrap();
+    let half: Vec<_> = cloth.laid_out().iter().map(|p| *p * 0.5).collect();
+    let m = cloth.sheet(&half);
+    let own = velay_core::MeshGeometry {
+        positions: m.positions,
+        normals: m.normals,
+        uvs: m.uvs,
+        indices: m.indices,
+        version: 1,
+    };
+    w.insert(banner, own);
+    let small = from(&w, 10.0);
+    assert!((front / 5..front / 3).contains(&small), "{small} of {front}");
+    // A cloth needs no MeshRenderer.
+    w.remove::<velay_core::MeshRenderer>(banner);
+    w.remove::<velay_core::MeshGeometry>(banner);
+    let v = View::look_at(glam::Vec3::new(0.0, 0.0, 10.0), glam::Vec3::ZERO, 50.0);
+    let with = r.capture(&gpu, &w, &v, 320, 320).unwrap();
+    w.remove::<velay_core::Cloth>(banner);
+    let without = r.capture(&gpu, &w, &v, 320, 320).unwrap();
+    assert!(with.pixels().zip(without.pixels()).filter(|(a, b)| a != b).count() > 12_000);
+}

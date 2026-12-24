@@ -54,8 +54,15 @@ pub(crate) fn without_renderer(world: &World) -> Vec<(EntityId, MeshRenderer)> {
     let own = world.view::<MeshRenderer>();
     let terrains = world.view::<Terrain>();
     let roads = world.view::<Road>();
-    let mut out: Vec<EntityId> =
-        terrains.entities().iter().chain(roads.entities()).copied().filter(|e| !own.contains(*e)).collect();
+    let cloths = world.view::<velay_core::Cloth>();
+    let mut out: Vec<EntityId> = terrains
+        .entities()
+        .iter()
+        .chain(roads.entities())
+        .chain(cloths.entities())
+        .copied()
+        .filter(|e| !own.contains(*e))
+        .collect();
     out.sort_unstable();
     out.dedup();
     out.into_iter().map(|e| (e, MeshRenderer::default())).collect()

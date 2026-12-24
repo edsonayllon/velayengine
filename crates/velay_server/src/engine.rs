@@ -2118,7 +2118,7 @@ impl Engine {
 /// Everything that will move, or hangs on something that does, or is tagged `no_bake`: what a bake
 /// leaves out.
 fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
-    const MOVERS: [&str; 10] = [
+    const MOVERS: [&str; 12] = [
         "CharacterController",
         "NavAgent",
         "Waypoints",
@@ -2129,6 +2129,8 @@ fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
         "Follow",
         "Velocity",
         "Animator",
+        "Cloth",
+        "SoftBody",
     ];
     let parents = world.view::<velay_core::Parent>();
     let moves = |e: velay_core::EntityId| {

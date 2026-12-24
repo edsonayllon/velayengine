@@ -397,3 +397,37 @@ fn a_clip_loops_or_not_as_it_is_told() {
     once.run(20);
     assert!(s.at(e, "head").distance(once.at(o, "head")) < 0.05, "it is at the same place a round later");
 }
+
+#[test]
+fn muscles_hold_a_figure_that_is_pushed() {
+    let figure = |hold: f32| {
+        stage(
+            Some(flat()),
+            json!({"Transform": {}, "Animator": {"clip": "idle"}, "Ragdoll": {"limp": true, "hold": hold}}),
+        )
+    };
+    let (mut plain, p) = stage(None, json!({"Animator": {"clip": "idle"}}));
+    let (mut s, e) = figure(0.7);
+    let away = |s: &Stage, plain: &Stage, bone: &str| s.at(e, bone).distance(plain.at(p, bone));
+    s.run(60);
+    plain.run(60);
+    assert!(away(&s, &plain, "chest") < 0.05 && away(&s, &plain, "hand_l") < 0.08, "it stands in its clip");
+    let d = s.world.get::<Ragdoll>(e).unwrap();
+    s.world.insert(e, Ragdoll { push: [0.0, 0.0, -5.0], push_at: "chest".into(), ..d });
+    let mut most: f32 = 0.0;
+    for _ in 0..20 {
+        s.run(1);
+        plain.run(1);
+        most = most.max(away(&s, &plain, "chest"));
+    }
+    assert!((0.05..0.6).contains(&most), "the blow moves its chest by {most} m");
+    assert_eq!(s.world.get::<Ragdoll>(e).unwrap().push, [0.0; 3], "and is spent");
+    s.run(90);
+    plain.run(90);
+    assert!(away(&s, &plain, "chest") < 0.05, "it is back: {}", away(&s, &plain, "chest"));
+    assert_whole(&s, e);
+    // With hardly any it goes to the ground.
+    let (mut weak, w) = figure(0.08);
+    weak.run(240);
+    assert!(weak.at(w, "head").y < 0.8, "{}", weak.at(w, "head"));
+}

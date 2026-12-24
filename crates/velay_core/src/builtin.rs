@@ -50,6 +50,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<ReflectionProbe>();
     w.register::<crate::water::WaterBody>();
     w.register::<crate::weather::Weather>();
+    w.register::<crate::Cloth>();
     w.register::<crate::Terrain>();
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
@@ -527,7 +528,8 @@ component!(PatternSpace, "PatternSpace");
 /// `MeshRenderer` draws this geometry in place of the renderer's `mesh`, with its material.
 /// Bump `version` whenever the arrays change; the renderer uploads the geometry again only then.
 /// It casts and receives shadows like any static mesh. Picking and physics colliders don't see
-/// it: test against the game's own state instead.
+/// it: test against the game's own state instead. (What the simulation builds, a cloth, a soft body or
+/// the pieces of something broken, they do see.)
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct MeshGeometry {
