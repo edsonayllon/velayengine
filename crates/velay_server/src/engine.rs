@@ -785,6 +785,7 @@ impl Engine {
             "level.save" => self.level_save(p),
             "level.partition" => self.level_partition(p),
             "reflection.bake" => self.reflection_bake(p),
+            "impostor.bake" => self.impostor_bake(p),
             "sim.input" => self.sim_input(p),
             "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
                 Some(me) => me.sim_run(p),
@@ -952,7 +953,7 @@ impl Engine {
 
     // ----- world methods -----
 
-    fn apply_ops(&self, p: Value) -> Result<Value> {
+    pub(crate) fn apply_ops(&self, p: Value) -> Result<Value> {
         let mut ops: Vec<Op> = serde_json::from_value(p.get("ops").cloned().context("missing ops")?)
             .context("ops must be a list of {op: spawn|despawn|set|patch|remove|rename, ...}")?;
         let author = p.get("author").and_then(Value::as_str).unwrap_or("agent");
@@ -1384,8 +1385,30 @@ impl Engine {
         t: &Target,
         world: &World,
         entity: velay_core::EntityId,
-        (folder, ending): (&str, &str),
+        kind: (&str, &str),
         component: &str,
+        bytes: &[u8],
+    ) -> Result<String> {
+        let asset = self.keep_file(t, world, entity, kind, bytes)?;
+        let mut set = json!({
+            "ops": [{"op": "patch", "entity": entity, "component": component, "value": {"asset": asset}}]
+        });
+        for k in ["author", "branch", "session"] {
+            if let Some(v) = p.get(k) {
+                set[k] = v.clone();
+            }
+        }
+        self.apply_ops(set)?;
+        Ok(asset)
+    }
+
+    /// Writes what was baked for `entity` to `assets/<folder>/<its name>.<ending>`, and returns that path.
+    pub(crate) fn keep_file(
+        &self,
+        t: &Target,
+        world: &World,
+        entity: velay_core::EntityId,
+        (folder, ending): (&str, &str),
         bytes: &[u8],
     ) -> Result<String> {
         let root = self.project.as_ref().map(|p| p.root.clone()).context("baking needs a project")?;
@@ -1411,15 +1434,6 @@ impl Engine {
         std::fs::write(&part, bytes)
             .and_then(|_| std::fs::rename(&part, &file))
             .with_context(|| format!("writing {asset}"))?;
-        let mut set = json!({
-            "ops": [{"op": "patch", "entity": entity, "component": component, "value": {"asset": asset}}]
-        });
-        for k in ["author", "branch", "session"] {
-            if let Some(v) = p.get(k) {
-                set[k] = v.clone();
-            }
-        }
-        self.apply_ops(set)?;
         Ok(asset)
     }
 
@@ -1833,8 +1847,11 @@ impl Engine {
             "occlusion" => velay_render::DebugView::Occlusion,
             "silhouette" => velay_render::DebugView::Silhouette,
             "metallic" => velay_render::DebugView::Metallic,
+            "emissive" => velay_render::DebugView::Emissive,
             other => {
-                bail!("no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette or metallic")
+                bail!(
+                    "no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette, metallic or emissive"
+                )
             }
         };
         let mut world = self.scene(&t, &specs)?;

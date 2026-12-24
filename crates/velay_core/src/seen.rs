@@ -1,5 +1,5 @@
-//! How a mesh is shown to the camera, wherever the camera is: from how far ([`DrawDistance`]), and
-//! turned toward it ([`Billboard`]).
+//! How a mesh is shown to the camera, wherever the camera is: from how far ([`DrawDistance`]),
+//! turned toward it ([`Billboard`]), and as a picture of itself ([`Impostor`]).
 
 use crate::storage::SparseSet;
 use crate::{Component, EntityId, Parent, exact};
@@ -16,7 +16,7 @@ fn is_true(v: &bool) -> bool {
 /// The meshes of this entity, and of all under it, are drawn only while the camera is between `from`
 /// and `to` metres away from it. Leave small things out past where anyone would miss them, or give one
 /// thing several versions, each an entity in the same place with the next range (a detailed one to 40,
-/// a plain one from 40 to 200, a `Billboard` picture of it from 200): with the same `fade` they melt
+/// a plain one from 40 to 200, a picture of it from 200: `impostor.bake` makes that one): with the same `fade` they melt
 /// into each other a pixel at a time, neither popping nor thinning. (A mesh of many triangles also
 /// simplifies by itself with distance, `Environment::lod_pixels`; that needs nothing.)
 ///
@@ -168,6 +168,115 @@ impl Default for Billboard {
     }
 }
 
+/// This mesh is cards with pictures of a thing from all round it, and of them only the one that shows it as
+/// it is seen from where the camera is gets drawn (between two, each in part of the pixels). For things far
+/// away, trees and whole houses, which then cost a card each whatever they are made of.
+///
+/// `impostor.bake {entity}` makes all of it: the pictures, the cards, and an entity `<name>_far` that takes
+/// over from the thing with `DrawDistance`. The pictures keep colour, shape, roughness and glow, so the cards
+/// are lit, shadowed and tinted as any mesh is. They stand still: nothing on them sways or plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Impostor {
+    /// How many pictures there are round it, the first from its +Z.
+    pub around: u32,
+    /// From how many heights, from level with it up to not quite overhead, closest together at the bottom:
+    /// 4 are at 0, 11, 32 and 58 degrees.
+    pub above: u32,
+}
+impl Component for Impostor {
+    const NAME: &'static str = "Impostor";
+}
+
+impl Default for Impostor {
+    fn default() -> Self {
+        Impostor { around: 12, above: 4 }
+    }
+}
+
+/// Which card of an [`Impostor`] is seen, and how much of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Card {
+    pub index: usize,
+    pub shown: Shown,
+}
+
+impl Impostor {
+    /// The most of either there can be.
+    pub const MOST: u32 = 32;
+
+    /// How many pictures that makes. The mesh has twice as many parts: a card to look at for each, in the
+    /// order of [`Impostor::direction`], then as many that only cast its shadow.
+    pub fn count(&self) -> usize {
+        let of = |n: u32| n.clamp(1, Self::MOST) as usize;
+        of(self.around) * of(self.above)
+    }
+
+    /// How high the `k`th row looks from, in radians.
+    pub fn elevation(&self, k: u32) -> f32 {
+        // (What is far away is mostly seen from not much above it.)
+        std::f32::consts::FRAC_PI_2 * (k as f32 / self.above.clamp(1, Self::MOST) as f32).powf(1.5)
+    }
+
+    /// The way from the thing to where picture `i` was taken from, in the thing's own space.
+    pub fn direction(&self, i: usize) -> Vec3 {
+        let around = self.around.clamp(1, Self::MOST) as usize;
+        let (up, level) = self.elevation((i / around) as u32).sin_cos();
+        let (x, z) = (std::f32::consts::TAU * (i % around) as f32 / around as f32).sin_cos();
+        Vec3::new(x * level, up, z * level)
+    }
+
+    /// The picture taken from nearest to `to`, a way from the thing in its own space.
+    pub fn nearest(&self, to: Vec3) -> usize {
+        self.two(to).0.0
+    }
+
+    /// What is drawn for an eye that way: the nearest picture, and about halfway to the next that one too,
+    /// each in the pixels the other leaves.
+    pub fn seen(&self, to: Vec3) -> (Card, Option<Card>) {
+        let ((a, near), (b, next)) = self.two(to);
+        let apart = self.direction(a).angle_between(self.direction(b)).max(1e-6);
+        // Of the way between the two this much, in the middle, shows both.
+        const BOTH: f32 = 0.2;
+        let share = 0.5 * (1.0 - (next - near) / (apart * BOTH));
+        if a == b || share <= 0.0 {
+            return (Card { index: a, shown: Shown::Whole }, None);
+        }
+        // (Of any two the same one always goes and the other comes, or the pixels would change hands at once
+        // as the eye goes past the middle.)
+        let (going, coming) = if a < b { (share, share) } else { (1.0 - share, 1.0 - share) };
+        let (low, high) = (Shown::Going(going), Shown::Coming(1.0 - coming));
+        let (first, second) = if a < b { (low, high) } else { (high, low) };
+        (Card { index: a, shown: first }, Some(Card { index: b, shown: second }))
+    }
+
+    /// The two nearest pictures and how far off each is, in radians.
+    fn two(&self, to: Vec3) -> ((usize, f32), (usize, f32)) {
+        let to = to.normalize_or(Vec3::Z);
+        let (around, above) = (self.around.clamp(1, Self::MOST), self.above.clamp(1, Self::MOST));
+        // Those round the way: in the rows under and over it, to its left and right.
+        let up = (to.y.clamp(0.0, 1.0).asin() / std::f32::consts::FRAC_PI_2).powf(1.0 / 1.5);
+        let row = ((up * above as f32 + 1e-4) as u32).min(above - 1);
+        let column = (to.x.atan2(to.z) / std::f32::consts::TAU).rem_euclid(1.0) * around as f32;
+        let column = (column as u32).min(around - 1);
+        let none = (0, f32::INFINITY);
+        let (mut first, mut second) = (none, none);
+        for (r, c) in [(row, column), (row, column + 1), (row + 1, column), (row + 1, column + 1)] {
+            let i = (r * around + c % around) as usize;
+            if r >= above || i == first.0 && first.1.is_finite() || i == second.0 && second.1.is_finite() {
+                continue;
+            }
+            let off = self.direction(i).angle_between(to);
+            if off < first.1 {
+                (first, second) = ((i, off), first);
+            } else if off < second.1 {
+                second = (i, off);
+            }
+        }
+        (first, if second.1.is_finite() { second } else { first })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +305,48 @@ mod tests {
         assert_eq!(DrawDistance::default().at(1e6), Shown::Whole, "no end unless one is given");
         let sudden = DrawDistance { to: 10.0, fade: 0.0, ..Default::default() };
         assert_eq!((sudden.at(9.99), sudden.at(10.0)), (Shown::Whole, Shown::No));
+    }
+
+    #[test]
+    fn an_impostor_shows_the_picture_taken_from_where_the_eye_is() {
+        let i = Impostor::default();
+        assert_eq!(i.count(), 48);
+        assert!(i.direction(0).distance(Vec3::Z) < 1e-6 && i.direction(3).distance(Vec3::X) < 1e-6);
+        let mut seed = 7u32;
+        let mut any = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        for _ in 0..2000 {
+            let to = Vec3::new(any(), any(), any()).normalize_or(Vec3::Y);
+            let best = (0..48).map(|k| i.direction(k).angle_between(to)).fold(f32::MAX, f32::min);
+            assert!(i.direction(i.nearest(to)).angle_between(to) < best + 1e-3, "{to}");
+        }
+        for k in 0..48 {
+            assert_eq!(i.seen(i.direction(k)), (Card { index: k, shown: Shown::Whole }, None));
+        }
+        // Halfway between two, half of each; and nothing changes at once on the way over.
+        let at = |deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            let (a, b) = i.seen(Vec3::new(s, 0.0, c));
+            let left = |card: usize| {
+                let s = [Some(a), b].into_iter().flatten().find(|x| x.index == card).map_or(Shown::No, |x| x.shown);
+                match s {
+                    Shown::Whole => 1.0,
+                    Shown::Going(g) | Shown::Coming(g) => 1.0 - g,
+                    Shown::No => 0.0,
+                }
+            };
+            [left(0), left(1), left(11)]
+        };
+        assert!((at(15.0)[0] - 0.5).abs() < 0.01 && (at(15.0)[1] - 0.5).abs() < 0.01);
+        assert!((at(-15.0)[0] - 0.5).abs() < 0.01 && (at(-15.0)[2] - 0.5).abs() < 0.01);
+        let mut last = at(-30.0);
+        for k in -300..300 {
+            let now = at(k as f32 * 0.1);
+            assert!((now.iter().sum::<f32>() - 1.0).abs() < 1e-4, "all of it, at {k}");
+            assert!(now.iter().zip(last).all(|(a, b)| (a - b).abs() < 0.03), "at {k}: {last:?} to {now:?}");
+            last = now;
+        }
     }
 }

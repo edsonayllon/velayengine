@@ -455,7 +455,10 @@ struct Scratch {
     instances: Vec<InstanceData>,
     /// World bounding sphere per instance (xyz center, w radius) and whether it casts shadows.
     spheres: Vec<Vec4>,
-    casts: Vec<bool>,
+    casts: Vec<Casts>,
+    /// The way to the sun, for the cards that cast shadows for a `velay_core::Impostor` (`None` with no such
+    /// thing in the world, or no sun).
+    to_sun: Option<Vec3>,
     /// Which of its entity's instances each is, counting those left out ([`crate::motion::Frame::nth`]).
     nths: Vec<u32>,
     /// How each instance stands in the light of lamps.
@@ -912,6 +915,18 @@ pub enum DebugView {
     Silhouette,
     /// Per-pixel metallic, black dielectric to white metal.
     Metallic,
+    /// What it gives off itself, `v` of it shown as `v / (1 + v)` so the brightest still fits; an unlit
+    /// surface gives off its colour.
+    Emissive,
+}
+
+/// Whether an instance is drawn into the sun's shadow maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Casts {
+    No,
+    Yes,
+    /// It is only there for its shadow, and is seen nowhere.
+    Only,
 }
 
 /// Which variant of the scene shader draws a bucket, and into what: the shader is built with
@@ -2270,6 +2285,7 @@ impl Renderer {
 
         let ranges = world.view::<velay_core::DrawDistance>();
         let billboards = world.view::<velay_core::Billboard>();
+        let (impostors, sun) = (world.view::<velay_core::Impostor>(), s.to_sun);
         let viewer = lod.viewer();
         let decals = !world.view::<velay_core::Decal>().is_empty();
         // What is part gone with distance, which what lies on it is too.
@@ -2299,6 +2315,7 @@ impl Renderer {
                 }
             }
             let faces = if billboards.is_empty() { None } else { billboards.get(e) };
+            let pictured = if impostors.is_empty() { None } else { impostors.get(e) };
             // The pieces a terrain or a road is drawn in, and the places a scatter stands.
             let land = if any_land { s.lands.models_of(res, (&gpu.device, &gpu.queue), world, e) } else { None };
             let scatter = if scatters.is_empty() { None } else { scatters.get(e) };
@@ -2680,17 +2697,17 @@ impl Renderer {
                         }
                         _ => ([0.0; 4], [0.0; 4]),
                     };
-                    let mut left_out = 1.0 - r.material.opacity.clamp(0.0, 1.0);
+                    let mut opacity_gone = 1.0 - r.material.opacity.clamp(0.0, 1.0);
                     if s.stippled {
-                        left_out = left_out.max(clear.min(1.0) * 0.75);
+                        opacity_gone = opacity_gone.max(clear.min(1.0) * 0.75);
                     }
-                    let left_out = leaves_out(left_out, shown);
+                    let left_out = leaves_out(opacity_gone, shown);
                     let glass = clear > 0.0 && s.glassy && !is_mirror;
-                    let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
                     // Rays hit this entity's static parts as they stand: not swaying, not a morphed shape, and not
                     // the holes of a cut-out.
                     let in_rays = traced.is_some()
                         && !swaying
+                        && pictured.is_none()
                         && r.cast_shadows
                         && !catcher
                         && model.blas.is_some()
@@ -2713,7 +2730,33 @@ impl Renderer {
                         lod.unseen(center, radius) / max_scale.max(1e-9)
                     };
 
-                    for (pi, part) in model.parts[..model.full_parts].iter().enumerate() {
+                    // Of an impostor's cards only the one or two seen from here, and the one that the sun sees.
+                    let cards = pictured.filter(|p| p.count() * 2 == model.full_parts).map(|p| {
+                        let own = world_m.inverse();
+                        let to = if lod.ortho { -viewer.forward } else { lod.eye - center };
+                        let (first, second) = p.seen(own.transform_vector3(to));
+                        // (While it melts into another version, one card does.)
+                        let (first, second) = match shown {
+                            Shown::Whole => (first, second),
+                            _ => (velay_core::Card { shown, ..first }, None),
+                        };
+                        let lit = sun.filter(|_| r.cast_shadows).map(|to| velay_core::Card {
+                            index: p.count() + p.nearest(own.transform_vector3(to)),
+                            shown,
+                        });
+                        [Some(first), second, lit]
+                    });
+                    for k in 0..cards.map_or(model.full_parts, |c| c.len()) {
+                        let (pi, left_out, seen) = match &cards {
+                            None => (k, left_out, true),
+                            Some(c) => match c[k] {
+                                Some(c) => (c.index, leaves_out(opacity_gone, c.shown), k < 2),
+                                None => continue,
+                            },
+                        };
+                        let part = &model.parts[pi];
+                        let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
+                        let nth = nth + pi as u32;
                         if let Some(sil) = &silhouette {
                             if !part.skinned {
                                 let idx = s.instances.len() as u32;
@@ -2728,9 +2771,8 @@ impl Renderer {
                                     wind: [0.0; 4],
                                 });
                                 s.spheres.push(sphere);
-                                s.casts.push(false);
+                                s.casts.push(Casts::No);
                                 s.nths.push(nth);
-                                nth += 1;
                                 s.lamp_casts.push(LampCaster::No);
                                 s.silhouette_parts.push((model_id, pi as u16, idx));
                             }
@@ -2750,9 +2792,8 @@ impl Renderer {
                                     wind: [0.0; 4],
                                 });
                                 s.spheres.push(sphere);
-                                s.casts.push(false);
+                                s.casts.push(Casts::No);
                                 s.nths.push(nth);
-                                nth += 1;
                                 s.lamp_casts.push(LampCaster::No);
                                 s.catcher_parts.push((model_id, pi as u16, idx));
                             }
@@ -2842,10 +2883,14 @@ impl Renderer {
                         s.spheres.push(sphere);
                         // A part the sun's rays hit needs no place in the shadow maps.
                         let casts = r.cast_shadows && clear <= 0.5;
-                        s.casts.push(casts && !(rays_shadow && !part.skinned));
+                        let casts_sun = casts && !(rays_shadow && !part.skinned);
+                        s.casts.push(match (cards.is_some(), seen) {
+                            (false, _) if casts_sun => Casts::Yes,
+                            (true, false) if casts_sun => Casts::Only,
+                            _ => Casts::No,
+                        });
                         s.nths.push(nth);
-                        nth += 1;
-                        s.lamp_casts.push(if !casts {
+                        s.lamp_casts.push(if !casts || cards.is_some() {
                             LampCaster::No
                         } else if unlit || emissive.iter().any(|c| *c > 0.0) {
                             LampCaster::Glows
@@ -2857,6 +2902,7 @@ impl Renderer {
                             s.mirror_parts.push((model_id, pi as u16, idx));
                         }
                     }
+                    nth += model.full_parts as u32;
                 }
                 if to_metre > 0.0 {
                     let tiles = tiles_of(finer);
@@ -2964,7 +3010,7 @@ impl Renderer {
                 wind: [0.0; 4],
             });
             s.spheres.push(center.extend(radius));
-            s.casts.push(false);
+            s.casts.push(Casts::No);
             s.nths.push(0);
             s.lamp_casts.push(LampCaster::No);
             s.buckets[b as usize].items.push(idx);
@@ -3075,7 +3121,7 @@ impl Renderer {
                 wind: [0.0; 4],
             });
             s.spheres.push(center.extend(radius + lift));
-            s.casts.push(false);
+            s.casts.push(Casts::No);
             s.nths.push(0);
             s.lamp_casts.push(LampCaster::No);
             s.buckets[b as usize].items.push(idx);
@@ -3116,6 +3162,25 @@ impl Renderer {
         (lo, hi, missing)
     }
 
+    /// The way to the light that will be this frame's sun, if anything in the world asks (`Scratch::to_sun`).
+    fn way_to_sun(&mut self, world: &World, env: &Environment) -> Option<Vec3> {
+        if world.view::<velay_core::Impostor>().is_empty() {
+            return None;
+        }
+        let days = world.view::<velay_core::TimeOfDay>();
+        world.view::<Light>().iter().filter(|(_, l)| l.kind == LightKind::Directional).find_map(|(e, l)| {
+            let (to, strength) = match days.get(e) {
+                Some(day) => {
+                    let air = env.atmosphere.unwrap_or_default();
+                    let lit = day.light(air.sun, self.sky.air(&air));
+                    (lit.to_light, lit.intensity)
+                }
+                None => (velay_core::place_of(world, e).transform_vector3(Vec3::Z).normalize_or(Vec3::Y), l.strength()),
+            };
+            (strength > 0.0).then_some(to)
+        })
+    }
+
     /// Builds each pass's culled draw list: the camera frustum for pass 0, cascade `i` for
     /// pass `i + 1` (shadow casters only).
     fn cull(
@@ -3153,7 +3218,10 @@ impl Renderer {
                 for &i in &buckets[b as usize].items {
                     let sp = spheres[i as usize];
                     let c = sp.truncate();
-                    let visible = if pass == 0 {
+                    let unseen = casts[i as usize] == Casts::Only;
+                    let visible = if unseen && matches!(pass, 0 | REFLECT_PASS) {
+                        false
+                    } else if pass == 0 {
                         shadow::sphere_in_frustum(planes, c, sp.w)
                     } else if pass == REFLECT_PASS {
                         let above = mirror_clip.truncate().dot(c) + mirror_clip.w;
@@ -3169,7 +3237,7 @@ impl Renderer {
                         let owner = instances[i as usize].figure[3].to_bits();
                         lamp_faces[pass - LAMP_PASS].sees(lamp_casts[i as usize], c, sp.w, owner)
                     } else {
-                        casts[i as usize] && cascades.unwrap().casts_into(pass - 1, c, sp.w)
+                        casts[i as usize] != Casts::No && cascades.unwrap().casts_into(pass - 1, c, sp.w)
                     };
                     if visible {
                         indices.push(i);
@@ -3325,6 +3393,7 @@ impl Renderer {
         }
         self.scratch.stippled = passthrough;
         self.scratch.glassy = self.debug == DebugView::Lit && !passthrough;
+        self.scratch.to_sun = self.way_to_sun(world, &env);
         let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows), lod);
         if !self.scratch.glass
             && let Some(glass) = &mut self.glass
@@ -3493,8 +3562,9 @@ impl Renderer {
                         have_sun = true;
                         // With nothing to cast there is nothing to look up (light shafts are cut out by the
                         // maps, so they need them all the same).
-                        let casters =
-                            (tracing && rt.shadows) || env.light_shafts > 0.0 || self.scratch.casts.contains(&true);
+                        let casters = (tracing && rt.shadows)
+                            || env.light_shafts > 0.0
+                            || self.scratch.casts.iter().any(|c| *c != Casts::No);
                         let shadows = l.cast_shadows && casters && scene_lo.x.is_finite();
                         frame.sun_dir = dir.extend(1.0).into();
                         frame.sun_color = (color * strength).extend(if shadows { 1.0 } else { 0.0 }).into();
@@ -6669,6 +6739,7 @@ fn debug_code(d: DebugView) -> f32 {
         DebugView::Curvature => 5.0,
         DebugView::Silhouette => 6.0,
         DebugView::Metallic => 7.0,
+        DebugView::Emissive => 8.0,
     }
 }
 

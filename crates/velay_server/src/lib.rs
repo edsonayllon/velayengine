@@ -9,6 +9,7 @@ mod fuzz;
 mod gpu;
 mod history;
 mod hot;
+mod impostors;
 pub use hot::load_project_game;
 mod inspect;
 mod levels;

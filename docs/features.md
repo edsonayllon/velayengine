@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 158 |
-| Partly | Some of it works; the note says what doesn't | 24 |
+| **New** | Just added | 161 |
+| Partly | Some of it works; the note says what doesn't | 22 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 46 |
+| Not yet | Not built | 45 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -181,15 +181,15 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Technique | Support | How |
 |---|---|---|
 | Level of Detail (LOD) | Yes | Made and chosen by the engine, by error on screen |
-| HLOD (Hierarchical LOD) | Partly | A `DrawDistance` on a group and one on a single stand-in for all of it; the stand-in is made by hand |
+| HLOD (Hierarchical LOD) | **New** | `impostor.bake` on the parent of a house's parts: one stand-in for all of them, from where the difference stops showing |
 | Virtual Geometry (Nanite-style) | Not yet |  |
 | Meshlets / Cluster Culling | Not yet |  |
 | GPU-Driven Rendering | Partly | With `hide_covered` the GPU makes the camera's list of draws; the CPU still gathers what there is and drops what is outside the view |
 | Indirect Draw | **New** | With `hide_covered`, the camera's draws |
 | Instancing | Yes | Same mesh and maps, one draw |
 | Hierarchical Instanced Meshes | Partly | Instanced, and culled one by one |
-| Impostors | Partly | A picture on a `Billboard` with a `DrawDistance` of its own; the picture isn't taken for you |
-| Octahedral Impostors | Not yet |  |
+| Impostors | **New** | `impostor.bake {entity}` takes the pictures, makes the cards and spawns the stand-in; lit and shadowed as the thing is |
+| Octahedral Impostors | Partly | `impostor.bake {around, above}` spreads its pictures round in rows instead, and blends from one to the next |
 | Billboards | **New** | `Billboard` turns any mesh to the camera; particles always do |
 | Mesh Simplification | Yes |  |
 | Bevel / Chamfer Edges | Yes | Forge: `round_box` and smooth joins |
@@ -259,7 +259,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Pivot Painter | Not yet |  |
 | Grass Instancing | Yes | Same mesh, one draw |
 | Grass Interaction | **New** | `Treads` on whoever walks: tufts with a `Sway` bend away, lie down and rise again |
-| Tree Impostors | Partly | As impostors: a `Scatter` of `Billboard` cards past the trees' own range |
+| Tree Impostors | **New** | `impostor.bake` on a `Scatter`: every tree of the wood is a card from afar |
 | Foliage Translucency | **New** | `surface.translucent` |
 | Leaf Backlighting | **New** | `surface.translucent` |
 | Alpha-to-Coverage | Yes |  |

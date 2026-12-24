@@ -1149,7 +1149,7 @@ fn patched(base: vec3f, p: vec3f, veins: vec4f) -> vec3f {
 
 // A surface channel for lookdev sheets (`Renderer::debug`), written as display values that the
 // post pass passes through untouched. `curv` is the screen-space change of the normal per metre.
-fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, occlusion: f32, curv: f32) -> vec4f {
+fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, occlusion: f32, curv: f32, glow: vec3f) -> vec4f {
     switch mode {
         case 1u: { return vec4f(pow(base, vec3f(1.0 / 2.2)), 1.0); }
         case 2u: {
@@ -1165,6 +1165,7 @@ fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, oc
         // the subject's size (`sky_params.w`) so a figure and a pebble read alike.
         case 5u: { return vec4f(vec3f(0.08 + 0.92 * (1.0 - exp(-curv * frame.sky_params.w / 40.0))), 1.0); }
         case 6u: { return vec4f(0.0, 0.0, 0.0, 1.0); }
+        case 8u: { return vec4f(pow(glow / (1.0 + glow), vec3f(1.0 / 2.2)), 1.0); }
         default: { return vec4f(vec3f(metallic), 1.0); }
     }
 }
@@ -1802,7 +1803,8 @@ fn fs_main(i: VsOut) -> Gathered {
     // </if weather>
     // <if debug>
     if (debug > 0u) {
-        return vec4f(debug_channel(debug, base, n, rough, metallic, occlusion, curv).rgb, cover);
+        let glow = emissive + select(vec3f(0.0), base, inst.params.y == 1.0);
+        return vec4f(debug_channel(debug, base, n, rough, metallic, occlusion, curv, glow).rgb, cover);
     }
     // </if debug>
     // Unlit (1) and panels (3) show their colour as it is.
