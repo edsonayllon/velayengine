@@ -28,6 +28,8 @@ pub mod surface;
 pub mod time;
 pub mod world;
 
+pub mod language;
+
 pub use approve::{Approved, ApprovedLock, LockViolation, Override};
 pub use builtin::*;
 pub use component::{Component, ComponentInfo};
@@ -46,6 +48,8 @@ pub use sky::{Air, Atmosphere, Daylight, Hdri, TimeOfDay};
 pub use surface::{Cover, Relief, Surface, Wear};
 pub use time::Time;
 pub use world::{World, WorldSnapshot, stderr_line};
+
+pub use language::{Language, LanguageTag, UiTranslate};
 
 pub use glam;
 pub use schemars;

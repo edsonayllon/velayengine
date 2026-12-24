@@ -41,6 +41,8 @@ pub(crate) struct FilmClock {
     pub capture: bool,
     /// Drawn for an eye in a headset: no lens faults.
     pub headset: bool,
+    /// Another part of a captured picture whose first part was metered (`Environment::temporal`).
+    pub later_part: bool,
     /// The second eye of a frame, which takes the first one's exposure.
     pub second_eye: bool,
     /// The camera's own exposure (`Cine::exposure`), which the meter sees through.
@@ -268,7 +270,7 @@ impl FilmFx {
             self.full = None;
         }
         let auto = film.auto_exposure;
-        let meters = auto.is_some() && !clock.second_eye;
+        let meters = auto.is_some() && !clock.second_eye && !clock.later_part;
         let mut go = 0.0;
         if let Some(a) = auto.filter(|_| meters) {
             let passed = self.metered_at.map(|t| clock.elapsed - t);

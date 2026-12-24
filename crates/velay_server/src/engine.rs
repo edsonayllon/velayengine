@@ -813,6 +813,7 @@ impl Engine {
             "sim.reset" => self.sim_reset(p),
             "sim.step" => self.sim_step(p),
             "view.capture" => self.capture(p),
+            "lang.check" => self.lang_check(p),
             "view.inspect" => self.inspect(p),
             "device.recording" => self.recording(p),
             "ui.agent" => self.agent_state(p),
@@ -927,6 +928,11 @@ impl Engine {
         let cell = self.session_cell(name)?;
         let s = lock(&cell.session);
         Ok(s.world.clone())
+    }
+
+    /// The project's folder, when the engine has one.
+    pub(crate) fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.project.as_ref().map(|p| p.root.clone())
     }
 
     /// A copy of the target world, taken under its lock (resources are not copied).

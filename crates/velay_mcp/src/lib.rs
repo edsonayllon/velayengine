@@ -52,13 +52,16 @@ Environment {sky_zenith, sky_horizon, ground, ambient_intensity, fog_color, fog_
 exposure, painterly 0..1, bloom, bloom_radius 0..1, bloom_threshold, vignette, ambient_color (else ambient is the sky), \
 ambient_sky_mix, sky_band (a third sky colour), sky_band_height, lod_pixels (how far distant models may simplify, default 0.6 of a pixel; 0 = never), fog_falloff (metres the fog thins over going up from fog_base: ground mist; 0 = even fog), light_shafts 0..1 (the sun in the air: 0.2 to 0.4), mist {density, base (its height), depth, patches 0..1, breadth, drift:[x,z], color, clear:[x,z,from,full]} (drifting banks of ground mist), lamp_shadows (how many point and spot lights cast shadows, default 4), wind {strength, heading_deg, speed}, \
 atmosphere {haze, air, altitude, aerial, stars} (a physical sky from the sun's angle, in place of the sky colours; {} is a clear day), hdri {asset (.hdr), turn_deg, intensity} (a photographed sky that also lights the scene), \
+temporal {keep} (smooth, steady edges from laying frames over each other; set edge_samples 1 with it, and render_scale 0.6 to 0.8 to draw less and still finish at full size), motion_blur 0..1 (0.5 is a film's), \
 film {tone:neutral|aces|agx|filmic|linear, lut (.cube), lut_amount, auto_exposure {min, max, speed, key}, grain, sharpen, fringe, distortion, flare, streak}}, \
 LightProbes {size, spacing} (baked bounce light; then call light_bake), Sway {amount, flutter} (the wind moves this plant), Parent {entity:name}, Tags [..], Splat {asset: .ply/.spz \
 gaussian splat}, Pose, Reflection {strength, ripple, resolution} (on a plane/flat mesh: a mirror or still water). ParticleEmitter {max, lifetime, intensity 0..1 (animate this one), burst, shape:point|disc|ring, radius, inner_radius, velocity:cone|radial, direction, spread_deg, speed:[min,max], lift:[min,max], gravity, drag, wind, size:[start,end], color, color_end, soft, lit, blend:alpha|additive} (soft particles: dust, smoke, spray, sparks; they keep no state, so the cloud moves with its emitter). Screen UI, drawn over the frame (units are 1/720 of screen height, +y down, sRGB \
 colours; a UI child of a panel via Parent sits inside it): UiText {text, font:serif|sans|inter|inter-light|inter-medium|path.ttf, font_size, \
 color, align, anchor:top_left|top|..|center|..|bottom_right, offset, max_width (wraps), opacity (fade), \
 shadow, z}, UiPanel {anchor, offset, size ([0,0] fills), color, corner_radius, border_width, border_color, \
-opacity, z}, UiImage {texture, anchor, offset, size, tint, corner_radius, opacity, z}. 2D games: a camera at \
+opacity, z}, UiImage {texture, anchor, offset, size, tint, corner_radius, opacity, z}. Several languages: words go in assets/lang/<tag>.json \
+({\"menu\":{\"play\":\"Play\"},\"keys\":\"{count, plural, one {# key} other {# keys}}\"}), UiTranslate {key:menu.play, values:{count:3}} beside a UiText shows them, one \
+Language {current:tag (empty = the player's device), source:en, fonts:{ja:[path.ttf]}} picks, a button with action language:fr switches; then call lang_check. 2D games: a camera at \
 {Transform:{translation:[0,0,100]}, Camera:{ortho_height:720}} makes one world unit one pixel at 720p, x right and y up from the camera, \
 which scrolls by moving and zooms by a smaller ortho_height; Sprite {texture (PNG path; empty = a plain rectangle), rect:[x,y,w,h] \
 (texels of a sheet or tileset; default the whole picture), size (world units; [0,0] = a unit per texel), pivot ([0.5,0.5] middle, [0.5,0] feet), \

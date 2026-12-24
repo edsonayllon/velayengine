@@ -937,6 +937,9 @@ fn stamped(mut input: Input) -> Input {
     if input.host.utc_offset_minutes == 0 {
         input.host.utc_offset_minutes = utc_offset_minutes(input.host.unix_seconds);
     }
+    if input.host.language == Default::default() {
+        input.host.language = velay_platform::device_language();
+    }
     input
 }
 

@@ -12,6 +12,7 @@ mod ktx2;
 mod lod;
 mod masks;
 mod mist;
+mod motion;
 mod particles;
 mod post;
 mod probes;

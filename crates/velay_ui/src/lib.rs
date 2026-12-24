@@ -5,9 +5,11 @@
 //! reports from it, so all three agree on where every element is. Layout is in UI units of
 //! 1/720 of the screen height: each element is placed in its container (the screen, or its UI
 //! parent's rectangle). Two OFL fonts are built in: EB Garamond (`serif`) and Lato (`sans`); see
-//! `fonts/*-OFL.txt`.
+//! `fonts/*-OFL.txt`. Scripts they don't have come from the project's own fonts
+//! (`Language.fonts`), shaped by [`shape`].
 
 pub mod flow;
+mod shape;
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use rustc_hash::FxHashMap;
@@ -46,10 +48,53 @@ pub const UI_HEIGHT: f32 = 720.0;
 #[derive(Clone)]
 pub struct Fonts {
     fonts: Vec<FontArc>,
+    /// Each font as the shaper reads it, parsed when it is first needed.
+    shapers: Vec<std::sync::Arc<Shaper>>,
+    /// The language text is laid out for, and the fonts to look in, in order, for characters an
+    /// element's own font lacks ([`Fonts::speak`]).
+    language: String,
+    others: Vec<String>,
     files: FxHashMap<String, Option<u32>>,
     errors: Vec<String>,
     /// The folder project font paths resolve against.
     pub root: Option<PathBuf>,
+}
+
+/// What a variable font is set to: each axis and its value.
+type Axes = Vec<([u8; 4], f32)>;
+
+/// A font as the text shaper reads it.
+struct Shaper {
+    from: ShaperFrom,
+    font: std::sync::OnceLock<Option<harfrust::Font>>,
+}
+
+enum ShaperFrom {
+    Builtin(&'static [u8]),
+    /// A project font file, set to its axes.
+    File(PathBuf, Axes),
+}
+
+impl Shaper {
+    fn new(from: ShaperFrom) -> std::sync::Arc<Shaper> {
+        std::sync::Arc::new(Shaper { from, font: std::sync::OnceLock::new() })
+    }
+
+    fn font(&self) -> Option<&harfrust::Font> {
+        self.font
+            .get_or_init(|| match &self.from {
+                ShaperFrom::Builtin(bytes) => harfrust::Font::new(*bytes, 0),
+                ShaperFrom::File(path, axes) => {
+                    let font = harfrust::Font::new(velay_assets::read(path).ok()?, 0)?;
+                    if axes.is_empty() {
+                        return Some(font);
+                    }
+                    let axes = axes.iter().map(|(tag, v)| (harfrust::Tag::new(tag), *v));
+                    Some(font.instance_builder().variations(axes).build())
+                }
+            })
+            .as_ref()
+    }
 }
 
 impl Default for Fonts {
@@ -63,6 +108,9 @@ impl Fonts {
     pub fn new(root: Option<PathBuf>) -> Fonts {
         Fonts {
             fonts: BUILTIN.iter().filter_map(|(n, _)| builtin_font(n).cloned()).collect(),
+            shapers: BUILTIN.iter().map(|(_, bytes)| Shaper::new(ShaperFrom::Builtin(bytes))).collect(),
+            language: String::new(),
+            others: Vec::new(),
             files: FxHashMap::default(),
             errors: Vec::new(),
             root,
@@ -71,9 +119,10 @@ impl Fonts {
 
     /// Loads a font, set to `axes` (`wght=500,opsz=36`) when it's a variable font. An axis the
     /// font doesn't have is an error naming it.
-    fn with_axes(bytes: Vec<u8>, axes: &str) -> Result<FontArc, String> {
+    fn with_axes(bytes: Vec<u8>, axes: &str) -> Result<(FontArc, Axes), String> {
         use ab_glyph::VariableFont;
         let mut font = ab_glyph::FontVec::try_from_vec(bytes).map_err(|e| format!("{e}"))?;
+        let mut set = Vec::new();
         for part in axes.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let (tag, value) = part.split_once('=').ok_or_else(|| format!("axis {part:?} isn't tag=value"))?;
             let value: f32 = value.trim().parse().map_err(|_| format!("axis {tag} value {value:?} isn't a number"))?;
@@ -86,8 +135,9 @@ impl Fonts {
                     font.variations().iter().map(|v| String::from_utf8_lossy(&v.tag).into_owned()).collect();
                 return Err(format!("no axis {} (it has {})", String::from_utf8_lossy(&tag), have.join(", ")));
             }
+            set.push((tag, value));
         }
-        Ok(FontArc::new(font))
+        Ok((FontArc::new(font), set))
     }
 
     /// The font index for a `UiText.font` name, loading a project font file on first use. A
@@ -111,8 +161,9 @@ impl Fonts {
             r => r.map_err(|e| format!("{e}")).and_then(|bytes| Self::with_axes(bytes, axes)),
         };
         let idx = match loaded {
-            Ok(f) => {
+            Ok((f, axes)) => {
                 self.fonts.push(f);
+                self.shapers.push(Shaper::new(ShaperFrom::File(path, axes)));
                 Some(self.fonts.len() as u32 - 1)
             }
             Err(e) => {
@@ -135,12 +186,101 @@ impl Fonts {
     pub fn errors(&self) -> &[String] {
         &self.errors
     }
+
+    /// Lays text out for the language showing: its rules for breaking lines and choosing letter
+    /// forms, and its fonts for characters an element's own font lacks. [`layout_world`] calls
+    /// this with the world's `Language`.
+    pub fn speak(&mut self, language: Option<&velay_core::Language>) {
+        let tag = language.map_or("", |l| l.tag());
+        if self.language != tag {
+            self.language = tag.to_string();
+        }
+        self.others.clear();
+        let Some(l) = language else { return };
+        // The nearest of the language's own (`pt-BR`, then `pt`), then everyone else's.
+        let near = |k: &str| {
+            let under = tag.len() > k.len() && tag.starts_with(k) && tag.as_bytes()[k.len()] == b'-';
+            if k == tag { 0 } else { 1 + usize::from(!under) }
+        };
+        let mut lists: Vec<(&String, &Vec<String>)> = l.fonts.iter().collect();
+        lists.sort_by_key(|(k, _)| near(k));
+        for name in lists.into_iter().flat_map(|(_, names)| names) {
+            if !self.others.contains(name) {
+                self.others.push(name.clone());
+            }
+        }
+    }
+
+    /// The language text is laid out for (`""` when the world names none).
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    /// Whether a loaded font has a glyph for `c`.
+    fn has(&self, font: u32, c: char) -> bool {
+        self.get(font).glyph_id(c).0 != 0
+    }
+
+    /// The font to draw `c` with: `base` when it has it, else the first of the language's fonts
+    /// that does, else a built-in one. `None` when none has. A font file is only read once a
+    /// character needs it.
+    pub fn font_for(&mut self, base: u32, c: char) -> Option<u32> {
+        if self.has(base, c) {
+            return Some(base);
+        }
+        for i in 0..self.others.len() {
+            let name = self.others[i].clone();
+            let font = self.index(&name);
+            if self.has(font, c) {
+                return Some(font);
+            }
+        }
+        // A world that names no language is drawn as it always was, boxes and all, which the
+        // layout check reports.
+        if self.language.is_empty() {
+            return None;
+        }
+        // Inter first: it has the most.
+        [2, 1, 0].into_iter().find(|&f| self.has(f, c))
+    }
+
+    /// The characters of `text` that neither the font named `base` nor any other here has.
+    pub fn missing(&mut self, base: &str, text: &str) -> String {
+        let base = self.index(base);
+        let mut out = String::new();
+        for c in text.chars().filter(|c| shape::wants_glyph(*c)) {
+            if !out.contains(c) && self.font_for(base, c).is_none() {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// A loaded font as the shaper reads it.
+    fn shaper(&self, font: u32) -> Option<&harfrust::Font> {
+        self.shapers[font as usize].font()
+    }
 }
 
-/// A laid-out line: glyphs with pen x positions, and the line's width in pixels.
+/// One glyph of a laid-out line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glyph {
+    pub id: GlyphId,
+    /// The font it is from ([`Fonts::get`]): the block's, or another that has the character.
+    pub font: u32,
+    /// Where the pen is along the line, in pixels.
+    pub x: f32,
+    /// How far below the baseline it is set, in pixels (an accent over a letter is above: negative).
+    pub y: f32,
+    /// It touches its neighbours (Arabic, Hindi): drawn where it is to a part of a pixel, or a
+    /// seam shows between them.
+    pub touches: bool,
+}
+
+/// A laid-out line: its glyphs from left to right, and its width in pixels.
 #[derive(Clone, Debug)]
 pub struct Line {
-    pub glyphs: Vec<(GlyphId, f32)>,
+    pub glyphs: Vec<Glyph>,
     pub width: f32,
 }
 
@@ -158,6 +298,8 @@ pub struct TextBlock {
     /// The wrap width in pixels (0 = no wrapping). A line wider than this holds a word that
     /// can't be broken.
     pub max_width: f32,
+    /// The characters no font has, which draw as boxes.
+    pub missing: String,
 }
 
 /// One laid-out UI entity.
@@ -270,6 +412,12 @@ pub fn text_block(fonts: &mut Fonts, t: &UiText, unit: f32) -> TextBlock {
 /// [`text_block`] with the player's text scale (`UiSettings.text_scale`).
 pub fn text_block_scaled(fonts: &mut Fonts, t: &UiText, unit: f32, text_scale: f32) -> TextBlock {
     let font = fonts.index(&t.font);
+    // Another script, or a character the font lacks and another has.
+    if shape::needed(&t.text)
+        || t.text.chars().any(|c| shape::wants_glyph(c) && !fonts.has(font, c) && fonts.font_for(font, c).is_some())
+    {
+        return shaped_block(fonts, font, t, unit, text_scale);
+    }
     let f = fonts.get(font);
     let px = (t.font_size * unit * text_scale.clamp(0.5, 4.0)).max(1.0);
     let max_width = t.max_width * unit;
@@ -301,7 +449,53 @@ pub fn text_block_scaled(fonts: &mut Fonts, t: &UiText, unit: f32, text_scale: f
     let advance = t.line_height * px;
     let width = lines.iter().map(|l| l.width).fold(0.0, f32::max);
     let height = sf.ascent() - sf.descent() + advance * (lines.len().saturating_sub(1)) as f32;
-    TextBlock { font, px, lines, size: [width, height], ascent: sf.ascent(), max_width }
+    let mut missing = String::new();
+    for g in lines.iter_mut().flat_map(|l| &mut l.glyphs) {
+        g.font = font;
+    }
+    if lines.iter().any(|l| l.glyphs.iter().any(|g| g.id.0 == 0)) {
+        for c in t.text.chars().filter(|&c| shape::wants_glyph(c) && f.glyph_id(c).0 == 0) {
+            if !missing.contains(c) {
+                missing.push(c);
+            }
+        }
+    }
+    TextBlock { font, px, lines, size: [width, height], ascent: sf.ascent(), max_width, missing }
+}
+
+/// [`text_block_scaled`] for text that must be shaped (`shape.rs`). The same rules throughout:
+/// even lines when centred, `shrink`, `max_lines` and its ellipsis, and the element's own font
+/// setting the block's height and its lines apart.
+fn shaped_block(fonts: &mut Fonts, font: u32, t: &UiText, unit: f32, text_scale: f32) -> TextBlock {
+    let shaped = shape::Shaped::new(fonts, font, &t.text);
+    let mut px = (t.font_size * unit * text_scale.clamp(0.5, 4.0)).max(1.0);
+    let mut max_width = t.max_width * unit;
+    if t.shrink && max_width > 0.0 {
+        let wide = shaped.wrap(0.0).iter().map(|l| l.2).fold(0.0, f32::max) * px;
+        if wide > max_width {
+            px = (px * max_width / wide).max(1.0);
+        }
+        max_width = 0.0;
+    }
+    let em_width = max_width / px;
+    let mut spans =
+        if t.align == UiAlign::Center && !t.fill_lines { shaped.wrap_even(em_width) } else { shaped.wrap(em_width) };
+    let cut = t.max_lines > 0 && spans.len() > t.max_lines as usize;
+    if cut {
+        spans.truncate(t.max_lines as usize);
+    }
+    let mut lines: Vec<Line> = spans.iter().map(|s| shaped.set(fonts, s, px)).collect();
+    if t.max_lines > 0
+        && let (Some(last), Some(span)) = (lines.last_mut(), spans.last())
+        && (cut || (max_width > 0.0 && last.width > max_width))
+    {
+        *last = shaped.set_cut(fonts, font, span, px, em_width);
+    }
+    let f = fonts.get(font);
+    let sf = f.as_scaled(px_scale(f, px));
+    let width = lines.iter().map(|l| l.width).fold(0.0, f32::max);
+    let height = sf.ascent() - sf.descent() + t.line_height * px * (lines.len().saturating_sub(1)) as f32;
+    TextBlock { font, px, lines, size: [width, height], ascent: sf.ascent(), max_width, missing: shaped.missing }
 }
 
 /// Lays out every UI entity in `world` on a `w` x `h` pixel screen. `image_size` gives a texture
@@ -570,6 +764,7 @@ fn layout_tree(
     let parents = world.view::<Parent>();
     let unit = out.unit;
     let screen = [0.0, 0.0, w, h];
+    fonts.speak(world.view::<velay_core::Language>().values().first());
 
     // Pinned roots: their container is the point their world position lands on (screen UI only).
     let pins = world.view::<UiPin>();
@@ -988,15 +1183,8 @@ pub fn check(world: &World, layout: &Layout, opts: &CheckOptions) -> Vec<Issue> 
                 issue("small_glyphs", e, None, format!("{:.1} px glyphs (minimum {})", block.px, opts.min_glyph_px));
             }
             // Glyph 0 is the font's "missing" box: a character the font doesn't have.
-            let missing: String = if block.lines.iter().any(|l| l.glyphs.iter().any(|g| g.0.0 == 0)) {
-                match builtin_font(&t.font) {
-                    Some(f) => t.text.chars().filter(|c| !c.is_whitespace() && f.glyph_id(*c).0 == 0).collect(),
-                    None => "some characters".into(),
-                }
-            } else {
-                String::new()
-            };
-            if !missing.is_empty() {
+            if !block.missing.is_empty() {
+                let missing = &block.missing;
                 issue("missing_glyph", e, None, format!("the font has no glyph for {missing:?}; it draws as a box"));
             }
             if block.max_width > 0.0 {
@@ -1347,21 +1535,26 @@ fn ellipsize(f: &FontArc, px: f32, line: &mut Line, max_width: f32) {
     let sf = f.as_scaled(px_scale(f, px));
     let dots = f.glyph_id('…');
     let dots_w = sf.h_advance(dots);
-    let end = |l: &Line| l.glyphs.last().map(|&(g, x)| x + sf.h_advance(g)).unwrap_or(0.0);
+    let end = |l: &Line| l.glyphs.last().map(|g| g.x + sf.h_advance(g.id)).unwrap_or(0.0);
     while max_width > 0.0 && !line.glyphs.is_empty() && end(line) + dots_w > max_width {
         line.glyphs.pop();
     }
     // No dangling space or punctuation before the ellipsis.
-    while line.glyphs.last().is_some_and(|&(g, _)| [' ', ',', '.', ';', ':'].iter().any(|&c| g == f.glyph_id(c))) {
+    while line.glyphs.last().is_some_and(|g| [' ', ',', '.', ';', ':'].iter().any(|&c| g.id == f.glyph_id(c))) {
         line.glyphs.pop();
     }
     let x = end(line);
-    line.glyphs.push((dots, x));
+    line.glyphs.push(plain_glyph(dots, x));
     line.width = x + dots_w;
 }
 
-/// Greedy word wrap: breaks at spaces once a line passes `max_width` pixels (0 = never), and at
-/// every `\n`. Pen positions include kerning.
+/// A glyph of plain text: on the baseline, its font filled in by [`text_block`].
+fn plain_glyph(id: GlyphId, x: f32) -> Glyph {
+    Glyph { id, font: 0, x, y: 0.0, touches: false }
+}
+
+/// Greedy word wrap of plain text (Latin, Greek, Cyrillic): breaks at spaces once a line passes
+/// `max_width` pixels (0 = never), and at every `\n`. Pen positions include kerning.
 pub fn layout(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<Line> {
     let sf = f.as_scaled(px_scale(f, px));
     let mut lines = Vec::new();
@@ -1396,7 +1589,7 @@ pub fn layout(f: &FontArc, px: f32, text: &str, max_width: f32) -> Vec<Line> {
                 pen += lead + kern;
             }
             for (id, x) in glyphs {
-                line.glyphs.push((id, pen + x));
+                line.glyphs.push(plain_glyph(id, pen + x));
             }
             pen += wpen;
             line.width = pen;
@@ -1583,7 +1776,7 @@ mod tests {
         assert_eq!(one.lines.len(), 1);
         assert!(one.size[0] <= 200.5, "fits: {}", one.size[0]);
         let f = fonts.get(one.font);
-        assert_eq!(one.lines[0].glyphs.last().map(|g| g.0), Some(f.glyph_id('…')));
+        assert_eq!(one.lines[0].glyphs.last().map(|g| g.id), Some(f.glyph_id('…')));
         // One word too long for the width is cut too.
         let word = text_block(
             &mut fonts,
