@@ -457,6 +457,10 @@ pub fn think(world: &mut World) {
     }
     let dt = dt(world);
     let mut trees = world.take_resource::<Trees>().unwrap_or_default();
+    if trees.0.len() > world.view::<Brain>().len() {
+        let brains = world.view::<Brain>();
+        trees.0.retain(|e, _| brains.contains(*e));
+    }
     dismiss(world);
     let ids = sorted(&world.view::<Brain>());
     for e in ids {
@@ -717,6 +721,13 @@ impl Run<'_> {
         }
     }
 
+    /// There is nowhere to go. Looking costs several searches, so it fails for a while before it
+    /// looks again.
+    fn nowhere(&mut self, id: u32) -> End {
+        self.state.cooling.insert(id, 0.5);
+        End::No
+    }
+
     fn halt(&mut self) {
         let face = self.order.face;
         self.order = NavOrder { face, ..Default::default() };
@@ -898,6 +909,9 @@ impl Run<'_> {
                 if here.distance(from) >= f.distance {
                     return End::Yes;
                 }
+                if self.state.cooling.contains_key(&id) {
+                    return End::No;
+                }
                 // It thinks again about where to every so often, as whoever it is comes on.
                 p.time += self.dt;
                 let done = self.world.view::<NavState>().get(self.e).is_some_and(|n| n.status != NavStatus::Moving);
@@ -905,7 +919,7 @@ impl Run<'_> {
                     p.time = 0.0;
                     match self.refuge(here, from) {
                         Some(to) => p.to = Some(to.to_array()),
-                        None => return End::No,
+                        None => return self.nowhere(id),
                     }
                 }
                 let to = Vec3::from_array(p.to.unwrap());
@@ -915,6 +929,9 @@ impl Run<'_> {
             Node::Wander(w) => {
                 let first = p.to.is_none();
                 if first {
+                    if self.state.cooling.contains_key(&id) {
+                        return End::No;
+                    }
                     let Some((around, _)) = self.place(&w.around) else { return End::No };
                     for _ in 0..8 {
                         let turn = self.chance() * std::f32::consts::TAU;
@@ -929,7 +946,7 @@ impl Run<'_> {
                         }
                     }
                 }
-                let Some(to) = p.to else { return End::No };
+                let Some(to) = p.to else { return self.nowhere(id) };
                 match self.walk((Vec3::from_array(to), None), None, w.speed, first) {
                     End::Going => self.going(id, p),
                     end => {

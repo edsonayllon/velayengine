@@ -177,6 +177,8 @@ const RECHECK: f32 = 0.6;
 /// How many of those a path lasts before it is found again from the start, in case the ground has
 /// changed further along or something has opened up a shorter way.
 const CHECKS: u8 = 6;
+/// No walker goes faster than this, in m/s, whatever it is told.
+const TOP_SPEED: f32 = 1000.0;
 /// The most neighbours a walker minds at once, nearest first.
 const NEIGHBOURS: usize = 10;
 /// How far off it minds them, in metres.
@@ -310,6 +312,7 @@ fn aim(world: &World, w: &Walker) -> Aim {
         out.to = a.goal.map(Vec3::from_array);
     }
     out.to = out.to.filter(|v| v.is_finite());
+    out.speed = if out.speed.is_finite() { out.speed.min(TOP_SPEED) } else { 0.0 };
     out
 }
 
@@ -609,6 +612,8 @@ fn go(world: &mut World, map: &mut NavMap, w: Walker, dt: f32) {
     let step = Vec3::new(want.x, 0.0, want.y) * dt;
     let to = if step == Vec3::ZERO { at } else { map.slide(profile, at, at + step) };
     let v = flat(to - at) / dt;
+    // Switched off, it comes to a stand, and is then left alone for whoever takes it over.
+    let active = agent.enabled || state.status != NavStatus::Idle || state.velocity != [0.0; 2];
     state.velocity = v.to_array();
     if state.heading.is_none() && v.length() > 0.2 && state.status == NavStatus::Moving {
         state.heading = Some((-v.x).atan2(-v.y));
@@ -617,20 +622,19 @@ fn go(world: &mut World, map: &mut NavMap, w: Walker, dt: f32) {
         Legs::Character => {
             let mut c = world.get::<CharacterController>(e).unwrap();
             let push = [v.x, 0.0, v.y];
-            // (Off, it leaves the controller alone, for whoever takes it over.)
-            if (agent.enabled || state.status != NavStatus::Idle) && (!c.disabled || c.external_velocity != push) {
+            if active && (!c.disabled || c.external_velocity != push) {
                 c.disabled = true;
                 c.external_velocity = push;
                 world.insert(e, c);
             }
         }
         Legs::Body => {
-            if agent.enabled && (state.status == NavStatus::Moving || v.length() > 0.01) {
+            if active && (state.status == NavStatus::Moving || !agent.enabled || v.length() > 0.01) {
                 push(world, e, v, None);
             }
         }
         Legs::Free => {
-            if agent.enabled {
+            if active {
                 let y = ground(world, e, to, &agent).unwrap_or(to.y);
                 if to != at || (y - at.y).abs() > 1e-4 {
                     put(world, e, Vec3::new(to.x, y, to.z), None);
@@ -666,9 +670,11 @@ fn ground(world: &World, e: EntityId, at: Vec3, agent: &NavAgent) -> Option<f32>
             InteractionTestMode::And,
         ));
     }
-    // Its own collider, if it has one without a body, counts as something that stays put.
+    // Its own collider, if it has one without a body, counts as something that stays put, and so
+    // do its fellows'.
+    let agents = world.view::<NavAgent>();
     let own = |_: velay_sim::rapier3d::prelude::ColliderHandle, c: &velay_sim::rapier3d::prelude::Collider| {
-        c.user_data as u64 != e.0
+        !agents.contains(EntityId(c.user_data as u64))
     };
     let up = agent.step_height.max(0.05) + 0.05;
     let v = velay_sim::rapier3d::math::Vector::new;

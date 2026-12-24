@@ -8,7 +8,7 @@
 use crate::nav::{AreaBox, Profile, Source};
 use velay_sim::rapier3d::math::Vector;
 use velay_sim::rapier3d::parry::bounding_volume::Aabb;
-use velay_sim::rapier3d::parry::shape::{Shape, TypedShape};
+use velay_sim::rapier3d::parry::shape::TypedShape;
 
 /// Cells along a tile's side.
 pub(crate) const TILE: i32 = 64;
@@ -316,22 +316,14 @@ fn cut_rects(fit: &Fit, tile: &mut Tile, unset: u16) {
 /// the shape is closed and convex (so that everything between its lowest and its highest point
 /// in a column is solid).
 fn each_triangle(s: &Source, world: &Aabb, f: &mut dyn FnMut([Vector; 3], bool)) {
-    each_of_shape(s.shape.as_ref(), &s.pose, world, f);
-}
-
-fn each_of_shape(
-    shape: &dyn Shape,
-    pose: &velay_sim::rapier3d::math::Pose,
-    world: &Aabb,
-    f: &mut dyn FnMut([Vector; 3], bool),
-) {
+    let pose = &s.pose;
     let put = |v: Vector| pose.rotation * v + pose.translation;
     let mut convex = |(v, idx): (Vec<Vector>, Vec<[u32; 3]>)| {
         for t in idx {
             f(t.map(|i| put(v[i as usize])), true);
         }
     };
-    match shape.as_typed_shape() {
+    match s.shape.as_typed_shape() {
         TypedShape::Cuboid(c) => convex(c.to_trimesh()),
         TypedShape::Ball(b) => convex(b.to_trimesh(16, 12)),
         TypedShape::Capsule(c) => convex(c.to_trimesh(16, 8)),
@@ -349,13 +341,8 @@ fn each_of_shape(
             let near = world.transform_by(&pose.inverse());
             h.map_elements_in_local_aabb(&near, &mut |_, t| f([put(t.a), put(t.b), put(t.c)], false));
         }
-        TypedShape::Compound(c) => {
-            for (at, part) in c.shapes() {
-                each_of_shape(part.as_ref(), &(*pose * *at), world, f);
-            }
-        }
         // Nothing the engine builds; its box stands in.
-        _ => convex(shape.compute_local_aabb().to_trimesh()),
+        _ => convex(s.shape.compute_local_aabb().to_trimesh()),
     }
 }
 

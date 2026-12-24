@@ -85,7 +85,7 @@ impl Extension for Ai {
                 "radius": {"type": "number", "description": "Map for a walker this wide instead (half its width, metres)"},
                 "height": {"type": "number", "description": "and this tall"},
                 "center": {"type": "array", "items": {"type": "number"}, "description": "[x, z] the map is centred on (default: the way, or the ground's middle)"},
-                "size": {"type": "number", "description": "Width of the map in metres, at most 200 (default 60)"},
+                "size": {"type": "number", "description": "Width of the map in metres, at most 200, or less for a small walker (default 60)"},
                 "image": {"type": "boolean", "description": "false leaves the picture out"}
             }, "additionalProperties": false}),
         )]
@@ -158,9 +158,11 @@ fn map(world: &mut World, p: MapParams) -> Result<Value> {
         };
     }
 
-    let size = p.size.clamp(2.0, 200.0);
+    let cell = profile.cell();
+    // (A small walker's cells are small: no more of them than a person's widest map has.)
+    let size = p.size.clamp(2.0, (2000.0 * cell).min(200.0));
     let middle = match (p.center, line.first().zip(line.last()), from) {
-        (Some(c), ..) => Vec2::from_array(c),
+        (Some(c), ..) => Vec2::from_array(c).clamp(Vec2::splat(-1e6), Vec2::splat(1e6)),
         (_, Some((a, b)), _) => (Vec2::new(a.x, a.z) + Vec2::new(b.x, b.z)) * 0.5,
         (_, _, Some(a)) => Vec2::new(a.x, a.z),
         // (Endless ground has no useful middle: the world's origin, then.)
@@ -168,7 +170,6 @@ fn map(world: &mut World, p: MapParams) -> Result<Value> {
         _ => (lo + hi) * 0.5,
     };
     let (min, max) = (middle - size * 0.5, middle + size * 0.5);
-    let cell = profile.cell();
     let (mut walkable, mut reachable) = (0u64, 0u64);
     let mut floors: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
     nav.survey(profile, min, max, from, &mut |x, z, y, cost, joined| {

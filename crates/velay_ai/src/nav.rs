@@ -8,6 +8,7 @@
 //! Every answer depends only on the world as it stands, never on which tiles happened to be
 //! built already, so a copy of a world finds the same paths as the one it was copied from.
 
+use crate::agent::NavAgent;
 use crate::tile::{Cell, Fit, SIDES, TILE, Tile, build};
 use glam::{Quat, Vec2, Vec3};
 use rustc_hash::FxHashMap;
@@ -15,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
-use velay_core::{Component, EntityId, World};
+use velay_core::{Component, EntityId, Parent, World};
 use velay_sim::PhysicsState;
 use velay_sim::rapier3d::math::Pose;
 use velay_sim::rapier3d::parry::bounding_volume::Aabb;
-use velay_sim::rapier3d::prelude::SharedShape;
+use velay_sim::rapier3d::prelude::{Collider, SharedShape};
 
 /// A box on the ground that walkers avoid or can't enter: mud, a fire, a shut door, a parked
 /// cart. It is centred on the entity and turns with it (about the vertical only), so a door's own
@@ -228,11 +229,17 @@ type Node = (i32, i32, u16);
 struct Mesh {
     profile: Profile,
     fit: Fit,
-    tiles: FxHashMap<(i32, i32), Tile>,
+    /// Each with the look (how often the world was looked at) it was last used at.
+    tiles: FxHashMap<(i32, i32), (u32, Tile)>,
+    looks: u32,
     /// The ways out of each rectangle a search has been in.
     doors: FxHashMap<Node, Arc<[Door]>>,
 }
 
+/// With more tiles than this, those no one has used for `IDLE_LOOKS` looks are dropped. (A tile
+/// is some 100 KB, and for a person 6.4 m wide.)
+const MANY_TILES: usize = 2048;
+const IDLE_LOOKS: u32 = 1200;
 /// The most ways into rectangles one search opens. A path that needs more ends as near as it got.
 const MAX_OPEN: usize = 20000;
 /// The same, where the goal is known to be out of reach and only the nearest place is wanted.
@@ -249,15 +256,35 @@ impl NavMap {
         let rapier = &physics.rapier;
         let mut stale: Vec<[f32; 4]> = Vec::new();
         let mut kept = 0;
+        // An agent with a collider and no body to carry it isn't scenery, nor is what it wears: it
+        // would stand in its own way, and make the ground anew with every step.
+        let (agents, parents) = (world.view::<NavAgent>(), world.view::<Parent>());
+        let walks = |mut e: EntityId| {
+            for _ in 0..if agents.is_empty() { 0 } else { 64 } {
+                if agents.contains(e) {
+                    return true;
+                }
+                match parents.get(e) {
+                    Some(p) if p.entity != e => e = p.entity,
+                    _ => break,
+                }
+            }
+            false
+        };
+        let ground = |c: &Collider| {
+            !c.is_sensor()
+                && c.is_enabled()
+                && match c.parent().and_then(|b| rapier.bodies.get(b)) {
+                    Some(b) => b.is_fixed(),
+                    None => !walks(EntityId(c.user_data as u64)),
+                }
+        };
         let span = |a: &Aabb| [a.mins.x, a.mins.z, a.maxs.x, a.maxs.z];
         for (_, c) in rapier.colliders.iter() {
-            if c.is_sensor() || !c.is_enabled() {
+            if !ground(c) {
                 continue;
             }
             let body = c.parent().and_then(|b| rapier.bodies.get(b));
-            if body.is_some_and(|b| !b.is_fixed()) {
-                continue;
-            }
             // (Worked out here: a collider on a body only learns its own place at the next step.)
             let pose = match (body, c.position_wrt_parent()) {
                 (Some(b), Some(local)) => *b.position() * *local,
@@ -282,16 +309,8 @@ impl NavMap {
             }
         }
         if self.ground.sources.len() > kept {
-            let here: std::collections::BTreeSet<EntityId> = rapier
-                .colliders
-                .iter()
-                .filter(|(_, c)| {
-                    !c.is_sensor()
-                        && c.is_enabled()
-                        && c.parent().and_then(|b| rapier.bodies.get(b)).is_none_or(|b| b.is_fixed())
-                })
-                .map(|(_, c)| EntityId(c.user_data as u64))
-                .collect();
+            let here: std::collections::BTreeSet<EntityId> =
+                rapier.colliders.iter().filter(|(_, c)| ground(c)).map(|(_, c)| EntityId(c.user_data as u64)).collect();
             self.ground.sources.retain(|e, s| {
                 let keep = here.contains(e);
                 if !keep {
@@ -312,6 +331,15 @@ impl NavMap {
             self.ground.areas = areas;
         }
         self.ground.links = links;
+        // Someone who walks on and on over endless ground leaves tiles behind.
+        for m in self.meshes.values_mut() {
+            m.looks = m.looks.wrapping_add(1);
+            if m.tiles.len() > MANY_TILES && m.looks.is_multiple_of(IDLE_LOOKS) {
+                let now = m.looks;
+                m.tiles.retain(|_, (used, _)| now.wrapping_sub(*used) < IDLE_LOOKS);
+                m.doors.clear();
+            }
+        }
         if stale.is_empty() {
             return;
         }
@@ -338,6 +366,7 @@ impl NavMap {
                 profile: p,
                 fit: p.fit(),
                 tiles: FxHashMap::default(),
+                looks: 0,
                 doors: FxHashMap::default(),
             }),
             &self.ground,
@@ -535,7 +564,12 @@ impl Ord for Cost {
 impl Mesh {
     fn tile(&mut self, g: &Ground, at: (i32, i32)) -> &Tile {
         let p = self.profile;
-        self.tiles.entry(at).or_insert_with(|| build(&p, at, g.sources.values().filter(|s| p.stands_on(s)), &g.areas))
+        let kept = self
+            .tiles
+            .entry(at)
+            .or_insert_with(|| (0, build(&p, at, g.sources.values().filter(|s| p.stands_on(s)), &g.areas)));
+        kept.0 = self.looks;
+        &kept.1
     }
 
     fn column(&mut self, g: &Ground, cx: i32, cz: i32) -> &[Cell] {

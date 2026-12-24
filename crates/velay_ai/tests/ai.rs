@@ -839,6 +839,11 @@ fn the_map_shows_where_one_can_go() {
     let out = call(&w, json!({"from": "mira", "to": [0, 0, -5], "image": false})).unwrap();
     assert_eq!(out["way"]["complete"], true);
     assert!(out.get("images").is_none());
+    // A map of nowhere is empty, and one for a mouse is no more work than one for a person.
+    let out = call(&w, json!({"center": [1e30, -1e30], "image": false})).unwrap();
+    assert_eq!(out["walkable_m2"], 0.0);
+    let out = call(&w, json!({"radius": 0.05, "size": 200, "image": false})).unwrap();
+    assert_eq!(out["shows"], json!({"min": [-50.0, -50.0], "max": [50.0, 50.0]}));
     assert!(call(&w, json!({"from": "nobody"})).unwrap_err().to_string().contains("nobody"));
 }
 
@@ -903,4 +908,73 @@ fn walkers_get_through_mazes_without_stopping() {
             assert!(t.is_some_and(|t| t < most), "round {round}, {n}: {t:?} for {length} m, {:?}", nav(&w, n));
         }
     }
+}
+
+#[test]
+fn an_agent_switched_off_comes_to_a_stand() {
+    let goal = json!({"goal": [0.0, 0.0, -9.0]});
+    let start = [0.0, 0.0, 9.0];
+    for parts in [character(start, goal.clone()), walker(start, goal.clone())] {
+        let mut w = world(&[("mira", parts)]);
+        let mut s = schedule();
+        s.run_ticks(&mut w, 60);
+        let e = w.find("mira").unwrap();
+        let mut a = w.get::<velay_ai::NavAgent>(e).unwrap();
+        a.enabled = false;
+        w.insert(e, a);
+        s.run_ticks(&mut w, 30);
+        let here = at(&w, "mira");
+        s.run_ticks(&mut w, 60);
+        assert!(at(&w, "mira").distance(here) < 0.01, "from {here} to {}", at(&w, "mira"));
+        assert_eq!(nav(&w, "mira").velocity, [0.0; 2]);
+    }
+}
+
+#[test]
+fn an_agent_with_a_collider_and_no_body_is_not_in_its_own_way() {
+    // Nor is what it wears, or another like it.
+    let shell = json!({"shape": {"type": "capsule", "radius": 0.3, "height": 1.8}, "offset": [0.0, 0.9, 0.0]});
+    let one = |x: f32| {
+        let mut p = walker([x, 0.0, 9.0], json!({"goal": [x, 0.0, -9.0]}));
+        p["Collider"] = shell.clone();
+        p
+    };
+    let mut w = world(&[("mira", one(0.0)), ("hero", one(0.7))]);
+    let mira = w.find("mira").unwrap();
+    add(
+        &mut w,
+        "hat",
+        json!({"Transform": {"translation": [0.0, 1.9, 0.0]}, "Collider": {}, "Parent": {"entity": mira}}),
+    );
+    let mut m = mesh(&mut w);
+    let p = m.path(person(), Vec3::new(0.0, 0.0, 9.0), Vec3::new(0.0, 0.0, -9.0)).unwrap();
+    assert_eq!((p.complete, p.points.len()), (true, 1), "{p:?}");
+    let mut s = schedule();
+    let mut top = 0.0f32;
+    let took = until(&mut w, &mut s, 8.0, |w| {
+        top = top.max(at(w, "mira").y).max(at(w, "hero").y);
+        ["mira", "hero"].iter().all(|n| nav(w, n).status == NavStatus::Arrived)
+    });
+    assert!(took.is_some() && top < 0.01, "{top} {:?}", nav(&w, "mira"));
+}
+
+#[test]
+fn wild_numbers_do_no_harm() {
+    let mut w = world(&[
+        ("mira", walker([0.0, 0.0, 9.0], json!({"goal": [0.0, 0.0, -9.0], "speed": 1e39, "acceleration": 1e39}))),
+        ("hero", character([3.0, 0.0, 9.0], json!({"goal": [1e30, 0.0, 0.0], "radius": 1e39}))),
+    ]);
+    schedule().run_ticks(&mut w, 30);
+    assert!(at(&w, "mira").is_finite() && at(&w, "hero").is_finite());
+}
+
+#[test]
+fn one_with_nowhere_to_wander_keeps_trying_now_and_then() {
+    // On an island too small to walk about on, `wander` fails, and the rest of the tree goes on.
+    let tree =
+        json!({"selector": [{"wander": {"radius": 6.0, "around": [12.0, 0.0, 12.0]}}, {"wait": {"seconds": 100}}]});
+    let mut w = world(&[("rock", solid([0.0, 2.0, 0.0], [1.4, 4.0, 1.4])), ("mira", guard([0.0, 4.0, 0.0], tree))]);
+    let mut s = schedule();
+    s.run_ticks(&mut w, 90);
+    assert!(doing(&w, "mira").contains("wait"), "{}", doing(&w, "mira"));
 }
