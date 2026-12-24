@@ -70,7 +70,9 @@ SpriteAnimation {frames:[[x,y,w,h],..], fps, looping, playing} plays a sheet's f
 2D physics: RigidBody {flat:true} keeps a body in the XY plane (turning only about z); give sprite bodies an explicit Collider \
 {shape:{type:box, half_extents:[w/2,h/2,16]}} (auto fits meshes, not sprites) and set PhysicsSettings {gravity:[0,-1500,0]} or so at a unit per pixel. \
 Input a game reads: Input.held has key_a..key_z, key_0..key_9, key_space, key_enter, key_escape, key_up/down/left/right, key_shift... \
-and mouse_right, mouse_middle; the left button and touches are Input.pointers. Gameplay components (no code needed): RigidBody {kind:dynamic|fixed|kinematic}, \
+and mouse_right, mouse_middle; the left button and touches are Input.pointers. Players change their controls with \
+Controls {actions:[{name, label, bind:[key_f, pad_b], group}]} ({} = moving, jump, interact, run; read actions as Input.held names, axis halves as move_x-; add LocalSave {} beside it to keep changes), \
+ControlsMenu {} on a UiPanel (the whole settings screen) and ControlLabel {action, text:'Press {} to open'} on a UiText (prompts). Gameplay components (no code needed): RigidBody {kind:dynamic|fixed|kinematic}, \
 Collider {shape:auto|box|sphere|capsule|cylinder|mesh_from_renderer, sensor}, Velocity, \
 PhysicsSettings, Trigger (emits enter/exit events), CharacterController (WASD/move_x,move_y + jump), \
 FollowCamera {target, distance, height, look_ahead (seconds), dead_zone:[across,up] (m)}, Tween {translation, rotation, scale, seconds, ease, event}, Squash {amount, kick} (squash and stretch; on the drawn child of the body that moves), Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \

@@ -655,6 +655,8 @@ fn mouse_action(button: MouseButton) -> Option<&'static str> {
     match button {
         MouseButton::Right => Some("mouse_right"),
         MouseButton::Middle => Some("mouse_middle"),
+        MouseButton::Back => Some("mouse_back"),
+        MouseButton::Forward => Some("mouse_forward"),
         _ => None,
     }
 }
@@ -698,6 +700,33 @@ fn key_name(code: KeyCode) -> Option<String> {
             KeyCode::Numpad7 => "key_kp_7",
             KeyCode::Numpad8 => "key_kp_8",
             KeyCode::Numpad9 => "key_kp_9",
+            KeyCode::Comma => "key_comma",
+            KeyCode::Period => "key_period",
+            KeyCode::Slash => "key_slash",
+            KeyCode::Semicolon => "key_semicolon",
+            KeyCode::Quote => "key_quote",
+            KeyCode::Backquote => "key_backquote",
+            KeyCode::Backslash => "key_backslash",
+            KeyCode::BracketLeft => "key_bracket_left",
+            KeyCode::BracketRight => "key_bracket_right",
+            KeyCode::CapsLock => "key_caps_lock",
+            KeyCode::Insert => "key_insert",
+            KeyCode::Home => "key_home",
+            KeyCode::End => "key_end",
+            KeyCode::PageUp => "key_page_up",
+            KeyCode::PageDown => "key_page_down",
+            KeyCode::F1 => "key_f1",
+            KeyCode::F2 => "key_f2",
+            KeyCode::F3 => "key_f3",
+            KeyCode::F4 => "key_f4",
+            KeyCode::F5 => "key_f5",
+            KeyCode::F6 => "key_f6",
+            KeyCode::F7 => "key_f7",
+            KeyCode::F8 => "key_f8",
+            KeyCode::F9 => "key_f9",
+            KeyCode::F10 => "key_f10",
+            KeyCode::F11 => "key_f11",
+            KeyCode::F12 => "key_f12",
             _ => return None,
         }
         .into(),
@@ -783,6 +812,8 @@ impl ApplicationHandler for App {
                                 self.typed.push_str(t);
                             }
                             match code {
+                                // While the player chooses a key, Escape is the game's: it cancels.
+                                KeyCode::Escape if velay_sim::controls::listening(&self.world) => {}
                                 KeyCode::Escape => el.exit(),
                                 KeyCode::KeyC => self.orbit = None,
                                 // Restart is Cmd/Ctrl+R: R alone belongs to the game.

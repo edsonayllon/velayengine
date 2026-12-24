@@ -287,12 +287,14 @@ impl InputState {
 }
 
 /// A mouse button other than the left one (which is pointer 0) as its held action:
-/// `mouse_right` or `mouse_middle`. The same names `velay play` uses.
+/// `mouse_right`, `mouse_middle`, `mouse_back` or `mouse_forward`. The same names `velay play` uses.
 #[cfg(not(target_os = "visionos"))]
 pub fn mouse_action(button: winit::event::MouseButton) -> Option<&'static str> {
     match button {
         winit::event::MouseButton::Right => Some("mouse_right"),
         winit::event::MouseButton::Middle => Some("mouse_middle"),
+        winit::event::MouseButton::Back => Some("mouse_back"),
+        winit::event::MouseButton::Forward => Some("mouse_forward"),
         _ => None,
     }
 }
@@ -373,6 +375,33 @@ pub fn key_name(code: winit::keyboard::KeyCode) -> Option<&'static str> {
         K::Numpad7 => "key_kp_7",
         K::Numpad8 => "key_kp_8",
         K::Numpad9 => "key_kp_9",
+        K::Comma => "key_comma",
+        K::Period => "key_period",
+        K::Slash => "key_slash",
+        K::Semicolon => "key_semicolon",
+        K::Quote => "key_quote",
+        K::Backquote => "key_backquote",
+        K::Backslash => "key_backslash",
+        K::BracketLeft => "key_bracket_left",
+        K::BracketRight => "key_bracket_right",
+        K::CapsLock => "key_caps_lock",
+        K::Insert => "key_insert",
+        K::Home => "key_home",
+        K::End => "key_end",
+        K::PageUp => "key_page_up",
+        K::PageDown => "key_page_down",
+        K::F1 => "key_f1",
+        K::F2 => "key_f2",
+        K::F3 => "key_f3",
+        K::F4 => "key_f4",
+        K::F5 => "key_f5",
+        K::F6 => "key_f6",
+        K::F7 => "key_f7",
+        K::F8 => "key_f8",
+        K::F9 => "key_f9",
+        K::F10 => "key_f10",
+        K::F11 => "key_f11",
+        K::F12 => "key_f12",
         _ => return None,
     })
 }
@@ -435,6 +464,33 @@ pub fn key_from_hid(usage: u32) -> Option<(Option<Key>, Option<&'static str>)> {
         45 => K::Minus,
         46 => K::Equal,
         76 => K::Delete,
+        47 => K::BracketLeft,
+        48 => K::BracketRight,
+        49 => K::Backslash,
+        51 => K::Semicolon,
+        52 => K::Quote,
+        53 => K::Backquote,
+        54 => K::Comma,
+        55 => K::Period,
+        56 => K::Slash,
+        57 => K::CapsLock,
+        58 => K::F1,
+        59 => K::F2,
+        60 => K::F3,
+        61 => K::F4,
+        62 => K::F5,
+        63 => K::F6,
+        64 => K::F7,
+        65 => K::F8,
+        66 => K::F9,
+        67 => K::F10,
+        68 => K::F11,
+        69 => K::F12,
+        73 => K::Insert,
+        74 => K::Home,
+        75 => K::PageUp,
+        77 => K::End,
+        78 => K::PageDown,
         79 => K::ArrowRight,
         80 => K::ArrowLeft,
         81 => K::ArrowDown,
@@ -486,6 +542,57 @@ mod tests {
         assert!(!s.current().held("jump"));
     }
 
+    /// `velay_sim`'s `Controls` tells which actions the keys account for by its own table of these
+    /// bindings: with nothing changed, every key and touch must come out of it as it went in.
+    #[cfg(not(target_os = "visionos"))]
+    #[test]
+    fn unchanged_controls_change_nothing() {
+        use winit::keyboard::KeyCode as K;
+        const KEYS: [K; 13] = [
+            K::KeyW,
+            K::KeyA,
+            K::KeyS,
+            K::KeyD,
+            K::ArrowUp,
+            K::ArrowDown,
+            K::ArrowLeft,
+            K::ArrowRight,
+            K::Space,
+            K::KeyE,
+            K::ShiftRight,
+            K::Enter,
+            K::KeyF,
+        ];
+        let named = |name: &str| velay_sim::ControlAction { name: name.into(), ..Default::default() };
+        let mut all = velay_sim::Controls::default();
+        all.actions = all.actions();
+        all.actions.extend(["confirm", "ui_up", "ui_down", "ui_left", "ui_right", "ui_confirm"].map(named));
+        for touching in [false, true] {
+            for (i, a) in KEYS.iter().enumerate() {
+                for b in &KEYS[i..] {
+                    let mut s = InputState::new(1000.0, 500.0);
+                    if touching {
+                        s.touch(TouchPhase::Began, 1, 100.0, 300.0);
+                        s.touch(TouchPhase::Moved, 1, 124.0, 300.0);
+                    }
+                    for code in [*a, *b] {
+                        if let Some(k) = key_from_winit(code) {
+                            s.key(k, true);
+                        }
+                        s.key(Key::Named(key_name(code).unwrap()), true);
+                    }
+                    let input = s.next_tick();
+                    let mut mapped = input.clone();
+                    all.map(&mut mapped);
+                    assert_eq!(mapped.held, input.held, "{a:?} and {b:?}");
+                    for (axis, v) in &input.axes {
+                        assert!((mapped.axis(axis) - v).abs() < 1e-6, "{axis} with {a:?} and {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The right and middle buttons are held actions; the left one is the pointer, not an action.
     #[cfg(not(target_os = "visionos"))]
     #[test]
@@ -506,6 +613,7 @@ mod tests {
         assert!(s.next_tick().held("mouse_right"));
         assert!(!s.next_tick().held("mouse_right"));
         assert_eq!(mouse_action(MouseButton::Middle), Some("mouse_middle"));
+        assert_eq!(mouse_action(MouseButton::Back), Some("mouse_back"));
     }
 
     #[cfg(not(target_os = "visionos"))]
@@ -518,6 +626,9 @@ mod tests {
         assert_eq!(key_from_hid(79), Some((Some(Key::Right), Some("key_right"))));
         assert_eq!(key_from_hid(82), Some((Some(Key::Up), Some("key_up"))));
         assert_eq!(key_from_hid(98), Some((None, Some("key_kp_0"))));
+        assert_eq!(key_from_hid(54), Some((None, Some("key_comma"))));
+        assert_eq!(key_from_hid(58), Some((None, Some("key_f1"))));
+        assert_eq!(key_from_hid(69), Some((None, Some("key_f12"))));
         assert_eq!(key_from_hid(0), None);
     }
 
