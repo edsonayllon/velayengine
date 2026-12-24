@@ -85,6 +85,9 @@ Enter confirm, R restart, Esc quit on desktop), touch (left half is a virtual st
 jumps), Quest Touch controllers (left stick moves, A jumps, trigger interacts, grip runs, B
 confirms).
 
+Those are the defaults: a game with a `Controls` component lets its players choose their own
+([controls.md](controls.md)).
+
 ## Per target
 
 ### macOS
