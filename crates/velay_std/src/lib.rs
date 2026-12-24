@@ -28,8 +28,8 @@ pub fn setup(world: &mut World) {
 pub fn schedule() -> Schedule {
     let mut s = velay_sim::schedule();
     s.add("velay.locomotion", locomotion);
-    velay_forge::add_systems(&mut s);
     velay_lang::add_systems(&mut s);
+    velay_forge::add_systems(&mut s);
     s
 }
 
