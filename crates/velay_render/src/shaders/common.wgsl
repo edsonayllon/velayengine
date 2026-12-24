@@ -54,9 +54,9 @@ struct Instance {
     // lights that reach it, w 1 for patches plus twice the pattern space's matrix in `joints`
     veins_shape: vec4f,
     // The wind on it (`Sway`): xy the furthest lean along x and z in metres (0 = none), z the
-    // wind's clock in seconds (below 0: x and y are each two half floats, the lean and how far something
-    // treads it over, and the clock is -1 - z), w two half floats: 1 / the height the lean builds over, and how
-    // much leaves tremble
+    // wind's clock in seconds, w two half floats: 1 / the height the lean builds over, and how
+    // much leaves tremble (below 0: something treads on it, and x and y are each two half floats, the lean
+    // and how far it is pushed)
     wind: vec4f,
 }
 
@@ -82,7 +82,7 @@ struct SkinIn {
 fn model_point(inst: Instance, p: vec3f) -> vec3f {
     let h = vec4f(p, 1.0);
     let at = vec3f(dot(inst.row0, h), dot(inst.row1, h), dot(inst.row2, h));
-    if (inst.wind.x == 0.0 && inst.wind.y == 0.0 && inst.wind.z >= 0.0) {
+    if (inst.wind.x == 0.0 && inst.wind.y == 0.0) {
         return at;
     }
     return blown(inst, at);
@@ -93,15 +93,15 @@ fn model_point(inst: Instance, p: vec3f) -> vec3f {
 fn blown(inst: Instance, at: vec3f) -> vec3f {
     var lean = inst.wind.xy;
     var push = vec2f(0.0);
-    var t = inst.wind.z;
-    if (t < 0.0) {
+    let t = inst.wind.z;
+    let shape = abs(unpack2x16float(bitcast<u32>(inst.wind.w)));
+    if (inst.wind.w < 0.0) {
+        // Something treads on it: each of the two is a pair of half floats, the lean and how far it is pushed.
         let x = unpack2x16float(bitcast<u32>(inst.wind.x));
         let y = unpack2x16float(bitcast<u32>(inst.wind.y));
         lean = vec2f(x.x, y.x);
         push = vec2f(x.y, y.y);
-        t = -1.0 - t;
     }
-    let shape = unpack2x16float(bitcast<u32>(inst.wind.w));
     let up = at.y - inst.row1.w;
     // Bending like a rod held at one end: hardly at all near it, most at the tip.
     let k = min(abs(up) * shape.x, 1.5);

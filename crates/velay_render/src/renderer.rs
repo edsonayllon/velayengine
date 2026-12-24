@@ -178,7 +178,8 @@ struct InstanceData {
     /// 0 is the world's own)
     veins_shape: [f32; 4],
     /// The wind on it (`Sway`): xy the furthest lean along x and z (0 = none), z the wind's clock,
-    /// w two half floats: 1 / the height the lean builds over, and how much leaves tremble
+    /// w two half floats: 1 / the height the lean builds over, and how much leaves tremble. Below 0
+    /// something treads on it, and x and y are each two half floats: the lean and the push
     wind: [f32; 4],
 }
 
@@ -766,20 +767,31 @@ struct Pace {
     mean: f32,
     timed: u32,
     last: u32,
+    /// Times still to come in that are of frames which drew nothing.
+    resting: u32,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { share: 1.0, mean: 0.0, timed: 0, last: 0 }
+        Pace { share: 1.0, mean: 0.0, timed: 0, last: 0, resting: 0 }
     }
 }
 
 impl Pace {
+    /// This frame shows the last one's scene again, so its time says nothing of what a scene takes.
+    fn rest(&mut self) {
+        self.resting = 4;
+    }
+
     /// Takes in how long the newest timed frame took. A size is kept for some frames at least, for those of the one
     /// before are still coming in, and is raised only where there is room for it to stay.
     fn follow(&mut self, budget: f32, ms: Option<f32>) {
         let Some(ms) = ms.filter(|ms| ms.to_bits() != self.last) else { return };
         self.last = ms.to_bits();
+        if self.resting > 0 {
+            self.resting -= 1;
+            return;
+        }
         self.timed += 1;
         // (The first few were drawn at the last size.)
         if self.timed <= 4 {
@@ -804,25 +816,36 @@ impl Pace {
     }
 }
 
-/// Which way and how far a plant that stands at `at` is pressed over, 0 to 1.
-fn pressed(at: &Mat4, trodden: &[(Vec3, f32, f32)]) -> Vec2 {
-    let foot = at.w_axis.truncate();
+/// Where something treads on what sways, or lately did.
+struct Trod {
+    by: EntityId,
+    at: Vec3,
+    radius: f32,
+    /// How much of it is left, 0 to 1.
+    left: f32,
+}
+
+/// Which way and how far a plant that stands at `foot` is pressed over, 0 to 1. `mine` tells those who wear it or
+/// carry it.
+fn pressed(foot: Vec3, trodden: &[Trod], mine: impl Fn(EntityId) -> bool) -> (Vec2, f32) {
     let mut sum = Vec2::ZERO;
     let mut most = 0.0f32;
-    for &(p, radius, left) in trodden {
-        let off = Vec2::new(foot.x - p.x, foot.z - p.z);
+    let mut radius = 0.0f32;
+    for t in trodden {
+        let off = Vec2::new(foot.x - t.at.x, foot.z - t.at.z);
         let far = off.length();
-        if far >= radius * 1.5 || (foot.y - p.y).abs() > radius.max(0.5) * 2.0 {
+        if far >= t.radius * 1.5 || (foot.y - t.at.y).abs() > t.radius.max(0.5) * 2.0 || mine(t.by) {
             continue;
         }
-        let near = 1.0 - ((far / radius - 0.5) / 1.0).clamp(0.0, 1.0);
-        let by = near * near * (3.0 - 2.0 * near) * left * left * (3.0 - 2.0 * left);
-        // Right underfoot it goes over the way it happens to face.
-        let own = Vec2::new(at.x_axis.x, at.x_axis.z).normalize_or(Vec2::X) * radius * 0.05;
-        sum += (off + own).normalize_or(Vec2::X) * by;
+        let near = 1.0 - (far / t.radius - 0.5).clamp(0.0, 1.0);
+        let by = near * near * (3.0 - 2.0 * near) * t.left * t.left * (3.0 - 2.0 * t.left);
+        // Less right underfoot, and where two of them press against each other, so that it goes over from one
+        // side to the other and never leaps.
+        sum += off / far.max(t.radius * 0.35) * by;
         most = most.max(by);
+        radius = radius.max(t.radius);
     }
-    sum.normalize_or_zero() * most
+    (sum.clamp_length_max(most), radius)
 }
 
 /// A fingerprint of some bytes.
@@ -1268,6 +1291,8 @@ pub struct Renderer {
     timer: crate::timing::GpuTimer,
     /// How much smaller the scene is drawn to keep up (`Environment::frame_ms`).
     pace: Pace,
+    /// Frames are drawn to be timed ([`Renderer::bench`]), whatever time they may take.
+    measuring: bool,
     pub stats: FrameStats,
     /// Set for the length of [`Renderer::render_stereo`].
     stereo: Option<StereoFrame>,
@@ -1792,6 +1817,7 @@ impl Renderer {
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
             pace: Pace::default(),
+            measuring: false,
         }
     }
 
@@ -2173,7 +2199,7 @@ impl Renderer {
         air.strength *=
             1.0 + world.view::<velay_core::Weather>().values().first().map_or(0.0, |w| w.now.gusts.max(0.0));
         // Where something treads on what sways, or lately did: how wide, and how much of it is left.
-        let trodden: Vec<(Vec3, f32, f32)> = world
+        let trodden: Vec<Trod> = world
             .view::<velay_core::Treads>()
             .iter()
             .filter(|(_, t)| t.radius > 0.0)
@@ -2181,7 +2207,10 @@ impl Renderer {
                 let at = global_matrix(e, &transforms, &parents, &mut s.parent_cache).w_axis.truncate();
                 let left = |ago: f32| (1.0 - ago / t.recover.max(1e-3)).clamp(0.0, 1.0);
                 let was = t.trail.iter().map(move |p| (Vec3::new(p[0], p[1], p[2]), left(p[3])));
-                std::iter::once((at, 1.0)).chain(was).map(|(p, left)| (p, t.radius, left)).collect::<Vec<_>>()
+                std::iter::once((at, 1.0))
+                    .chain(was)
+                    .map(|(at, left)| Trod { by: e, at, radius: t.radius, left })
+                    .collect::<Vec<_>>()
             })
             .collect();
         let geometry = world.view::<MeshGeometry>();
@@ -2561,7 +2590,6 @@ impl Renderer {
                     };
                     let wind = match sway {
                         Some(w) if w.amount > 0.0 => {
-                            let under = if trodden.is_empty() { Vec2::ZERO } else { pressed(&world_m, &trodden) };
                             // The furthest any of it stands above or below the entity's origin.
                             let foot = world_m.w_axis.y;
                             let tall = (0..8)
@@ -2574,6 +2602,13 @@ impl Renderer {
                                 .fold(1e-3f32, f32::max);
                             let height = if w.height > 0.0 { w.height } else { tall };
                             let lean = w.amount * height * air.strength;
+                            // What has grown well over the one who treads it stands.
+                            let (mut under, reach) = pressed(world_m.w_axis.truncate(), &trodden, |by| {
+                                std::iter::successors(Some(e), |&e| parents.get(e).map(|p| p.entity))
+                                    .take(16)
+                                    .any(|a| a == by)
+                            });
+                            under *= 1.0 - ((tall / reach.max(1e-3) - 3.0) / 3.0).clamp(0.0, 1.0);
                             // As far as `blown` in common.wgsl may move a point.
                             radius += lean * ((tall / height).min(1.5).powi(2) * 1.1 + 0.45);
                             let (z, x) = air.heading_deg.to_radians().sin_cos();
@@ -2583,7 +2618,7 @@ impl Renderer {
                             if under == Vec2::ZERO {
                                 [x * lean, z * lean, air.clock, shape]
                             } else {
-                                // Two pairs of half floats then, which a clock below 0 tells.
+                                // Two pairs of half floats then, which the last one's sign tells.
                                 let lean = Vec2::new(x, z) * lean * (1.0 - under.length() * 0.8);
                                 let push = under * height * 0.85;
                                 radius += push.length() * 1.5;
@@ -2592,7 +2627,7 @@ impl Renderer {
                                     let [lean, push] = [lean, push].map(|v| crate::ibl::f16(v) as u32);
                                     f32::from_bits(push << 16 | lean)
                                 };
-                                [pair(lean.x, push.x), pair(lean.y, push.y), -1.0 - air.clock.max(0.0), shape]
+                                [pair(lean.x, push.x), pair(lean.y, push.y), air.clock, -shape]
                             }
                         }
                         _ => [0.0; 4],
@@ -3181,6 +3216,7 @@ impl Renderer {
             && self.debug == DebugView::Lit
             && !self.capturing
             && !self.headset
+            && !self.measuring
             && self.stereo.is_none()
         {
             self.pace.follow(env.frame_ms, self.timer.latest().map(|t| t.frame_ms));
@@ -4387,6 +4423,9 @@ impl Renderer {
         };
         let finishing = asked.keep.is_some() && still != StillStep::Reuse;
         let reuse = still == StillStep::Reuse;
+        if reuse {
+            self.pace.rest();
+        }
         // Only the water's clock moved: the scene under the water can be laid back as it was
         // kept, the reflection left as it is (it never reads the clock) and the water drawn
         // again. Kept only for a single-sampled frame whose water is the last thing the main
@@ -5913,6 +5952,7 @@ impl Renderer {
         });
         let view_tex = tex.create_view(&Default::default());
         let mut times = Vec::new();
+        self.measuring = true;
         for _ in 0..frames {
             // Each frame draws its shadow maps, as a frame does while anything moves: a run of
             // one still frame would otherwise be timed without them.
@@ -5923,6 +5963,7 @@ impl Renderer {
             self.timer.wait(device);
             times.extend(self.timer.take());
         }
+        self.measuring = false;
         self.stats.gpu_ms = times.last().map(|g| g.frame_ms);
         times
     }
@@ -6851,6 +6892,22 @@ mod variant_tests {
     }
 
     #[test]
+    fn what_is_trodden_on_goes_over_without_leaps() {
+        let me = World::new().spawn();
+        let trod = |x: f32, left: f32| Trod { by: me, at: Vec3::new(x, 0.0, 0.0), radius: 0.45, left };
+        let mut was: Option<Vec2> = None;
+        // Someone walks over a tuft at the origin, the last places of their track behind them.
+        for k in -200..200 {
+            let x = k as f32 * 0.01;
+            let all = [trod(x, 1.0), trod(x - 0.3, 0.95), trod(x - 0.75, 0.8)];
+            let (now, _) = pressed(Vec3::ZERO, &all, |_| false);
+            assert!(now.length() <= 1.0 && was.is_none_or(|w| w.distance(now) < 0.12), "{x}: {was:?} {now:?}");
+            was = Some(now);
+        }
+        assert_eq!(pressed(Vec3::X * 0.2, &[trod(0.0, 1.0)], |e| e == me).0, Vec2::ZERO, "their own sash");
+    }
+
+    #[test]
     fn a_frame_is_drawn_as_large_as_its_time_allows() {
         let (fast, turns) = paced(13.0, 8.0, 2.0, Pace::default());
         assert_eq!((fast.share, turns), (1.0, 0));
@@ -6858,6 +6915,13 @@ mod variant_tests {
         let ms = 3.0 + 21.0 * slow.share * slow.share;
         assert!(ms <= 13.0 && ms > 9.0 && turns < 6, "{} takes {ms} ms after {turns} changes", slow.share);
         assert_eq!(paced(13.0, 200.0, 50.0, Pace::default()).0.share, 0.5);
+        // Frames that drew nothing, for the view rests, don't have it grow.
+        let mut p = slow.clone();
+        for k in 0..500 {
+            p.rest();
+            p.follow(13.0, Some(0.8 + (k % 9) as f32 * 0.01));
+        }
+        assert_eq!(p.share, slow.share);
         // And back once there is time.
         assert_eq!(paced(13.0, 8.0, 2.0, slow).0.share, 1.0);
     }

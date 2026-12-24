@@ -179,7 +179,7 @@ pub fn footsteps(world: &mut World) {
 }
 
 /// Most places a [`Treads`] remembers.
-const TRACK: usize = 32;
+const TRACK: usize = 96;
 
 /// System: keeps the track of what presses plants down ([`Treads`]), which the renderer bends them by.
 pub fn treads(world: &mut World) {
@@ -195,16 +195,22 @@ pub fn treads(world: &mut World) {
         let before = t.trail.clone();
         t.trail.iter_mut().for_each(|p| p[3] += dt);
         t.trail.retain(|p| p[3] < t.recover);
-        // A place every so often as it goes, or often enough for the track to last as long as it should.
+        // A place every so often as it goes.
         let far = t.trail.last().map_or(f32::MAX, |p| at.distance(Vec3::new(p[0], p[1], p[2])));
-        if far > t.radius.max(0.05) && t.recover > 0.0 {
+        // (Places further apart than this would leave grass standing between them.)
+        let apart = t.radius.max(0.05) * if t.trail.len() > TRACK / 2 { 1.5 } else { 1.0 };
+        if far > apart && t.recover > 0.0 {
             t.trail.push([at.x, at.y, at.z, 0.0]);
-            if t.trail.len() > TRACK {
-                t.trail.remove(0);
-            }
         } else if let Some(p) = t.trail.last_mut() {
             // It hasn't left there yet.
             p[3] = 0.0;
+        }
+        // A track too long to keep rises sooner at its far end, and never all at once.
+        let over = t.trail.len().saturating_sub(TRACK - 8);
+        t.trail.drain(..t.trail.len().saturating_sub(TRACK * 2));
+        let over = over.min(t.trail.len());
+        for (k, p) in t.trail.iter_mut().take(over).enumerate() {
+            p[3] += (t.recover - p[3]) * (0.03 * (over - k) as f32).min(0.3) + dt;
         }
         if t.trail != before {
             world.insert(e, t);

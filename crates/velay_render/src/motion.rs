@@ -395,20 +395,23 @@ impl Motion {
         let make = |label, size, format| texture(device, label, size, format);
         let resolved = make("resolved", out, hdr);
         let finished = view(&resolved);
+        // Frames laid over each other are of the finished size: a scene drawn a little smaller or larger
+        // (`Environment::frame_ms`) goes on from them.
+        let kept = self.sized.take().filter(|s| s.out == out && s.history[0].format() == hdr);
+        self.fresh |= kept.is_none();
         self.sized = Some(Sized {
             size,
             out,
             tile,
             motion: view(&make("motion", size, MOTION_FORMAT)),
             depth: view(&make("motion depth", size, depth)),
-            history: [make("history", out, hdr), make("history", out, hdr)],
+            history: kept.map_or_else(|| [0, 1].map(|_| make("history", out, hdr)), |s| s.history),
             tiles: [
                 view(&make("motion tiles", tiles, MOTION_FORMAT)),
                 view(&make("motion tiles", tiles, MOTION_FORMAT)),
             ],
             resolved,
         });
-        self.fresh = true;
         finished
     }
 

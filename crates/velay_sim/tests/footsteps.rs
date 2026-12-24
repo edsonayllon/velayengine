@@ -130,3 +130,24 @@ fn a_tread_leaves_a_track() {
     s.walk(e, [0.0; 3], 1.0);
     assert_eq!(s.world.get::<Treads>(e).unwrap(), rest);
 }
+
+/// However long the track, its far end rises little by little.
+#[test]
+fn a_long_track_ends_softly() {
+    use velay_core::Treads;
+    let mut s = Stage::new();
+    let e = s.world.spawn();
+    s.world.insert(e, Transform::default());
+    s.world.insert(e, Treads { radius: 0.3, recover: 60.0, trail: vec![] });
+    let mut last: Option<Vec<[f32; 4]>> = None;
+    for _ in 0..1500 {
+        s.walk(e, [4.0, 0.0, 0.0], 1.0 / 60.0);
+        let t = s.world.get::<Treads>(e).unwrap().trail;
+        assert!(t.len() <= 200);
+        if let Some(gone) = last.filter(|l| l[0][0] != t[0][0]) {
+            assert!(gone[0][3] > 45.0, "one that was still down is gone: {:?}", gone[0]);
+        }
+        last = Some(t);
+    }
+    assert!(last.unwrap().len() > 60);
+}

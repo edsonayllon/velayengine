@@ -352,3 +352,27 @@ fn grass_gives_where_someone_treads() {
     both.save(out_dir().join("treads_wind.png")).unwrap();
     assert!(moved(&both, &trodden, 0..W / 6) > 1.0);
 }
+
+/// A tree doesn't lie down for someone who walks by, nor a sash for the one who wears it.
+#[test]
+fn trees_and_ones_own_clothes_are_not_trodden() {
+    let Some(gpu) = gpu() else { return };
+    let (tall, belt) =
+        (json!({"shape": "cylinder", "radius": 0.1, "height": 4}), json!({"shape": "cube", "size": [0.1, 0.8, 0.1]}));
+    let mut own =
+        thing("sash", [0.1, 0.5, 0.0], belt, [0.8, 0.1, 0.1], json!({"Sway": {"amount": 0.1, "height": 0.4}}));
+    own["components"]["Parent"] = json!({"entity": "hero"});
+    let mut w = world(json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": {"bloom": 0, "wind": {"strength": 0}}}},
+        {"op": "spawn", "components": {"Transform": {"rotation": [-60, 30, 0]}, "Light": {"intensity": 4}}},
+        {"op": "spawn", "name": "hero", "components": {"Transform": {}}},
+        thing("tree", [0.4, 0.0, 0.0], tall, [0.3, 0.2, 0.1], json!({"Sway": {"amount": 0.03}})),
+        own,
+    ]));
+    let v = View::look_at(Vec3::new(0.0, 1.5, 7.0), Vec3::new(0.0, 1.2, 0.0), 45.0);
+    let mut r = Renderer::new(&gpu);
+    let before = r.capture(&gpu, &w, &v, W, H).unwrap();
+    let hero = w.find("hero").unwrap();
+    w.insert(hero, velay_core::Treads { radius: 0.3, ..Default::default() });
+    assert_eq!(before.as_raw(), r.capture(&gpu, &w, &v, W, H).unwrap().as_raw());
+}

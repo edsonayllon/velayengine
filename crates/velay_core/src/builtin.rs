@@ -1433,7 +1433,8 @@ component!(Sway, "Sway");
 
 /// Presses aside what has a [`Sway`] as it goes through: put it on a character, a beast or a cart, and grass
 /// and ferns bend away from it, lie down along its track, and rise again. Each plant leans as one, so give
-/// tufts their own entity or set them out with a `Scatter`; one mesh for a whole lawn hardly moves.
+/// tufts their own entity or set them out with a `Scatter`, not one mesh for a whole lawn. What stands more than
+/// a few times `radius` tall gives less, and trees not at all.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Treads {
