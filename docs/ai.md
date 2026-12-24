@@ -87,9 +87,9 @@ Red ground can't be reached from `from`.
 
 Measured on a 4-core cloud Linux machine, release build, on 200 x 200 m of ground with 666 walls:
 
-- 200 agents crossing it: about 1 ms a tick on average, 14 ms at worst.
+- 200 agents crossing it: 1 to 2 ms a tick on average, 15 to 30 ms at worst.
 - A 280 m path over ground no path has crossed yet: 0.13 s, as its mesh is made then. Again: 8 ms.
-- 200 agents all setting off at once on new ground: 0.7 s, once. Put it behind a loading screen.
+- 200 agents all setting off at once on new ground: 0.7 to 0.9 s, once. Put it behind a loading screen.
 
 ## Not here yet
 

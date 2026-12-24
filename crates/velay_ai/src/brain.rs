@@ -735,7 +735,12 @@ impl Run<'_> {
 
     fn node(&mut self, id: u32, n: &Node) -> End {
         let depth = self.state.doing.len();
+        let before = self.order.clone();
         let end = self.run(id, n);
+        // What failed sends nobody anywhere: a step after it must not walk on its orders.
+        if end == End::No {
+            self.order = before;
+        }
         // Only what is still going is being done.
         if end != End::Going {
             self.state.doing.truncate(depth);

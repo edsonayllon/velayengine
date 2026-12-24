@@ -1031,6 +1031,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tiles_left_behind_are_dropped_and_made_again_the_same() {
+        let mut w = World::new();
+        velay_sim::setup(&mut w);
+        crate::setup(&mut w);
+        let e = w.spawn();
+        w.set_json(e, "Transform", serde_json::json!({"translation": [0.0, -0.5, 0.0]})).unwrap();
+        let shape = serde_json::json!({"type": "box", "half_extents": [200.0, 0.5, 200.0]});
+        w.set_json(e, "Collider", serde_json::json!({ "shape": shape })).unwrap();
+        velay_sim::physics::physics_sync(&mut w);
+        let mut m = NavMap::default();
+        m.update(&w);
+        let p = Profile::new(0.3, 1.8, 0.35, 45.0);
+        let (a, b) = (Vec3::new(-20.0, 0.0, 3.0), Vec3::new(20.0, 0.0, -9.0));
+        let way = m.path(p, a, b);
+        m.survey(p, Vec2::splat(-155.0), Vec2::splat(155.0), None, &mut |_, _, _, _, _| {});
+        assert!(m.meshes[&p].tiles.len() > MANY_TILES);
+        for _ in 0..2 * IDLE_LOOKS {
+            m.update(&w);
+            m.nearest(p, a, 1.0);
+        }
+        let left = m.meshes[&p].tiles.len();
+        assert!((1..=4).contains(&left), "{left}");
+        assert_eq!(m.path(p, a, b), way);
+    }
+
+    #[test]
     fn a_line_is_pulled_tight_around_corners() {
         let v = |x: f32, z: f32| Vec3::new(x, 0.0, z);
         // Going -z, left is -x.

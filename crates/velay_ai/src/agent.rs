@@ -361,7 +361,7 @@ fn plan(world: &World, map: &mut NavMap, w: &mut Walker, dt: f32) -> Option<&'st
     let loose = if resting { 0.3 } else { (away * 0.1).max(0.5) };
     let mut due = false;
     if s.replan <= 0.0 && (!resting || shift > 0.05 || was == NavStatus::Blocked) {
-        s.checks += 1;
+        s.checks = s.checks.saturating_add(1);
         // (Not all on one tick.)
         s.replan = RECHECK + (w.e.0 % 16) as f32 * 0.02;
         due = resting

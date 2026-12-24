@@ -978,3 +978,15 @@ fn one_with_nowhere_to_wander_keeps_trying_now_and_then() {
     s.run_ticks(&mut w, 90);
     assert!(doing(&w, "mira").contains("wait"), "{}", doing(&w, "mira"));
 }
+
+#[test]
+fn a_branch_that_fails_sends_nobody_anywhere() {
+    // It sets out, but only while it sees someone; nobody is there, so it waits where it is.
+    let tree = json!({"selector": [
+        {"parallel": [{"move_to": {"to": [0.0, 0.0, -9.0]}}, {"face": [9.0, 0.0, 0.0]}, "sees"]},
+        {"wait": {"seconds": 100}}]});
+    let mut w = world(&[("mira", guard([0.0, 0.0, 9.0], tree))]);
+    schedule().run_ticks(&mut w, 60);
+    assert_eq!(doing(&w, "mira"), "wait");
+    assert!(at(&w, "mira").distance(Vec3::new(0.0, 0.0, 9.0)) < 0.1, "{}", at(&w, "mira"));
+}
