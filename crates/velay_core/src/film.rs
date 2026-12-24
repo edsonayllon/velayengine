@@ -236,8 +236,8 @@ pub fn exposure_from_ev100(ev100: f32) -> f32 {
 pub fn kelvin_rgb(kelvin: f32) -> [f32; 3] {
     // Krystek's fit (1985) for the Planckian locus in CIE 1960 (u, v), good from 1000 K to 15000 K.
     let t = kelvin.clamp(1000.0, 15000.0);
-    let u = (0.860_117_76 + 1.541_182_5e-4 * t + 1.286_412_1e-7 * t * t)
-        / (1.0 + 8.424_202e-4 * t + 7.081_451_6e-7 * t * t);
+    let u =
+        (0.860_117_76 + 1.541_182_5e-4 * t + 1.286_412e-7 * t * t) / (1.0 + 8.424_202e-4 * t + 7.081_451_6e-7 * t * t);
     let v = (0.317_398_73 + 4.228_062_5e-5 * t + 4.204_816_9e-8 * t * t)
         / (1.0 - 2.897_418_2e-5 * t + 1.614_560_5e-7 * t * t);
     let d = 2.0 * u - 8.0 * v + 4.0;

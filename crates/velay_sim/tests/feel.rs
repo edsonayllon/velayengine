@@ -200,3 +200,90 @@ fn the_wind_keeps_time_only_when_something_sways() {
     s.run_ticks(&mut w, 30);
     assert!((clock(&w) - 0.5).abs() < 1e-3, "still air");
 }
+
+#[test]
+fn every_ease_starts_at_the_start_and_lands_on_the_end() {
+    use velay_sim::Ease::*;
+    for e in [Linear, In, Out, InOut, BackOut, BackIn, BackInOut, Sine, ExpoOut, ElasticOut, BounceOut] {
+        assert!(e.apply(0.0).abs() < 1e-5 && (e.apply(1.0) - 1.0).abs() < 1e-5, "{e:?}");
+        // No jumps on the way.
+        let most = (0..1000).map(|i| (e.apply((i + 1) as f32 / 1000.0) - e.apply(i as f32 / 1000.0)).abs());
+        assert!(most.fold(0.0, f32::max) < 0.03, "{e:?}");
+    }
+    assert!((1..10).any(|i| BackIn.apply(i as f32 / 10.0) < -0.05), "draws back");
+    assert!((1..10).any(|i| ElasticOut.apply(i as f32 / 10.0) > 1.05), "springs past");
+    assert!((0..=100).all(|i| BounceOut.apply(i as f32 / 100.0) <= 1.0 + 1e-5), "never through the floor");
+}
+
+#[test]
+fn a_landing_flattens_what_is_drawn_and_it_springs_back() {
+    let (mut w, mut s) = new_world();
+    spawn(
+        &mut w,
+        json!({"Transform": {}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [60, 60]}}, "Collider": {}}),
+    );
+    let body = spawn(
+        &mut w,
+        json!({"Transform": {"translation": [0, 3, 0]}, "Collider": {"shape": {"type": "sphere", "radius": 0.5}}, "RigidBody": {}}),
+    );
+    let look = spawn(&mut w, json!({"Transform": {"scale": [2, 2, 2]}, "Squash": {}}));
+    w.insert(look, velay_core::Parent { entity: body });
+    let (mut lowest, mut volume) = (f32::MAX, 0.0f32);
+    for _ in 0..240 {
+        s.run_ticks(&mut w, 1);
+        let k = w.get::<Transform>(look).unwrap().scale;
+        lowest = lowest.min(k.y);
+        volume = volume.max((k.x * k.y * k.z - 8.0).abs());
+    }
+    assert!((1.0..1.8).contains(&lowest), "it flattened: {lowest}");
+    assert!(volume < 0.01, "and kept its volume: {volume}");
+    let k = w.get::<Transform>(look).unwrap().scale;
+    assert!((k.y - 2.0).abs() < 0.02, "and is back in shape: {k}");
+    // A kick flattens it standing still.
+    w.view_mut::<velay_sim::Squash>().get_mut(look).unwrap().kick = -0.3;
+    s.run_ticks(&mut w, 1);
+    assert!(w.get::<Transform>(look).unwrap().scale.y < 1.7);
+}
+
+#[test]
+fn the_camera_leads_a_runner_and_ignores_small_moves() {
+    // Runs a target along x at 5 m/s for two seconds, or hops it, and says where the camera is.
+    let end = |settings: Value, path: &dyn Fn(f32) -> [f32; 3]| {
+        let (mut w, mut s) = new_world();
+        let t = spawn(&mut w, json!({"Transform": {}}));
+        w.set_name(t, Some("hero".into())).unwrap();
+        let mut c = json!({"target": "hero", "collide": false, "auto_behind": false, "smoothing": 0});
+        c.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+        let cam = spawn(&mut w, json!({"Transform": {}, "FollowCamera": c}));
+        for i in 0..120 {
+            w.view_mut::<Transform>().get_mut(t).unwrap().translation = path(i as f32 / 60.0).into();
+            s.run_ticks(&mut w, 1);
+        }
+        w.get::<Transform>(cam).unwrap().translation
+    };
+    let run = |t: f32| [t * 5.0, 0.0, 0.0];
+    let ahead = end(json!({"look_ahead": 0.4}), &run).x - end(json!({}), &run).x;
+    assert!((1.8..2.1).contains(&ahead), "2 m of lead: {ahead}");
+    let hop = |t: f32| [0.0, if t > 1.0 { 1.0 } else { 0.0 }, 0.0];
+    let (held, free) = (end(json!({"dead_zone": [0, 1.5]}), &hop).y, end(json!({}), &hop).y);
+    assert!((free - held - 1.0).abs() < 1e-3, "{free} {held}");
+    let trailing = end(json!({"dead_zone": [0.5, 0]}), &run).x - end(json!({}), &run).x;
+    assert!((trailing + 0.5).abs() < 1e-3, "it follows at the zone's edge: {trailing}");
+}
+
+#[test]
+fn the_day_goes_round_and_moves_its_light() {
+    let (mut w, mut s) = new_world();
+    let sun =
+        spawn(&mut w, json!({"Transform": {}, "Light": {}, "TimeOfDay": {"hour": 23.9, "hours_per_second": 1.0}}));
+    s.run_ticks(&mut w, 60);
+    let hour = w.get::<velay_core::TimeOfDay>(sun).unwrap().hour;
+    assert!((hour - 0.9).abs() < 0.01, "past midnight: {hour}");
+    let night = w.get::<velay_core::Light>(sun).unwrap().intensity;
+    w.view_mut::<velay_core::TimeOfDay>().get_mut(sun).unwrap().hour = 12.0;
+    s.run_ticks(&mut w, 1);
+    let noon = w.get::<velay_core::Light>(sun).unwrap().intensity;
+    assert!(noon > night * 3.0, "{noon} {night}");
+    let down = w.get::<Transform>(sun).unwrap().rotation * glam::Vec3::NEG_Z;
+    assert!(down.y < -0.3, "from above at noon: {down}");
+}

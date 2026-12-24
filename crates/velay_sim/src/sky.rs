@@ -33,16 +33,16 @@ pub fn time_of_day(world: &mut World) {
             .collect()
     };
     for (e, day, light) in lit {
-        if world.get::<TimeOfDay>(e).as_deref() != Some(&day) {
+        if world.get::<TimeOfDay>(e) != Some(day) {
             world.insert(e, day);
         }
         let rotation = TimeOfDay::rotation(light.to_light);
-        let mut at = world.get::<Transform>(e).map(|t| *t).unwrap_or_default();
+        let mut at = world.get::<Transform>(e).unwrap_or_default();
         if at.rotation != rotation {
             at.rotation = rotation;
             world.insert(e, at);
         }
-        let Some(mut l) = world.get::<Light>(e).map(|l| (*l).clone()) else { continue };
+        let Some(mut l) = world.get::<Light>(e) else { continue };
         if (l.color, l.intensity) != (light.color.to_array(), light.intensity) {
             (l.color, l.intensity) = (light.color.to_array(), light.intensity);
             world.insert(e, l);

@@ -724,8 +724,8 @@ pub fn run(app: &mut dyn XrApp, opts: XrOptions) -> Result<()> {
             let fov =
                 Fov { left: v.fov.angle_left, right: v.fov.angle_right, up: v.fov.angle_up, down: v.fov.angle_down };
             let mut eye = rig.eye_view(pose, fov, cam.near.max(0.01), cam.far);
-            eye.depth_of_field = cam.focus();
-            eye.exposure = cam.exposure();
+            eye.depth_of_field = cam.depth_of_field;
+            eye.exposure = cam.exposure;
             eyes.push(eye);
         }
         let drawn = if let [left, right] = eyes.as_slice() {

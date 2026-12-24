@@ -70,6 +70,18 @@ pub enum Ease {
     InOut,
     /// Overshoots a little and settles (a card snapping into place).
     BackOut,
+    /// Draws back first, then goes: a wind-up before a throw, a button gathering itself.
+    BackIn,
+    /// Draws back, goes, overshoots and settles.
+    BackInOut,
+    /// A gentler start and end than `in_out`, for things that sway.
+    Sine,
+    /// Leaps out and is almost there at once; the rest is a long glide (panels, camera moves).
+    ExpoOut,
+    /// Springs past and wobbles to rest (a sign on a spring, a collected star).
+    ElasticOut,
+    /// Drops and bounces to rest (a dropped ball, letters falling into a title).
+    BounceOut,
 }
 
 impl Ease {
@@ -90,6 +102,34 @@ impl Ease {
             Ease::BackOut => {
                 let (c1, c3) = (1.70158, 2.70158);
                 1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+            }
+            Ease::BackIn => 1.0 - Ease::BackOut.apply(1.0 - t),
+            Ease::BackInOut => {
+                let half = |t: f32| {
+                    let c = 1.70158 * 1.525;
+                    t * t * ((c + 1.0) * t - c) * 0.5
+                };
+                if t < 0.5 { half(2.0 * t) } else { 1.0 - half(2.0 - 2.0 * t) }
+            }
+            Ease::Sine => 0.5 - 0.5 * (std::f32::consts::PI * t).cos(),
+            Ease::ExpoOut => {
+                // (Shifted so that it starts at 0 and lands on 1 exactly.)
+                (1.0 - (-10.0 * t).exp2()) / (1.0 - (-10.0f32).exp2())
+            }
+            Ease::ElasticOut => {
+                if t == 0.0 || t == 1.0 {
+                    return t;
+                }
+                1.0 + (-10.0 * t).exp2() * ((t * 10.0 - 0.75) * std::f32::consts::TAU / 3.0).sin()
+            }
+            Ease::BounceOut => {
+                let hop = |from: f32, floor: f32| 7.5625 * (t - from / 2.75).powi(2) + floor;
+                match t * 2.75 {
+                    x if x < 1.0 => hop(0.0, 0.0),
+                    x if x < 2.0 => hop(1.5, 0.75),
+                    x if x < 2.5 => hop(2.25, 0.9375),
+                    _ => hop(2.625, 0.984375),
+                }
             }
         }
     }

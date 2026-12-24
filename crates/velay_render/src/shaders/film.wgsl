@@ -119,7 +119,7 @@ fn fs_flare(i: Out) -> @location(0) vec4f {
         c *= film.flare;
     }
     if (film.streak > 0.0) {
-        c += textureSampleLevel(tex_b, samp, i.uv, 0.0).rgb * film.streak_color.rgb * film.streak;
+        c += textureSampleLevel(tex_b, samp, i.uv, 0.0).rgb * film.streak_color.rgb * film.streak * 4.0;
     }
     return vec4f(c, 1.0);
 }
