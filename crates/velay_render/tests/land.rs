@@ -134,12 +134,18 @@ fn a_picture_that_comes_late_is_laid_on_the_ground() {
     r.set_asset_root(dir.clone());
     r.set_watch_files(true);
     let w = world(json!([{"op": "spawn", "name": "land", "components": {"Transform": {},
-        "Terrain": {"size": [40, 40], "seed": 4294967295u32, "hills": [], "paint": [{"color": [1, 1, 1], "texture": "clay.png"}, {"slope_deg": [80, 90]}]}}}]));
+        "Terrain": {"size": [40, 40], "seed": 4294967295u32, "hills": [], "paint": [{"color": [1, 1, 1], "texture": "clay.png"}, {"slope_deg": [80, 90]}]}}},
+        {"op": "spawn", "name": "stone", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "cylinder", "radius": 3, "height": 0.4},
+            "material": {"base_color": [0.4, 0.4, 0.4, 1], "surface": {"into_ground": 5}}}}}]));
     let red = |[r, g, b]: [i32; 3]| r > g + 40 && r > b + 40;
     assert_eq!(count(&draw(&mut r, &gpu, &w), red), 0);
     image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 20, 20, 255])).save(dir.join("clay.png")).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(count(&draw(&mut r, &gpu, &w), red) > 40_000);
+    let late = draw(&mut r, &gpu, &w);
+    assert!(count(&late, red) > 40_000);
+    // And so does what blends into it.
+    let stone = late.get_pixel(160, 160).0.map(i32::from);
+    assert!(red([stone[0], stone[1], stone[2]]), "{stone:?}");
 }
 
 #[test]
@@ -250,7 +256,6 @@ fn built_geometry_gets_its_normals_worked_out() {
     let block = w.find("block").unwrap();
     let mut g = w.get_json(block, "MeshGeometry").unwrap();
     g["smooth_deg"] = json!(120);
-    g["version"] = json!(2);
     w.set_json(block, "MeshGeometry", g).unwrap();
     let round = shades(&w);
     assert!(crisp <= 3 && round > crisp + 3, "{crisp} shades on a flat face, {round} on a round one");

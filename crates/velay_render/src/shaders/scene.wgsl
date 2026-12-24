@@ -90,7 +90,9 @@ struct Frame {
     clouds: vec4f,      // the sky and drift of `cloud_over` (cloud_map.wgsl)
     cloud_drift: vec4f,
     cloud_shade: vec4f, // x how high clouds are, y how dark their shade, z how closed the sky, w lightning
-    rainfall: vec4f,    // x the weather's clock, y how many pools there are
+    // x the weather's clock, y how many pools there are, z where the ground under things that blend into it is
+    // found (`land::Settled`): the first of the matrices of `joints` that tell each instance's (0 = none)
+    rainfall: vec4f,
     // Water: where its middle is and how deep it goes (0 = to the bottom), its x axis on the ground and
     // half its size
     pools: array<vec4f, 8>,
@@ -144,6 +146,15 @@ fn crowd_bucket(p: vec3f) -> u32 {
 @group(1) @binding(4) var emissive_tex: texture_2d<f32>; // sRGB, times the emissive factor
 
 @group(1) @binding(5) var height_tex: texture_2d<f32>;   // bumps (`Surface::relief`), as sRGB
+
+// A point of the ground under a thing (`land::Settled`): its colour, and its height in w.
+fn ground_node(block: u32, k: u32) -> vec4f {
+    var part = joints[block + (k + 2u) / 8u];
+    let pair = part[((k + 2u) / 2u) % 4u];
+    let at = select(pair.xy, pair.zw, k % 2u == 1u);
+    let c = vec3f(floor(at.y / 65536.0), floor(at.y / 256.0) % 256.0, at.y % 256.0) / 255.0;
+    return vec4f(c * c, at.x);
+}
 
 struct VsOut {
     @builtin(position) clip: vec4f,
@@ -1589,6 +1600,7 @@ fn fs_main(i: VsOut) -> Gathered {
     made.dielectric = 0.04;
     made.micro = s2[1].w;
     var under_cover = 0.0;
+    var pooled = 0.0;
     {
         // The point as it lies on the model, so wear and dirt go with it when it moves.
         let away = i.world_pos - vec3f(inst.row0.w, inst.row1.w, inst.row2.w);
@@ -1674,6 +1686,7 @@ fn fs_main(i: VsOut) -> Gathered {
             let bowl = field.r * 0.65 + field.g * 0.35;
             let level = mix(0.4, 0.6, puddles);
             pool = smoothstep(level + 0.02, level - 0.02, bowl) * smoothstep(0.96, 0.995, smooth_n.y);
+            pooled = pool;
         }
         let soaked = max(max(wet, pool), select(0.0, 0.6 * smoothstep(0.0, 0.25, puddles), smooth_n.y > 0.9));
         if (soaked > 0.0) {
@@ -1713,32 +1726,38 @@ fn fs_main(i: VsOut) -> Gathered {
             n = normalize(mix(n, smooth_n, under_cover * 0.8));
             made.coat *= 1.0 - under_cover;
         }
-        if (s2[3].y > 0.0) {
-            // What it stands on creeps up it (`land::Settled`): three heights by three, and a colour at each corner.
-            var ground = joints[u32(s2[3].z)];
-            var colors = joints[u32(s2[3].z) + 1u];
-            let q = clamp((i.world_pos.xz - ground[0].xy) * ground[0].z, vec2f(0.0), vec2f(1.9999));
-            let cell = floor(q);
-            let f = q - cell;
-            let k = u32(cell.y) * 3u + u32(cell.x) + 4u;
-            let a = ground[k / 4u][k % 4u];
-            let b = ground[(k + 1u) / 4u][(k + 1u) % 4u];
-            let c = ground[(k + 3u) / 4u][(k + 3u) % 4u];
-            let d = ground[(k + 4u) / 4u][(k + 4u) % 4u];
-            let above = i.world_pos.y - mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-            let slope = vec2f(mix(b - a, d - c, f.y), mix(c - a, d - b, f.x)) * ground[0].z;
-            let rag = textureSampleLevel(vein_noise, vein_sampler, i.world_pos * 0.7, 0.0).r * 0.6
-                + textureSampleLevel(vein_noise, vein_sampler, i.world_pos * 2.9, 0.0).g * 0.4;
-            // (More of it on what leans back than on what stands upright.)
-            let share = s2[3].w * (1.0 - smoothstep(0.1, 1.0,
-                above / (s2[3].y * (0.75 + 0.5 * max(smooth_n.y, 0.0))) + (rag - 0.5) * 1.6));
-            let earth = mix(mix(colors[0].rgb, colors[1].rgb, q.x * 0.5), mix(colors[2].rgb, colors[3].rgb, q.x * 0.5), q.y * 0.5);
-            base = mix(base, earth * (0.8 + 0.4 * rag), share);
-            rough = mix(rough, 0.95, share);
-            metallic *= 1.0 - share;
-            n = normalize(mix(n, normalize(vec3f(-slope.x, 1.0, -slope.y)), share * 0.75));
-            made.coat *= 1.0 - share;
-            under_cover = max(under_cover, share);
+        if (s2[3].y > 0.0 && frame.rainfall.z > 0.0) {
+            // What it stands on creeps up it (`land::Settled`), where there is something under it.
+            let table = u32(frame.rainfall.z);
+            var row = joints[table + i.inst / 16u];
+            let lies = table + u32(row[(i.inst / 4u) % 4u][i.inst % 4u]);
+            if (lies > table) {
+                var first = joints[lies];
+                let head = first[0];
+                let nodes = u32(head.w);
+                let q = clamp((i.world_pos.xz - head.xy) * head.z, vec2f(0.0), vec2f(f32(nodes) - 1.001));
+                let cell = floor(q);
+                let f = q - cell;
+                let k = u32(cell.y) * nodes + u32(cell.x);
+                let a = ground_node(lies, k);
+                let b = ground_node(lies, k + 1u);
+                let c = ground_node(lies, k + nodes);
+                let d = ground_node(lies, k + nodes + 1u);
+                let above = i.world_pos.y - mix(mix(a.w, b.w, f.x), mix(c.w, d.w, f.x), f.y);
+                let slope = vec2f(mix(b.w - a.w, d.w - c.w, f.y), mix(c.w - a.w, d.w - b.w, f.x)) * head.z;
+                let rag = textureSampleLevel(vein_noise, vein_sampler, i.world_pos * 0.7, 0.0).r * 0.6
+                    + textureSampleLevel(vein_noise, vein_sampler, i.world_pos * 2.9, 0.0).g * 0.4;
+                // (More of it on what leans back than on what stands upright.)
+                let share = fract(head.w) * 2.0 * (1.0 - smoothstep(0.1, 1.0,
+                    above / (s2[3].y * (0.75 + 0.5 * max(smooth_n.y, 0.0))) + (rag - 0.5) * 1.6));
+                let earth = mix(mix(a.rgb, b.rgb, f.x), mix(c.rgb, d.rgb, f.x), f.y);
+                base = mix(base, earth * (0.8 + 0.4 * rag), share);
+                rough = mix(rough, 0.95, share);
+                metallic *= 1.0 - share;
+                n = normalize(mix(n, normalize(vec3f(-slope.x, 1.0, -slope.y)), share * 0.75));
+                made.coat *= 1.0 - share;
+                under_cover = max(under_cover, share);
+            }
         }
         made.coat *= s0[0].x;
         let bare = 1.0 - max(under_cover, pool);
@@ -1802,6 +1821,9 @@ fn fs_main(i: VsOut) -> Gathered {
                 rough = mix(rough, 0.03, pool);
                 metallic *= 1.0 - pool;
                 base *= mix(1.0, 0.65, pool);
+                // <if surface>
+                pooled = max(pooled, pool);
+                // </if surface>
             }
             if (frame.weather.z > 0.0 && flat_n.y > 0.9) {
                 let near = 1.0 - smoothstep(8.0, 25.0, distance(i.world_pos, frame.camera_pos.xyz));
@@ -2027,18 +2049,23 @@ fn fs_main(i: VsOut) -> Gathered {
     spec_amb = room.rgb * own_share + spec_amb * room.w;
     // </if mirrors>
     // <if surface>
+    var mouth = 1.0;
     if (made.micro > 0.0) {
         // What a polished hollow mirrors comes from one way: out through its mouth where it is looked straight
         // into, off its own wall where it is seen from the side (Lagarde and de Rousiers' fit). `occlusion` itself
         // follows below.
         let way_out = clamp(pow(nv + occlusion, exp2(-16.0 * rough * rough - 1.0)) - 1.0 + occlusion, 0.0, 1.0);
-        spec_amb *= mix(1.0, way_out / max(occlusion, 1e-3), made.micro);
+        // (Of what a cover or water has filled there is nothing to block it.)
+        mouth = mix(1.0, way_out / max(occlusion, 1e-3), made.micro * (1.0 - max(under_cover, pooled)));
+        spec_amb *= mouth;
     }
     // </if surface>
     // <if gather>
     var g = Gathered(vec4f(r, rough), vec4f(fr * occlusion * traced.y, 1.0), vec4f(spec_amb, 1.0));
     // <if surface>
-    g.weight = vec4f(fr * made.keep * mix(occlusion, 1.0, under_cover * 0.7) * traced.y, 1.0);
+    // (What a ray finds comes through the same mouth as what it takes the place of.)
+    g.env = vec4f(spec_amb / max(mouth, 1e-3), 1.0);
+    g.weight = vec4f(fr * made.keep * mouth * mix(occlusion, 1.0, under_cover * 0.7) * traced.y, 1.0);
     if (made.coat > 0.5) {
         // Under varnish, the varnish's own reflection is the sharp one.
         let cv = clamp(dot(made.coat_n, v), 1e-4, 1.0);

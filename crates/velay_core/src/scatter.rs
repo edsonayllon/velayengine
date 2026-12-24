@@ -60,7 +60,7 @@ pub struct Scatter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<[f32; 2]>,
     /// Only where these covers of the terrain lie, by their places in its `paint` from 0 (with none given: 0
-    /// grass, 1 earth, 2 rock), and as thickly as the cover does. Flowers in the meadow, ferns on the wood's floor,
+    /// grass, 1 drier patches of it, 2 the earth of steep slopes, 3 the rock of steeper ones), and as thickly as the cover does. Flowers in the meadow, ferns on the wood's floor,
     /// pebbles on the shore: paint the land, or change how it is painted, and what grows there follows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub on_paint: Vec<u32>,
@@ -161,7 +161,7 @@ type Key = (
     Option<(Line, Mat4)>,
     Vec<(u64, f32)>,
     Vec<(Same<Laid>, Mat4, f32)>,
-    Vec<(Near, Same<Vec<Mat4>>, Mat4)>,
+    Vec<(Near, Option<(Same<Vec<Mat4>>, Mat4)>)>,
 );
 
 /// Where each of the things entity `e` scatters stands, in `e`'s own space, or `None` where it has
@@ -206,9 +206,10 @@ fn set_out_in(world: &World, e: EntityId, asking: &mut Vec<EntityId>) -> Option<
     let near = (s.near.iter())
         .map(|n| {
             let other = world.find(&n.scatter).filter(|o| !asking.contains(o));
-            let theirs = other.and_then(|o| Some((set_out_in(world, o, asking)?, here.inverse() * place_of(world, o))));
-            let (places, into) = theirs.unwrap_or_default();
-            (n.clone(), Same(places), into)
+            // (Nothing, where there is no such scatter: something new each time would never be the same again.)
+            let theirs =
+                other.and_then(|o| Some((Same(set_out_in(world, o, asking)?), here.inverse() * place_of(world, o))));
+            (n.clone(), theirs)
         })
         .collect();
     asking.pop();
@@ -254,11 +255,10 @@ fn beside(line: &[Vec3], q: Vec3, far: f32) -> bool {
 
 fn set_out((s, under, line, roads, others, near): &Key) -> Vec<Mat4> {
     let near: Vec<([f32; 2], About)> = (near.iter())
-        .map(|(n, places, into)| {
+        .map(|(n, theirs)| {
             let [from, to] = n.metres.map(|m| if m.is_finite() { m.max(0.0) } else { 0.0 });
-            let on_ground = |m: &Mat4| into.transform_point3(m.w_axis.truncate());
-            let points = places.0.iter().map(on_ground).map(|p| Vec2::new(p.x, p.z));
-            ([from, to], About::new(points, from.max(to)))
+            let places = theirs.iter().flat_map(|(places, into)| places.0.iter().map(|m| *into * m.w_axis));
+            ([from, to], About::new(places.map(|p| Vec2::new(p.x, p.z)), from.max(to)))
         })
         .collect();
     let mut shares = Vec::new();
@@ -353,8 +353,10 @@ fn set_out((s, under, line, roads, others, near): &Key) -> Vec<Mat4> {
     let square = |p: Vec2| ((p.x / spacing).floor() as i32, (p.y / spacing).floor() as i32);
     // Where there is less room than that it gives up rather than looking for ever.
     let choosy = spacing > 0.0 || s.clumps > 0.0 || !s.on_paint.is_empty() || !near.is_empty();
-    for _ in 0..most * if choosy { 30 } else { 2 } {
-        if out.len() >= most {
+    // And at once where next to nothing suits it: a cover nobody has painted yet, a wood that isn't there.
+    let picky = !s.on_paint.is_empty() || !near.is_empty();
+    for tried in 0..most * if choosy { 30 } else { 2 } {
+        if out.len() >= most || picky && tried >= 50_000 && out.len() < 5 {
             break;
         }
         let u = Vec2::new(chance.between(-1.0, 1.0), chance.between(-1.0, 1.0));
@@ -504,6 +506,30 @@ mod tests {
         assert!(on(1, &mut w) < 12.0 && on(0, &mut w) > 25.0);
         let none = at(Scatter { count: 50, on_paint: vec![7], ..Default::default() }, &mut w);
         assert!(none.is_empty(), "there is no such cover");
+        // One that nobody has painted yet isn't looked for till the end of days.
+        let bare = Paint { by_hand: true, ..Default::default() };
+        w.insert(t, Terrain { size: [100.0; 2], paint: vec![Paint::default(), bare], ..Default::default() });
+        let start = std::time::Instant::now();
+        assert!(at(Scatter { count: 200_000, on_paint: vec![1], ..Default::default() }, &mut w).is_empty());
+        assert!(start.elapsed().as_secs_f32() < 5.0, "{:?}", start.elapsed());
+        // The covers a terrain has when it names none are those the docs of `on_paint` list.
+        let up = [24.0, 34.0].map(f32::to_radians).map(f32::cos);
+        w.insert(
+            t,
+            Terrain {
+                size: [100.0; 2],
+                hills: vec![Hills { height: 40.0, breadth: 60.0, ..Default::default() }],
+                ..Default::default()
+            },
+        );
+        let g = ground(&w, t).unwrap();
+        let steepness = |i: u32, w: &mut World| {
+            let p = at(Scatter { count: 200, area: [90.0; 2], on_paint: vec![i], ..Default::default() }, w);
+            assert!(p.len() > 20, "{} on cover {i}", p.len());
+            p.iter().map(|p| g.normal(p.x, p.z).y).sum::<f32>() / p.len() as f32
+        };
+        let [grass, dry, earth, rock] = [0, 1, 2, 3].map(|i| steepness(i, &mut w));
+        assert!(grass > up[0] && dry > up[0] && earth < up[0] && rock < up[1], "{grass} {dry} {earth} {rock}");
     }
 
     #[test]
@@ -526,6 +552,10 @@ mod tests {
         let off = at(by([4.0, 0.0], "wood"), &mut w);
         assert!(off.len() > 150 && off.iter().all(|p| nearest(p) >= 3.999));
         assert!(at(by([0.0, 3.0], "nobody"), &mut w).is_empty());
+        // One that waits for something that isn't there is worked out once, like any other.
+        let lone = w.spawn();
+        w.insert(lone, by([3.0, 0.0], "nobody"));
+        assert!(Arc::ptr_eq(&scattered(&w, lone).unwrap(), &scattered(&w, lone).unwrap()));
         // Two that wait on each other come to an end.
         let moss = w.spawn();
         w.set_name(moss, Some("moss".into())).unwrap();
