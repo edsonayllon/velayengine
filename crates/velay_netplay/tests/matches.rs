@@ -471,3 +471,34 @@ fn a_player_keeps_their_own_buttons_in_a_match() {
     assert!(highest[0] < 0.2 && highest[1] > 0.4, "{highest:?}");
     assert!(room.machines.iter().all(|m| m.net.status().repairs == 0));
 }
+
+#[test]
+fn guards_who_think_for_themselves_stay_in_step() {
+    let mut w = arena(GAME, 2);
+    let guard = |name: &str, x: f32| {
+        json!({"op": "spawn", "name": name, "components": {
+            "Transform": {"translation": [x, 0.1, -12]}, "CharacterController": {}, "NavAgent": {},
+            "Senses": {"notices": ["p0", "p1"], "sight": 25.0},
+            "Brain": {"tree": {"selector": [
+                {"sequence": ["sees", {"move_to": {"within": 1.2, "speed": 4.5}}]},
+                {"sequence": ["knows", {"move_to": {"to": "$last_seen"}}]},
+                {"patrol": {"points": [[-8, 0, -12], [8, 0, 6]], "wait": 0.3}}]}}}})
+    };
+    let ops: Vec<Op> =
+        [guard("guard", -4.0), guard("other", 6.0)].into_iter().map(|o| serde_json::from_value(o).unwrap()).collect();
+    velay_core::ops::apply_batch(&mut w, &ops).unwrap();
+    let mut alone = w.save_state();
+    velay_std::schedule().run_ticks(&mut alone, 120);
+    assert!((at(&alone, "guard") - at(&w, "guard")).length() > 2.0, "it walks");
+    assert!(!alone.view::<velay_ai::Awareness>().values().iter().all(|a| *a == Default::default()), "it notices");
+    let network = Weather { latency_ms: 70.0, jitter_ms: 30.0, loss: 5.0, twice: 1.0 };
+    let r = velay_netplay::trial::run(
+        GAME,
+        &w,
+        &velay_netplay::trial::Trial { players: 2, ticks: 900, network, ..Default::default() },
+        velay_netplay::trial::wander(4),
+    )
+    .unwrap();
+    assert!(r.in_sync && r.stopped.is_none(), "{r:#?}");
+    assert!(r.checks > 60 && r.players.iter().all(|p| p.rollback.rollbacks > 50), "{r:#?}");
+}

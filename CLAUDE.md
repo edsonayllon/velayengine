@@ -56,7 +56,8 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
 | `velay_netplay` | multiplayer: prediction and rollback, the UDP session, `velay netplay` trials (`docs/multiplayer.md`) |
 | `velay_forge` | asset creation: procedural modeling, humanoid, provider adapters, content cache |
 | `velay_assets` | GLB → `MeshData` loading without a GPU (mesh colliders, tools) |
-| `velay_std` | the standard game (sim + forge animation + locomotion) used by `velay` and exported players |
+| `velay_ai` | character AI: navigation mesh and paths, crowds, senses, behavior trees, `ai.map` |
+| `velay_std` | the standard game (sim + AI + forge animation + locomotion) used by `velay` and exported players |
 | `velay_server` | `Engine` (JSON methods), project files, TCP server and `Client` |
 | `velay_mcp` | MCP stdio adapter: tool list → `Engine` methods |
 | `velay_xr` | OpenXR / visionOS |

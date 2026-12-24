@@ -17,5 +17,6 @@ miniz_oxide = "0.9"
 web-time = "1"
 
 [dev-dependencies]
+velay_ai.workspace = true
 velay_std.workspace = true
 web-time = "1"

@@ -6163,6 +6163,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "velay_ai"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "glam 0.34.2",
+ "image",
+ "rustc-hash 2.1.3",
+ "schemars",
+ "serde",
+ "serde_json",
+ "velay_core",
+ "velay_sim",
+]
+
+[[package]]
 name = "velay_assets"
 version = "0.1.0"
 dependencies = [
@@ -6291,6 +6307,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "serde",
  "serde_json",
+ "velay_ai",
  "velay_core",
  "velay_sim",
  "velay_std",
@@ -6348,6 +6365,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "velay_ai",
  "velay_assets",
  "velay_core",
  "velay_forge",
@@ -6384,6 +6402,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "velay_ai",
  "velay_core",
  "velay_forge",
  "velay_sim",

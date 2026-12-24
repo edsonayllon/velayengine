@@ -30,6 +30,7 @@ velay_xr = { path = "crates/velay_xr" }
 velay_export = { path = "crates/velay_export" }
 velay_platform = { path = "crates/velay_platform" }
 velay = { path = "crates/velay" }
+velay_ai = { path = "crates/velay_ai" }
 velay_std = { path = "crates/velay_std" }
 velay_assets = { path = "crates/velay_assets" }
 velay_ui = { path = "crates/velay_ui" }

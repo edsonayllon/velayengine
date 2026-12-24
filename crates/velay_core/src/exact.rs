@@ -16,6 +16,11 @@ pub fn cos(x: f32) -> f32 {
     libm::cosf(x)
 }
 
+/// The tangent of `x` radians.
+pub fn tan(x: f32) -> f32 {
+    libm::tanf(x)
+}
+
 /// The angle of the direction `(x, y)`, in radians.
 pub fn atan2(y: f32, x: f32) -> f32 {
     libm::atan2f(y, x)
