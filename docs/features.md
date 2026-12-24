@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 149 |
+| **New** | Just added | 153 |
 | Partly | Some of it works; the note says what doesn't | 25 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 54 |
+| Not yet | Not built | 50 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -18,19 +18,19 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| Global Illumination (GI) | Partly | Baked, by light probes; what is on the screen also throws light as it moves (`Environment.near_light`) |
-| Real-time GI | Not yet |  |
+| Global Illumination (GI) | **New** | `Environment.live_light` as the game runs, `LightProbes` baked; close up `near_light` |
+| Real-time GI | **New** | `Environment.live_light {reach, spacing}`: sun, lamps, sky and glowing surfaces, whatever moves |
 | Baked GI | Yes | `LightProbes`, then `light.bake` |
 | Lightmaps | Not yet | Probes light still and moving things alike, more coarsely than a lightmap would |
 | Light Probes | Yes | `LightProbes` |
 | Irradiance Volumes | Yes | `LightProbes {size, spacing}` is one |
-| DDGI (Dynamic Diffuse Global Illumination) | Not yet |  |
+| DDGI (Dynamic Diffuse Global Illumination) | **New** | `live_light` keeps such a grid of probes about the camera, a quarter of their rays traced each frame, through blocks and not with ray tracing hardware |
 | Radiance Cache | Not yet |  |
 | Surfel GI | Not yet |  |
-| Voxel GI (VXGI) | Not yet |  |
+| Voxel GI (VXGI) | **New** | `live_light` draws the scene into blocks and lights them; rays walk them one by one, no cones |
 | Screen-Space GI (SSGI) | **New** | `Environment.near_light {bounce}`: one bounce, from what the picture shows |
-| Lumen-style Hybrid GI | Not yet |  |
-| Multi-Bounce Indirect Light | Yes | `light.bake` |
+| Lumen-style Hybrid GI | Partly | `live_light` for the room, `near_light` for what is close up, `screen_reflections`; no light on rough reflections from off the screen |
+| Multi-Bounce Indirect Light | Yes | `light.bake`; `live_light` adds a bounce each time round |
 | Color Bleeding | Yes | `light.bake` |
 | Sky Light | Yes | The sky lights everything on its own |
 | Skylight Occlusion | Yes | From the probes, and close up from ambient occlusion |
@@ -56,7 +56,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Many-Light Sampling | Not yet |  |
 | ReSTIR | Not yet |  |
 | MegaLights-style Stochastic Lighting | Not yet |  |
-| Light Leaking Prevention | Partly | Probes inside walls are left out |
+| Light Leaking Prevention | Partly | Probes inside walls are left out, and `live_light` reads none it cannot see; walls far thinner than `spacing` / 8 may still let a trace by |
 | Physically Based Light Units (Lux, Lumens, Candela) | **New** | `Light.unit` |
 | Kelvin Color Temperature | **New** | `Light.kelvin` |
 | Time-of-Day Lighting | **New** | `TimeOfDay` |

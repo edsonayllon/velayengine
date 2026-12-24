@@ -16,6 +16,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
+use std::hash::Hasher as _;
 use std::sync::OnceLock;
 use velay_core::mesh::MeshData;
 use velay_core::{
@@ -738,6 +739,13 @@ fn tiles_of(surface: Option<&velay_core::Surface>) -> f32 {
 /// How far off ground mist is walked to, in metres.
 const MIST_REACH: f32 = 160.0;
 
+/// A fingerprint of some bytes.
+fn print_of(bytes: &[u8]) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(bytes);
+    h.finish()
+}
+
 /// Appends a value's bytes to a still frame's key.
 fn put<T: bytemuck::NoUninit>(key: &mut Vec<u8>, v: &T) {
     key.extend_from_slice(bytemuck::bytes_of(v));
@@ -1126,6 +1134,11 @@ pub struct Renderer {
     glass: Option<crate::glass::GlassPass>,
     /// Made when a world first asks for it (`Environment::hide_covered`), where the GPU can do it.
     covered: Option<crate::cull::CullPass>,
+    /// Light worked out as the game runs (`Environment::live_light`), made when a world first asks for it;
+    /// whether the GPU can do it, and whether this frame is lit by it.
+    live: Option<crate::live::LivePass>,
+    live_works: bool,
+    lively: bool,
     cull_works: bool,
     /// The last frame used it.
     hid: bool,
@@ -1598,6 +1611,9 @@ impl Renderer {
             glass: None,
             covered: None,
             cull_works: crate::cull::CullPass::works(gpu),
+            live: None,
+            live_works: crate::live::LivePass::works(gpu),
+            lively: false,
             hid: false,
             glass_layout,
             fog: None,
@@ -3249,6 +3265,7 @@ impl Renderer {
         // Toward the sun of a `TimeOfDay`, which isn't the world's light once it has set, and how
         // strong its moon is.
         let mut sky_sun: Option<(Vec3, f32)> = None;
+        let mut lamps_print = 0u64;
         // The water in the world, where each stands, and its current's picture among the masks.
         let mut waters: Vec<(velay_core::WaterBody, Mat4, f32)> = Vec::new();
         {
@@ -3388,6 +3405,10 @@ impl Renderer {
                 self.still.forget();
             }
             self.lights_skipped = keep_brightest(&mut lamps, MAX_LIGHTS + crowd::MOST) as u32;
+            // (In whatever order they matter from here.)
+            for (_, (lamp, ..)) in &lamps {
+                lamps_print = lamps_print.wrapping_add(print_of(bytemuck::bytes_of(lamp)));
+            }
             // The rest of a street's lamps, which cast no shadows, are found by where a point is.
             let rest = split_brightest(&mut lamps, MAX_LIGHTS);
             crowded = !rest.is_empty();
@@ -3770,6 +3791,89 @@ impl Renderer {
             && self.splats.is_empty();
         self.direct = direct;
         let out = direct.then_some(format);
+        // ----- light that goes about the scene -----
+        let lively = env.live_light.filter(|l| {
+            l.intensity > 0.0
+                && self.live_works
+                && self.debug == DebugView::Lit
+                && !passthrough
+                && scene_lo.x.is_finite()
+        });
+        if self.lively != lively.is_some() {
+            self.lively = lively.is_some();
+            self.frame_bg = None;
+        }
+        // What is drawn into its blocks this frame.
+        let mut live_draws: (Vec<u32>, Vec<Draw>) = Default::default();
+        if let Some(l) = &lively {
+            let live = self.live.get_or_insert_with(|| crate::live::LivePass::new(device, &self.res.material_layout));
+            // (The second eye is lit as the first is.)
+            if !second_eye {
+                let s = &self.scratch;
+                let mut shape = rustc_hash::FxHasher::default();
+                for v in [self.res.model_epoch, self.res.content_epoch, self.res.morph_generation] {
+                    shape.write_u64(v);
+                }
+                for i in &s.instances {
+                    // (Which lamps reach it goes by the order they matter in from here.)
+                    let mut i = *i;
+                    i.veins_shape[2] = 0.0;
+                    shape.write(bytemuck::bytes_of(&i));
+                }
+                shape.write(bytemuck::cast_slice(&s.joints));
+                let mut lights = rustc_hash::FxHasher::default();
+                lights.write_u64(lamps_print);
+                let c = |v: [f32; 4]| [v[0], v[1], v[2]];
+                let f = &frame;
+                for v in [f.sky_zenith, f.ambient, f.sky_band, f.sun_dir, f.sun_cookie, f.sky_image] {
+                    lights.write(bytemuck::bytes_of(&v));
+                }
+                for v in [c(f.sky_horizon), c(f.ground), c(f.sun_color), [f.sky_params[0], l.intensity, 0.0]] {
+                    lights.write(bytemuck::bytes_of(&v));
+                }
+                lights.write(bytemuck::cast_slice(&f.sky_sh));
+                let (eye, forward) =
+                    self.stereo.as_ref().map_or((view.eye, fwd), |st| (st.cover.eye, st.cover.rotation * Vec3::NEG_Z));
+                let made = live.plan(
+                    device,
+                    l,
+                    (eye, forward),
+                    (scene_lo, scene_hi),
+                    shape.finish(),
+                    lights.finish(),
+                    self.capturing,
+                );
+                if made {
+                    self.frame_bg = None;
+                }
+                if let Some((lo, hi)) = live.draws() {
+                    let (list, draws) = &mut live_draws;
+                    for (k, b) in s.buckets.iter().enumerate() {
+                        if b.glass || b.panel || b.laid > 0 {
+                            continue;
+                        }
+                        let first = list.len() as u32;
+                        list.extend(b.items.iter().filter(|&&i| {
+                            let at = s.spheres[i as usize];
+                            let c = at.truncate();
+                            c.clamp(lo, hi).distance_squared(c) <= at.w * at.w
+                        }));
+                        let count = list.len() as u32 - first;
+                        if count > 0 {
+                            draws.push(Draw { bucket: k as u32, first, count, clipped: false });
+                        }
+                    }
+                }
+            }
+            if let Some(lies) = live.lies {
+                frame.probe_min = lies.min.extend(l.intensity).into();
+                // (Less than none tells the shaders whose light it is.)
+                frame.probe_size = lies.size.extend(-lies.gap).into();
+                if let Some((mf, _)) = &mut mirror_frame {
+                    (mf.probe_min, mf.probe_size) = (frame.probe_min, frame.probe_size);
+                }
+            }
+        }
         // The shader variant each bucket is drawn with, made now if this is its first frame.
         let mut unmade: Vec<LeanKey> = Vec::new();
         let lights = &frame.lights[..frame.counts[0] as usize];
@@ -3833,6 +3937,13 @@ impl Renderer {
             };
             let pass = self.near.insert(pass);
             pass.prepare(device, near_parts, &self.frame_layout, |own| water_shader(&self.kit, near_parts, own));
+        }
+        // (Its sun and lamps find their own way through the blocks.)
+        let live_parts = near_parts & !(LeanKey::AREA | LeanKey::LAMP_SHADOWS | LeanKey::WEATHER) | LeanKey::PROBES;
+        if lively.is_some()
+            && let Some(live) = &mut self.live
+        {
+            live.prepare(device, live_parts, &self.air_layout, |own| water_shader(&self.kit, live_parts, own));
         }
         // The same, for the air between.
         if air.is_some() {
@@ -3911,7 +4022,8 @@ impl Renderer {
         let mut hides = env.hide_covered && self.cull_works && !self.scratch.pass_indices[0].is_empty();
         // (What of the camera's list the GPU finds can be seen goes after all the lists.)
         let listed: usize = self.scratch.pass_indices.iter().map(Vec::len).sum();
-        let index_total = listed + if hides { self.scratch.pass_indices[0].len() } else { 0 };
+        let live_from = listed + if hides { self.scratch.pass_indices[0].len() } else { 0 };
+        let index_total = live_from + live_draws.0.len();
         // The ray-traced scene: this frame's casters (none when nothing traces), built once per
         // frame; a stereo frame's second eye reuses the first's.
         let mut build_tlas = false;
@@ -3959,6 +4071,7 @@ impl Renderer {
             upload(&mut enc, &self.index_buf.buf, offset, bytemuck::cast_slice(list));
             offset += (list.len() * 4) as u64;
         }
+        upload(&mut enc, &self.index_buf.buf, live_from as u64 * 4, bytemuck::cast_slice(&live_draws.0));
         upload(&mut enc, &self.joint_buf.buf, 0, bytemuck::cast_slice(&s.joints));
         self.belt.finish();
         gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame));
@@ -4043,6 +4156,7 @@ impl Renderer {
                 put(k, a);
             }
             put(k, &self.probes.epoch);
+            put(k, &self.live.as_ref().filter(|_| self.lively).map_or(0, |l| l.epoch));
             put(k, &self.mirrors.epoch);
             put(k, &trace_size.unwrap_or((0, 0)).0);
             put(k, &trace_size.unwrap_or((0, 0)).1);
@@ -4260,6 +4374,29 @@ impl Renderer {
                 draw_bucket(&mut pass, res.model(b.model), b, pass_base[list] + d.first, d.count);
                 stats.shadow_draw_calls += 1;
             }
+        }
+
+        // ----- light that goes about the scene -----
+        if lively.is_some()
+            && !second_eye
+            && let (Some(live), Some(air)) = (&mut self.live, &self.air_bg)
+        {
+            let scene = [&self.instance_buf.buf, &self.index_buf.buf, &self.joint_buf.buf, &res.morph_buf];
+            live.run(device, &gpu.queue, &mut enc, live_parts, air, scene, &self.timer, |pass, pipes| {
+                let (mut skinned, mut maps) = (None, None);
+                for d in &live_draws.1 {
+                    let b = &s.buckets[d.bucket as usize];
+                    if skinned != Some(b.skinned) {
+                        pass.set_pipeline(&pipes[b.skinned as usize]);
+                        skinned = Some(b.skinned);
+                    }
+                    if maps != Some(b.set) {
+                        pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
+                        maps = Some(b.set);
+                    }
+                    draw_bucket(pass, res.model(b.model), b, live_from as u32 + d.first, d.count);
+                }
+            });
         }
 
         // ----- what stands behind something else -----
@@ -5444,7 +5581,8 @@ impl Renderer {
                 binding: 14,
                 resource: wgpu::BindingResource::TextureView(&self.lamp_maps.array),
             });
-            for (i, view) in self.probes.views.iter().enumerate() {
+            let live = self.live.as_ref().filter(|_| self.lively).and_then(|l| l.views());
+            for (i, view) in live.unwrap_or(&self.probes.views).iter().enumerate() {
                 entries.push(wgpu::BindGroupEntry {
                     binding: 15 + i as u32,
                     resource: wgpu::BindingResource::TextureView(view),
@@ -5476,7 +5614,7 @@ impl Renderer {
                 layout: &self.frame_layout,
                 entries: &entries,
             });
-            entries.retain(|e| self.fog.is_some() && AIR_BINDINGS.contains(&e.binding));
+            entries.retain(|e| (self.fog.is_some() || self.lively) && AIR_BINDINGS.contains(&e.binding));
             let air = (!entries.is_empty()).then(|| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("frame, for the air"),
