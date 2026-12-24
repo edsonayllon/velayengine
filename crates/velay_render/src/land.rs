@@ -653,7 +653,7 @@ mod tests {
         let g = velay_core::ground(&w, t).unwrap();
         let mut s = Settled::default();
         s.begin();
-        let mut under = |s: &mut Settled, at: Vec4| s.under(&w, std::path::PathBuf::new, (wall, 0), at, 0.5);
+        let under = |s: &mut Settled, at: Vec4| s.under(&w, std::path::PathBuf::new, (wall, 0), at, 0.5);
         let first = under(&mut s, Vec4::new(-4.0, 6.0, 2.0, 12.0));
         assert_eq!((first, under(&mut s, Vec4::new(90.0, 6.0, 2.0, 12.0))), (1, 0), "past the edge there is none");
         let flat: &[[f32; 2]] = bytemuck::cast_slice(&s.blocks);
