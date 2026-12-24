@@ -243,31 +243,49 @@ impl Paragraph {
         let mut para = Paragraph { text, chars, rtl, mixed: has_rtl, pieces: Vec::new() };
         let mut start = 0;
         let ends: Vec<usize> = segmenter(fonts.language()).segment_str(&para.text).filter(|e| *e > 0).collect();
+        let directions = if has_rtl { para.directions().levels } else { Vec::new() };
         for end in ends {
-            let width = para.set(fonts, start..end, 1.0).width;
+            let width = para.measure(fonts, start..end, &directions);
             let inked = trimmed(&para.text, start..end);
-            let ink = if inked.end == end { width } else { para.set(fonts, inked, 1.0).width };
+            let ink = if inked.end == end { width } else { para.measure(fonts, inked, &directions) };
             para.pieces.push(Piece { range: start..end, width, ink });
             start = end;
         }
         para
     }
 
+    /// Which way each stretch of it runs. This reads the whole paragraph: ask once, not for each
+    /// place a line may break (in Chinese, each character).
+    fn directions(&self) -> ParagraphBidiInfo<'_> {
+        ParagraphBidiInfo::new(&self.text, Some(if self.rtl { Level::rtl() } else { Level::ltr() }))
+    }
+
+    /// How wide `range` is at one em, given the level of each byte of the paragraph (none when
+    /// all of it runs left to right). The order its stretches are drawn in makes no difference.
+    fn measure(&self, fonts: &Fonts, range: Range<usize>, levels: &[Level]) -> f32 {
+        let mut runs: Vec<(Range<usize>, bool)> = Vec::new();
+        for at in range {
+            let rtl = levels.get(at).is_some_and(Level::is_rtl);
+            match runs.last_mut() {
+                Some((r, was)) if *was == rtl => r.end = at + 1,
+                _ => runs.push((at..at + 1, rtl)),
+            }
+        }
+        self.lay(fonts, runs, 1.0).width
+    }
+
     /// The glyphs of `range` at `px` pixels an em, from left to right on the screen.
     fn set(&self, fonts: &Fonts, range: Range<usize>, px: f32) -> Line {
-        let mut line = Line { glyphs: Vec::new(), width: 0.0 };
-        if range.is_empty() {
-            return line;
+        if range.is_empty() || !self.mixed {
+            return self.lay(fonts, vec![(range, false)], px);
         }
-        // Working out directions reads the whole paragraph, and this is asked for each place a line
-        // may break: in Chinese, each character. Only text that mixes them pays for it.
-        let runs: Vec<(Range<usize>, bool)> = if self.mixed {
-            let base = if self.rtl { Level::rtl() } else { Level::ltr() };
-            let (levels, runs) = ParagraphBidiInfo::new(&self.text, Some(base)).visual_runs(range);
-            runs.into_iter().map(|r| (r.clone(), levels[r.start].is_rtl())).collect()
-        } else {
-            vec![(range, false)]
-        };
+        let (levels, runs) = self.directions().visual_runs(range);
+        self.lay(fonts, runs.into_iter().map(|r| (r.clone(), levels[r.start].is_rtl())).collect(), px)
+    }
+
+    /// Sets stretches one after another, each with whether it runs right to left.
+    fn lay(&self, fonts: &Fonts, runs: Vec<(Range<usize>, bool)>, px: f32) -> Line {
+        let mut line = Line { glyphs: Vec::new(), width: 0.0 };
         for (run, rtl) in runs {
             // The run's stretches of one font and script, in reading order.
             let from = self.chars.partition_point(|c| c.at < run.start);

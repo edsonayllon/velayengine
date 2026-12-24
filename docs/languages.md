@@ -92,7 +92,7 @@ belong, and Chinese, Japanese and Thai lines break without spaces. What isn't do
 
 - `missing`, `extra`: keys the translation lacks, or that only it has;
 - `wrong`: a message that can't be read, that drops a `{value}`, or that lacks a plural the
-  language needs (Polish has `few` and `many`);
+  language needs for a count up to 200 (Polish has `few` and `many`);
 - `no_font_for`: characters that would draw as boxes, and which font to add;
 - `screen`: what the layout checks find in this language and not in the source, such as German
   too long for its button. Check a play session to see the screen it is on;

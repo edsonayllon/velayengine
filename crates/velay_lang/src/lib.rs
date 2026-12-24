@@ -110,7 +110,9 @@ pub fn translate(world: &mut World) {
     let (entity, language) = setting(world);
     let device = device(world);
     with_words(world, &language, |world, words| {
-        if tick.is_multiple_of(LOOK_EVERY) || !words.complete() {
+        // A shipped game's files don't change: nothing is read from its disk as it runs.
+        let look = velay_assets::watching_files() && tick.is_multiple_of(LOOK_EVERY);
+        if look || !words.complete() {
             words.refresh();
         }
         let showing = choose(words, &language, &device);
