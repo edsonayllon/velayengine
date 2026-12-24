@@ -78,6 +78,7 @@ pub fn setup(world: &mut World) {
     world.register::<Controls>();
     world.register::<ControlLabel>();
     world.register::<ControlsMenu>();
+    world.register::<controls::ControlsRow>();
     world.register::<FollowCamera>();
     world.register::<Spin>();
     world.register::<Tween>();

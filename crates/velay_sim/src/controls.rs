@@ -29,7 +29,7 @@
 
 mod menu;
 
-pub use menu::{ControlLabel, ControlsMenu, control_labels, controls_menus};
+pub use menu::{ControlLabel, ControlsMenu, ControlsRow, control_labels, controls_menus};
 
 use crate::events::{Events, emit};
 use crate::pointer::{PointerTarget, Pointers};
@@ -449,22 +449,27 @@ impl Controls {
         STANDARD.iter().filter(|s| s.listed).map(own).collect()
     }
 
-    fn action(&self, name: &str) -> Option<ControlAction> {
-        self.actions().into_iter().find(|a| a.name == name)
+    /// The action as the game listed it.
+    fn own(&self, name: &str) -> Option<&ControlAction> {
+        self.actions.iter().find(|a| a.name == name)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        if self.actions.is_empty() { standard_of(name).is_some_and(|s| s.listed) } else { self.own(name).is_some() }
     }
 
     /// What an action is called for the player.
     pub fn label(&self, action: &str) -> String {
-        match self.action(action) {
-            Some(a) if !a.label.is_empty() => a.label,
+        match self.own(action) {
+            Some(a) if !a.label.is_empty() => a.label.clone(),
             _ => standard_of(action).map_or(action, |s| s.label).into(),
         }
     }
 
     /// What does `action` before the player changes anything.
     pub fn defaults(&self, action: &str) -> Vec<String> {
-        match self.action(action) {
-            Some(a) if !a.bind.is_empty() => a.bind,
+        match self.own(action) {
+            Some(a) if !a.bind.is_empty() => a.bind.clone(),
             _ => standard_of(action).map_or(Vec::new(), |s| s.bind.iter().map(|b| b.to_string()).collect()),
         }
     }
@@ -495,10 +500,10 @@ impl Controls {
     }
 
     /// Binds `source` to `action`, in place of its `slot`th binding on that device (past the
-    /// last, beside them). Another action of the same group that had `source` gets the old
+    /// last, beside them). Any other action of the same group that had `source` gets the old
     /// binding in exchange, so nothing the player needs is left without one unnoticed.
     pub fn bind(&mut self, action: &str, slot: usize, source: &str) -> Result<Bound, String> {
-        if self.action(action).is_none() {
+        if !self.has(action) {
             return Err(format!("no action {action:?} in Controls.actions"));
         }
         let Some(device) = device_of(source) else {
@@ -530,7 +535,7 @@ impl Controls {
             let mut theirs = self.bindings(&rival);
             let Some(i) = theirs.iter().position(|b| b == source) else { continue };
             match &old {
-                Some(old) if bound.swapped_with.is_none() && !theirs.contains(old) => theirs[i] = old.clone(),
+                Some(old) if !theirs.contains(old) => theirs[i] = old.clone(),
                 _ => {
                     theirs.remove(i);
                 }
@@ -561,7 +566,10 @@ impl Controls {
             self.custom.remove(&a);
             let own = self.defaults(&a);
             for rival in self.rivals(&a) {
-                if self.custom.get(&rival).is_some_and(|c| c.iter().any(|b| own.contains(b))) {
+                // What the two share by default was never taken.
+                let theirs = self.defaults(&rival);
+                let took = |b: &String| own.contains(b) && !theirs.contains(b);
+                if self.custom.get(&rival).is_some_and(|c| c.iter().any(took)) {
                     due.push(rival);
                 }
             }
@@ -573,7 +581,7 @@ impl Controls {
     /// the game hears no input. Escape, or Start on a pad, cancels (unless the action is on that
     /// key by default); so do a touch and `wait_seconds` going by.
     pub fn listen(&mut self, action: &str, device: Option<ControlDevice>, slot: usize) -> Result<(), String> {
-        if self.action(action).is_none() {
+        if !self.has(action) {
             return Err(format!("no action {action:?} in Controls.actions"));
         }
         self.listening = Some(Listening { action: action.into(), device, slot, ..Default::default() });
@@ -678,7 +686,7 @@ pub fn map_controls(world: &mut World) {
         let cancel = new.iter().any(|s| matches!(s.as_str(), "key_escape" | "pad_start") && !own.contains(s))
             || device.pointers.iter().any(|p| p.kind == PointerKind::Touch && p.phase == PointerPhase::Down)
             || l.waited >= c.wait_seconds
-            || c.action(&l.action).is_none();
+            || !c.has(&l.action);
         let chosen = new
             .into_iter()
             .filter(|s| !c.reserved.contains(s) && (l.device.is_none() || device_of(s) == l.device))
@@ -735,14 +743,19 @@ pub fn restore_input(world: &mut World) {
     }
 }
 
-/// Takes every action, press and typed letter out of `input`, leaving the mouse where it is.
+/// Takes every action, press and typed letter out of `input`, leaving the mouse where it is and
+/// a headset's hands where they are. A pressed mouse goes too: a pointer that vanishes ends its
+/// press, where one left hovering would be held for good.
 fn hush(input: &mut Input) {
     input.held.retain(|h| h == "pad_connected" || h.starts_with("pad_family_"));
     input.axes.clear();
     input.text.clear();
-    input.pointers.retain(|p| p.kind == PointerKind::Mouse);
+    input.pointers.retain(|p| p.kind == PointerKind::Mouse && p.phase == PointerPhase::Hover);
+    for h in &mut input.xr_hands {
+        (h.select, h.squeeze, h.stick) = (0.0, 0.0, [0.0; 2]);
+        (h.primary, h.secondary, h.menu, h.stick_click) = (false, false, false, false);
+    }
     for p in &mut input.pointers {
-        p.phase = PointerPhase::Hover;
         (p.scroll, p.pan, p.pinch) = ([0.0; 2], [0.0; 2], 0.0);
     }
 }
@@ -750,12 +763,16 @@ fn hush(input: &mut Input) {
 /// Reads the player's changes from the save, once the host has loaded it. A save another version
 /// wrote, or a hand, may hold anything: what isn't a list of bindings is left out.
 fn load(world: &World, c: &mut Controls) {
-    if c.loaded || c.save_key.is_empty() {
+    let saves = world.view::<LocalSave>();
+    // The first in storage order, as the host's own `SaveFile` picks it.
+    let Some((_, s)) = saves.iter().next().filter(|(_, s)| s.loaded && !c.save_key.is_empty()) else {
+        // Whatever a saved world says: writing before reading would wipe the player's choices.
+        c.loaded = false;
+        return;
+    };
+    if std::mem::replace(&mut c.loaded, true) {
         return;
     }
-    let saves = world.view::<LocalSave>();
-    let Some((_, s)) = saves.iter().min_by_key(|(e, _)| *e).filter(|(_, s)| s.loaded) else { return };
-    c.loaded = true;
     let Some(Value::Object(kept)) = s.values.get(&c.save_key) else { return };
     for (action, list) in kept {
         let Some(list) = list.as_array() else { continue };
@@ -773,7 +790,7 @@ fn save(world: &World, c: &Controls) {
     if !c.loaded || c.save_key.is_empty() {
         return;
     }
-    let first = world.view::<LocalSave>().entities().iter().min().copied();
+    let first = world.view::<LocalSave>().entities().first().copied();
     let Some(e) = first else { return };
     let kept = (!c.custom.is_empty()).then(|| json!(c.custom));
     if world.view::<LocalSave>().get(e).is_some_and(|s| s.values.get(&c.save_key) == kept.as_ref()) {
@@ -813,7 +830,7 @@ pub fn rebind_clicks(world: &mut World) {
             _ if device.is_some() && on.is_none() => {
                 Err(format!("no device {:?} (keys, pad or xr)", device.unwrap_or_default()))
             }
-            (_, Some(a)) if c.action(a).is_none() => Err(format!("no action {a:?} in Controls.actions")),
+            (_, Some(a)) if !c.has(a) => Err(format!("no action {a:?} in Controls.actions")),
             ("rebind", Some(a)) => match slot.map_or(Ok(0), str::parse) {
                 Ok(slot) => c.listen(a, on, slot).map(|()| Some(("rebind_listening", json!({"action": a})))),
                 Err(_) => Err(format!("{:?} isn't a slot's number", slot.unwrap_or_default())),

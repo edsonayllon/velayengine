@@ -106,6 +106,16 @@ impl Default for ControlsMenu {
     }
 }
 
+/// Marks a row the sim made for a [`ControlsMenu`], so it goes when the menu does.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ControlsRow {
+    /// The menu's entity.
+    pub menu: EntityId,
+}
+impl Component for ControlsRow {
+    const NAME: &'static str = "ControlsRow";
+}
+
 impl ControlsMenu {
     fn heading(&self, device: ControlDevice) -> String {
         self.headings.get(&device).cloned().unwrap_or_else(|| {
@@ -148,7 +158,8 @@ pub fn control_labels(world: &mut World) {
     if world.view::<ControlLabel>().is_empty() {
         return;
     }
-    let Some(c) = controls_entity(world).and_then(|e| world.get::<Controls>(e)) else { return };
+    // A prompt in a game whose controls can't be changed still names the engine's own keys.
+    let c = controls_entity(world).and_then(|e| world.get::<Controls>(e)).unwrap_or_default();
     let ids = sorted(&world.view::<ControlLabel>());
     for e in ids {
         let Some(l) = world.get::<ControlLabel>(e) else { continue };
@@ -170,6 +181,14 @@ pub fn control_labels(world: &mut World) {
 /// System: `controls.menus`, before the labels: makes each [`ControlsMenu`]'s rows, again when
 /// the actions or the menu's looks change, and marks the binding that waits.
 pub fn controls_menus(world: &mut World) {
+    // UI whose parent is gone is drawn on its own, so a menu's rows can't outlive it.
+    let left: Vec<EntityId> = {
+        let (rows, menus) = (world.view::<ControlsRow>(), world.view::<ControlsMenu>());
+        sorted(&rows).into_iter().filter(|r| rows.get(*r).is_some_and(|r| !menus.contains(r.menu))).collect()
+    };
+    for row in left {
+        remove(world, row);
+    }
     if world.view::<ControlsMenu>().is_empty() {
         return;
     }
@@ -177,7 +196,8 @@ pub fn controls_menus(world: &mut World) {
     let ids = sorted(&world.view::<ControlsMenu>());
     for e in ids {
         let Some(mut m) = world.get::<ControlsMenu>(e) else { continue };
-        if !world.has::<UiPanel>(e) {
+        // Out of sight it can wait: it is brought up to date on the tick it is shown.
+        if !world.get::<UiPanel>(e).is_some_and(|p| p.visible) {
             continue;
         }
         let (made, rows) = (std::mem::take(&mut m.made), std::mem::take(&mut m.rows));
@@ -187,14 +207,19 @@ pub fn controls_menus(world: &mut World) {
             continue;
         }
         for row in rows {
-            for child in inside(world, row) {
-                world.despawn(child);
-            }
+            remove(world, row);
         }
         m.rows = build(world, e, &c, &m);
         mark(world, &c, &m, &m.rows);
         m.made = from;
         world.insert(e, m);
+    }
+}
+
+/// Despawns a row and everything in it.
+fn remove(world: &mut World, row: EntityId) {
+    for e in inside(world, row) {
+        world.despawn(e);
     }
 }
 
@@ -343,6 +368,9 @@ fn build(world: &mut World, menu: EntityId, c: &Controls, m: &ControlsMenu) -> V
         t.text = m.reset.clone();
         world.insert(b, t);
         rows.push(r);
+    }
+    for &r in &rows {
+        world.insert(r, ControlsRow { menu });
     }
     rows
 }

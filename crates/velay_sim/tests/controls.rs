@@ -441,3 +441,82 @@ fn a_misspelt_button_says_so() {
         w.despawn(b);
     }
 }
+
+#[test]
+fn a_menu_takes_its_rows_with_it() {
+    let (mut w, mut s, _) = game();
+    let before = w.entity_count();
+    let menu = w.spawn();
+    w.insert(menu, UiPanel { size: [860.0, 480.0], visible: false, ..Default::default() });
+    w.set_json(menu, "ControlsMenu", json!({})).unwrap();
+    press(&mut w, &mut s, &[]);
+    assert_eq!(w.entity_count(), before + 1, "nothing is made for a hidden menu");
+    w.insert(menu, UiPanel { size: [860.0, 480.0], ..Default::default() });
+    press(&mut w, &mut s, &[]);
+    assert!(w.entity_count() > before + 20);
+    w.despawn(menu);
+    press(&mut w, &mut s, &[]);
+    assert_eq!(w.entity_count(), before);
+}
+
+/// A world saved with `loaded` set must not write its empty changes over the player's.
+#[test]
+fn a_stale_loaded_flag_never_wipes_the_save() {
+    let (mut w, mut s, e) = game_with(json!({"loaded": true}));
+    w.insert(e, LocalSave::default());
+    press(&mut w, &mut s, &[]);
+    let values = [("controls".to_string(), json!({"jump": ["key_f"]}))].into();
+    w.insert(e, LocalSave { values, loaded: true, ..Default::default() });
+    assert!(press(&mut w, &mut s, &["key_f"]).held("jump"));
+    assert!(w.get::<LocalSave>(e).unwrap().values.contains_key("controls"));
+}
+
+/// A game can start the wait while the mouse is down: the button under it is let go.
+#[test]
+fn waiting_ends_a_press_under_way() {
+    let (mut w, mut s, e) = game();
+    let b = w.spawn();
+    w.insert(b, UiPanel { size: [100.0, 40.0], color: [1.0; 4], ..Default::default() });
+    w.insert(b, UiButton::default());
+    let mouse = |phase| {
+        let mut i = device(&[]);
+        i.pointers.push(Pointer::at(0, PointerKind::Mouse, phase, [640.0, 360.0]));
+        i
+    };
+    tick(&mut w, &mut s, mouse(PointerPhase::Down));
+    assert!(w.get::<UiButton>(b).unwrap().pressed);
+    edit(&mut w, e, |c| c.listen("jump", None, 0).unwrap());
+    tick(&mut w, &mut s, mouse(PointerPhase::Held));
+    tick(&mut w, &mut s, mouse(PointerPhase::Up));
+    tick(&mut w, &mut s, mouse(PointerPhase::Hover));
+    assert!(!w.get::<UiButton>(b).unwrap().pressed);
+    assert!(w.get::<Controls>(e).unwrap().listening.is_some(), "the held button wasn't the answer");
+}
+
+/// Two actions share the pad's A by default: a third that takes it leaves neither without one,
+/// and resetting one leaves the other's own change alone.
+#[test]
+fn shared_defaults_move_and_reset_together() {
+    let named = |name: &str| ControlAction { name: name.into(), ..Default::default() };
+    let mut c = Controls { actions: ["jump", "confirm", "interact"].map(named).into(), ..Default::default() };
+    c.bind("interact", 0, "pad_a").unwrap();
+    for a in ["jump", "confirm"] {
+        assert_eq!(c.bindings_on(a, ControlDevice::Pad), ["pad_x"], "{a}");
+    }
+    c.reset(None);
+    c.bind("confirm", 0, "key_c").unwrap();
+    c.bind("jump", 0, "key_j").unwrap();
+    c.reset(Some("jump"));
+    assert_eq!(c.bindings_on("confirm", ControlDevice::Keys), ["key_c"]);
+}
+
+#[test]
+fn a_prompt_needs_no_controls() {
+    let mut w = World::new();
+    velay_sim::setup(&mut w);
+    let p = w.spawn();
+    w.insert(p, UiText::default());
+    w.insert(p, ControlLabel { action: "jump".into(), text: "{}!".into(), ..Default::default() });
+    velay_sim::schedule().step(&mut w);
+    assert_eq!(w.get::<UiText>(p).unwrap().text, "Space!");
+}

@@ -21,7 +21,7 @@ changes on their device; without one they last until the game closes. A game tha
 `LocalSave` already needs no second one.
 
 `ControlsMenu {}` fills its panel with a row for each action, a button for each device and a
-reset button. It works by mouse, touch, keyboard and pad. Show and hide it with
+reset button. The rows are made as the menu is shown, and go when it is despawned. It works by mouse, touch, keyboard and pad. Show and hide it with
 `UiPanel.visible`. Its texts, colours, font and sizes are fields, and `devices: ["keys", "pad",
 "xr"]` chooses the columns.
 
