@@ -45,7 +45,7 @@ pub mod language;
 
 pub use approve::{Approved, ApprovedLock, LockViolation, Override};
 pub use builtin::*;
-pub use cloth::{Cloth, Pinned, cloth_laid_out};
+pub use cloth::{Cloth, Pinned, laid_out_at_first};
 pub use component::{Component, ComponentInfo};
 pub use decal::{Decal, DecalShape};
 pub use entity::{EntityId, EntityRef};

@@ -107,7 +107,7 @@ fn saved_and_loaded_they_go_on_the_same() {
     let (mut v, mut t) = new_world();
     v.load_snapshot(&serde_json::from_str(&saved).unwrap()).unwrap();
     // (The clock isn't part of what is saved.)
-    v.insert_resource(w.resource::<Time>().unwrap().clone());
+    v.insert_resource(*w.resource::<Time>().unwrap());
     run(&mut w, &mut s, 40);
     run(&mut v, &mut t, 40);
     assert!(w.get::<SmokeState>(smoke) == v.get::<SmokeState>(smoke));
@@ -179,4 +179,82 @@ fn water_pours_into_a_bowl_and_not_through_it() {
     let at = drops(&w, e);
     let within = at.iter().filter(|p| p.x.abs() < 0.3 && p.z.abs() < 0.3 && p.y > 0.0 && p.y < 0.45).count();
     assert!(at.len() > 150 && within as f32 > at.len() as f32 * 0.95, "{within} of {}", at.len());
+}
+
+/// Drops far apart, weak gravity: slow to begin with, and they fall all the same. Paused, they wait.
+#[test]
+fn nothing_hangs_in_the_air_unless_physics_is_off() {
+    for (gravity, dt) in [(1.0, 1.0 / 60.0), (0.3, 1.0 / 60.0), (1.0, 1.0 / 120.0)] {
+        let (mut w, mut s) = new_world();
+        w.insert_resource(Time { dt, ..Default::default() });
+        let l = json!({"size": [4, 2, 4], "fill": 0.5, "walls": false, "gravity_scale": gravity});
+        let e = spawn(&mut w, json!({"Transform": {"translation": [0, 5, 0]}, "Liquid": l}));
+        let smoke = spawn(&mut w, json!({"Transform": {}, "Smoke": {}}));
+        let off = spawn(&mut w, json!({"PhysicsSettings": {"enabled": false}}));
+        run(&mut w, &mut s, 3);
+        assert!(!w.has::<LiquidState>(e) && !w.has::<SmokeState>(smoke));
+        w.despawn(off);
+        run(&mut w, &mut s, 1);
+        let before = drops(&w, e).iter().map(|p| p.y).sum::<f32>();
+        run(&mut w, &mut s, 12);
+        let at = drops(&w, e);
+        let fell = before / at.len() as f32 - at.iter().map(|p| p.y).sum::<f32>() / at.len() as f32;
+        let free = 0.5 * 9.81 * gravity * (12.0 * dt).powi(2);
+        assert!(fell > free * 0.8, "{fell} of {free}");
+    }
+}
+
+#[test]
+fn odd_numbers_do_no_harm() {
+    let (mut w, mut s) = new_world();
+    let fast = spawn(&mut w, json!({"Transform": {}, "Liquid": {"fill": 0, "pours": [{"push": [0, -1e9, 0]}]}}));
+    let gone =
+        spawn(&mut w, json!({"Transform": {"translation": [9, 0, 0], "scale": [0, 0, 0]}, "Liquid": {"most": 100}}));
+    let smoke = spawn(&mut w, json!({"Transform": {"translation": [19, 0, 0], "scale": [0, 0, 0]}, "Smoke": {}}));
+    run(&mut w, &mut s, 20);
+    assert!(drops(&w, fast).len() < 2000);
+    for e in [fast, gone] {
+        let g = w.get::<MeshGeometry>(e).unwrap();
+        assert!(g.positions.iter().chain(&g.normals).flatten().all(|v| v.is_finite()));
+    }
+    assert!(w.get::<SmokeState>(smoke).is_some());
+}
+
+/// Half the size, what comes out does so at half the height.
+#[test]
+fn sources_are_scaled_with_their_box() {
+    let (mut w, mut s) = new_world();
+    let c = json!({"Transform": {"scale": [0.5, 0.5, 0.5]},
+        "Liquid": {"fill": 0, "detail": 0.04, "pours": [{"at": [0.4, 0.8, 0], "radius": 0, "push": [0, -0.1, 0]}]},
+        "Smoke": {"rise": 0, "wind": 0, "swirl": 0, "sources": [{"at": [0.5, 2, 0], "heat": 0}]}});
+    let e = spawn(&mut w, c);
+    run(&mut w, &mut s, 1);
+    // (In the space of the box, as it is asked for.)
+    assert!(smoke_where(&w, e, |p| (p - Vec3::new(0.5, 2.0, 0.0)).length() < 0.35) > 1.0);
+    assert!(smoke_where(&w, e, |p| (p - Vec3::new(0.5, 2.0, 0.0)).length() > 0.35) < 0.1);
+    let mut first = Vec::new();
+    while first.is_empty() {
+        run(&mut w, &mut s, 1);
+        first = drops(&w, e);
+    }
+    assert!((first[0] - Vec3::new(0.2, 0.4, 0.0)).length() < 0.03, "{}", first[0]);
+}
+
+/// A paddle that turns about its middle takes the smoke round with it.
+#[test]
+fn a_fan_stirs_smoke() {
+    let stirred = |spin: f32| {
+        let (mut w, mut s) = new_world();
+        let smoke = json!({"rise": 0, "wind": 0, "swirl": 0, "size": [2, 1, 2], "sources": [{"at": [0.4, 0.5, 0], "heat": 0, "flicker": 0}]});
+        let e = spawn(&mut w, json!({"Transform": {}, "Smoke": smoke}));
+        spawn(
+            &mut w,
+            json!({"Transform": {"translation": [0, 0.5, 0]}, "RigidBody": {"kind": "kinematic"}, "Spin": {"axis": [0, 1, 0], "degrees_per_second": spin},
+                "Collider": {"shape": {"type": "box", "half_extents": [0.6, 0.3, 0.08]}}}),
+        );
+        run(&mut w, &mut s, 90);
+        smoke_where(&w, e, |p| p.x < -0.2)
+    };
+    let (still, turning) = (stirred(0.0), stirred(300.0));
+    assert!(turning > still * 3.0 + 1.0, "{still} {turning}");
 }

@@ -97,7 +97,7 @@ pub fn liquid(world: &mut World) {
         world.remove::<LiquidState>(e);
         world.remove::<MeshGeometry>(e);
     }
-    if all.is_empty() {
+    if all.is_empty() || !settings(world).enabled {
         return;
     }
     let mut rest = world.take_resource::<AtRest>().unwrap_or_default();
@@ -117,6 +117,8 @@ struct Tank<'a> {
     st: &'a PhysicsState,
     stand: Stand,
     size: Vec3,
+    /// The entity's own scale.
+    scale: Vec3,
     walls: bool,
     /// How near a drop's middle comes to what stops it.
     skin: f32,
@@ -157,12 +159,25 @@ impl Tank<'_> {
         p
     }
 
-    /// Where a drop that goes from `a` to `b` gets to: not through a thin wall.
+    /// Where a drop that goes from `a` to `b` gets to: not through a thin wall. What is left of its way when it
+    /// meets one goes along it, up to the next.
     fn path(&self, a: Vec3, b: Vec3) -> Vec3 {
+        let (mut a, mut b) = (a, b);
+        for _ in 0..3 {
+            match self.hit(a, b) {
+                Some((at, along)) => (a, b) = (at, along),
+                None => return b,
+            }
+        }
+        a
+    }
+
+    /// Where a drop is stopped on the way from `a` to `b`, if it is, and where it would go on to from there.
+    fn hit(&self, a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
         let way = b - a;
         let far = way.length();
-        if far <= self.skin {
-            return b;
+        if far <= self.skin * 0.05 {
+            return None;
         }
         let ray = rapier3d::prelude::Ray::new(rv(a), rv(way / far));
         let hit = self.colliders.iter().filter_map(|(_, c)| {
@@ -170,16 +185,11 @@ impl Tank<'_> {
                 .cast_ray_and_get_normal(c.position(), &ray, far, false)
                 .filter(|h| h.time_of_impact > 0.0 && gv(h.normal).dot(way) < 0.0)
         });
-        match hit.min_by(|x, y| x.time_of_impact.total_cmp(&y.time_of_impact)) {
-            Some(h) => {
-                // What is left of the way goes along the wall.
-                let n = gv(h.normal);
-                let at = a + way / far * h.time_of_impact + n * self.skin;
-                let rest = way * (1.0 - h.time_of_impact / far);
-                at + (rest - n * rest.dot(n))
-            }
-            None => b,
-        }
+        let h = hit.min_by(|x, y| x.time_of_impact.total_cmp(&y.time_of_impact))?;
+        let n = gv(h.normal);
+        let at = a + way / far * h.time_of_impact + n * self.skin * 0.05;
+        let rest = way * (1.0 - h.time_of_impact / far);
+        Some((at, at + (rest - n * rest.dot(n))))
     }
 
     /// How crowded `p` is by what holds the drops, as a share of being among drops on all sides: were a wall
@@ -255,7 +265,7 @@ fn tick(world: &mut World, st: &PhysicsState, rest: &mut AtRest, e: EntityId, l:
     let stood = (pose.translation.to_array(), pose.rotation.to_array(), pose.scale.to_array());
     let shifted = (state.placed, state.turned, state.scaled) != stood;
     (state.placed, state.turned, state.scaled) = stood;
-    let tank = Tank { st, stand, size, walls: l.walls, skin: apart * 0.5, colliders };
+    let tank = Tank { st, stand, size, scale: pose.scale.abs(), walls: l.walls, skin: apart * 0.5, colliders };
     pour(l, &tank, &mut state, &mut at, &mut going, (apart, most), dt);
     let changed = at.len() * 3 != state.at.0.len();
 
@@ -353,6 +363,8 @@ fn tick(world: &mut World, st: &PhysicsState, rest: &mut AtRest, e: EntityId, l:
         }
     }
     let still = apart * 0.02 / dt;
+    // Only what is held up comes to rest: a drop that has just begun to fall is as slow.
+    let (down, falls) = (gravity.normalize_or_zero(), gravity.length() * dt * dt * 0.5);
     // (The entity's own move would carry the surface along with it, so it is laid anew then too.)
     let mut moved = begun || changed || shifted || !world.has::<MeshGeometry>(e);
     for (i, v) in speeds.iter_mut().enumerate() {
@@ -360,7 +372,9 @@ fn tick(world: &mut World, st: &PhysicsState, rest: &mut AtRest, e: EntityId, l:
             // What runs along a wall is held back by it, honey most of all.
             *v += (wall - *v) * (0.02 + 0.5 * thick);
         }
-        if v.length_squared() < still * still && (at[i] - old[i]).length_squared() < (still * dt) * (still * dt) {
+        let went = at[i] - old[i];
+        let held = falls > 0.0 && went.dot(down) < falls;
+        if held && v.length_squared() < still * still && went.length_squared() < (still * dt) * (still * dt) {
             // Settled: it stays, or a pool would never come to rest.
             (at[i], *v) = (old[i], Vec3::ZERO);
         } else {
@@ -370,7 +384,10 @@ fn tick(world: &mut World, st: &PhysicsState, rest: &mut AtRest, e: EntityId, l:
     if !l.walls {
         let lost = |p: &Vec3| {
             let q = tank.inside(*p);
-            q.x.abs() > size.x * 0.5 + apart || q.z.abs() > size.z * 0.5 + apart || q.y < -apart || q.y > size.y * 2.0
+            q.x.abs() > size.x * 0.5 + apart
+                || q.z.abs() > size.z * 0.5 + apart
+                || q.y < -apart
+                || q.y > size.y + apart * 3.0
         };
         let stay: Vec<bool> = at.iter().map(|p| !lost(p)).collect();
         let mut k = stay.iter();
@@ -383,9 +400,11 @@ fn tick(world: &mut World, st: &PhysicsState, rest: &mut AtRest, e: EntityId, l:
     (state.at, state.going) = (flat(&at), flat(&speeds));
     if moved {
         let scale = pose.scale;
+        // (Scaled away to nothing, it has no place for its points to be in.)
+        let flat = Vec3::from_array(scale.to_array().map(|s| if s.abs() < 1e-3 { 1e-3f32.copysign(s) } else { s }));
         let mut g = surface(&at.iter().map(|p| tank.inside(*p)).collect::<Vec<_>>(), apart, l.walls.then_some(size));
         for p in &mut g.positions {
-            *p = (Vec3::from_array(*p) / scale).to_array();
+            *p = (Vec3::from_array(*p) / flat).to_array();
         }
         for n in &mut g.normals {
             *n = (Vec3::from_array(*n) * scale).normalize_or(Vec3::Y).to_array();
@@ -448,7 +467,10 @@ fn pour(
         return;
     }
     for (s, owed) in l.pours.iter().zip(&mut state.owed) {
-        let (from, push) = (Vec3::from_array(s.at), Vec3::from_array(s.push));
+        // No faster than any drop may go.
+        let push = Vec3::from_array(s.push);
+        let push = if push.is_finite() { push.clamp_length_max(apart * 2.0 / dt) } else { Vec3::ZERO };
+        let from = Vec3::from_array(s.at) * tank.scale;
         let speed = push.length();
         if !(from.is_finite() && speed.is_finite() && speed > 1e-3) {
             continue;
@@ -457,7 +479,11 @@ fn pour(
         *owed += speed * dt / apart;
         let way = push / speed;
         let (a, b) = way.any_orthonormal_pair();
-        let across = if s.radius.is_finite() { (s.radius.max(0.0) / apart).min(8.0) } else { 0.0 };
+        let across = if s.radius.is_finite() {
+            (s.radius.max(0.0) * tank.scale.element_sum() / 3.0 / apart).min(8.0)
+        } else {
+            0.0
+        };
         let rows = across.floor() as i32;
         while *owed >= 1.0 {
             *owed -= 1.0;

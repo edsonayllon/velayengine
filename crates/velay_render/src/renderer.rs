@@ -2282,6 +2282,7 @@ impl Renderer {
             })
             .collect();
         let cloths = world.view::<velay_core::Cloth>();
+        let liquids = world.view::<velay_core::Liquid>();
         // (Once it runs, or is gone, it is drawn by its geometry.)
         let ended: Vec<EntityId> =
             s.sheets.keys().copied().filter(|e| !cloths.contains(*e) || geometry.contains(*e)).collect();
@@ -2364,9 +2365,9 @@ impl Renderer {
                 // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
                 // its own when it is new or its version has changed.
                 let own_geometry = (land.is_none() && !geometry.is_empty()).then(|| geometry.get(e)).flatten();
-                // A cloth in a world that hasn't run hangs as it was cut.
-                let hanging = (!cloths.is_empty() && own_geometry.is_none() && cloths.contains(e))
-                    .then(|| velay_core::cloth_laid_out(world, e))
+                // A cloth in a world that hasn't run hangs as it was cut, and a box is as full as it was filled.
+                let hanging = (own_geometry.is_none() && (cloths.contains(e) || liquids.contains(e)))
+                    .then(|| velay_core::laid_out_at_first(world, e))
                     .flatten();
                 let model_id = match last_mesh {
                     _ if land.is_some() => {
@@ -3459,7 +3460,9 @@ impl Renderer {
         }
         // Traced light, where the world asks for it and the device can (channel views show the
         // surface, not the light).
-        let rt = &env.ray_tracing;
+        let mut rt = env.ray_tracing.clone();
+        // (Smoke finds its shade in the shadow maps, which lack what the rays see to.)
+        rt.shadows &= world.view::<velay_core::Smoke>().is_empty();
         let tracing = self.rt.is_some() && rt.active() && self.debug == DebugView::Lit;
         // The light is traced in its own pass, at this size, and the scene pass looks it up:
         // rays cast from inside the multisampled scene pass cost several times as much.
@@ -7054,8 +7057,11 @@ pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
         });
         let (mlo, mhi) = match &mesh {
             _ if own.is_some() => own.unwrap(),
-            _ if cloths.contains(e) => {
-                velay_core::cloth_laid_out(world, e).map_or_else(Default::default, |m| m.bounds())
+            _ if cloths.contains(e) || world.has::<velay_core::Liquid>(e) => {
+                match velay_core::laid_out_at_first(world, e) {
+                    Some(m) if !m.positions.is_empty() => m.bounds(),
+                    _ => Default::default(),
+                }
             }
             MeshSource::Primitive(p) => MeshData::from_primitive(p).bounds(),
             MeshSource::Asset { .. } => (Vec3::splat(-0.5), Vec3::splat(0.5)),
@@ -7063,6 +7069,13 @@ pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
         let (a, b) = transform_aabb(globals.get(&e).copied().unwrap_or(Mat4::IDENTITY), mlo, mhi);
         lo = lo.min(a);
         hi = hi.max(b);
+    }
+    for (e, g) in world.view::<velay_core::Smoke>().iter().filter(|(_, g)| g.visible) {
+        let (half, top) = (Vec3::new(g.size[0] * 0.5, 0.0, g.size[2] * 0.5), Vec3::Y * g.size[1]);
+        let (a, b) = transform_aabb(globals.get(&e).copied().unwrap_or(Mat4::IDENTITY), -half, half + top);
+        if a.is_finite() && b.is_finite() {
+            (lo, hi) = (lo.min(a), hi.max(b));
+        }
     }
     for (e, t) in world.view::<velay_core::Terrain>().iter().filter(|(_, t)| t.visible) {
         let place = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);

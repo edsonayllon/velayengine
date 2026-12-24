@@ -2,8 +2,10 @@
 //! cell by cell and drop by drop. The simulation moves them; here is what they are asked for with and what
 //! is kept of them.
 
+use crate::mesh::MeshData;
 use crate::{Component, World};
 use base64::Engine as _;
+use glam::Vec3;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::Arc;
 
@@ -91,7 +93,8 @@ impl Default for SmokeSource {
 /// A camp fire: `{"fire": 1}`, with a warm, flickering point `Light` beside it, as it lights nothing round it
 /// itself. Steam: `{"color": [1, 1, 1], "thickness": 2, "fades": 1.2}`. It costs by its cells
 /// (`size` / `detail`): the default some 6000, a millisecond or two a tick. Have few of them; for a
-/// chimney far off, a `ParticleEmitter` does.
+/// chimney far off, a `ParticleEmitter` does. (With one in the world, the sun's shadows come from shadow maps also
+/// where `Environment.ray_tracing` would trace them.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Smoke {
@@ -159,7 +162,8 @@ impl Smoke {
         let size = self.size.map(|s| if s.is_finite() { s.clamp(0.01, 1000.0) } else { 1.0 });
         let mut cell = if self.detail.is_finite() { self.detail.max(1e-3) } else { 0.125 };
         loop {
-            let n = size.map(|s| ((s / cell).round() as u32).max(4));
+            // (No more in a row than any GPU has room for in a picture.)
+            let n = size.map(|s| ((s / cell).round() as u32).clamp(4, 512));
             if n.iter().map(|n| *n as u64).product::<u64>() <= Self::MOST as u64 {
                 return n;
             }
@@ -202,7 +206,7 @@ impl SmokeState {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Pour {
-    /// Metres from the entity (which stands in the middle of the floor of its box).
+    /// Metres from the entity (which stands in the middle of the floor of its box), scaled with it.
     pub at: [f32; 3],
     /// How wide the stream is, in metres.
     pub radius: f32,
@@ -231,7 +235,8 @@ pub struct Liquid {
     /// How high the box is filled to begin with, as a share of its height.
     pub fill: f32,
     /// How far apart its drops are, in metres: the smallest splash there can be. Halving it takes eight times
-    /// as many. (Made larger where the box, filled to the top, would take more than `most` of them.)
+    /// as many. (Made larger where the box, as far as it is filled, or to the top where something pours into it,
+    /// would take more than `most` of them.)
     pub detail: f32,
     /// The most drops there may be, up to 6000. Each thousand costs some three milliseconds
     /// a tick while any of it moves, and nothing at rest.
@@ -277,7 +282,15 @@ impl Liquid {
     pub fn drops(&self) -> (f32, usize) {
         let most = self.most.clamp(1, Self::MOST);
         let size = self.size.map(|s| if s.is_finite() { s.clamp(0.01, 1000.0) } else { 1.0 });
-        let fill = if self.fill.is_finite() { self.fill.clamp(0.0, 1.0) } else { 0.0 };
+        // (What is poured into may come to be full.)
+        let full = !self.pours.is_empty() && self.walls;
+        let fill = if full {
+            1.0
+        } else if self.fill.is_finite() {
+            self.fill.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mut apart = if self.detail.is_finite() { self.detail.max(1e-3) } else { 0.08 };
         // (No drop is wider than the box.)
         let least = size.iter().copied().fold(f32::MAX, f32::min);
@@ -287,6 +300,20 @@ impl Liquid {
             apart *= 1.02;
         }
         (apart, most as usize)
+    }
+}
+
+impl Liquid {
+    /// The box as far as it is filled to begin with: what is drawn of it before anything has moved.
+    pub fn laid_out(&self) -> MeshData {
+        let [x, y, z] = self.size.map(|s| if s.is_finite() { s.clamp(0.01, 1000.0) } else { 1.0 });
+        let high = if self.fill.is_finite() { y * self.fill.clamp(0.0, 1.0) } else { 0.0 };
+        if high <= 0.0 {
+            return MeshData::default();
+        }
+        let mut m = crate::mesh::cube(Vec3::new(x, high, z));
+        m.positions.iter_mut().for_each(|p| p[1] += high * 0.5);
+        m
     }
 }
 

@@ -2,7 +2,7 @@
 //! sharper carrying for what is seen). All that is kept is [`SmokeState`], whole numbers in the world, and a tick
 //! is worked out from it alone: a world that is saved and loaded goes on as it would have.
 
-use crate::physics::{PhysicsState, solid, with_state};
+use crate::physics::{PhysicsState, settings, solid, with_state};
 use crate::util::{gv, rv, sorted, world_pose};
 use glam::{IVec3, Mat3, Vec3};
 use rapier3d::prelude::{Collider, ColliderHandle};
@@ -180,13 +180,13 @@ impl Air {
     }
 
     /// What the sources give.
-    fn feed(&mut self, sources: &[SmokeSource], ticks: u32, dt: f32) {
+    fn feed(&mut self, sources: &[SmokeSource], scale: Vec3, ticks: u32, dt: f32) {
         let clock = (ticks as f64 * dt as f64) as f32;
         let floor = Vec3::new(self.n.x as f32 * 0.5, 0.0, self.n.z as f32 * 0.5);
         let widest = self.cell.max_element();
         for (nth, s) in sources.iter().enumerate() {
-            let at = Vec3::from_array(s.at);
-            let r = s.radius.max(widest * 0.75);
+            let at = Vec3::from_array(s.at) * scale;
+            let r = (s.radius * scale.element_sum() / 3.0).max(widest * 0.75);
             let push = Vec3::from_array(s.push);
             if !(at.is_finite() && r.is_finite() && push.is_finite()) {
                 continue;
@@ -261,9 +261,9 @@ impl Air {
         });
     }
 
-    /// Makes what flows into every cell flow out of it, round what is in the way. `still(cell, axis)` is the
-    /// speed of what stands in a cell.
-    fn balance(&mut self, wind: Vec3, own: Vec3, still: &[Vec3]) {
+    /// Makes what flows into every cell flow out of it, round what is in the way. `still(which, cell)` is
+    /// how fast collider `which`, from 0, moves in a cell.
+    fn balance(&mut self, wind: Vec3, own: Vec3, still: impl Fn(usize, IVec3) -> Vec3) {
         let n = self.n;
         let step = [1, n.x as usize, (n.x * n.y) as usize];
         // Past the sides and the top is open air, that no pressure builds up in. The floor is shut.
@@ -274,7 +274,7 @@ impl Air {
                 let before = if k[axis] > 0 { self.way[i - step[axis]] } else { 0 };
                 let by = if own_way > 0 { own_way } else { before };
                 if by > 0 {
-                    self.going[axis][i] = still[by as usize - 1][axis];
+                    self.going[axis][i] = still(by as usize - 1, k)[axis];
                 } else if axis == 1 && k.y == 0 {
                     self.going[1][i] = own.y;
                 } else if k[axis] == 0 {
@@ -356,7 +356,7 @@ pub fn smoke(world: &mut World) {
     for e in left.into_iter().filter(|e| all.binary_search(e).is_err()) {
         world.remove::<SmokeState>(e);
     }
-    if all.is_empty() {
+    if all.is_empty() || !settings(world).enabled {
         return;
     }
     let mut ways = world.take_resource::<InTheWay>().unwrap_or_default();
@@ -424,7 +424,11 @@ fn tick(world: &mut World, st: &PhysicsState, ways: &mut InTheWay, blows: Vec3, 
         }
         known.1.clone()
     };
-    let still: Vec<Vec3> = in_way.iter().map(|(_, c)| back * speed_at(st, c, gv(c.position().translation))).collect();
+    let floor = Vec3::new(n.x as f32 * 0.5, 0.0, n.z as f32 * 0.5);
+    let still = |which: usize, k: IVec3| {
+        let at = stand.at + stand.turn * ((k.as_vec3() + 0.5 - floor) * cell);
+        back * speed_at(st, in_way[which].1, at)
+    };
 
     air.carry(own, dt);
     // (No powers or exponentials: they differ in their last digit from one machine to the next.)
@@ -440,11 +444,11 @@ fn tick(world: &mut World, st: &PhysicsState, ways: &mut InTheWay, blows: Vec3, 
     }
     if s.on {
         let one = [SmokeSource::default()];
-        air.feed(if s.sources.is_empty() { &one } else { &s.sources }, was.ticks, dt);
+        air.feed(if s.sources.is_empty() { &one } else { &s.sources }, pose.scale.abs(), was.ticks, dt);
     }
     let wind = back * blows * s.wind.clamp(0.0, 10.0);
     air.drive(s, back * Vec3::Y, wind, dt);
-    air.balance(wind, own, &still);
+    air.balance(wind, own, still);
 
     let speed = |v: f32| ((v / SPEED).round() + 32768.0).clamp(0.0, 65535.0) as u16;
     let share = |v: f32| (v * 65535.0).round().clamp(0.0, 65535.0) as u16;

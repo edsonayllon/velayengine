@@ -101,7 +101,9 @@ pub(crate) fn models(world: &World, e: EntityId, root: Option<&std::path::Path>)
 /// What a `Displace` on entity `e` is there for: the mesh its renderer draws, unless something else shapes it.
 pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource)> {
     let d = world.get::<Displace>(e)?;
-    let own = world.has::<velay_core::MeshGeometry>(e) || world.has::<velay_core::Cloth>(e);
+    let own = world.has::<velay_core::MeshGeometry>(e)
+        || world.has::<velay_core::Cloth>(e)
+        || world.has::<velay_core::Liquid>(e);
     if own || world.has::<Terrain>(e) || world.has::<Road>(e) {
         return None;
     }

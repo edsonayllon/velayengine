@@ -2229,6 +2229,7 @@ fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
         "Animator",
         "Cloth",
         "SoftBody",
+        "Liquid",
     ];
     let parents = world.view::<velay_core::Parent>();
     let moves = |e: velay_core::EntityId| {
