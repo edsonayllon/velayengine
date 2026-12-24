@@ -28,7 +28,7 @@ const SLICES: u32 = 12;
 const PIXELS: f32 = 1158.0;
 
 /// What is drawn of each view, in this order.
-const CHANNELS: [DebugView; 7] = [
+const CHANNELS: [DebugView; 8] = [
     DebugView::Silhouette,
     DebugView::BaseColor,
     DebugView::Normal,
@@ -36,6 +36,7 @@ const CHANNELS: [DebugView; 7] = [
     DebugView::Roughness,
     DebugView::Metallic,
     DebugView::Emissive,
+    DebugView::Unlit,
 ];
 
 impl Engine {
@@ -83,63 +84,72 @@ impl Engine {
             "{far_name} is there already and is no stand-in: rename it, since the stand-in goes by that name"
         );
 
-        let alone = alone(&world, e)?;
-        let (lo, hi) = extent(&alone, self.project.as_ref().map(|p| p.root.as_path()))
-            .with_context(|| format!("{asked} has nothing to take a picture of: no mesh on it or under it"))?;
-        let shots = Shots::new(lo, hi, views);
+        let Alone { world: alone, painted, casts, see_through } = alone(&world, e)?;
         let gpu = self.gpu()?;
-        let mut sheet = Sheet::new(views, size);
-        for i in 0..views.count() {
-            let view = shots.view(i);
-            let drawn = gpu.render_channels(
-                alone.clone(),
-                CHANNELS.map(|c| (view.clone(), c)).to_vec(),
-                Vec::new(),
-                1.0,
-                size * FINER,
-                size * FINER,
-            )?;
-            let missing: Vec<String> = gpu.asset_errors.lock().map(|e| e.clone()).unwrap_or_default();
-            ensure!(missing.is_empty(), "not baked, since some of it can't be drawn: {}", missing.join("; "));
-            sheet.keep(i, &drawn.images.iter().map(|(img, _)| img).collect::<Vec<_>>());
-        }
-        let asset = sheet.asset(&called, &shots)?;
-        let bytes = write_glb(&asset)?;
-        let path = self.keep_file(&t, &world, e, ("impostors", "glb"), &bytes)?;
+        let found = measure(&gpu, &alone, self.project.as_ref().map(|p| p.root.as_path()));
+        // (Told of first: with nothing drawn it is why.)
+        let used: String = alone.entities().map(|i| json!(alone.components_json(i)).to_string()).collect();
+        let missing: Vec<String> = (gpu.asset_errors.lock().map(|e| e.clone()).unwrap_or_default().into_iter())
+            .filter(|err| err.split(": ").next().is_some_and(|asset| used.contains(asset)))
+            .collect();
+        ensure!(missing.is_empty(), "not baked, since some of it can't be drawn: {}", missing.join("; "));
+        let (lo, hi) = found?
+            .with_context(|| format!("{asked} has nothing to take a picture of: no mesh is seen on it or under it"))?;
+        let shots = Shots::new(lo, hi, views);
 
         // From where a texel of the picture is about a pixel of the screen.
         let place = velay_core::place_of(&world, e).to_scale_rotation_translation().0.abs().max_element();
-        let had = world.get::<DrawDistance>(e);
-        let kept = far.and_then(|f| world.get::<DrawDistance>(f)).map(|d| d.from).filter(|d| *d > 0.0);
+        let had = world.get::<DrawDistance>(e).unwrap_or(DrawDistance { to: 0.0, ..Default::default() });
+        let far_had = far.and_then(|f| world.get::<DrawDistance>(f));
+        let kept = far_had.map(|d| d.from).filter(|d| *d > 0.0);
         let from = from.or(kept).unwrap_or_else(|| (PIXELS * shots.across * place / size as f32).max(1.0).round());
-        let fade = had.map_or(DrawDistance::default().fade, |d| d.fade);
         // A thing that was drawn only so far is drawn no further.
-        let end = match far {
-            Some(f) => world.get::<DrawDistance>(f).map_or(0.0, |d| d.to),
-            None => had.map_or(0.0, |d| d.to),
-        };
+        let end = far_had.map(|d| d.to).or(had.ended).unwrap_or(had.to);
         ensure!(
             end <= 0.0 || end > from,
             "{asked} is drawn only to {end} m, which is nearer than its stand-in begins ({from} m): give a smaller `from`"
         );
-        let mesh = json!({"asset": path});
-        let mut ops = vec![
-            json!({"op": "patch", "entity": asked, "component": "DrawDistance", "value": {"to": from, "fade": fade}}),
-        ];
-        let range = json!({"from": from, "to": end, "fade": fade});
+        ensure!(had.from < from, "{asked} is drawn only from {} m on: give a `from` past that", had.from);
+
+        let mut sheet = Sheet::new(views, size);
+        for i in 0..views.count() {
+            let shots = CHANNELS.map(|c| (shots.view(i), c)).to_vec();
+            let drawn = gpu.render_channels(alone.clone(), shots, Vec::new(), 1.0, size * FINER, size * FINER)?;
+            sheet.keep(i, &drawn.images.iter().map(|(img, _)| img).collect::<Vec<_>>());
+        }
+        let asset = sheet.asset(&called, &shots)?;
+        let bytes = write_glb(&asset)?;
+        // (A file for each number of cards: what an `Impostor` says of its mesh stays so when a bake is undone.)
+        let which = format!("-{}x{}", views.around, views.above);
+        let path = self.keep_file(&t, &world, e, ("impostors", "glb"), &which, &bytes)?;
+
+        let shown = json!({"mesh": {"asset": path}, "cast_shadows": casts, "material": {"painted": painted}});
+        let range = json!({"from": from, "to": end, "fade": had.fade});
+        let mut ops = vec![json!({"op": "patch", "entity": e, "component": "DrawDistance",
+            "value": {"to": from, "fade": had.fade, "ended": end}})];
+        // It stands where the thing does, and as often.
+        let same = ["Transform", "Parent", "Scatter"].map(|c| (c, world.get_json(e, c)));
         match far {
             Some(f) => {
-                for (component, value) in
-                    [("MeshRenderer", json!({"mesh": mesh})), ("Impostor", json!(views)), ("DrawDistance", range)]
+                for (component, value) in [("MeshRenderer", shown), ("Impostor", json!(views)), ("DrawDistance", range)]
                 {
                     ops.push(json!({"op": "patch", "entity": f, "component": component, "value": value}));
                 }
+                for (component, value) in same {
+                    match value {
+                        Some(v) => ops.push(json!({"op": "set", "entity": f, "component": component, "value": v})),
+                        None if world.get_json(f, component).is_some() => {
+                            ops.push(json!({"op": "remove", "entity": f, "component": component}));
+                        }
+                        None => {}
+                    }
+                }
             }
             None => {
-                let mut on = json!({"MeshRenderer": {"mesh": mesh}, "Impostor": views, "DrawDistance": range});
-                for same in ["Transform", "Parent", "Scatter"] {
-                    if let Some(v) = world.get_json(e, same) {
-                        on[same] = v;
+                let mut on = json!({"MeshRenderer": shown, "Impostor": views, "DrawDistance": range});
+                for (component, value) in same {
+                    if let Some(v) = value {
+                        on[component] = v;
                     }
                 }
                 ops.push(json!({"op": "spawn", "name": far_name, "components": on}));
@@ -152,33 +162,52 @@ impl Engine {
             }
         }
         self.apply_ops(set)?;
-        Ok(json!({
+        let mut out = json!({
             "entity": asked, "stand_in": far_name, "asset": path, "from": from, "views": views.count(),
             "texture": [wide, high], "bytes": bytes.len(),
             "triangles": asset.parts.iter().take(views.count()).map(|p| p.mesh.indices.len() / 3).max(),
             "ms": (t0.elapsed().as_secs_f64() * 1000.0).round(),
-        }))
+        });
+        if !see_through.is_empty() {
+            out["see_through"] = json!(see_through);
+            out["note"] = json!(
+                "a card is there or not, so what is see-through is solid on the stand-in where half of it or more \
+                 is left, and else missing"
+            );
+        }
+        // Those of things that have been renamed or are gone.
+        let left: Vec<&str> = (world.view::<Impostor>().entities().iter())
+            .filter_map(|i| world.name(*i))
+            .filter(|n| n.strip_suffix("_far").is_some_and(|of| world.find(of).is_none() && !of.starts_with("thing_")))
+            .collect();
+        if !left.is_empty() {
+            out["stand_ins_for_nothing"] = json!(left);
+        }
+        Ok(out)
     }
 }
 
+/// What the pictures are taken of.
+struct Alone {
+    world: World,
+    /// Most of its parts are `Material::painted`.
+    painted: bool,
+    /// Any of it casts a shadow.
+    casts: bool,
+    /// What isn't solid, which cards can't show.
+    see_through: Vec<String>,
+}
+
 /// `e` and what is under it, and nothing else: standing at the origin, still, and one of it.
-fn alone(world: &World, e: EntityId) -> Result<World> {
+fn alone(world: &World, e: EntityId) -> Result<Alone> {
     let mut w = world.clone();
-    let parents = world.view::<velay_core::Parent>();
-    let under = |mut at: EntityId| {
+    let (parents, ranges) = (world.view::<velay_core::Parent>(), world.view::<DrawDistance>());
+    let under = |at: EntityId| {
         // (Bounded, in case of a ring of parents.)
-        for _ in 0..64 {
-            if at == e {
-                return true;
-            }
-            match parents.get(at) {
-                Some(p) => at = p.entity,
-                None => return false,
-            }
-        }
-        false
+        std::iter::successors(Some(at), |at| parents.get(*at).map(|p| p.entity)).take(64).any(|at| at == e)
     };
     let all: Vec<EntityId> = world.entities().collect();
+    let (mut parts, mut painted, mut casts, mut see_through) = (0, 0, false, Vec::new());
     for i in all {
         if !under(i) {
             w.despawn(i);
@@ -190,48 +219,124 @@ fn alone(world: &World, e: EntityId) -> Result<World> {
         if i != e && world.has::<velay_core::Scatter>(i) {
             bail!("{} scatters its mesh, and a stand-in is of one thing: bake that one by itself", named(world, i));
         }
-        // A nearer or further version of a part isn't the part; what is there from near by is.
-        if i != e && world.get::<DrawDistance>(i).is_some_and(|d| d.from > 0.0) {
-            w.remove::<MeshRenderer>(i);
-        }
         w.remove::<DrawDistance>(i);
         w.remove::<velay_core::Billboard>(i);
         w.remove::<velay_core::Sway>(i);
         w.remove::<velay_core::Scatter>(i);
         w.remove::<velay_core::Decal>(i);
         w.remove::<velay_core::UiWorld>(i);
+        // A further version of a part isn't the part; what is there from near by is.
+        let further = velay_core::draw_ranges(i, &ranges, &parents)
+            .take_while(|(_, whose)| *whose != e && under(*whose))
+            .any(|(r, _)| r.from > 0.0);
+        if further {
+            w.remove::<MeshRenderer>(i);
+            w.remove::<velay_core::Cloth>(i);
+        }
+        let Some(mut r) = w.get::<MeshRenderer>(i).filter(|r| r.visible) else {
+            casts |= w.has::<velay_core::Cloth>(i);
+            continue;
+        };
+        parts += 1;
+        painted += r.material.painted as usize;
+        casts |= r.cast_shadows;
+        let glass = r.material.surface.as_ref().and_then(|s| s.glass).map_or(0.0, |g| g.clear);
+        let gone = (1.0 - r.material.opacity).max(glass);
+        if gone > 0.0 {
+            see_through.push(named(world, i));
+            r.material.opacity = 1.0;
+            r.visible = gone <= 0.5;
+            w.insert(i, r);
+        }
     }
     w.remove::<velay_core::Parent>(e);
     w.insert(e, velay_core::Transform::default());
-    Ok(w)
+    Ok(Alone { world: w, painted: painted * 2 > parts, casts, see_through })
 }
 
 fn named(world: &World, e: EntityId) -> String {
     world.name(e).map_or_else(|| e.0.to_string(), String::from)
 }
 
-/// The box round all that is drawn.
+/// The box round all that is drawn: looked at, since what bends, hangs or is posed is drawn elsewhere than its
+/// file has it.
+fn measure(gpu: &crate::gpu::GpuWorker, world: &World, root: Option<&std::path::Path>) -> Result<Option<(Vec3, Vec3)>> {
+    const PIXELS: u32 = 512;
+    let guess = extent(world, root);
+    let (mut center, mut across) =
+        guess.map_or((Vec3::ZERO, 4.0), |(lo, hi)| ((lo + hi) * 0.5, ((hi - lo).max_element() * 1.2).max(1e-3)));
+    for _ in 0..8 {
+        let view = |way: Vec3| ortho(center, way, across, across * 4.0);
+        let views = [Vec3::Z, Vec3::X].map(|way| (view(way), DebugView::Silhouette)).to_vec();
+        let drawn = gpu.render_channels(world.clone(), views, Vec::new(), 1.0, PIXELS, PIXELS)?;
+        let boxes: Vec<Option<[u32; 4]>> = (drawn.images.iter())
+            .map(|(img, _)| {
+                let back = img.get_pixel(0, 0)[0];
+                (img.enumerate_pixels()).filter(|(_, _, p)| p[0] < back.saturating_sub(8)).fold(None, |b, (x, y, _)| {
+                    let [x0, x1, y0, y1] = b.unwrap_or([x, x, y, y]);
+                    Some([x0.min(x), x1.max(x), y0.min(y), y1.max(y)])
+                })
+            })
+            .collect();
+        let edge = |b: &[u32; 4]| b[0] == 0 || b[2] == 0 || b[1] == PIXELS - 1 || b[3] == PIXELS - 1;
+        let (Some(front), Some(side)) = (boxes[0], boxes[1]) else {
+            across *= 4.0;
+            continue;
+        };
+        if edge(&front) || edge(&side) {
+            across *= 2.0;
+            continue;
+        }
+        let at = |px: u32| (px as f32 / PIXELS as f32 - 0.5) * across;
+        // (Seen from +X, +Z is on the left.)
+        let lo = center + Vec3::new(at(front[0]), -at(front[3].max(side[3]) + 1), -at(side[1] + 1));
+        let hi = center + Vec3::new(at(front[1] + 1), -at(front[2].min(side[2])), -at(side[0]));
+        let size = (hi - lo).max_element();
+        if size > across * 0.4 {
+            return Ok(Some((lo, hi)));
+        }
+        // Small in the picture, and so not well measured.
+        (center, across) = ((lo + hi) * 0.5, size * 1.3);
+    }
+    Ok(None)
+}
+
+/// A view square on to `center` from `way`, `across` metres wide and high, that sees `deep` either way.
+fn ortho(center: Vec3, way: Vec3, across: f32, deep: f32) -> View {
+    let mut v = View::look_at(center + way * deep * 1.1, center, 50.0);
+    v.ortho_height = across;
+    v.near = deep * 0.1;
+    v.far = deep * 2.1;
+    v
+}
+
+/// About where what is drawn is, by its meshes as they lie in their files.
 fn extent(world: &World, root: Option<&std::path::Path>) -> Option<(Vec3, Vec3)> {
     let places = velay_core::global_transforms(world);
     let mut out: Option<(Vec3, Vec3)> = None;
-    let mut take = |m: Mat4, points: &[[f32; 3]]| {
+    let mut take = |e: EntityId, points: &[[f32; 3]]| {
+        let m = places.get(&e).copied().unwrap_or(Mat4::IDENTITY);
         for p in points {
             let p = m.transform_point3(Vec3::from(*p));
             out = Some(out.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
         }
     };
+    for e in world.view::<velay_core::Cloth>().entities() {
+        if let Some(sheet) = velay_core::cloth_laid_out(world, *e) {
+            take(*e, &sheet.positions);
+        }
+    }
     for (e, r) in world.view::<MeshRenderer>().iter().filter(|(_, r)| r.visible) {
-        let m = places.get(&e).copied().unwrap_or(Mat4::IDENTITY);
         if let Some(g) = world.get::<MeshGeometry>(e).filter(|g| !g.positions.is_empty()) {
-            take(m, &g.positions);
+            take(e, &g.positions);
             continue;
         }
         match &r.mesh {
-            MeshSource::Primitive(p) => take(m, &MeshData::from_primitive(p).positions),
+            MeshSource::Primitive(p) => take(e, &MeshData::from_primitive(p).positions),
             MeshSource::Asset { asset } => {
                 // (One that can't be read is told of when it is drawn.)
                 if let Ok(mesh) = velay_assets::load_mesh(&velay_assets::resolve(root, asset)) {
-                    take(m, &mesh.positions);
+                    take(e, &mesh.positions);
                 }
             }
         }
@@ -246,8 +351,6 @@ struct Shots {
     center: Vec3,
     /// How wide and high every picture is, in metres.
     across: f32,
-    /// How far the thing reaches from its upright axis.
-    reach: f32,
 }
 
 impl Shots {
@@ -262,16 +365,11 @@ impl Shots {
             })
             .fold(0.0, f32::max);
         // A little air, so no edge of it is an edge of the picture.
-        Shots { views, lo, center: (lo + hi) * 0.5, across: (2.0 * reach.max(tall) * 1.04).max(1e-3), reach }
+        Shots { views, lo, center: (lo + hi) * 0.5, across: (2.0 * reach.max(tall) * 1.04).max(1e-3) }
     }
 
     fn view(&self, i: usize) -> View {
-        let far = self.across * 2.0;
-        let mut v = View::look_at(self.center + self.views.direction(i) * far, self.center, 50.0);
-        v.ortho_height = self.across;
-        v.near = far * 0.1;
-        v.far = far * 2.0;
-        v
+        ortho(self.center, self.views.direction(i), self.across, self.across * 2.0)
     }
 
     /// A card that shows picture `i`, or one that stands where it casts the thing's shadow.
@@ -284,12 +382,9 @@ impl Shots {
         let across = |x: u32| (at(x as f32) - 0.5) * self.across;
         let above = |y: u32| (0.5 - at(y as f32)) * self.across;
         let mut middle = self.center;
-        if shadow {
-            // So far back that it stands behind the thing's foot, where the shadow begins, and a little more:
-            // it would else put the card that is looked at in the shade.
-            let level = to.x.hypot(to.z);
-            middle -= to * ((self.center.y - self.lo.y) * to.y + self.reach * 0.2 * level);
-        } else if let (Some(low), true) = (slices.iter().map(|s| s[3]).max(), to.y > 0.01) {
+        // (The one for the shadow stands right across the middle, where a ray past the thing's edge meets it.
+        // The card that is looked at takes no shadow from it: `card_of` in scene.wgsl.)
+        if let (false, Some(low), true) = (shadow, slices.iter().map(|s| s[3]).max(), to.y > 0.01) {
             // Tilted, its foot would go into the ground the thing stands on: brought as much nearer.
             middle += to * ((self.lo.y - middle.y - up.y * above(low)) / to.y).max(0.0);
         }
@@ -325,10 +420,6 @@ struct Sheet {
     glow: Vec<[f32; 3]>,
     /// Each picture's slices: left, right, top, bottom, in its own texels.
     slices: Vec<Vec<[u32; 4]>>,
-}
-
-fn linear(encoded: u8) -> f32 {
-    (encoded as f32 / 255.0).powf(2.2)
 }
 
 fn srgb(v: f32) -> u8 {
@@ -375,25 +466,31 @@ impl Sheet {
                 let (mut all, mut weight, mut sum) = (0.0, 0.0, Texel::default());
                 for k in 0..(FINER * FINER) as usize {
                     let (px, py) = (x as u32 * FINER + k as u32 % FINER, y as u32 * FINER + k as u32 / FINER);
-                    let [black, base, normal, occlusion, rough, metal, glow] =
-                        std::array::from_fn(|c| drawn[c].get_pixel(px, py).0);
-                    let here = 1.0 - black[0] as f32 / 255.0;
+                    let there = drawn[0].get_pixel(0, 0)[0].max(1) as f32;
+                    let here = 1.0 - drawn[0].get_pixel(px, py)[0] as f32 / there;
                     all += here;
-                    // A pixel at an edge has some of what is behind the thing in it: it counts for next to
-                    // nothing where there is a whole one.
-                    let w = here.powi(8);
+                    if here < 0.02 {
+                        continue;
+                    }
+                    // A pixel at an edge has some of what is behind the thing in it, which is taken out again (a
+                    // picture's corner is always empty); and what is left of a sliver is coarse, so it counts for
+                    // little beside a whole one.
+                    let w = here * here;
                     weight += w;
-                    let three = |p: [u8; 4], f: fn(u8) -> f32| Vec3::new(f(p[0]), f(p[1]), f(p[2]));
-                    let share = |v: u8| v as f32 / 255.0;
-                    let color = three(base, linear);
+                    let [base, normal, occlusion, rough, metal, glow, unlit] = std::array::from_fn(|c| {
+                        let (p, back) = (drawn[c + 1].get_pixel(px, py), drawn[c + 1].get_pixel(0, 0));
+                        let own = |k: usize| (p[k] as f32 - back[k] as f32 * (1.0 - here)) / here / 255.0;
+                        Vec3::new(own(0), own(1), own(2)).clamp(Vec3::ZERO, Vec3::ONE)
+                    });
+                    let color = base.powf(2.2);
                     // (`DebugView::Emissive`)
-                    let glow = three(glow, linear).map(|v| v / (1.0 - v.min(0.99)));
+                    let glow = glow.powf(2.2).map(|v| v / (1.0 - v.min(0.99)));
                     // What isn't lit shows its colour as it is, which is a glow to a card that is lit.
-                    let unlit = glow.max_element() > 0.0 && glow.abs_diff_eq(color, 0.02 + 0.03 * glow.max_element());
+                    let unlit = unlit.x > 0.5;
                     sum.color += if unlit { Vec3::ZERO } else { color * w };
-                    sum.normal += (three(normal, share) * 2.0 - 1.0) * w;
-                    sum.orm += Vec3::new(share(occlusion[0]), share(rough[0]), share(metal[0])) * w;
-                    sum.glow += glow * w;
+                    sum.glow += (if unlit { color + glow } else { glow }) * w;
+                    sum.normal += (normal * 2.0 - 1.0) * w;
+                    sum.orm += Vec3::new(occlusion.x, rough.x, metal.x) * w;
                 }
                 covered[at(x, y)] = all / (FINER * FINER) as f32;
                 if weight > 1e-6 {

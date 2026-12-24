@@ -20,8 +20,9 @@ fn is_true(v: &bool) -> bool {
 /// into each other a pixel at a time, neither popping nor thinning. (A mesh of many triangles also
 /// simplifies by itself with distance, `Environment::lod_pixels`; that needs nothing.)
 ///
-/// On an entity with a `Scatter`, each thing it sets out counts its own distance. The nearest
-/// `DrawDistance` up the tree is the one that counts, from where its own entity stands. It is only about what is drawn: colliders, lights
+/// On an entity with a `Scatter`, each thing it sets out counts its own distance. Of
+/// several `DrawDistance`s up the tree each counts, from where its own entity stands: a chimney seen to 40
+/// in a house seen to 200, or a chimney's far version from 40 on, are gone with the house. It is only about what is drawn: colliders, lights
 /// and scripts go on as they are. An orthographic camera is as near to everything as can be.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -33,6 +34,10 @@ pub struct DrawDistance {
     pub to: f32,
     /// Over how many metres, just before `from` and before `to`, it comes and goes. 0: all at once.
     pub fade: f32,
+    /// `impostor.bake` writes here what `to` was before a stand-in took over from there (0 for no end), so
+    /// it can be baked again. Nothing else reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<f32>,
 }
 impl Component for DrawDistance {
     const NAME: &'static str = "DrawDistance";
@@ -40,7 +45,7 @@ impl Component for DrawDistance {
 
 impl Default for DrawDistance {
     fn default() -> Self {
-        DrawDistance { from: 0.0, to: 0.0, fade: 3.0 }
+        DrawDistance { from: 0.0, to: 0.0, fade: 3.0, ended: None }
     }
 }
 
@@ -63,6 +68,16 @@ impl Shown {
             Shown::Going(g) | Shown::Coming(g) => g <= 0.5,
             Shown::No => false,
         }
+    }
+
+    /// How it shows where two distances have a say: as the one that takes more of it.
+    pub fn and(self, other: Shown) -> Shown {
+        let gone = |s: Shown| match s {
+            Shown::Whole => 0.0,
+            Shown::Going(g) | Shown::Coming(g) => g,
+            Shown::No => 1.0,
+        };
+        if gone(other) > gone(self) { other } else { self }
     }
 }
 
@@ -92,24 +107,17 @@ impl DrawDistance {
     }
 }
 
-/// The range `e` is drawn in, its own or the nearest above it, and whose it is.
-pub fn draw_range(
+/// The ranges `e` is drawn in and whose each is: its own first, then those up the tree.
+pub fn draw_ranges<'a>(
     e: EntityId,
-    ranges: &SparseSet<DrawDistance>,
-    parents: &SparseSet<Parent>,
-) -> Option<(DrawDistance, EntityId)> {
-    if ranges.is_empty() {
-        return None;
-    }
-    let mut at = e;
+    ranges: &'a SparseSet<DrawDistance>,
+    parents: &'a SparseSet<Parent>,
+) -> impl Iterator<Item = (DrawDistance, EntityId)> + 'a {
+    let first = (!ranges.is_empty()).then_some(e);
     // (Bounded, in case of a ring of parents.)
-    for _ in 0..64 {
-        if let Some(r) = ranges.get(at) {
-            return Some((*r, at));
-        }
-        at = parents.get(at)?.entity;
-    }
-    None
+    std::iter::successors(first, |at| parents.get(*at).map(|p| p.entity))
+        .take(64)
+        .filter_map(|at| Some((*ranges.get(at)?, at)))
 }
 
 /// Where the world is looked at from, which `DrawDistance` and `Billboard` go by.
@@ -295,7 +303,7 @@ mod tests {
     #[test]
     fn one_range_goes_as_the_next_comes() {
         let near = DrawDistance { to: 40.0, fade: 4.0, ..Default::default() };
-        let far = DrawDistance { from: 40.0, to: 90.0, fade: 4.0 };
+        let far = DrawDistance { from: 40.0, to: 90.0, fade: 4.0, ended: None };
         assert_eq!((near.at(0.0), far.at(0.0)), (Shown::Whole, Shown::No));
         assert_eq!((near.at(36.0), far.at(36.0)), (Shown::Whole, Shown::No));
         assert_eq!((near.at(37.0), far.at(37.0)), (Shown::Going(0.25), Shown::Coming(0.75)));

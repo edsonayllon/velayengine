@@ -915,9 +915,10 @@ pub enum DebugView {
     Silhouette,
     /// Per-pixel metallic, black dielectric to white metal.
     Metallic,
-    /// What it gives off itself, `v` of it shown as `v / (1 + v)` so the brightest still fits; an unlit
-    /// surface gives off its colour.
+    /// What it gives off itself, `v` of it shown as `v / (1 + v)` so the brightest still fits.
     Emissive,
+    /// White where a surface shows its colour as it is, whatever the light (`Material::unlit`).
+    Unlit,
 }
 
 /// Whether an instance is drawn into the sun's shadow maps.
@@ -2300,19 +2301,22 @@ impl Renderer {
                 continue;
             }
             // How much of it its distance leaves, where all of it stands in one place.
-            let range = velay_core::draw_range(e, &ranges, &parents);
             // (A scatter's own range counts for each of its things.)
-            let scattered = range.filter(|(_, from)| *from == e && scatters.contains(e)).map(|(r, _)| r);
+            let mut scattered = None;
             let mut shown = Shown::Whole;
-            if let Some((r, from)) = range.filter(|_| scattered.is_none()) {
-                let at = global_matrix(from, &transforms, &parents, &mut s.parent_cache).w_axis.truncate();
-                shown = r.at(viewer.distance(at));
-                if shown == Shown::No {
+            for (r, whose) in velay_core::draw_ranges(e, &ranges, &parents) {
+                if whose == e && scatters.contains(e) {
+                    scattered = Some(r);
                     continue;
                 }
-                if decals && shown != Shown::Whole {
-                    fading.insert(e, shown);
-                }
+                let at = global_matrix(whose, &transforms, &parents, &mut s.parent_cache).w_axis.truncate();
+                shown = shown.and(r.at(viewer.distance(at)));
+            }
+            if shown == Shown::No {
+                continue;
+            }
+            if decals && shown != Shown::Whole {
+                fading.insert(e, shown);
             }
             let faces = if billboards.is_empty() { None } else { billboards.get(e) };
             let pictured = if impostors.is_empty() { None } else { impostors.get(e) };
@@ -2546,7 +2550,7 @@ impl Renderer {
                     let mut world_m = whole * *place;
                     let mut shown = shown;
                     if let Some(r) = scattered {
-                        shown = r.at(viewer.distance(world_m.w_axis.truncate()));
+                        shown = shown.and(r.at(viewer.distance(world_m.w_axis.truncate())));
                         if shown == Shown::No {
                             nth += model.full_parts as u32;
                             continue;
@@ -2685,7 +2689,13 @@ impl Renderer {
                         s.mirror_top = [[b0.x, b0.z], [b1.x, b0.z], [b0.x, b1.z], [b1.x, b1.z]]
                             .map(|[x, z]| world_m.transform_point3(Vec3::new(x, b1.y, z)));
                     }
-                    let use_asset = model.from_asset && r.material.keeps_asset_materials();
+                    // (Cards may be painted as what they show is, and keep their pictures.)
+                    let painted = pictured.is_some() && r.material.painted;
+                    let use_asset = model.from_asset
+                        && (r.material.keeps_asset_materials()
+                            || painted
+                                && velay_core::Material { painted: false, ..r.material.clone() }
+                                    .keeps_asset_materials());
                     let tint = r.material.tint;
                     let (veins, veins_shape) = match &r.material.veins {
                         Some(v) if v.amount > 0.0 => {
@@ -2744,8 +2754,15 @@ impl Renderer {
                             index: p.count() + p.nearest(own.transform_vector3(to)),
                             shown,
                         });
-                        [Some(first), second, lit]
+                        // (In the order of the parts, as `nths` must go.)
+                        match second {
+                            Some(s) if s.index < first.index => [Some(s), Some(first), lit],
+                            _ => [Some(first), second, lit],
+                        }
                     });
+                    // A card is flat where the thing is not, which the shader must know: how far off its own
+                    // shadow's card is sure to be (`card_of` in scene.wgsl).
+                    let wind = if cards.is_some() { [0.0, 0.0, radius * 2.0, 1.0] } else { wind };
                     for k in 0..cards.map_or(model.full_parts, |c| c.len()) {
                         let (pi, left_out, seen) = match &cards {
                             None => (k, left_out, true),
@@ -2757,6 +2774,9 @@ impl Renderer {
                         let part = &model.parts[pi];
                         let veins_shape = [veins_shape[0], left_out, 0.0, veins_shape[3]];
                         let nth = nth + pi as u32;
+                        if !seen && (silhouette.is_some() || catcher) {
+                            continue;
+                        }
                         if let Some(sil) = &silhouette {
                             if !part.skinned {
                                 let idx = s.instances.len() as u32;
@@ -2898,7 +2918,7 @@ impl Renderer {
                             LampCaster::Yes
                         });
                         s.buckets[b as usize].items.push(idx);
-                        if is_mirror && !part.skinned {
+                        if is_mirror && !part.skinned && seen {
                             s.mirror_parts.push((model_id, pi as u16, idx));
                         }
                     }
@@ -4123,7 +4143,7 @@ impl Renderer {
                         list.extend(b.items.iter().filter(|&&i| {
                             let at = s.spheres[i as usize];
                             let c = at.truncate();
-                            c.clamp(lo, hi).distance_squared(c) <= at.w * at.w
+                            s.casts[i as usize] != Casts::Only && c.clamp(lo, hi).distance_squared(c) <= at.w * at.w
                         }));
                         let count = list.len() as u32 - first;
                         if count > 0 {
@@ -6740,6 +6760,7 @@ fn debug_code(d: DebugView) -> f32 {
         DebugView::Silhouette => 6.0,
         DebugView::Metallic => 7.0,
         DebugView::Emissive => 8.0,
+        DebugView::Unlit => 9.0,
     }
 }
 

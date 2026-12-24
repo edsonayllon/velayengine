@@ -1389,7 +1389,7 @@ impl Engine {
         component: &str,
         bytes: &[u8],
     ) -> Result<String> {
-        let asset = self.keep_file(t, world, entity, kind, bytes)?;
+        let asset = self.keep_file(t, world, entity, kind, "", bytes)?;
         let mut set = json!({
             "ops": [{"op": "patch", "entity": entity, "component": component, "value": {"asset": asset}}]
         });
@@ -1402,13 +1402,14 @@ impl Engine {
         Ok(asset)
     }
 
-    /// Writes what was baked for `entity` to `assets/<folder>/<its name>.<ending>`, and returns that path.
+    /// Writes what was baked for `entity` to `assets/<folder>/<its name><which>.<ending>`, and returns that path.
     pub(crate) fn keep_file(
         &self,
         t: &Target,
         world: &World,
         entity: velay_core::EntityId,
         (folder, ending): (&str, &str),
+        which: &str,
         bytes: &[u8],
     ) -> Result<String> {
         let root = self.project.as_ref().map(|p| p.root.clone()).context("baking needs a project")?;
@@ -1426,7 +1427,7 @@ impl Engine {
             file = format!("{file}-{}", entity.0);
         }
         let name = file;
-        let asset = format!("assets/{folder}/{name}.{ending}");
+        let asset = format!("assets/{folder}/{name}{which}.{ending}");
         let file = root.join(&asset);
         std::fs::create_dir_all(file.parent().unwrap())?;
         // Whole or not at all: a view that is open may be reading it.
@@ -1848,9 +1849,10 @@ impl Engine {
             "silhouette" => velay_render::DebugView::Silhouette,
             "metallic" => velay_render::DebugView::Metallic,
             "emissive" => velay_render::DebugView::Emissive,
+            "unlit" => velay_render::DebugView::Unlit,
             other => {
                 bail!(
-                    "no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette, metallic or emissive"
+                    "no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette, metallic, emissive or unlit"
                 )
             }
         };

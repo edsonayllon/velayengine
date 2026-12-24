@@ -177,14 +177,13 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
             continue;
         }
         let whole = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
-        let range = velay_core::draw_range(e, &ranges, &parents);
         // (A scatter's own range counts for each of its things.)
-        let each = range.filter(|(_, from)| *from == e && world.has::<velay_core::Scatter>(e)).map(|(r, _)| r);
-        if let Some((r, from)) = range.filter(|_| each.is_none()) {
-            let at = globals.get(&from).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
-            if !r.at(viewer.distance(at)).mostly() {
-                continue;
-            }
+        let each = ranges.get(e).copied().filter(|_| world.has::<velay_core::Scatter>(e));
+        let there = velay_core::draw_ranges(e, &ranges, &parents)
+            .filter(|(_, whose)| each.is_none() || *whose != e)
+            .map(|(r, whose)| r.at(viewer.distance(globals.get(&whose).map_or(Vec3::ZERO, |m| m.w_axis.truncate()))));
+        if !there.fold(velay_core::Shown::Whole, velay_core::Shown::and).mostly() {
+            continue;
         }
         let better = |best: &Option<Best>, dist: f32| match best {
             None => true,

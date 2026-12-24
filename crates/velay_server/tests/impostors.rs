@@ -76,7 +76,10 @@ fn a_house_far_off_is_a_card_that_looks_like_it() {
         Err(err) if format!("{err:#}").contains("no GPU") => return,
         r => r.unwrap(),
     };
-    assert_eq!((r["asset"].as_str(), r["stand_in"].as_str()), (Some("assets/impostors/house.glb"), Some("house_far")));
+    assert_eq!(
+        (r["asset"].as_str(), r["stand_in"].as_str()),
+        (Some("assets/impostors/house-12x4.glb"), Some("house_far"))
+    );
     assert!(r["triangles"].as_u64().unwrap() <= 24, "{r}");
     let from = r["from"].as_f64().unwrap() as f32;
     assert!((40.0..150.0).contains(&from), "{r}");
@@ -131,7 +134,16 @@ fn a_house_far_off_is_a_card_that_looks_like_it() {
         );
     }
     // Its shadow is the thing's own, and falls neither on itself nor away from its foot.
-    for (k, (deg, up)) in [(50.0f32, 25.0f32), (230.0, 25.0), (140.0, 25.0)].iter().enumerate() {
+    // Nor with the sun low and to one side; and snow lies on the roof and not on the walls.
+    let low = json!({"op": "patch", "entity": "sun", "component": "Transform", "value": {"rotation": [-8, 80, 0]}});
+    let snow = json!({"op": "spawn", "name": "winter", "components": {"Weather": {"lying": 1}}});
+    let day = json!({"op": "patch", "entity": "sun", "component": "Transform", "value": {"rotation": [-40, 50, 0]}});
+    let none = json!([]);
+    let (low, snow) = (json!([low]), json!([day, snow]));
+    let shots =
+        [(50.0f32, 25.0f32, &none), (230.0, 25.0, &none), (140.0, 25.0, &none), (20.0, 6.0, &low), (20.0, 15.0, &snow)];
+    for (k, (deg, up, first)) in shots.iter().enumerate() {
+        apply(&e, (*first).clone());
         let (s, c) = deg.to_radians().sin_cos();
         let eye = [at[0] + s * 30.0, *up, at[2] + c * 30.0];
         only(1e6, 1e6);
@@ -143,7 +155,11 @@ fn a_house_far_off_is_a_card_that_looks_like_it() {
         beside(&format!("impostor_shadow_{k}"), &[&real, &card, &gone]);
         let (off, all) = (apart(&real, &card), apart(&real, &gone));
         println!("shadow {deg}: {off} of {all}");
-        assert!(off < all * 0.35, "from {deg} degrees the card and its shadow are {off} off, and nothing at all {all}");
+        // (White on white, the snowed-on house doesn't stand out much itself.)
+        assert!(
+            off < all * if k == 4 { 0.5 } else { 0.35 },
+            "from {deg} degrees the card and its shadow are {off} off, and nothing at all {all}"
+        );
     }
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -214,5 +230,91 @@ fn a_wood_is_baked_once_for_all_its_trees() {
     let again = bake(json!({"entity": "wood", "around": 8, "above": 1})).unwrap();
     assert_eq!((again["from"].as_f64(), again["views"].as_u64()), (Some(390.0), Some(8)));
     assert_eq!(get("wood_far", "Impostor"), json!({"around": 8, "above": 1}));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The stand-in follows the thing: where it is, what it is made of, what is drawn of it near by.
+#[test]
+fn a_stand_in_goes_by_the_thing_as_it_is() {
+    let (e, dir) = engine("follow");
+    let cube = |at: [f32; 3], under: &str, more: Value| {
+        let mut c = json!({"Transform": {"translation": at}, "Parent": {"entity": under}, "MeshRenderer": {"mesh": {"shape": "cube"}}});
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c
+    };
+    let made = |material: Value, casts: bool| json!({"MeshRenderer": {"mesh": {"shape": "cube"}, "material": material, "cast_shadows": casts}});
+    apply(
+        &e,
+        json!([
+            {"op": "spawn", "name": "env", "components": {"Environment": {}}},
+            // Another's missing file is no reason to refuse.
+            {"op": "spawn", "name": "lost", "components": {"Transform": {"translation": [0, 0, 50]}, "MeshRenderer": {"mesh": {"asset": "assets/lost.glb"}}}},
+            {"op": "spawn", "name": "town", "components": {"Transform": {}, "DrawDistance": {"to": 300, "fade": 0}}},
+            {"op": "spawn", "name": "stall", "components": {"Transform": {"translation": [0, 0, -5]}, "Parent": {"entity": "town"}}},
+            {"op": "spawn", "name": "table", "components": cube([0.0, 0.5, 0.0], "stall", made(json!({"painted": true, "base_color": [0.9, 0.1, 0.1, 1]}), false))},
+            {"op": "spawn", "name": "pane", "components": cube([0.0, 1.5, 0.0], "stall", made(json!({"painted": true, "opacity": 0.3}), false))},
+            {"op": "spawn", "name": "fine", "components": cube([2.0, 0.5, 0.0], "stall", json!({"DrawDistance": {"to": 10}}))},
+            {"op": "spawn", "name": "plain", "components": {"Transform": {}, "Parent": {"entity": "stall"}, "DrawDistance": {"from": 10}}},
+            {"op": "spawn", "name": "huge", "components": cube([0.0, 9.0, 0.0], "plain", json!({}))},
+        ]),
+    );
+    if let Err(err) = e.call("view.capture", json!({"width": 32, "height": 32})) {
+        assert!(format!("{err:#}").contains("no GPU"), "{err:#}");
+        return;
+    }
+    let r = e.call("impostor.bake", json!({"entity": "stall", "from": 40, "around": 4, "above": 1})).unwrap();
+    assert_eq!(r["see_through"], json!(["pane"]));
+    let get = |name: &str, c: &str| {
+        let w = &e.trunk().world;
+        w.get_json(w.find(name).unwrap(), c)
+    };
+    // As high as the table: the pane is too clear to be on a card, and the far version of a part is no part.
+    let mesh = velay_assets::load_mesh(&dir.join(r["asset"].as_str().unwrap())).unwrap();
+    let (lo, hi) = mesh.bounds();
+    assert!(lo.y > -0.2 && (0.8..1.3).contains(&hi.y) && (2.3..2.9).contains(&hi.x), "{lo} to {hi}");
+    let look = get("stall_far", "MeshRenderer").unwrap();
+    assert_eq!((look["cast_shadows"].as_bool(), look["material"]["painted"].as_bool()), (Some(true), Some(true)));
+    // What it is part of ends it, and it ends what is part of it.
+    let shown = |name: &str, z: f32| {
+        let eye = velay_core::glam::Vec3::new(0.0, 0.5, z);
+        let w = &e.trunk().world;
+        let (ranges, parents) = (w.view(), w.view());
+        velay_core::draw_ranges(w.find(name).unwrap(), &ranges, &parents)
+            .map(|(r, whose)| r.at(velay_core::place_of(w, whose).w_axis.truncate().distance(eye)))
+            .fold(velay_core::Shown::Whole, velay_core::Shown::and)
+    };
+    use velay_core::Shown::{No, Whole};
+    assert_eq!([-2.0, 20.0, 60.0, 400.0].map(|z| shown("huge", z)), [No, Whole, No, No]);
+    assert_eq!([5.0, 20.0, 60.0, 400.0].map(|z| shown("stall_far", z)), [No, No, Whole, No]);
+
+    // Moved and baked again, it stands where the thing does now.
+    let place = json!({"translation": [7, 0, 0]});
+    apply(
+        &e,
+        json!([{"op": "patch", "entity": "stall", "component": "Transform", "value": place}, {"op": "remove", "entity": "stall", "component": "Parent"}]),
+    );
+    e.call("impostor.bake", json!({"entity": "stall", "around": 4, "above": 1})).unwrap();
+    assert_eq!(get("stall_far", "Transform"), get("stall", "Transform"));
+    assert_eq!(get("stall_far", "Parent"), None);
+    // Refused, it leaves the one there is alone.
+    let file = dir.join(r["asset"].as_str().unwrap());
+    let before = std::fs::read(&file).unwrap();
+    apply(
+        &e,
+        json!([
+            {"op": "patch", "entity": "stall_far", "component": "DrawDistance", "value": {"to": 100}},
+            {"op": "patch", "entity": "table", "component": "Transform", "value": {"scale": [1, 2, 1]}},
+        ]),
+    );
+    e.call("impostor.bake", json!({"entity": "stall", "from": 200, "around": 4, "above": 1})).unwrap_err();
+    assert!(before == std::fs::read(&file).unwrap());
+    // Without its stand-in the thing ends where it did before, and takes another.
+    apply(&e, json!([{"op": "despawn", "entity": "stall_far"}, {"op": "rename", "entity": "stall", "name": "booth"}]));
+    let r = e.call("impostor.bake", json!({"entity": "booth", "around": 4, "above": 1})).unwrap();
+    let range = get("booth_far", "DrawDistance").unwrap();
+    assert_eq!((range["to"].as_f64(), range["from"].as_f64()), (Some(0.0), r["from"].as_f64()));
+    apply(&e, json!([{"op": "rename", "entity": "booth", "name": "kiosk"}]));
+    let r = e.call("impostor.bake", json!({"entity": "kiosk", "around": 4, "above": 1})).unwrap();
+    assert_eq!(r["stand_ins_for_nothing"], json!(["booth_far"]));
     std::fs::remove_dir_all(&dir).ok();
 }
