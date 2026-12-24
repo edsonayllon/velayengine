@@ -1,8 +1,11 @@
+use crate::ibl::{EnvCube, SkyColors, SkyKey};
 use crate::lod::LodView;
+use crate::masks::LightMasks;
 use crate::post::{PostFx, PostParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
 use crate::rt::{SceneTlas, TraceParams, TracePass};
 use crate::shadow::{self, CASCADES, Cascades, LAMP_FACES, LAMP_SIZE, LampCaster, LampFace, SHADOW_SIZE};
+use crate::sky_image::{Sky, SkyMap};
 use crate::splat::Splats;
 use crate::ui::UiPass;
 use crate::{Gpu, View};
@@ -13,9 +16,9 @@ use rustc_hash::FxHashMap;
 use std::sync::OnceLock;
 use velay_core::mesh::MeshData;
 use velay_core::{
-    EntityId, Environment, FigureLight, Light, LightKind, LightProbes, MeshGeometry, MeshRenderer, MeshSource,
-    MorphWeights, Parent, PatternSpace, Pose, Reflection, Splat, Sway, Time, Transform, World, global_transforms,
-    storage::SparseSet,
+    EntityId, Environment, FigureLight, Light, LightKind, LightProbes, LightUnit, MeshGeometry, MeshRenderer,
+    MeshSource, MorphWeights, Parent, PatternSpace, Pose, Reflection, Splat, Sway, Time, Transform, World,
+    global_transforms, storage::SparseSet,
 };
 
 mod ids;
@@ -35,6 +38,8 @@ const DEFAULT_SAMPLES: u32 = 4;
 /// An instance's lights are a bit mask carried as a whole number in an `f32`, which is exact only up
 /// to 24 bits: more lights than that need another channel. Matches `MAX_LIGHTS` in scene.wgsl.
 const MAX_LIGHTS: usize = 24;
+/// How far off its facing a glowing rectangle's shadow map reaches; past it, it is unshadowed.
+const RECT_SHADOW_DEG: f32 = 75.0;
 /// Figures lit by their own [`FigureLight`] in one frame; more are drawn without it.
 const MAX_FIGURES: usize = 8;
 /// Draw lists: the camera, one per shadow cascade, the mirrored view, the mirror surface, and
@@ -60,6 +65,12 @@ struct GpuLight {
     color_intensity: [f32; 4],
     dir_cos: [f32; 4],
     kind: [f32; 4],
+    /// xyz the light's own right, w half a rectangle's width
+    right: [f32; 4],
+    /// x half a rectangle's height, y what is added to the squared distance (1 on the engine's own
+    /// scale, next to nothing in real units), z its profile's layer of the light masks + 1, w its
+    /// cookie's
+    shape: [f32; 4],
 }
 
 /// One figure's key and rim, already turned to face this view.
@@ -120,6 +131,14 @@ struct FrameUniform {
     probe_size: [f32; 4],
     /// x the height the fog lies up to, y the metres it thins over (0 = even fog)
     mist: [f32; 4],
+    /// A sky that is a picture (sky_image.rs): x 1 one of the atmosphere's (0 none, 2 a photograph),
+    /// y how far it is turned, z how bright the stars are, w how strongly distance fades into it
+    sky_image: [f32; 4],
+    /// Its light on a surface facing each way (`SkyImage::sh`)
+    sky_sh: [[f32; 4]; 9],
+    /// The sun's cookie: x its layer of the light masks + 1 (0 = none), y metres a repeat, zw how
+    /// far it has drifted
+    sun_cookie: [f32; 4],
     /// Each lamp shadow map's view and projection.
     lamp_vp: [[[f32; 4]; 4]; LAMP_FACES],
 }
@@ -621,7 +640,7 @@ struct LeanKey {
     /// The material has maps beyond its colour's (`Bucket::maps`).
     maps: bool,
     /// What this frame uses of the shader's optional parts: `LeanKey::DEBUG` and the rest.
-    frame: u8,
+    frame: u16,
     /// The format drawn into when the pass writes the finished image itself
     /// (`LeanKey::DIRECT`); `None` for the HDR scene target.
     out: Option<wgpu::TextureFormat>,
@@ -629,22 +648,28 @@ struct LeanKey {
 
 impl LeanKey {
     /// A debug view is shown (`Renderer::debug`).
-    const DEBUG: u8 = 1;
+    const DEBUG: u16 = 1;
     /// The world has point or spot lights.
-    const LIGHTS: u8 = 2;
+    const LIGHTS: u16 = 2;
     /// Something is lit by a `FigureLight`.
-    const FIGURES: u8 = 4;
+    const FIGURES: u16 = 4;
     /// Something has a painted material.
-    const PAINTED: u8 = 8;
+    const PAINTED: u16 = 8;
     /// The main pass draws straight into the target, tone mapped as it shades (see
     /// `Renderer::direct`): no HDR image and no full-screen pass after it.
-    const DIRECT: u8 = 16;
+    const DIRECT: u16 = 16;
     /// A point or spot light casts shadows.
-    const LAMP_SHADOWS: u8 = 32;
+    const LAMP_SHADOWS: u16 = 32;
     /// The world has baked light (`LightProbes`).
-    const PROBES: u8 = 64;
+    const PROBES: u16 = 64;
+    /// The sky is a picture, whose light comes unevenly and whose air fades the distance.
+    const SKY: u16 = 128;
+    /// The world has a glowing rectangle (`LightKind::Rect`).
+    const AREA: u16 = 256;
+    /// A light has a profile or a cookie.
+    const MASKS: u16 = 512;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
-    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 111, out: None };
+    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 1007, out: None };
 
     /// The shader this is made from: samples, skinning and the target don't change its text.
     fn shader(self) -> LeanKey {
@@ -663,7 +688,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 9] {
+    fn parts(self) -> [(&'static str, bool); 12] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -673,6 +698,9 @@ impl LeanKey {
             ("probes", self.frame & Self::PROBES != 0),
             ("figures", self.frame & Self::FIGURES != 0),
             ("painted", self.frame & Self::PAINTED != 0),
+            ("area", self.frame & Self::AREA != 0),
+            ("masks", self.frame & Self::MASKS != 0),
+            ("sky", self.frame & Self::SKY != 0),
             ("direct", self.frame & Self::DIRECT != 0),
         ]
     }
@@ -833,6 +861,10 @@ pub struct Renderer {
     panel_mips_ms: f32,
     /// This frame's slowest panel drawn again (`FrameStats::slowest_panel`).
     slowest_panel: Option<(EntityId, f32, [u32; 4])>,
+    /// The frame being drawn is a capture ([`Renderer::capture`]).
+    capturing: bool,
+    /// The world's clock at the last frame, which moving grain and exposure go by.
+    film_at: f64,
     kit: PipelineKit,
     /// Samples a pixel the scene is drawn with now: 1, 2 or 4.
     samples: u32,
@@ -879,9 +911,12 @@ pub struct Renderer {
     splats: Splats,
     ui: UiPass,
     /// The sky prefiltered for specular reflections (rebaked when the sky changes).
-    env_cube: crate::ibl::EnvCube,
+    env_cube: EnvCube,
+    sky: SkyMap,
     /// The fields veined stone is drawn from, and how they are read.
     vein_noise: wgpu::TextureView,
+    masks: LightMasks,
+    area_tables: wgpu::TextureView,
     vein_sampler: wgpu::Sampler,
     ssao: Option<crate::ssao::Ssao>,
     shafts: Option<crate::shafts::Shafts>,
@@ -1173,6 +1208,19 @@ impl Renderer {
                 count: None,
             });
         }
+        // The profiles and cookies of lights, and the tables a glowing rectangle is worked out from.
+        for binding in 18..=19 {
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
             entries: &frame_entries,
@@ -1197,7 +1245,8 @@ impl Renderer {
             })
         };
         let scene_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout)], "scene");
-        // The water pass binds the mirrored view alone; sky and shadow catchers read no maps.
+        // The water pass binds the mirrored view alone; the sky its picture. Shadow
+        // catchers read no maps.
         let water_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.texture_layout)], "water");
         let frame_pl = pipeline_layout(&[Some(&frame_layout)], "frame only");
         let shadow_pl = pipeline_layout(&[Some(&shadow_layout)], "shadow");
@@ -1252,10 +1301,13 @@ impl Renderer {
         });
 
         let ui = UiPass::new(device, &res);
+        let sky = SkyMap::new(device, &res.texture_layout);
         Renderer {
             ui,
             res,
             vein_noise,
+            masks: LightMasks::new(device, &gpu.queue),
+            area_tables: crate::masks::area_tables(device, &gpu.queue),
             vein_sampler,
             frame_layout,
             shadow_layout,
@@ -1274,6 +1326,8 @@ impl Renderer {
             panels_waiting: Vec::new(),
             panel_mips_ms: 0.0,
             slowest_panel: None,
+            capturing: false,
+            film_at: 0.0,
             kit,
             samples: DEFAULT_SAMPLES,
             two_samples,
@@ -1310,7 +1364,8 @@ impl Renderer {
             stereo: None,
             debug: DebugView::Lit,
             debug_scale: 1.0,
-            env_cube: crate::ibl::EnvCube::new(device),
+            env_cube: EnvCube::new(device, crate::ibl::SIZE),
+            sky,
             ssao: None,
             shafts: None,
             dof: None,
@@ -1373,7 +1428,10 @@ impl Renderer {
         let mut e = self.res.errors();
         e.extend(self.splats.errors());
         e.extend(self.probes.error.clone());
+        e.extend(self.sky.error.clone());
+        e.extend(self.masks.errors());
         e.extend(self.ui.errors().iter().cloned());
+        e.extend(self.post.film.as_ref().and_then(|f| f.fx.error()));
         e
     }
 
@@ -2263,6 +2321,8 @@ impl Renderer {
         let scale = if self.debug == DebugView::Lit { env.render_scale.clamp(0.25, 1.0) } else { 1.0 };
         let width = ((out_width as f32 * scale).round() as u32).max(1);
         let height = ((out_height as f32 * scale).round() as u32).max(1);
+        let exposure = env.exposure * view.exposure;
+        let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         self.free_unnamed_textures(world);
         self.set_samples(env.edge_samples);
         self.ensure_targets(device, width, height, Wants::of(world, &env, view, self.samples));
@@ -2325,7 +2385,7 @@ impl Renderer {
             sun_dir: [0.0; 4],
             sun_color: [0.0; 4],
             sky_zenith: [env.sky_zenith[0], env.sky_zenith[1], env.sky_zenith[2], env.ambient_intensity],
-            sky_horizon: [env.sky_horizon[0], env.sky_horizon[1], env.sky_horizon[2], env.exposure],
+            sky_horizon: [env.sky_horizon[0], env.sky_horizon[1], env.sky_horizon[2], exposure],
             ground: [env.ground[0], env.ground[1], env.ground[2], env.fog_density],
             fog_color: [env.fog_color[0], env.fog_color[1], env.fog_color[2], env.painterly],
             ambient: match env.ambient_color {
@@ -2358,18 +2418,11 @@ impl Renderer {
             probe_min: [0.0; 4],
             probe_size: [1.0; 4],
             mist: [env.fog_base, env.fog_falloff.max(0.0), 0.0, 0.0],
+            sky_image: [0.0; 4],
+            sun_cookie: [0.0; 4],
+            sky_sh: [[0.0; 4]; 9],
             lamp_vp: [Mat4::IDENTITY.to_cols_array_2d(); LAMP_FACES],
         };
-        self.env_cube.update(
-            &gpu.queue,
-            &crate::ibl::SkyColors {
-                zenith: Vec3::from_array(env.sky_zenith),
-                horizon: Vec3::from_array(env.sky_horizon),
-                ground: Vec3::from_array(env.ground),
-                band: env.sky_band.map(Vec3::from_array),
-                band_height: frame.sky_band[3],
-            },
-        );
         // Baked light: the volume the camera is in, or else the first.
         {
             let transforms = world.view::<Transform>();
@@ -2391,10 +2444,14 @@ impl Renderer {
             }
         }
         let mut cascades: Option<Cascades> = None;
+        // Toward the sun of a `TimeOfDay`, which isn't the world's light once it has set, and how
+        // strong its moon is.
+        let mut sky_sun: Option<(Vec3, f32)> = None;
         {
             let transforms = world.view::<Transform>();
             let parents = world.view::<Parent>();
             let lights = world.view::<Light>();
+            let days = world.view::<velay_core::TimeOfDay>();
             // Every point and spot light with how much it matters to this view.
             let mut lamps: Vec<(f32, (GpuLight, bool, u32))> = Vec::new();
             let planes = shadow::frustum_planes(view_proj);
@@ -2403,15 +2460,29 @@ impl Renderer {
                 None => (view.eye, true),
             };
             let mut have_sun = false;
+            let root = self.res.asset_root.as_deref();
+            let seconds = world.resource::<Time>().map_or(0.0, |t| t.elapsed);
+            self.masks.begin();
             for (e, l) in lights.iter() {
                 let m = global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache);
                 let (_, rot, pos) = m.to_scale_rotation_translation();
-                let dir = (rot * Vec3::NEG_Z).normalize();
-                let color = Vec3::from_array(l.color);
+                let mut dir = (rot * Vec3::NEG_Z).normalize();
+                let mut color = Vec3::from_array(l.tint());
+                let mut strength = l.strength();
+                if l.kind == LightKind::Directional
+                    && let Some(day) = days.get(e)
+                {
+                    let air = env.atmosphere.unwrap_or_default();
+                    let lit = day.light(air.sun, self.sky.air(&air));
+                    (dir, color, strength) = (-lit.to_light, lit.color, lit.intensity);
+                    if !have_sun {
+                        sky_sun = Some((lit.to_sun, lit.moon));
+                    }
+                }
                 match l.kind {
                     // The first lit directional light is the sun; one at zero intensity is off
                     // (a stage's own sun, switched off while another stage is shown).
-                    LightKind::Directional if !have_sun && l.intensity > 0.0 => {
+                    LightKind::Directional if !have_sun && strength > 0.0 => {
                         have_sun = true;
                         // With nothing to cast there is nothing to look up (light shafts are cut out by the
                         // maps, so they need them all the same).
@@ -2419,8 +2490,14 @@ impl Renderer {
                             (tracing && rt.shadows) || env.light_shafts > 0.0 || self.scratch.casts.contains(&true);
                         let shadows = l.cast_shadows && casters && scene_lo.x.is_finite();
                         frame.sun_dir = dir.extend(1.0).into();
-                        frame.sun_color = (color * l.intensity).extend(if shadows { 1.0 } else { 0.0 }).into();
+                        frame.sun_color = (color * strength).extend(if shadows { 1.0 } else { 0.0 }).into();
                         frame.sky_params[1] = l.disc.max(0.0);
+                        let cookie = self.masks.ask(root, &l.cookie, false);
+                        if cookie > 0.0 {
+                            let size = l.cookie_size.max(0.01);
+                            let at = l.cookie_drift.map(|v| (v as f64 * seconds).rem_euclid(size as f64) as f32);
+                            frame.sun_cookie = [cookie, size, at[0], at[1]];
+                        }
                         if shadows && tracing && rt.shadows {
                             frame.rt[0] = 1.0;
                             frame.rt[1] = (rt.sun_size_deg.clamp(0.0, 30.0) * 0.5).to_radians().tan();
@@ -2444,19 +2521,35 @@ impl Renderer {
                             cascades = Some(c);
                         }
                     }
-                    LightKind::Point | LightKind::Spot if l.intensity > 0.0 && l.range > 0.0 => {
+                    LightKind::Point | LightKind::Spot | LightKind::Rect if strength > 0.0 && l.range > 0.0 => {
                         // Its strength by how large its reach looks from here. One that reaches
                         // nothing in the picture comes after all that do, and still gets a place
                         // when there is one (a mirror may show what it lights). Both eyes rank
                         // alike, so neither tests its own frustum.
                         let near = (l.range / eye.distance(pos).max(l.range)).powi(2);
                         let seen = !one_view || shadow::sphere_in_frustum(&planes, pos, l.range);
-                        let matters = l.intensity * color.max_element() * near * if seen { 1.0 } else { 1e-6 };
+                        let rect = l.kind == LightKind::Rect;
+                        let size = Vec2::from_array(l.size).max(Vec2::splat(1e-3));
+                        let whole = if rect { strength * size.x * size.y } else { strength };
+                        let matters = whole * color.max_element() * near * if seen { 1.0 } else { 1e-6 };
+                        let half_angle = if rect { RECT_SHADOW_DEG } else { l.spot_angle_deg };
+                        let kind = match l.kind {
+                            LightKind::Point => 1.0,
+                            LightKind::Rect => 3.0,
+                            _ => 2.0,
+                        };
                         let lamp = GpuLight {
                             pos_range: pos.extend(l.range).into(),
-                            color_intensity: color.extend(l.intensity).into(),
-                            dir_cos: dir.extend(l.spot_angle_deg.to_radians().cos()).into(),
-                            kind: [if l.kind == LightKind::Point { 1.0 } else { 2.0 }, 0.0, 0.0, 0.0],
+                            color_intensity: color.extend(strength).into(),
+                            dir_cos: dir.extend(half_angle.to_radians().cos()).into(),
+                            kind: [kind, 0.0, 0.0, 0.0],
+                            right: (rot * Vec3::X).normalize().extend(size.x * 0.5).into(),
+                            shape: [
+                                size.y * 0.5,
+                                if l.unit == LightUnit::Scene { 1.0 } else { 1e-4 },
+                                self.masks.ask(root, &l.profile, true),
+                                if rect { 0.0 } else { self.masks.ask(root, &l.cookie, false) },
+                            ],
                         };
                         lamps.push((matters, (lamp, l.cast_shadows, ids::entity_bits(e).to_bits())));
                     }
@@ -2468,6 +2561,9 @@ impl Renderer {
                 (self.shadow_layers, self.shadow_array) = shadow_maps(device, SHADOW_SIZE);
                 self.shadows_made = true;
                 self.shadow_drawn = [None; CASCADES];
+                self.frame_bg = None;
+            }
+            if self.masks.finish(device, &gpu.queue) {
                 self.frame_bg = None;
             }
             let skipped = keep_brightest(&mut lamps, MAX_LIGHTS);
@@ -2526,6 +2622,44 @@ impl Renderer {
             frame.counts[3] = rt.ao_rays.clamp(1, 16);
         }
         let sun = (frame.sun_dir[3] > 0.5).then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]));
+        // ----- the sky, and its light from every side -----
+        let root = self.res.asset_root.as_deref();
+        let sun_at = sky_sun.or(sun.map(|s| (s, 0.0)));
+        let now = self.capturing;
+        let made = self.sky.update(device, &gpu.queue, &self.res.texture_layout, &env, sun_at, root, now);
+        let image = made.as_ref().map(|m| &m.image);
+        // The mean light from above, for what is lit by one colour (mist, particles).
+        let overhead = match (image, env.ambient_color) {
+            (_, Some(c)) => Vec3::from_array(c),
+            (Some(i), None) => i.above,
+            (None, None) => (Vec3::from_array(env.sky_zenith) + Vec3::from_array(env.sky_horizon)) * 0.5,
+        };
+        let photo = image.is_some_and(|i| !i.warped);
+        let cube_size = if photo { crate::ibl::PHOTO_SIZE } else { crate::ibl::SIZE };
+        if self.env_cube.size() != cube_size {
+            self.env_cube = EnvCube::new(device, cube_size);
+            self.frame_bg = None;
+        }
+        if let Some(i) = image {
+            frame.sky_image[0] = if i.warped { 1.0 } else { 2.0 };
+            frame.sky_image[1] = i.turn;
+            if let Some(a) = env.atmosphere.filter(|_| i.warped) {
+                frame.sky_image[2] = a.stars.max(0.0);
+                frame.sky_image[3] = if view.is_ortho() { 0.0 } else { a.aerial.max(0.0) };
+            }
+            for (slot, c) in frame.sky_sh.iter_mut().zip(i.sh) {
+                *slot = c.extend(0.0).into();
+            }
+        }
+        match &made {
+            Some(m) => self.env_cube.update(&gpu.queue, SkyKey::Image(self.sky.epoch), |_| m.cube.clone()),
+            None => {
+                let colors = SkyColors::of(&env);
+                self.env_cube.update(&gpu.queue, SkyKey::Colors(colors.key()), |size| {
+                    crate::ibl::bake(&Sky::Colors(colors), size).into()
+                });
+            }
+        }
         for (slot, f) in self.scratch.figures.iter().enumerate() {
             frame.figures[slot] = figure_uniform(f, fwd, sun);
         }
@@ -2546,7 +2680,7 @@ impl Renderer {
                         s.asset.clone(),
                         s.opacity,
                         // The exposure the post pass will apply, for true_color to undo (0: off).
-                        if s.true_color { env.exposure.max(1e-3) } else { 0.0 },
+                        if s.true_color { exposure.max(1e-3) } else { 0.0 },
                     )
                 })
                 .collect();
@@ -2595,10 +2729,6 @@ impl Renderer {
                 .filter(|(_, p)| p.visible)
                 .map(|(e, p)| (global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache), p.clone()))
                 .collect();
-            let amb = match env.ambient_color {
-                Some(c) => Vec3::from_array(c),
-                None => (Vec3::from_array(env.sky_zenith) + Vec3::from_array(env.sky_horizon)) * 0.5,
-            };
             self.particles.as_mut().map_or(0, |particles| {
                 particles.prepare(
                     &gpu.queue,
@@ -2612,7 +2742,7 @@ impl Renderer {
                         far: view.far,
                         sun_dir: Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]),
                         sun_color: Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]),
-                        ambient: amb * env.ambient_intensity,
+                        ambient: overhead * env.ambient_intensity,
                         fog_color: Vec3::from_array(env.fog_color),
                         fog_density: env.fog_density,
                         mist: [env.fog_base, env.fog_falloff.max(0.0)],
@@ -2730,6 +2860,7 @@ impl Renderer {
             && env.bloom <= 0.0
             && env.vignette <= 0.0
             && env.grade == velay_core::Grade::default()
+            && film.is_none()
             && !(env.ssao > 0.0 && !view.is_ortho())
             && !dof_on
             && particle_count == 0
@@ -2739,13 +2870,21 @@ impl Renderer {
         let out = direct.then_some(format);
         // The shader variant each bucket is drawn with, made now if this is its first frame.
         let mut unmade: Vec<LeanKey> = Vec::new();
+        let lights = &frame.lights[..frame.counts[0] as usize];
         let features = (if direct { LeanKey::DIRECT } else { 0 })
             | (if self.debug != DebugView::Lit { LeanKey::DEBUG } else { 0 })
             | (if frame.counts[0] > 0 { LeanKey::LIGHTS } else { 0 })
             | (if frame.probe_min[3] > 0.0 { LeanKey::PROBES } else { 0 })
             | (if !self.scratch.lamp_faces.is_empty() { LeanKey::LAMP_SHADOWS } else { 0 })
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
-            | (if self.scratch.painted { LeanKey::PAINTED } else { 0 });
+            | (if self.scratch.painted { LeanKey::PAINTED } else { 0 })
+            | (if frame.sky_image[0] > 0.5 { LeanKey::SKY } else { 0 })
+            | (if lights.iter().any(|l| l.kind[0] > 2.5) { LeanKey::AREA } else { 0 })
+            | (if frame.sun_cookie[0] > 0.0 || lights.iter().any(|l| l.shape[2] + l.shape[3] > 0.0) {
+                LeanKey::MASKS
+            } else {
+                0
+            });
         for (pass, samples, out) in [(0, self.samples, out), (REFLECT_PASS, mirror_samples, None)] {
             for d in &self.scratch.pass_draws[pass] {
                 let b = &self.scratch.buckets[d.bucket as usize];
@@ -3231,6 +3370,7 @@ impl Renderer {
                 }
             }
             pass.set_pipeline(mirror_pipes.sky(device, &self.kit));
+            pass.set_bind_group(1, &self.sky.group, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -3369,6 +3509,7 @@ impl Renderer {
             // Sky last: it sits at the far plane, so it only shades pixels nothing covered.
             if !passthrough {
                 pass.set_pipeline(self.pipes.sky(device, &self.kit));
+                pass.set_bind_group(1, &self.sky.group, &[]);
                 pass.draw(0..3, 0..1);
             }
             // The scene under its water, kept for the frames after whose only change is the
@@ -3569,10 +3710,6 @@ impl Renderer {
             };
             let pass = self.mist.insert(pass);
             let tint = Vec3::from_array(m.color);
-            let sky = match env.ambient_color {
-                Some(c) => Vec3::from_array(c),
-                None => (Vec3::from_array(env.sky_zenith) + Vec3::from_array(env.sky_horizon)) * 0.5,
-            };
             let sun = Vec3::new(frame.sun_color[0], frame.sun_color[1], frame.sun_color[2]);
             let [fx, fy, fz, _] = frame.camera_fwd;
             let secs = world.resource::<Time>().map(|t| t.elapsed as f32).unwrap_or(0.0);
@@ -3610,7 +3747,7 @@ impl Renderer {
                     forward: ahead,
                     sun_dir: way(frame.sun_dir),
                     sun_color: (sun * tint).extend(0.0).into(),
-                    ambient: (sky * env.ambient_intensity * tint).extend(0.0).into(),
+                    ambient: (overhead * env.ambient_intensity * tint).extend(0.0).into(),
                     layer: [m.base, m.depth, m.density, m.patches.clamp(0.0, 1.0)],
                     field: [m.drift[0] * secs, m.drift[1] * secs, breadth, change],
                     clear: [m.clear[0], m.clear[1], m.clear[2], m.clear[3].max(m.clear[2] + 1e-3)],
@@ -3636,9 +3773,13 @@ impl Renderer {
         }
 
         // ----- bloom, tone map, painterly -> target -----
+        let film_clock = world.resource::<Time>().map_or(0.0, |t| t.elapsed);
+        // Grain runs and the exposure adapts with the world's clock.
+        let film_moves = film.is_some_and(|f| f.grain > 0.0 || f.auto_exposure.is_some()) && self.film_at != film_clock;
+        self.film_at = film_clock;
         let raw = self.debug != DebugView::Lit;
         let params = PostParams {
-            exposure: env.exposure,
+            exposure,
             painterly: if raw || passthrough { 0.0 } else { env.painterly },
             bloom: if raw { 0.0 } else { env.bloom },
             vignette: if raw { 0.0 } else { env.vignette },
@@ -3649,6 +3790,16 @@ impl Renderer {
             passthrough,
             over: backdrop,
             edge_filter: edge_filter_on,
+            film: film.map(|f| {
+                let clock = crate::film::FilmClock {
+                    elapsed: film_clock,
+                    capture: self.capturing,
+                    headset: self.stereo.is_some(),
+                    second_eye,
+                    camera: view.exposure,
+                };
+                (f.clone(), clock)
+            }),
         };
         let mut ui_counts = (0, 0);
         let mut ui_same = true;
@@ -3701,7 +3852,8 @@ impl Renderer {
             .finish()]);
         }
         if !direct {
-            self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer);
+            let root = self.res.asset_root.as_deref();
+            self.post.run(device, &gpu.queue, &mut enc, target, format, &params, &self.timer, root);
         }
         // ----- sprites over the finished image, in exact colours, under the screen UI -----
         let sprites = self.ui.draw_sprites(
@@ -3756,7 +3908,7 @@ impl Renderer {
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.slowest_panel = self.slowest_panel.take();
-        stats.scene_unchanged = same_scene && !mist_moves && particle_count == 0 && sprites == 0;
+        stats.scene_unchanged = same_scene && !mist_moves && !film_moves && particle_count == 0 && sprites == 0;
         stats.unchanged = stats.scene_unchanged && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
@@ -3942,6 +4094,9 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(view),
                 });
             }
+            for (binding, view) in [(18, &self.masks.view), (19, &self.area_tables)] {
+                entries.push(wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) });
+            }
             if let Some(rt) = &self.rt {
                 entries.push(wgpu::BindGroupEntry { binding: 9, resource: rt.tlas.as_binding() });
             }
@@ -4023,7 +4178,9 @@ impl Renderer {
         self.shadow_drawn = [None; CASCADES];
         self.lamp_maps.drawn.fill(None);
         self.still.forget();
+        self.capturing = true;
         self.render(gpu, world, view, &view_tex, format, width, height);
+        self.capturing = false;
         let image = readback(gpu, &tex, width, height);
         self.finish_timing(device);
         image
@@ -4251,7 +4408,7 @@ fn sky_pipeline(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> wgpu:
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("sky"),
-        layout: Some(&kit.frame_pl),
+        layout: Some(&kit.water_pl),
         vertex: wgpu::VertexState {
             module: &kit.scene_shader,
             entry_point: Some("vs_sky"),
@@ -4755,14 +4912,17 @@ mod variant_tests {
         ];
         let mut seen = 0;
         for (enable, tail) in &tails {
-            for bits in 0..512u16 {
+            for bits in 0..2048u16 {
                 let key = LeanKey {
                     samples: 0,
                     skinned: false,
                     cut: bits & 16 != 0,
                     maps: bits & 32 != 0,
-                    frame: (bits & 15) as u8
+                    frame: (bits & 15)
                         | if bits & 256 != 0 { LeanKey::PROBES } else { 0 }
+                        | if bits & 512 != 0 { LeanKey::SKY } else { 0 }
+                        // (Two that never meet in the text take a bit between them.)
+                        | if bits & 1024 != 0 { LeanKey::AREA | LeanKey::MASKS } else { 0 }
                         | if bits & 64 != 0 { LeanKey::DIRECT } else { 0 }
                         | if bits & 128 != 0 { LeanKey::LAMP_SHADOWS } else { 0 },
                     out: None,
@@ -4780,7 +4940,7 @@ mod variant_tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 1024);
+        assert_eq!(seen, 4096);
         // The whole shader has every part, and a variant without a part has none of its code.
         let all = scene_variant(scene, LeanKey::ALL);
         let none =

@@ -398,6 +398,7 @@ impl Orbit {
             shift: [0.0; 2],
             frame: [0.0; 4],
             depth_of_field: Default::default(),
+            exposure: 1.0,
         }
     }
 

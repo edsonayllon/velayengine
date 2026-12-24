@@ -38,6 +38,7 @@ pub mod particles;
 pub mod physics;
 pub mod pick;
 pub mod pointer;
+mod sky;
 pub mod store;
 mod util;
 
@@ -97,7 +98,8 @@ pub fn setup(world: &mut World) {
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
 ///    (then `sim.particles` advances each `ParticleEmitter`'s clock and `sim.sprites` shows
-///    each `SpriteAnimation`'s frame; `sim.wind` runs the wind's clock)
+///    each `SpriteAnimation`'s frame; `sim.wind` runs the wind's clock and `sim.sky` the
+///    day's, `TimeOfDay`)
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
@@ -116,6 +118,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("sim.timers", feel::unless_held(behaviours::timers))
         .add("sim.particles", feel::unless_held(particles::particles))
         .add("sim.wind", feel::unless_held(feel::wind))
+        .add("sim.sky", feel::unless_held(sky::time_of_day))
         .add("sim.sprites", feel::unless_held(behaviours::sprite_animations))
         .add("sim.animate", feel::unless_held(behaviours::animate))
         .add("physics.sync", feel::unless_held(physics::physics_sync))

@@ -9,7 +9,8 @@
 //! drawing with them costs a pixel three texture reads.
 
 use crate::assets::{self, ModelData};
-use crate::ibl::{SkyColors, f16};
+use crate::ibl::f16;
+use crate::sky_image::Sky;
 use anyhow::{Context, Result, bail};
 use glam::{Mat3, Mat4, Vec3};
 use rustc_hash::FxHashMap;
@@ -266,6 +267,10 @@ struct Lamp {
     cone: f32,
     range: f32,
     color: Vec3,
+    /// Added to the squared distance (`GpuLight::shape`).
+    ease: f32,
+    /// A piece of a glowing face, which shines less the more it is seen from the side.
+    face: bool,
 }
 
 struct Scene {
@@ -277,7 +282,7 @@ struct Scene {
     bounds: Bounds,
     sun: Option<(Vec3, Vec3)>,
     lamps: Vec<Lamp>,
-    sky: SkyColors,
+    sky: Sky,
     ambient: Option<(Vec3, f32)>,
     ambient_intensity: f32,
 }
@@ -309,27 +314,44 @@ impl Scene {
             bounds: Bounds::NONE,
             sun: None,
             lamps: Vec::new(),
-            sky: SkyColors {
-                zenith: env.sky_zenith.into(),
-                horizon: env.sky_horizon.into(),
-                ground: env.ground.into(),
-                band: env.sky_band.map(Vec3::from_array),
-                band_height: env.sky_band_height.clamp(0.01, 0.99),
-            },
+            sky: Sky::Colors(crate::ibl::SkyColors::of(&env)),
             ambient: env.ambient_color.map(|c| (c.into(), env.ambient_sky_mix.clamp(0.0, 1.0))),
             ambient_intensity: env.ambient_intensity,
         };
+        let mut to_sun = None;
         for (e, l) in world.view::<Light>().iter() {
             let m = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
             let (_, rot, pos) = m.to_scale_rotation_translation();
-            let dir = (rot * Vec3::NEG_Z).normalize();
-            let color = Vec3::from_array(l.color) * l.intensity;
-            if l.intensity <= 0.0 {
+            let mut dir = (rot * Vec3::NEG_Z).normalize();
+            let mut color = Vec3::from_array(l.tint()) * l.strength();
+            if l.kind == LightKind::Directional
+                && let Some(day) = world.get::<velay_core::TimeOfDay>(e)
+            {
+                let a = env.atmosphere.unwrap_or_default();
+                let lit = day.light(a.sun, &velay_core::Air::new(&a));
+                (dir, color) = (-lit.to_light, lit.color * lit.intensity);
+                to_sun.get_or_insert((lit.to_sun, lit.moon));
+            }
+            if color == Vec3::ZERO {
                 continue;
             }
             match l.kind {
                 LightKind::Directional => {
                     s.sun.get_or_insert((dir, color));
+                }
+                LightKind::Rect if l.range > 0.0 => {
+                    let [w, h] = l.size;
+                    for (x, y) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
+                        s.lamps.push(Lamp {
+                            pos: pos + rot * Vec3::new(x * w, y * h, 0.0),
+                            dir,
+                            cone: -2.0,
+                            range: l.range,
+                            color: color * (w * h * 0.25),
+                            ease: w * h * 0.25 / std::f32::consts::PI,
+                            face: true,
+                        });
+                    }
                 }
                 _ if l.range > 0.0 => s.lamps.push(Lamp {
                     pos,
@@ -337,10 +359,14 @@ impl Scene {
                     cone: if l.kind == LightKind::Spot { l.spot_angle_deg.to_radians().cos() } else { -2.0 },
                     range: l.range,
                     color,
+                    ease: if l.unit == velay_core::LightUnit::Scene { 1.0 } else { 1e-4 },
+                    face: false,
                 }),
                 _ => {}
             }
         }
+
+        s.sky = Sky::of(&env, to_sun.or(s.sun.map(|(dir, _)| (-dir, 0.0))), root)?;
 
         let geometry = world.view::<MeshGeometry>();
         let mut loaded: FxHashMap<String, Vec<usize>> = FxHashMap::default();
@@ -595,7 +621,10 @@ impl Scene {
             }
             // As `point_light` in scene.wgsl.
             let q = d2 / (l.range * l.range);
-            let mut k = (1.0 - q * q).powi(2) / (d2 + 1.0);
+            let mut k = (1.0 - q * q).powi(2) / (d2 + l.ease);
+            if l.face {
+                k *= (-dir.dot(l.dir)).max(0.0);
+            }
             if l.cone > -1.5 {
                 let edge = ((-dir.dot(l.dir) - l.cone) / ((1.0 - l.cone) * 0.2).max(1e-5)).clamp(0.0, 1.0);
                 k *= edge * edge * (3.0 - 2.0 * edge);

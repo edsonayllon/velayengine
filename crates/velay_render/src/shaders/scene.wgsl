@@ -10,9 +10,13 @@ struct Light {
     pos_range: vec4f,       // xyz position, w range
     color_intensity: vec4f, // rgb color, w intensity
     dir_cos: vec4f,         // xyz direction the spot points, w cos(cone half-angle)
-    // x: 1 point, 2 spot; y its first shadow map + 1 (0 = casts none; a point light has six, for
+    // x: 1 point, 2 spot, 3 rectangle; y its first shadow map + 1 (0 = casts none; a point light has six, for
     // +X -X +Y -Y +Z -Z); z the width of a shadow texel a metre from the light
     kind: vec4f,
+    right: vec4f, // xyz the light's own right, w half a rectangle's width
+    // x half a rectangle's height, y what is added to the squared distance, z its profile's layer
+    // of `light_masks` + 1 (0 = none), w its cookie's
+    shape: vec4f,
 }
 
 // A figure's own key and rim (FigureLight), already placed for this view. They light only the
@@ -58,6 +62,11 @@ struct Frame {
     probe_min: vec4f,  // xyz the first light probe's place, w how strong they are (0 = none)
     probe_size: vec4f, // xyz the box the probes stand in, w metres between them
     mist: vec4f,       // x the height the fog lies up to, y the metres it thins over (0 = even fog)
+    // A sky that is a picture: x 1 the atmosphere's, 2 a photograph (0 = the colours above), y how
+    // far it is turned, z how bright the stars are, w how strongly distance fades into it
+    sky_image: vec4f,
+    sky_sh: array<vec4f, 9>, // its light on a surface facing each way (sky_image.rs)
+    sun_cookie: vec4f, // x its layer of `light_masks` + 1 (0 = none), y metres a repeat, zw its drift
     lamp_vp: array<mat4x4f, LAMP_FACES>, // each lamp shadow map's view and projection
 }
 
@@ -77,6 +86,10 @@ struct Frame {
 @group(0) @binding(15) var probes_r: texture_3d<f32>;
 @group(0) @binding(16) var probes_g: texture_3d<f32>;
 @group(0) @binding(17) var probes_b: texture_3d<f32>;
+// What lights shine through, and the shapes of measured lamps, a layer each (masks.rs).
+@group(0) @binding(18) var light_masks: texture_2d_array<f32>;
+// The tables of a glowing rectangle's light (`area_tables` in masks.rs).
+@group(0) @binding(19) var area_tables: texture_2d_array<f32>;
 const ENV_LEVELS: f32 = 6.0;
 // Material maps (glTF conventions). The water pass binds only 0 and 1 (the mirrored view).
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
@@ -201,11 +214,39 @@ fn sky(dir: vec3f) -> vec3f {
     return mix(frame.sky_horizon.rgb, frame.ground.rgb, pow(min(-y * 4.0, 1.0), 0.5));
 }
 
+// <if sky>
+// The light of a picture sky on a surface facing `n`, over pi.
+fn sky_light(n: vec3f) -> vec3f {
+    let s = frame.sky_sh;
+    return max(vec3f(0.0), s[0].rgb + s[1].rgb * n.y + s[2].rgb * n.z + s[3].rgb * n.x + s[4].rgb * n.x * n.y
+        + s[5].rgb * n.y * n.z + s[6].rgb * (3.0 * n.z * n.z - 1.0) + s[7].rgb * n.x * n.z
+        + s[8].rgb * (n.x * n.x - n.y * n.y));
+}
+
+// `color` seen from the eye through the air between: what is far away pales into the sky behind it.
+fn through_air(color: vec3f, world_pos: vec3f) -> vec3f {
+    let way = world_pos - frame.camera_pos.xyz;
+    let len = length(way);
+    // Air and haze a metre at sea level, as `Air` in velay_core has them.
+    let seen = exp(-vec3f(1.02e-5, 1.8e-5, 3.75e-5) * len * frame.sky_image.w);
+    let dir = way / max(len, 1e-4);
+    // The sky low in that direction, softly.
+    let behind = normalize(vec3f(dir.x, max(dir.y, 0.03), dir.z));
+    let air = textureSampleLevel(env_cube, env_sampler, behind, 1.0).rgb;
+    return mix(air, color, seen);
+}
+// </if sky>
+
 // Diffuse ambient arriving at a surface facing `n`: the sky hemisphere, or the ambient colour
 // (brighter from above, like a sky) mixed with it.
 fn ambient_light(n: vec3f) -> vec3f {
     let up = n.y * 0.5 + 0.5;
+    // <if sky>
+    let hemi = sky_light(n);
+    // </if sky>
+    // <unless sky>
     let hemi = mix(sky(vec3f(0.0, -1.0, 0.0)), sky(vec3f(0.0, 1.0, 0.0)), up);
+    // </unless sky>
     let mix_sky = frame.ambient.w;
     if (mix_sky >= 1.0) {
         return hemi;
@@ -284,7 +325,7 @@ fn point_light(lt: Light, world_pos: vec3f, n: vec3f, v: vec3f, base: vec3f, met
     // (1 - (d / range)^4)^2 / (d^2 + 1), from the squared distance.
     let q = d2 / range2;
     var atten = 1.0 - q * q;
-    atten = atten * atten / (d2 + 1.0);
+    atten = atten * atten / (d2 + lt.shape.y);
     if (lt.kind.x > 1.5) {
         let cd = dot(-l, normalize(lt.dir_cos.xyz));
         atten *= smoothstep(lt.dir_cos.w, mix(lt.dir_cos.w, 1.0, 0.2), cd);
@@ -298,8 +339,175 @@ fn point_light(lt: Light, world_pos: vec3f, n: vec3f, v: vec3f, base: vec3f, met
         atten *= lamp_shadow(lt, world_pos, n, nl, -to_l);
     }
     // </if lamp_shadows>
-    return brdf(n, v, l, base, metallic, rough) * lt.color_intensity.rgb * lt.color_intensity.w * atten;
+    var light = lt.color_intensity.rgb * lt.color_intensity.w * atten;
+    // <if masks>
+    light *= light_mask(lt, -l);
+    // </if masks>
+    return brdf(n, v, l, base, metallic, rough) * light;
 }
+
+// <if masks>
+// What a light's profile and cookie leave of it on its way out along `out`.
+fn light_mask(lt: Light, out: vec3f) -> vec3f {
+    if (lt.shape.z + lt.shape.w == 0.0) {
+        return vec3f(1.0);
+    }
+    let ahead = dot(out, lt.dir_cos.xyz);
+    let right = dot(out, lt.right.xyz);
+    let up = dot(out, cross(lt.right.xyz, lt.dir_cos.xyz));
+    var kept = vec3f(1.0);
+    if (lt.shape.z > 0.5) {
+        let uv = vec2f(clamp(acos(clamp(ahead, -1.0, 1.0)) / PI, 0.002, 0.998), atan2(right, -up) / (2.0 * PI) + 0.5);
+        kept = textureSampleLevel(light_masks, vein_sampler, uv, u32(lt.shape.z) - 1u, 0.0).rgb;
+    }
+    if (lt.shape.w > 0.5) {
+        var uv: vec2f;
+        if (lt.kind.x < 1.5) {
+            uv = vec2f(atan2(right, ahead) / (2.0 * PI) + 0.5, acos(clamp(up, -1.0, 1.0)) / PI);
+        } else {
+            let c = clamp(lt.dir_cos.w, 0.05, 0.9999);
+            uv = vec2f(right, -up) / (max(ahead, 1e-3) * sqrt(1.0 - c * c) / c) * 0.5 + 0.5;
+        }
+        kept *= textureSampleLevel(light_masks, vein_sampler, clamp(uv, vec2f(0.002), vec2f(0.998)), u32(lt.shape.w) - 1u, 0.0).rgb;
+    }
+    return kept;
+}
+
+// What the sun's cookie leaves of it at a point: laid over the level ground, and down the way the
+// light falls onto everything above it.
+fn sun_mask(p: vec3f) -> vec3f {
+    if (frame.sun_cookie.x < 0.5) {
+        return vec3f(1.0);
+    }
+    let size = frame.sun_cookie.y;
+    let d = frame.sun_dir.xyz;
+    let at = (p.xz - d.xz * (p.y / min(d.y, -0.05)) - frame.sun_cookie.zw) / size;
+    // The level whose texels are about a pixel wide this far off.
+    let lod = log2(max(length(p - frame.camera_pos.xyz) / frame.viewport.y * 256.0 / size, 1.0));
+    return textureSampleLevel(light_masks, vein_sampler, at, u32(frame.sun_cookie.x) - 1u, lod).rgb;
+}
+// </if masks>
+
+// <if area>
+// ----- a glowing rectangle -----
+// "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines" (Heitz, Dupuy, Hill and
+// Neubelt, 2016), with the clipping at the horizon by the form factor of a sphere from the same
+// authors' follow-up.
+
+// One edge's part of the light a surface takes from a polygon, as a vector.
+fn edge_flux(a: vec3f, b: vec3f) -> vec3f {
+    let x = dot(a, b);
+    let y = abs(x);
+    let k = (0.8543985 + (0.4965155 + 0.0145206 * y) * y) / (3.4175940 + (4.1616724 + y) * y);
+    let theta = select(0.5 * inverseSqrt(max(1.0 - x * x, 1e-7)) - k, k, x > 0.0);
+    return cross(a, b) * theta;
+}
+
+// The share of a cosine lobe, turned by `m` about the normal, that four corners fill.
+fn lobe_share(m: mat3x3f, c0: vec3f, c1: vec3f, c2: vec3f, c3: vec3f) -> f32 {
+    let a = normalize(m * c0);
+    let b = normalize(m * c1);
+    let c = normalize(m * c2);
+    let d = normalize(m * c3);
+    let f = edge_flux(a, b) + edge_flux(b, c) + edge_flux(c, d) + edge_flux(d, a);
+    let len = length(f);
+    return max((len * len + f.z) / (len + 1.0), 0.0);
+}
+
+// What a rectangle adds: its even glow, `color_intensity` bright, from its front face alone.
+fn area_light(lt: Light, p: vec3f, n: vec3f, v: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+    let to_l = lt.pos_range.xyz - p;
+    let d2 = dot(to_l, to_l);
+    let range2 = lt.pos_range.w * lt.pos_range.w;
+    let front = -dot(to_l, lt.dir_cos.xyz);
+    if (d2 >= range2 || front <= 0.0) {
+        return vec3f(0.0);
+    }
+    var fade = 1.0 - (d2 / range2) * (d2 / range2);
+    fade *= fade;
+    let up = cross(lt.right.xyz, lt.dir_cos.xyz) * lt.shape.x;
+    let right = lt.right.xyz * lt.right.w;
+    // Into a frame whose z is the normal and whose x leans toward the eye.
+    let nv = clamp(dot(n, v), 0.0, 1.0);
+    let t1 = normalize(v - n * dot(n, v) + vec3f(1e-5, 0.0, 0.0));
+    let t2 = -cross(n, t1);
+    let into = transpose(mat3x3f(t1, t2, n));
+    let c0 = into * (to_l + right - up);
+    let c1 = into * (to_l - right - up);
+    let c2 = into * (to_l - right + up);
+    let c3 = into * (to_l + right + up);
+    let uv = vec2f(rough, sqrt(1.0 - nv)) * (63.0 / 64.0) + 0.5 / 64.0;
+    let a = textureSampleLevel(area_tables, env_sampler, uv, 0u, 0.0);
+    let b = textureSampleLevel(area_tables, env_sampler, uv, 1u, 0.0);
+    let lobe = mat3x3f(vec3f(a.x, 0.0, a.y), vec3f(0.0, 1.0, 0.0), vec3f(a.z, 0.0, a.w));
+    let even = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+    let f0 = mix(vec3f(0.04), base, metallic);
+    let spec = (f0 * b.x + (1.0 - f0) * b.y) * lobe_share(lobe, c0, c1, c2, c3);
+    let diffuse = base * (1.0 - metallic) * lobe_share(even, c0, c1, c2, c3);
+    var light = lt.color_intensity.rgb * lt.color_intensity.w * fade;
+    // <if masks>
+    light *= light_mask(lt, normalize(-to_l));
+    // </if masks>
+    // <if lamp_shadows>
+    if (lt.kind.y > 0.5) {
+        light *= area_shadow(lt, p, n, -to_l);
+    }
+    // </if lamp_shadows>
+    return (diffuse + spec) * light;
+}
+
+// <if lamp_shadows>
+// A rectangle's shadow from its one map, taken from its middle: sharp where a thing touches what it
+// shades and softer the farther off it stands, as wide as the rectangle seen past it.
+fn area_shadow(lt: Light, world_pos: vec3f, n: vec3f, out: vec3f) -> f32 {
+    let face = u32(lt.kind.y) - 1u;
+    let along = dot(out, lt.dir_cos.xyz);
+    let p = frame.lamp_vp[face] * vec4f(world_pos + n * lt.kind.z * along * 3.0, 1.0);
+    if (p.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = p.xyz / p.w;
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let size = f32(textureDimensions(lamp_map).x);
+    // Depth back to metres: the map's near and far planes, as `lamp_faces` in shadow.rs sets them.
+    let far = lt.pos_range.w;
+    let near = clamp(far * 0.005, 0.01, 0.05);
+    let here = near * far / (far - ndc.z * (far - near));
+    // Half the light's breadth, as a share of the map a metre from the light.
+    let half_light = 0.5 * (lt.right.w + lt.shape.x) / (lt.kind.z * size);
+    let turn = 6.2831853 * fract(52.9829189 * fract(dot(world_pos.xz + world_pos.yy, vec2f(67.11056, 5.83715))));
+    // What stands between: how far from the light, on average.
+    let reach = clamp(half_light * 2.3 / here, 2.0 / size, 0.08);
+    var met = 0.0;
+    var count = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let r = sqrt((f32(i) + 0.5) / 12.0) * reach;
+        let a = f32(i) * 2.3999632 + turn;
+        let at = vec2i(clamp(uv + r * vec2f(cos(a), sin(a)), vec2f(0.0), vec2f(0.9999)) * size);
+        let z = textureLoad(lamp_map, at, face, 0);
+        if (z < ndc.z) {
+            met += near * far / (far - z * (far - near));
+            count += 1.0;
+        }
+    }
+    if (count == 0.0) {
+        return 1.0;
+    }
+    let between = met / count;
+    let soft = clamp(half_light * (1.0 / between - 1.0 / here), 1.0 / size, 0.08);
+    var sum = 0.0;
+    for (var i = 0; i < 20; i++) {
+        let r = sqrt((f32(i) + 0.5) / 20.0) * soft;
+        let a = f32(i) * 2.3999632 + turn;
+        sum += textureSampleCompareLevel(lamp_map, shadow_sampler, uv + r * vec2f(cos(a), sin(a)), face, ndc.z);
+    }
+    return sum / 20.0;
+}
+// </if lamp_shadows>
+// </if area>
 
 // <if lamp_shadows>
 // How much of a point or spot light reaches a surface past what stands between them. `out` is
@@ -721,13 +929,17 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
     let traced = rt_light(i.world_pos, n, i.clip.xy);
     var color = vec3f(0.0);
+    var sunlight = frame.sun_color.rgb;
+    // <if masks>
+    sunlight *= sun_mask(i.world_pos);
+    // </if masks>
     // <if painted>
     if (frame.sun_dir.w > 0.5 && painted) {
         let l = -frame.sun_dir.xyz;
         let ndl = dot(n, l);
         let t = max(ndl, 0.0) * select(0.0, sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x), ndl > 0.0);
         let tone = 0.5 * smoothstep(0.08, 0.12, t) + 0.42 * smoothstep(0.40, 0.44, t);
-        color += base * frame.sun_color.rgb * tone * (1.0 / PI) * 1.6;
+        color += base * sunlight * tone * (1.0 / PI) * 1.6;
     } else
     // </if painted>
     if (frame.sun_dir.w > 0.5) {
@@ -735,7 +947,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         let ndl = dot(n, l);
         if (ndl > 0.0 || (sss > 0.0 && ndl > -0.6)) {
             let lit = brdf(n, v, l, base, metallic, rough) + scatter(n, l, base, sss);
-            color += lit * frame.sun_color.rgb * sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x);
+            color += lit * sunlight * sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x);
         }
     }
     let slot = u32(inst.figure.y);
@@ -759,6 +971,12 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     while (reached != 0u) {
         let k = firstTrailingBit(reached);
         reached &= reached - 1u;
+        // <if area>
+        if (frame.lights[k].kind.x > 2.5) {
+            color += area_light(frame.lights[k], i.world_pos, n, v, base, metallic, rough);
+            continue;
+        }
+        // </if area>
         color += point_light(frame.lights[k], i.world_pos, n, v, base, metallic, rough);
     }
     // </if lights>
@@ -800,6 +1018,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     color += (base * (1.0 - metallic) * diffuse_amb * (1.0 - fr) + spec_amb * fr) * occlusion * traced.y;
     color += emissive;
 
+    // <if sky>
+    if (frame.sky_image.w > 0.0) {
+        color = through_air(color, i.world_pos);
+    }
+    // </if sky>
     let fog = frame.ground.w;
     if (fog > 0.0) {
         color = mix(frame.fog_color.rgb, color, exp(-fog * fog_to(i.world_pos)));
@@ -824,6 +1047,48 @@ fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOut {
     return o;
 }
 
+// The sky's picture (bound as `base_tex`) in direction `dir`: `SkyImage::at`.
+fn sky_picture(dir: vec3f) -> vec3f {
+    let e = asin(clamp(dir.y, -1.0, 1.0)) / (PI * 0.5);
+    let up = select(e, sign(e) * sqrt(abs(e)), frame.sky_image.x < 1.5);
+    let u = atan2(dir.x, -dir.z) / (2.0 * PI) + 0.5 - frame.sky_image.y;
+    // Half a texel in from the top and bottom, whose far sides would wrap or clamp.
+    return textureSampleLevel(base_tex, base_sampler, vec2f(u, 0.5 - 0.5 * up), 0.0).rgb;
+}
+
+fn hash3(p: vec3f) -> vec3f {
+    var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yxz + 33.33);
+    return fract((q.xxy + q.yxx) * q.zyx);
+}
+
+// Stars, a pixel or two across at any size, from faint and many to bright and few.
+fn stars(dir: vec3f) -> vec3f {
+    // The face of a cube around the eye that `dir` goes through, and where.
+    let a = abs(dir);
+    var p = vec3f(dir.yz / a.x, sign(dir.x));
+    if (a.y >= a.x && a.y >= a.z) {
+        p = vec3f(dir.xz / a.y, 2.0 * sign(dir.y));
+    } else if (a.z >= a.x) {
+        p = vec3f(dir.xy / a.z, 3.0 * sign(dir.z));
+    }
+    let cells = 90.0;
+    let at = p.xy * cells;
+    let cell = floor(at);
+    let h = hash3(vec3f(cell, p.z * 17.0) + 200.0);
+    let big = hash3(vec3f(cell, p.z * 31.0) + 700.0);
+    if (big.x > 0.3) {
+        return vec3f(0.0);
+    }
+    // Never finer than a pixel, and the fainter for being drawn larger than it is.
+    let wider = max(1.0, 900.0 / frame.viewport.y);
+    let size = 0.0009 * cells * wider;
+    let off = length(at - cell - 0.15 - 0.7 * h.xy) / size;
+    let bright = (0.04 + 1.6 * pow(h.z, 14.0)) / wider;
+    let tint = mix(vec3f(1.0, 0.82, 0.65), vec3f(0.7, 0.82, 1.0), big.y);
+    return tint * bright * exp(-off * off);
+}
+
 @fragment
 fn fs_sky(i: SkyOut) -> @location(0) vec4f {
     // Channel views sit on a plain backdrop: mid grey, or white behind a silhouette.
@@ -840,9 +1105,25 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
     if (frame.camera_pos.w > 0.5) {
         dir = normalize(far.xyz / far.w - frame.camera_pos.xyz);
     }
-    var c = sky(dir);
+    var c: vec3f;
     let disc = frame.sky_params.y;
-    if (frame.sun_dir.w > 0.5 && disc > 0.0) {
+    if (frame.sky_image.x > 0.5) {
+        c = sky_picture(dir);
+        // A photograph has its own sun. The atmosphere has the glow, and here gets the disc.
+        if (frame.sun_dir.w > 0.5 && disc > 0.0 && frame.sky_image.x < 1.5) {
+            let s = dot(dir, -frame.sun_dir.xyz);
+            // A disc of 1 is about twice the real sun's half degree across.
+            let away = acos(clamp(s, -1.0, 1.0)) / (0.0095 * disc);
+            let edge = max(fwidth(away), 0.05);
+            c += frame.sun_color.rgb * 8.0 * (1.0 - smoothstep(1.0 - edge, 1.0 + edge, away)) * smoothstep(-0.001, 0.001, dir.y);
+        }
+        if (frame.sky_image.z > 0.0) {
+            c += stars(dir) * frame.sky_image.z * exp(-dot(c, vec3f(0.2126, 0.7152, 0.0722)) * 80.0) * smoothstep(0.0, 0.25, dir.y);
+        }
+    } else {
+        c = sky(dir);
+    }
+    if (frame.sun_dir.w > 0.5 && disc > 0.0 && frame.sky_image.x < 0.5) {
         // The disc's angular size scales with `disc`; its halo fades out with small discs.
         let s = max(dot(dir, -frame.sun_dir.xyz), 0.0);
         let sharp = 1200.0 / (disc * disc);

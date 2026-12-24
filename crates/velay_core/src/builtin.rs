@@ -48,6 +48,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<Sway>();
     w.register::<CameraShake>();
     w.register::<HitStop>();
+    w.register::<crate::TimeOfDay>();
     w.register::<crate::approve::Approved>();
 }
 
@@ -368,6 +369,10 @@ pub struct Material {
     /// casts no shadow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub silhouette: Option<Silhouette>,
+    /// The finer make-up of the material: lacquer, cloth sheen, brushing, a soap film, light
+    /// through a leaf, wet, snow and moss, wear, dirt and bumps ([`crate::Surface`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<Box<crate::Surface>>,
 }
 
 /// A see-through silhouette ([`Material::silhouette`]).
@@ -436,6 +441,7 @@ impl Default for Material {
             veins: None,
             opacity: 1.0,
             silhouette: None,
+            surface: None,
         }
     }
 }
@@ -451,10 +457,11 @@ impl Material {
         Material { tint: [1.0; 4], ..self.clone() } == Material::default()
     }
 
-    /// True when only `tint` and `emissive` differ from the default: on an asset, the asset's
-    /// own materials are kept, tinted, and given this emissive on top (see `tint`).
+    /// True when only `tint`, `emissive` and `surface` differ from the default: on an asset, the
+    /// asset's own materials are kept, tinted, given this emissive on top (see `tint`) and
+    /// this surface over them.
     pub fn keeps_asset_materials(&self) -> bool {
-        Material { tint: [1.0; 4], emissive: [0.0; 3], ..self.clone() } == Material::default()
+        Material { tint: [1.0; 4], emissive: [0.0; 3], surface: None, ..self.clone() } == Material::default()
     }
 }
 
@@ -534,6 +541,34 @@ pub enum LightKind {
     Point,
     /// A cone along the entity's -Z.
     Spot,
+    /// A glowing rectangle, `Light::size` wide and tall, shining along the entity's -Z: a window,
+    /// a softbox, a screen, a strip of tube light. Its highlights have its shape, and it lights
+    /// softly from all its area: its shadows are sharp where things touch and widen with distance.
+    /// The light itself isn't drawn; put an emissive mesh there.
+    Rect,
+}
+
+/// What a [`Light::intensity`] is counted in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LightUnit {
+    /// The engine's own scale (see `Light::intensity`).
+    #[default]
+    Scene,
+    /// The light falling on a surface that faces it: noon sun 100 000, an overcast day 10 000, a
+    /// full moon 0.25. For a point, spot or rectangle, measured a metre away.
+    Lux,
+    /// The light it gives out in all: a candle 12, a 60 W bulb 800, a car's headlamp 1500.
+    Lumen,
+    /// Its strength in the direction it shines.
+    Candela,
+    /// How bright its face looks (rectangles; elsewhere read as candela): a phone 500, a
+    /// window onto daylight 5000.
+    Nit,
+}
+
+fn is_scene(u: &LightUnit) -> bool {
+    *u == LightUnit::Scene
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -542,8 +577,19 @@ pub struct Light {
     pub kind: LightKind,
     /// Linear RGB.
     pub color: [f32; 3],
-    /// Directional: lux-like scale (3 is a bright sun). Point/spot: candela-like scale.
+    /// Directional: lux-like scale (3 is a bright sun). Point/spot: candela-like scale. Rect: how
+    /// bright its face is, as an emissive surface's colour is. Or real units, with `unit`.
     pub intensity: f32,
+    /// What `intensity` is counted in. Real units go with a camera that exposes like a real one
+    /// (`Camera::cine` with `expose`), and a light given in them falls off with the exact square of
+    /// the distance; a scene-scale one eases off within the first metre.
+    #[serde(skip_serializing_if = "is_scene")]
+    pub unit: LightUnit,
+    /// Its colour temperature in kelvin, multiplied with `color` (set that to white): 1900 a
+    /// candle, 2700 a warm bulb, 4000 an office, 5500 noon, 6500 white, 10000 open shade.
+    /// 0 (default) is `color` alone.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub kelvin: f32,
     /// Point/spot falloff distance in meters.
     pub range: f32,
     /// Spot cone half-angle in degrees.
@@ -557,8 +603,69 @@ pub struct Light {
     /// degrees across; 0 hides the disc and its halo).
     #[serde(skip_serializing_if = "is_one")]
     pub disc: f32,
+    /// Rect only: its width and height in metres.
+    #[serde(skip_serializing_if = "is_one2")]
+    pub size: [f32; 2],
+    /// Point, spot and rect: a photometric profile, an `.ies` file (project path) as lamp makers
+    /// publish them. It shapes the light by direction; `intensity` stays the strength.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+    /// A picture the light shines through (a cookie, or gobo), a project path: a window's bars, a
+    /// slide, the dapple under a tree. A spot throws it over its cone, a point light all round
+    /// (as a panorama) and a directional light repeats it over the ground every `cookie_size`
+    /// metres, which is also how clouds shade a landscape.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cookie: String,
+    /// Directional only: how many metres one repeat of `cookie` covers.
+    #[serde(skip_serializing_if = "is_cookie_size")]
+    pub cookie_size: f32,
+    /// Directional only: how fast `cookie` drifts over the ground, along x and z in metres a
+    /// second (cloud shadows: 3 to 10).
+    #[serde(skip_serializing_if = "is_zero2")]
+    pub cookie_drift: [f32; 2],
 }
 component!(Light, "Light");
+
+const COOKIE_SIZE: f32 = 10.0;
+
+fn is_cookie_size(v: &f32) -> bool {
+    *v == COOKIE_SIZE
+}
+fn is_one2(v: &[f32; 2]) -> bool {
+    *v == [1.0; 2]
+}
+
+impl Light {
+    /// The light's colour, linear RGB, with its temperature worked in.
+    pub fn tint(&self) -> [f32; 3] {
+        if self.kelvin <= 0.0 {
+            return self.color;
+        }
+        let k = crate::kelvin_rgb(self.kelvin);
+        std::array::from_fn(|c| self.color[c] * k[c])
+    }
+
+    /// Its strength on the engine's own scale, whatever `unit` it is given in.
+    pub fn strength(&self) -> f32 {
+        use std::f32::consts::PI;
+        let v = self.intensity;
+        if self.unit == LightUnit::Scene {
+            return v;
+        }
+        let area = (self.size[0] * self.size[1]).max(1e-6);
+        let real = match (self.kind, self.unit) {
+            // The flux of a face that glows evenly over a half sphere is pi times its area.
+            (LightKind::Rect, LightUnit::Lumen) => v / (PI * area),
+            (LightKind::Rect, LightUnit::Candela | LightUnit::Lux) => v / area,
+            (LightKind::Point, LightUnit::Lumen) => v / (4.0 * PI),
+            (LightKind::Spot, LightUnit::Lumen) => {
+                v / (2.0 * PI * (1.0 - self.spot_angle_deg.to_radians().cos())).max(1e-4)
+            }
+            _ => v,
+        };
+        real / crate::UNIT_NITS
+    }
+}
 
 fn is_one(v: &f32) -> bool {
     *v == 1.0
@@ -577,6 +684,13 @@ impl Default for Light {
             spot_angle_deg: 30.0,
             cast_shadows: true,
             disc: 1.0,
+            unit: LightUnit::Scene,
+            kelvin: 0.0,
+            size: [1.0; 2],
+            profile: String::new(),
+            cookie: String::new(),
+            cookie_size: COOKIE_SIZE,
+            cookie_drift: [0.0; 2],
         }
     }
 }
@@ -668,6 +782,10 @@ pub struct Camera {
     /// default; see [`DepthOfField`]).
     #[serde(skip_serializing_if = "DepthOfField::is_off")]
     pub depth_of_field: DepthOfField,
+    /// The camera in a photographer's terms: focal length, sensor, aperture, shutter and ISO,
+    /// from which its field of view, depth of field and exposure follow (see [`crate::Cine`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cine: Option<crate::Cine>,
 }
 component!(Camera, "Camera");
 
@@ -746,17 +864,35 @@ impl DepthOfField {
 pub const MAX_BLUR: f32 = 0.06;
 
 impl Camera {
+    /// The vertical field of view in degrees: `cine`'s, where there is one.
+    pub fn fov_y(&self) -> f32 {
+        self.cine.map_or(self.fov_y_deg, |c| c.fov_y_deg())
+    }
+
+    /// The lens's focus: `cine`'s aperture and focus distance, where there is one.
+    pub fn focus(&self) -> DepthOfField {
+        match self.cine {
+            Some(c) => DepthOfField { blur: c.blur(), distance: c.focus, ..self.depth_of_field },
+            None => self.depth_of_field,
+        }
+    }
+
+    /// What the camera's own settings multiply the scene's light by (1 without `cine`'s `expose`).
+    pub fn exposure(&self) -> f32 {
+        self.cine.filter(|c| c.expose).map_or(1.0, |c| c.exposure())
+    }
+
     /// The lens for a screen `aspect` (width over height): the vertical field of view of the
     /// whole screen in radians, and the lens shift in normalized device units, with
     /// [`Camera::frame`] worked in.
     pub fn lens(&self, aspect: f32) -> (f32, [f32; 2]) {
-        lens(self.fov_y_deg, self.shift, self.frame, aspect)
+        lens(self.fov_y(), self.shift, self.frame, aspect)
     }
 
     /// The projection for a screen `aspect` (width over height), with [`Camera::shift`] and
     /// [`Camera::frame`] worked in: what the renderer, pinned UI and picking all use.
     pub fn projection(&self, aspect: f32) -> glam::Mat4 {
-        projection(self.fov_y_deg, self.ortho_height, self.shift, self.frame, self.near, self.far, aspect)
+        projection(self.fov_y(), self.ortho_height, self.shift, self.frame, self.near, self.far, aspect)
     }
 }
 
@@ -825,6 +961,7 @@ impl Default for Camera {
             shift: [0.0; 2],
             frame: [0.0; 4],
             depth_of_field: DepthOfField::default(),
+            cine: None,
         }
     }
 }
@@ -969,6 +1106,16 @@ pub struct Environment {
     /// away from a point of focus, as a camera's shallow depth of field does (see [`RoomBlur`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_blur: Option<RoomBlur>,
+    /// A sky worked out from the air and where the sun stands, in place of the sky colours
+    /// ([`crate::Atmosphere`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub atmosphere: Option<crate::Atmosphere>,
+    /// A photographed sky, in place of the sky colours and of `atmosphere` ([`crate::Hdri`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdri: Option<crate::Hdri>,
+    /// The tone curve, colour table, adapting exposure, grain and lens ([`crate::Film`]).
+    #[serde(skip_serializing_if = "crate::Film::is_default")]
+    pub film: crate::Film,
 }
 
 /// The room out of focus ([`Environment::room_blur`]): sharp around `focus`, blurred further out.
@@ -1353,6 +1500,9 @@ impl Default for Environment {
             lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
             room_blur: None,
+            atmosphere: None,
+            hdri: None,
+            film: crate::Film::default(),
         }
     }
 }

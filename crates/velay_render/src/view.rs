@@ -22,6 +22,9 @@ pub struct View {
     pub frame: [f32; 4],
     /// The lens's focus (`Camera::depth_of_field`); off unless the view is a world's camera.
     pub depth_of_field: DepthOfField,
+    /// What the camera's own settings multiply the light by (`Camera::exposure`), on top of the
+    /// world's `Environment::exposure`; 1 for a camera with none.
+    pub exposure: f32,
 }
 
 impl View {
@@ -36,6 +39,7 @@ impl View {
             shift: [0.0; 2],
             frame: [0.0; 4],
             depth_of_field: DepthOfField::default(),
+            exposure: 1.0,
         }
     }
 
@@ -57,13 +61,14 @@ impl View {
         Some(View {
             eye,
             rotation,
-            fov_y_deg: cam.fov_y_deg,
+            fov_y_deg: cam.fov_y(),
             ortho_height: cam.ortho_height,
             near: cam.near,
             far: cam.far,
             shift: cam.shift,
             frame: cam.frame,
-            depth_of_field: cam.depth_of_field,
+            depth_of_field: cam.focus(),
+            exposure: cam.exposure(),
         })
     }
 
@@ -114,6 +119,7 @@ impl View {
             shift: [-cx / half_w.max(1e-4), -cy / half_h.max(1e-4)],
             frame: [0.0; 4],
             depth_of_field: DepthOfField::default(),
+            exposure: 1.0,
         }
     }
 

@@ -265,3 +265,36 @@ pub fn morph_column_glb(skinned: bool) -> Vec<u8> {
     }]);
     g.finish(doc)
 }
+
+/// Lays images of one size side by side, `across` to a row, for looking at many at once.
+pub fn sheet(images: &[image::RgbaImage], across: u32) -> image::RgbaImage {
+    let (w, h) = images[0].dimensions();
+    let rows = (images.len() as u32).div_ceil(across);
+    let mut out = image::RgbaImage::new(w * across, h * rows);
+    for (i, img) in images.iter().enumerate() {
+        let i = i as u32;
+        image::imageops::replace(&mut out, img, (i % across * w) as i64, (i / across * h) as i64);
+    }
+    out
+}
+
+/// The mean colour of a rectangle of an image (left, top, right, bottom).
+pub fn mean(img: &image::RgbaImage, [x0, y0, x1, y1]: [u32; 4]) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for (s, v) in sum.iter_mut().zip(img.get_pixel(x, y).0) {
+                *s += v as f32;
+            }
+        }
+    }
+    sum.map(|s| s / ((x1 - x0) * (y1 - y0)) as f32)
+}
+
+/// A world made by a batch of ops.
+pub fn world_of(ops: Value) -> velay_core::World {
+    let ops: Vec<velay_core::Op> = serde_json::from_value(ops).unwrap();
+    let mut w = velay_core::World::new();
+    velay_core::ops::apply_batch(&mut w, &ops).unwrap();
+    w
+}
