@@ -361,10 +361,60 @@ fn a_wide_world_is_cut_into_squares() {
     )
     .unwrap();
     let err = e.call("level.partition", json!({"cell": 50})).unwrap_err().to_string();
+    assert!(err.contains("there already"), "{err}");
+    let err = e.call("level.partition", json!({"cell": 50, "overwrite": true})).unwrap_err().to_string();
     assert!(err.contains("cell_1_0"), "{err}");
     assert_eq!(std::fs::read(dir.join("assets/levels/world/cell_1_0.json")).unwrap(), was);
-    for path in ["../x.json", "/tmp/x.json", "assets/x.txt"] {
+    for path in ["../x.json", "/tmp/x.json", "assets/x.txt", "velay.json", "assets/../velay.json", "assets/.x/y.json"] {
         let p = json!({"entities": ["third"], "path": path});
         assert!(e.call("level.save", p).unwrap_err().to_string().contains("kept in the project"));
     }
+}
+
+#[test]
+fn a_level_is_not_written_over_another_or_over_the_trunks() {
+    let (e, dir) = standard("level_twice");
+    street(&e);
+    e.call("world.branch", json!({"name": "try"})).unwrap();
+    e.call("level.save", json!({"entities": ["second"]})).unwrap();
+    let kept = || std::fs::read_to_string(dir.join("assets/levels/second.json")).unwrap();
+    let was = kept();
+    assert!(was.contains("door"));
+    let again = json!({"entities": ["second", "third"]});
+    let err = e.call("level.save", again.clone()).unwrap_err().to_string();
+    assert!(err.contains("there already"), "{err}");
+    let mut over = again.clone();
+    over["overwrite"] = json!(true);
+    let err = e.call("level.save", over).unwrap_err().to_string();
+    assert!(err.contains("hold itself"), "{err}");
+    // On a branch it is a file of the branch's own.
+    let r = e.call("level.save", json!({"entities": ["second", "third"], "branch": "try"})).unwrap();
+    assert_eq!(r["path"], "assets/levels/second-try.json");
+    assert_eq!(kept(), was);
+    let r = e.call("level.partition", json!({"cell": 50, "branch": "try"})).unwrap();
+    assert_eq!(r["cells"][0]["path"], "assets/levels/world-try/cell_0_0.json");
+}
+
+#[test]
+fn a_bake_takes_in_far_levels_and_leaves_their_probes() {
+    let (e, _dir) = standard("level_bake");
+    street(&e);
+    let probes = json!({"Transform": {}, "LightProbes": {"size": [8, 4, 8], "spacing": 4}});
+    let red = json!({"Transform": {"translation": [0, 0, 0]}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [40, 40]}}});
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "floor", "components": red}]})).unwrap();
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "glow", "components": probes}]})).unwrap();
+    e.call("world.apply_ops", json!({"ops": [{"op": "set", "entity": "camera", "component": "Transform", "value": {"translation": [900, 2, 0]}}]}))
+        .unwrap();
+    let bake = || {
+        let r = e.call("light.bake", json!({"rays": 16, "bounces": 1})).unwrap();
+        std::fs::read(e.project().unwrap().root.join(r["asset"].as_str().unwrap())).unwrap()
+    };
+    let whole = bake();
+    let r = e.call("level.partition", json!({"cell": 50, "near": 60})).unwrap();
+    assert!(r["stayed"].as_array().unwrap().contains(&json!("glow")), "{r}");
+    assert_eq!(bake(), whole, "the floor's square is far from the camera, and still in the bake");
+    // One that is in a level itself can't be told what was found.
+    e.call("level.save", json!({"entities": ["glow"], "name": "lit"})).unwrap();
+    let err = e.call("light.bake", json!({"rays": 16})).unwrap_err().to_string();
+    assert!(err.contains("lit/glow comes from the level of lit"), "{err}");
 }

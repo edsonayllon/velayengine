@@ -684,7 +684,7 @@ impl Engine {
         let min_similarity = p.get("min_similarity").and_then(Value::as_f64).unwrap_or(0.99);
         let t: Target = serde_json::from_value(p.clone())?;
         let (specs, w, h) = Engine::capture_params(&p, 960, 540)?;
-        let world = self.clone_world(&t)?;
+        let world = self.scene(&t, &specs)?;
         let (mut frames, _) = self.render_world(world, &specs[..specs.len().min(1)], w, h)?;
         let actual = frames.remove(0).0;
         let rel = path.strip_prefix(&project.root).unwrap_or(&path).display().to_string();

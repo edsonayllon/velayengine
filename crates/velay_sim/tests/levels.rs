@@ -161,3 +161,38 @@ fn levels_come_the_same_way_every_time() {
     };
     assert_eq!(run(), run());
 }
+
+#[test]
+fn a_square_is_there_for_someone_high_above_it() {
+    let root = scratch("high");
+    write(&root, "house.json", house());
+    let (mut w, mut s) = new_world(&root);
+    spawn(&mut w, "camera", json!({"Transform": {"translation": [0, 300, 0]}, "Camera": {}}));
+    for (n, size) in [("square", 20), ("place", 0)] {
+        let own = json!({"level": "assets/house.json", "near": 50, "size": [size, size]});
+        spawn(&mut w, n, json!({"Transform": {}, "LevelInstance": own}));
+    }
+    s.step(&mut w);
+    assert!(w.find("square/wall").is_some() && w.find("place/wall").is_none());
+}
+
+#[test]
+fn what_names_or_holds_another_means_its_own_in_a_level() {
+    let root = scratch("refs");
+    let (mut w, mut s) = new_world(&root);
+    let body = spawn(&mut w, "body", json!({"Transform": {}}));
+    let skin = spawn(&mut w, "skin", json!({"Transform": {}, "Squash": {"of": "body"}}));
+    let mist = spawn(&mut w, "mist", json!({"Transform": {}, "Mist": {"space": body.0}}));
+    let level = velay_sim::levels::Level::of(&w, &[body, skin, mist], Vec3::ZERO);
+    write(&root, "hero.json", serde_json::to_value(&level).unwrap());
+    let outside = velay_sim::levels::id_in("Mist", &w.components_json(mist)["Mist"]);
+    assert_eq!(outside, Some(body));
+    for e in [body, skin, mist] {
+        w.despawn(e);
+    }
+    spawn(&mut w, "hero", json!({"Transform": {}, "LevelInstance": {"level": "assets/hero.json"}}));
+    s.step(&mut w);
+    let own = |n: &str, c: &str| w.components_json(w.find(n).unwrap())[c].clone();
+    assert_eq!(own("hero/skin", "Squash")["of"], "hero/body");
+    assert_eq!(own("hero/mist", "Mist")["space"], json!(w.find("hero/body").unwrap()));
+}

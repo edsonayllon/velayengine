@@ -353,9 +353,9 @@ pub fn ground(world: &World, e: EntityId) -> Option<Arc<Ground>> {
     static GROUND: Kept<(Terrain, Vec<Crossing>), Ground> = Kept::new();
     let terrain = Terrain { visible: true, ..world.get::<Terrain>(e)? };
     let roads = crossings(world, e);
-    Some(GROUND.get(e, (terrain, roads), |(terrain, roads)| {
+    Some(GROUND.get(world, e, (terrain, roads), |(terrain, roads)| {
         // Rain takes far longer than sculpting, which is done stroke by stroke.
-        let wild = WILD.get(e, terrain.wild(), wild_heights);
+        let wild = WILD.get_alike(world, e, terrain.wild(), wild_heights);
         build(terrain, (*wild).clone(), roads)
     }))
 }

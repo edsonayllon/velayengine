@@ -62,12 +62,16 @@ impl Spline {
             let (b, c) = (p[i], p[(i + 1) % p.len()]);
             let whole = b.distance(c);
             // A curve is a little longer than the straight way; a corner needs several legs to turn.
-            let n = if self.straight { 1.0 } else { (whole * 1.2 / step.max(1e-3)).ceil().clamp(4.0, 4096.0) };
+            let n = match self.straight {
+                true => (whole / step.max(1e-3)).ceil().clamp(1.0, 4096.0),
+                false => (whole * 1.2 / step.max(1e-3)).ceil().clamp(4.0, 4096.0),
+            };
             // Beyond an open end the line goes on as it came.
             let a = if i > 0 || closed { p[(i + p.len() - 1) % p.len()] } else { b * 2.0 - c };
             let d = if i + 2 < p.len() || closed { p[(i + 2) % p.len()] } else { c * 2.0 - b };
             for k in 0..n as usize {
-                out.push(if self.straight { b } else { through(a, b, c, d, k as f32 / n) });
+                let t = k as f32 / n;
+                out.push(if self.straight { b.lerp(c, t) } else { through(a, b, c, d, t) });
             }
         }
         out.push(if closed { p[0] } else { p[p.len() - 1] });
@@ -285,15 +289,17 @@ pub fn road(world: &World, e: EntityId) -> Option<Arc<Laid>> {
         Some((t, g)) => (Some(Same(g)), place_of(world, t).inverse() * here),
         None => (None, Mat4::IDENTITY),
     };
-    Some(LAID.get(e, (own, spline, ground, into), |(road, spline, ground, into)| {
+    Some(LAID.get(world, e, (own, spline, ground, into), |(road, spline, ground, into)| {
         let bed = ground.as_ref().and_then(|g| g.0.beds.iter().find(|b| b.road == e));
         let back = into.inverse();
-        let line = match bed {
+        let mut line = match bed {
             Some(b) => Line::new(b.line.points.iter().map(|p| back.transform_point3(*p)).collect(), b.line.closed),
             None => spline.line(Mat4::IDENTITY, STEP),
         };
         let edges = bed.map_or(&[][..], |b| &b.edges);
         let up = back.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+        // What goes along it goes on its surface.
+        line.points.iter_mut().for_each(|p| *p += up * road.lift);
         Laid { mesh: strip(&line, edges, road, up), line: Arc::new(line) }
     }))
 }
@@ -306,7 +312,7 @@ pub fn line_of(world: &World, e: EntityId) -> Option<Arc<Line>> {
         return Some(r.line.clone());
     }
     let s = world.get::<Spline>(e).filter(|s| s.points.len() > 1)?;
-    Some(LINES.get(e, s, |s| s.line(Mat4::IDENTITY, 0.25)))
+    Some(LINES.get(world, e, s, |s| s.line(Mat4::IDENTITY, 0.25)))
 }
 
 /// Metres between the places a road is measured at.
@@ -336,7 +342,7 @@ fn strip(line: &Line, edges: &[[f32; 2]], road: &Road, up: Vec3) -> MeshData {
         let wide = half / right.dot(side(before)).max(0.5);
         let ahead = (before + after).normalize_or(before);
         let faces = right.cross(ahead).normalize_or(up);
-        let (p, v) = (line.points[i] + up * road.lift, line.lengths[i] / road.width.max(0.01));
+        let (p, v) = (line.points[i], line.lengths[i] / road.width.max(0.01));
         let [dl, dr] = edges.get(i).copied().unwrap_or_default();
         let (l, r) = (p - right * wide + up * dl, p + right * wide + up * dr);
         let out = right * EDGE * 0.5;

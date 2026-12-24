@@ -41,7 +41,7 @@ pub struct LevelInstance {
     #[serde(skip_serializing_if = "is_zero")]
     pub far: f32,
     /// How many metres along x and z it takes up, this entity in the middle: `near` and `far` are
-    /// counted from its edge.
+    /// counted from its edge, and however high or low someone is over or under it.
     #[serde(skip_serializing_if = "is_open")]
     pub size: [f32; 2],
     /// Which file's entities are in the world now; empty, none. Kept by the simulation.
@@ -104,7 +104,17 @@ pub struct LevelEntity {
 }
 
 /// The fields by which a component names another entity.
-const NAMING: [&str; 5] = ["target", "spline", "along", "on", "entity"];
+const NAMING: [&str; 6] = ["target", "spline", "along", "on", "of", "entity"];
+
+/// The components that hold another entity's id, not its name, and where. In a level it is a string:
+/// the other's name, or `#` and its place in the list from 0.
+const HOLDING: [(&str, &str); 2] = [("Mist", "space"), ("UiPin", "entity")];
+
+/// The id of another entity a component's value holds.
+pub fn id_in(component: &str, v: &Value) -> Option<EntityId> {
+    let (_, field) = HOLDING.iter().find(|(c, _)| *c == component)?;
+    v.get(field)?.as_u64().map(EntityId)
+}
 
 /// Changes every name of another entity in a component's value by `to`.
 fn rename(v: &mut Value, to: &dyn Fn(&str) -> Option<String>) {
@@ -160,6 +170,12 @@ impl Level {
             .map(|&e| {
                 let mut components = world.components_json(e);
                 components.remove(Parent::NAME);
+                for (c, field) in HOLDING {
+                    let Some(v) = components.get_mut(c) else { continue };
+                    if let Some(i) = id_in(c, v).and_then(|o| place.get(&o)) {
+                        v[field] = json!(format!("#{i}"));
+                    }
+                }
                 let up = parents.get(e).and_then(|p| place.get(&p.entity));
                 if up.is_none() {
                     // It hung on nothing, or on something that stays: it is put down where it is.
@@ -211,6 +227,15 @@ impl Level {
                 }
                 for (component, value) in &own.components {
                     let mut value = value.clone();
+                    if let Some((_, field)) = HOLDING.iter().find(|(c, _)| c == component)
+                        && let Some(n) = value.get(field).and_then(Value::as_str)
+                    {
+                        let i = n.strip_prefix('#').and_then(|i| i.parse().ok()).or_else(|| names.get(n).copied());
+                        let other = i.and_then(|i| made.get(i));
+                        let other = other
+                            .ok_or_else(|| format!("{called}: {component} names {n:?}, which isn't in the level"))?;
+                        value[field] = json!(other);
+                    }
                     rename(&mut value, &full);
                     world.set_json(e, component, value).map_err(|e| format!("{called}: {e}"))?;
                 }
@@ -280,7 +305,10 @@ fn distance(world: &World, e: EntityId, own: &LevelInstance, eyes: &[Vec3]) -> f
     eyes.iter()
         .map(|p| {
             let p = turn.inverse() * (*p - at);
-            Vec3::new((p.x.abs() - half.x).max(0.0), p.y, (p.z.abs() - half.y).max(0.0)).length()
+            // One that says what ground it takes up is a square of a map: up on a hill or looking down from a
+            // tower, one is still there.
+            let up = if own.size == [0.0; 2] { p.y } else { 0.0 };
+            Vec3::new((p.x.abs() - half.x).max(0.0), up, (p.z.abs() - half.y).max(0.0)).length()
         })
         .fold(f32::INFINITY, f32::min)
 }
@@ -298,13 +326,14 @@ fn come_and_go(world: &mut World, eyes: &[Vec3], tick: u64, gently: bool) {
     }
     let root = world.resource::<AssetRoot>().map(|r| r.0.clone());
     let mut come = 0;
+    let everywhere = eyes.is_empty() && !gently;
     for _ in 0..DEEPEST {
         let all = sorted(&world.view::<LevelInstance>());
         let mut wanted: Vec<(f32, EntityId)> = Vec::new();
         for e in all {
             // (It may have gone with one before it.)
             let Some(own) = world.get::<LevelInstance>(e) else { continue };
-            let away = if own.near > 0.0 { distance(world, e, &own, eyes) } else { 0.0 };
+            let away = if own.near > 0.0 && !everywhere { distance(world, e, &own, eyes) } else { 0.0 };
             let far = if own.far > 0.0 { own.far.max(own.near) } else { own.near * 1.25 };
             let here = !own.shown.is_empty();
             let stay =
@@ -371,7 +400,7 @@ pub fn levels(world: &mut World) {
 }
 
 /// Brings in at once every level someone at `eyes` would find there: for a picture of a world that
-/// isn't running.
+/// isn't running. With no `eyes` to be near to, every level that may be there at all.
 pub fn bring_in_levels(world: &mut World, eyes: &[Vec3]) {
     if !world.view::<LevelInstance>().is_empty() {
         come_and_go(world, eyes, 0, false);
@@ -387,7 +416,7 @@ pub struct Cell {
 }
 
 /// Components that belong to the whole world, not to a place in it.
-const EVERYWHERE: [&str; 13] = [
+const EVERYWHERE: [&str; 15] = [
     "Camera",
     "CharacterController",
     "Environment",
@@ -398,6 +427,9 @@ const EVERYWHERE: [&str; 13] = [
     "Road",
     "WaterBody",
     "Scatter",
+    // (What a bake lit stays lit while its square is away, and can be baked again.)
+    "LightProbes",
+    "ReflectionProbe",
     "AudioListener",
     "AudioMix",
     "MusicScore",
@@ -435,11 +467,9 @@ pub fn cut_up(world: &World, size: f32, keep: &BTreeSet<EntityId>) -> (Vec<Cell>
         {
             stay.insert(top(e));
         }
-        for n in own.values().flat_map(names_in) {
-            if let Some(other) = world.find(&n).map(top).filter(|o| *o != top(e)) {
-                stay.insert(other);
-            }
-        }
+        let named = own.values().flat_map(names_in).filter_map(|n| world.find(&n));
+        let held = own.iter().filter_map(|(c, v)| id_in(c, v)).filter(|o| world.contains(*o));
+        stay.extend(named.chain(held).map(top).filter(|o| *o != top(e)));
     }
     let mut cells: BTreeMap<(i64, i64), Vec<EntityId>> = BTreeMap::new();
     for e in world.entities().filter(|e| top(*e) == *e && !stay.contains(e)) {

@@ -412,6 +412,8 @@ struct Scratch {
     /// World bounding sphere per instance (xyz center, w radius) and whether it casts shadows.
     spheres: Vec<Vec4>,
     casts: Vec<bool>,
+    /// Which of its entity's instances each is, counting those left out ([`crate::motion::Frame::nth`]).
+    nths: Vec<u32>,
     /// How each instance stands in the light of lamps.
     lamp_casts: Vec<LampCaster>,
     /// This frame's lamp shadow maps, in the order of their layers.
@@ -439,6 +441,8 @@ struct Scratch {
     /// This frame's ray-traced casters: (model, 3x4 world matrix in rows).
     traced: Vec<(u32, [f32; 12])>,
     /// Terrains and roads as they are drawn.
+    /// Whether there was more to draw than there is room for.
+    crowded: bool,
     lands: crate::land::Lands,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
     /// fingerprint of its arrays). Entities whose arrays are the same share one uploaded model
@@ -706,7 +710,9 @@ impl Storage {
         if bytes <= self.capacity {
             return false;
         }
-        *self = Storage::new(device, self.label, bytes.next_power_of_two());
+        // (Twice as much as is needed may be more than can be bound.)
+        let most = device.limits().max_storage_buffer_binding_size;
+        *self = Storage::new(device, self.label, bytes.next_power_of_two().min(most.max(bytes)));
         true
     }
 }
@@ -1875,6 +1881,7 @@ impl Renderer {
         s.instances.clear();
         s.spheres.clear();
         s.casts.clear();
+        s.nths.clear();
         s.lamp_casts.clear();
         s.joints.clear();
         s.finer.clear();
@@ -1937,6 +1944,8 @@ impl Renderer {
             || !world.view::<velay_core::Terrain>().is_empty()
             || !world.view::<velay_core::Road>().is_empty();
 
+        let most = gpu.device.limits().max_storage_buffer_binding_size as usize / std::mem::size_of::<InstanceData>();
+        let mut crowded = false;
         for (i, (e, r)) in renderers.iter().chain(bare.iter().map(|(e, r)| (*e, r))).enumerate() {
             if !r.visible {
                 continue;
@@ -1945,6 +1954,7 @@ impl Renderer {
             let land = if any_land { s.lands.models_of(res, (&gpu.device, &gpu.queue), world, e) } else { None };
             let scatter = if scatters.is_empty() { None } else { scatters.get(e) };
             let places = scatter.and_then(|_| velay_core::scattered(world, e));
+            let mut nth = 0;
             for piece in 0..land.as_ref().map_or(1, |l| l.len()) {
                 // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
                 // its own when it is new or its version has changed.
@@ -2136,8 +2146,7 @@ impl Renderer {
                         let eye = Mat4::from_translation(lod.eye);
                         world_m = eye * Mat4::from_scale(Vec3::splat(1.0 - nearer)) * eye.inverse() * world_m;
                     }
-                    // Out at the end of a scatter's reach its things shrink away, and past it are only counted.
-                    let mut unreached = false;
+                    // Out at the end of a scatter's reach its things shrink away, and past it there are none.
                     if let Some(reach) = scatter.map(|s| s.reach).filter(|r| *r > 0.0 && !lod.ortho) {
                         let left = 1.0
                             - velay_core::noise::smoothstep(
@@ -2145,8 +2154,16 @@ impl Renderer {
                                 reach,
                                 world_m.w_axis.truncate().distance(lod.eye),
                             );
-                        unreached = left < 0.02;
-                        world_m *= Mat4::from_scale(Vec3::splat(left.max(0.02)));
+                        if left < 0.02 {
+                            nth += model.full_parts as u32;
+                            continue;
+                        }
+                        world_m *= Mat4::from_scale(Vec3::splat(left));
+                    }
+                    // One buffer holds them all, and a device binds only so much of one.
+                    if s.instances.len() + model.full_parts > most {
+                        crowded = true;
+                        break;
                     }
                     let center = world_m.transform_point3((llo + lhi) * 0.5);
                     let max_scale = world_m
@@ -2188,10 +2205,7 @@ impl Renderer {
                     // A silhouette, like a catcher, is no solid surface: no shadow, no rays.
                     let catcher = r.material.shadow_catcher > 0.0 || silhouette.is_some();
                     // A catcher only receives shadows, so it doesn't widen the shadow maps' reach.
-                    if unreached {
-                        // In no view, whichever way that looks.
-                        radius = f32::MIN / 4.0;
-                    } else if !catcher {
+                    if !catcher {
                         lo = lo.min(center - radius);
                         hi = hi.max(center + radius);
                     }
@@ -2227,7 +2241,6 @@ impl Renderer {
                     // Rays hit this entity's static parts as they stand: not swaying, not a morphed shape, and not
                     // the holes of a cut-out.
                     let in_rays = traced.is_some()
-                        && !unreached
                         && !swaying
                         && r.cast_shadows
                         && !catcher
@@ -2265,6 +2278,8 @@ impl Renderer {
                                 });
                                 s.spheres.push(sphere);
                                 s.casts.push(false);
+                                s.nths.push(nth);
+                                nth += 1;
                                 s.lamp_casts.push(LampCaster::No);
                                 s.silhouette_parts.push((model_id, pi as u16, idx));
                             }
@@ -2285,6 +2300,8 @@ impl Renderer {
                                 });
                                 s.spheres.push(sphere);
                                 s.casts.push(false);
+                                s.nths.push(nth);
+                                nth += 1;
                                 s.lamp_casts.push(LampCaster::No);
                                 s.catcher_parts.push((model_id, pi as u16, idx));
                             }
@@ -2365,8 +2382,10 @@ impl Renderer {
                         });
                         s.spheres.push(sphere);
                         // A part the sun's rays hit needs no place in the shadow maps.
-                        s.casts.push(r.cast_shadows && !unreached && !(rays_shadow && !part.skinned));
-                        s.lamp_casts.push(if !r.cast_shadows || unreached {
+                        s.casts.push(r.cast_shadows && !(rays_shadow && !part.skinned));
+                        s.nths.push(nth);
+                        nth += 1;
+                        s.lamp_casts.push(if !r.cast_shadows {
                             LampCaster::No
                         } else if unlit || emissive.iter().any(|c| *c > 0.0) {
                             LampCaster::Glows
@@ -2382,6 +2401,13 @@ impl Renderer {
             }
         }
         s.lands.sweep(res);
+        if crowded && !std::mem::replace(&mut s.crowded, crowded) {
+            log::warn!(
+                "more than {most} things to draw, and those past that are left out: give each Scatter a `reach`, \
+                 or a smaller `count`"
+            );
+        }
+        s.crowded = crowded;
 
         // Geometry whose entity is gone (or no longer drawn) is dropped.
         if s.geometry.values().any(|seen| !seen.1) {
@@ -2469,6 +2495,7 @@ impl Renderer {
             });
             s.spheres.push(center.extend(radius));
             s.casts.push(false);
+            s.nths.push(0);
             s.lamp_casts.push(LampCaster::No);
             s.buckets[b as usize].items.push(idx);
         }
@@ -4404,6 +4431,7 @@ impl Renderer {
                     buffers: [&self.instance_buf.buf, &self.index_buf.buf, &self.joint_buf.buf, &res.morph_buf],
                     bytes: [bytemuck::cast_slice(&s.instances), bytemuck::cast_slice(&s.joints)],
                     entities: &entities,
+                    nth: &s.nths,
                     bent_by: &bent_by,
                     tick: self.capturing.then(|| world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt)),
                 };
@@ -5669,6 +5697,24 @@ pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
         let (a, b) = transform_aabb(globals.get(&e).copied().unwrap_or(Mat4::IDENTITY), mlo, mhi);
         lo = lo.min(a);
         hi = hi.max(b);
+    }
+    for (e, t) in world.view::<velay_core::Terrain>().iter().filter(|(_, t)| t.visible) {
+        let place = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+        // Only as much of it as is looked at (below), by a height every few metres.
+        let half = Vec2::from(t.size).abs().min(Vec2::splat(30.0)) * 0.5;
+        let Some(g) = velay_core::ground(world, e) else { continue };
+        for i in 0..81 {
+            let p = (Vec2::new((i % 9) as f32, (i / 9) as f32) / 4.0 - 1.0) * half;
+            let at = place.transform_point3(Vec3::new(p.x, g.height(p.x, p.y).unwrap_or(0.0), p.y));
+            (lo, hi) = (lo.min(at), hi.max(at));
+        }
+    }
+    for (e, _) in world.view::<velay_core::Road>().iter().filter(|(_, r)| r.visible) {
+        let place = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+        for p in velay_core::road(world, e).iter().flat_map(|r| &r.line.points) {
+            let at = place.transform_point3(*p);
+            (lo, hi) = (lo.min(at), hi.max(at));
+        }
     }
     if !lo.x.is_finite() {
         return (Vec3::splat(-1.0), Vec3::splat(1.0));

@@ -153,3 +153,25 @@ fn a_path_ends_once_or_turns_back() {
     let ahead = w.get::<Transform>(back).unwrap().rotation * Vec3::NEG_Z;
     assert!(ahead.x < -0.99, "on its way back it looks back: {ahead}");
 }
+
+#[test]
+fn ground_with_a_fixed_body_is_the_ground_and_a_road_carries_at_its_height() {
+    let (mut w, mut s) = new_world();
+    let mut land = hills();
+    land["RigidBody"] = json!({"kind": "fixed"});
+    let land = spawn(&mut w, "land", land);
+    let ball = json!({"Transform": {"translation": [20, 20, 12]}, "RigidBody": {"linear_damping": 3, "angular_damping": 3},
+        "Collider": {"shape": {"type": "sphere", "radius": 0.5}}});
+    let ball = spawn(&mut w, "ball", ball);
+    let road = json!({"Transform": {}, "Road": {"lift": 0.5}, "Spline": {"straight": true, "points": [[-35, 0, -20], [35, 0, -20]]}});
+    spawn(&mut w, "lane", road);
+    let cart = spawn(&mut w, "cart", json!({"Transform": {}, "FollowSpline": {"spline": "lane", "speed": 8}}));
+    for _ in 0..400 {
+        s.step(&mut w);
+        let c = at(&w, cart);
+        let over = c.y - under(&w, land, c);
+        assert!((over - 0.5).abs() < 0.3, "{over} over the ground at {c}, on a road that lies half a metre up");
+    }
+    let b = at(&w, ball);
+    assert!((b.y - under(&w, land, b) - 0.5).abs() < 0.15, "{b}");
+}

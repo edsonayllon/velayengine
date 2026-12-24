@@ -840,7 +840,8 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             parent: None,
             mass: if kind == BodyKind::Dynamic { cfg.mass } else { 0.0 },
             dynamic: kind == BodyKind::Dynamic,
-            lie: Lie::default(),
+            // (What falls and turns is a shape of its own, not the land.)
+            lie: if kind == BodyKind::Dynamic || is_char { Lie::default() } else { Lie::of(world, e) },
             collider,
         };
 
@@ -859,6 +860,10 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             statics.retain(|_, c| c.key.parent.is_none_or(|(p, _, _)| p != e));
         }
 
+        if kind == BodyKind::Dynamic && (world.has::<velay_core::Terrain>(e) || world.has::<velay_core::Road>(e)) {
+            let name = world.name(e).map_or_else(|| e.to_string(), String::from);
+            log::warn!("{name} is land and can't fall: take its RigidBody off, or make it kind \"fixed\"");
+        }
         let vel = in_plane(&cfg, vels.get(e).copied().or(keep_vel).unwrap_or_default());
         let mut rb = RigidBodyBuilder::new(body_type(kind))
             .pose(rpose(wp.translation, wp.rotation))

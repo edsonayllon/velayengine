@@ -544,6 +544,8 @@ pub fn has_scene(world: &World) -> bool {
     world.entities().any(|e| {
         world.get::<velay_core::MeshRenderer>(e).is_some_and(|m| m.visible)
             || world.get::<velay_core::WaterBody>(e).is_some_and(|w| w.visible)
+            || world.get::<velay_core::Terrain>(e).is_some_and(|t| t.visible)
+            || world.get::<velay_core::Road>(e).is_some_and(|r| r.visible)
             || world.get::<UiWorld>(e).is_some_and(|w| w.visible)
     })
 }

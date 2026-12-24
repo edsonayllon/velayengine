@@ -7,12 +7,36 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use velay_core::glam::Vec3;
 use velay_core::{EntityId, EntityRef, World, place_of};
-use velay_sim::levels::{Level, cut_up, instance_of, names_in};
+use velay_sim::levels::{Level, cut_up, id_in, instance_of, names_in};
 
 impl Engine {
     /// The target's world as someone looking through `specs` (its own camera, for none) finds it: a world that
     /// isn't running has no system to bring in its levels, so they are brought in here.
     pub(crate) fn scene(&self, t: &Target, specs: &[CameraSpec]) -> Result<World> {
+        self.with_levels(t, |w| Self::views(w, specs).map_or(Vec::new(), |v| v.iter().map(|v| v.eye).collect()))
+    }
+
+    /// The target's world with every level that may be in it, however far off: for what is worked out of the
+    /// whole of it, as a bake is.
+    pub(crate) fn whole_scene(&self, t: &Target) -> Result<World> {
+        self.with_levels(t, |_| Vec::new())
+    }
+
+    /// For a bake, which writes to the world what it finds: that `e` is in the world itself, and not only while
+    /// its level is.
+    pub(crate) fn not_from_level(t: &Target, world: &World, e: EntityId) -> Result<()> {
+        // (In a running game what a level brought is as real as the rest.)
+        match world.get::<velay_sim::FromLevel>(e).filter(|_| t.session.is_none()) {
+            Some(f) => bail!(
+                "{} comes from the level of {} and can't be baked there: put it in the world itself, or bake it before level.save",
+                world.name(e).map_or_else(|| e.to_string(), String::from),
+                world.name(f.instance).map_or_else(|| f.instance.to_string(), String::from),
+            ),
+            None => Ok(()),
+        }
+    }
+
+    fn with_levels(&self, t: &Target, eyes: impl Fn(&World) -> Vec<Vec3>) -> Result<World> {
         let mut world = self.clone_world(t)?;
         // (A game without the simulation doesn't know them yet.)
         world.register::<velay_sim::LevelInstance>();
@@ -21,7 +45,7 @@ impl Engine {
             if let Some(p) = &self.project {
                 world.insert_resource(velay_core::AssetRoot(p.root.clone()));
             }
-            let eyes: Vec<Vec3> = Self::views(&world, specs).map_or(Vec::new(), |v| v.iter().map(|v| v.eye).collect());
+            let eyes = eyes(&world);
             velay_sim::bring_in_levels(&mut world, &eyes);
         }
         Ok(world)
@@ -35,14 +59,23 @@ impl Engine {
         Ok(refs.iter().map(|r| world.resolve(r)).collect::<Result<_, _>>()?)
     }
 
-    /// A project path a level may be written to.
-    fn level_path(&self, path: &str) -> Result<PathBuf> {
+    /// A project path a level may be written to: one that goes with an exported game, and where no file is unless
+    /// `p` says `overwrite`.
+    fn level_path(&self, p: &Value, path: &str) -> Result<PathBuf> {
         let project = self.project.as_ref().context("levels are files of a project; there is none here")?;
-        let plain = std::path::Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_)));
-        if !plain || !path.ends_with(".json") {
-            bail!("a level is kept in the project, at a path like assets/levels/house.json, not at {path:?}");
+        // (An export leaves out what begins with a dot.)
+        let plain = |c: &str| !c.is_empty() && !c.starts_with('.') && !c.contains(['\\', ':']);
+        if !path.starts_with("assets/") || !path.split('/').all(plain) || !path.ends_with(".json") {
+            bail!("a level is kept in the project's assets, at a path like assets/levels/house.json, not at {path:?}");
         }
-        Ok(project.root.join(path))
+        let file = project.root.join(path);
+        if file.exists() && p.get("overwrite").and_then(Value::as_bool) != Some(true) {
+            bail!(
+                "{path} is there already, and undo doesn't bring a file back: choose another path or name, or say \
+                 overwrite: true if nothing needs what it holds"
+            );
+        }
+        Ok(file)
     }
 
     /// Commits `ops` as `world.apply_ops` would, after writing `files`; if they are refused the
@@ -78,6 +111,12 @@ impl Engine {
         })
     }
 
+    /// What a branch's files are told from the trunk's by: the trunk goes on reading its own.
+    fn of_branch(t: &Target) -> String {
+        let plain = |b: &String| b.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        t.branch.as_ref().map(plain).map_or(String::new(), |b: String| format!("-{b}"))
+    }
+
     fn no_session(p: &Value) -> Result<Target> {
         let t: Target = serde_json::from_value(p.clone())?;
         if t.session.is_some() {
@@ -86,7 +125,7 @@ impl Engine {
         Ok(t)
     }
 
-    /// `level.save {entities, path?, name?, origin?, near?, replace?, branch?}`.
+    /// `level.save {entities, path?, name?, origin?, near?, replace?, overwrite?, branch?}`.
     pub(crate) fn level_save(&self, p: Value) -> Result<Value> {
         let t = Self::no_session(&p)?;
         let world = self.clone_world(&t)?;
@@ -95,13 +134,21 @@ impl Engine {
         let text = |k: &str| p.get(k).and_then(Value::as_str).map(String::from);
         let name = text("name").or_else(|| world.name(first).map(String::from)).unwrap_or_else(|| "level".into());
         let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
-        let path = text("path").unwrap_or_else(|| format!("assets/levels/{file}.json"));
-        let at = self.level_path(&path)?;
+        let path = text("path").unwrap_or_else(|| format!("assets/levels/{file}{}.json", Self::of_branch(&t)));
+        let at = self.level_path(&p, &path)?;
         let origin: Vec3 = match p.get("origin") {
             Some(o) => Vec3::from_array(serde_json::from_value(o.clone()).context("origin is [x, y, z]")?),
             None => place_of(&world, first).w_axis.truncate(),
         };
         let level = Level::of(&world, &chosen, origin);
+        let holds = |c: &std::collections::BTreeMap<String, Value>| {
+            c.get("LevelInstance").is_some_and(|l| l["level"] == path.as_str())
+        };
+        if level.entities.iter().any(|e| holds(&e.components)) {
+            bail!(
+                "one of these is an instance of {path} itself, which would then hold itself: keep it at another path"
+            );
+        }
         let inside: BTreeSet<EntityId> = level.made_of.iter().copied().collect();
         let named: BTreeSet<&str> = inside.iter().filter_map(|e| world.name(*e)).collect();
         let still: Vec<Value> = world
@@ -109,7 +156,10 @@ impl Engine {
             .filter(|e| !inside.contains(e))
             .flat_map(|e| {
                 let who = world.name(e).map_or_else(|| json!(e), |n| json!(n));
-                let names: BTreeSet<String> = world.components_json(e).values().flat_map(names_in).collect();
+                let own = world.components_json(e);
+                let mut names: BTreeSet<String> = own.values().flat_map(names_in).collect();
+                let held = own.iter().filter_map(|(c, v)| id_in(c, v)).filter(|o| inside.contains(o));
+                names.extend(held.filter_map(|o| world.name(o).map(String::from)));
                 names.into_iter().filter(|n| named.contains(n.as_str())).map(move |n| json!({"by": who, "names": n}))
             })
             .collect();
@@ -130,7 +180,7 @@ impl Engine {
         }))
     }
 
-    /// `level.partition {cell?, near?, dir?, keep?, branch?}`.
+    /// `level.partition {cell?, near?, dir?, keep?, overwrite?, branch?}`.
     pub(crate) fn level_partition(&self, p: Value) -> Result<Value> {
         let t = Self::no_session(&p)?;
         let world = self.clone_world(&t)?;
@@ -140,13 +190,14 @@ impl Engine {
             bail!("cell is the metres to a side of a square, 1 or more, not {size}");
         }
         let near = number("near", size as f64 * 1.5).max(0.1);
-        let dir = p.get("dir").and_then(Value::as_str).unwrap_or("assets/levels/world").trim_end_matches('/');
+        let usual = format!("assets/levels/world{}", Self::of_branch(&t));
+        let dir = p.get("dir").and_then(Value::as_str).unwrap_or(&usual).trim_end_matches('/');
         let keep: BTreeSet<EntityId> = Self::refs(&world, p.get("keep"))?.into_iter().collect();
         let (cells, stay) = cut_up(&world, size, &keep);
         let (mut files, mut ops, mut told) = (Vec::new(), Vec::new(), Vec::new());
         for c in &cells {
             let path = format!("{dir}/{}.json", c.name);
-            files.push((self.level_path(&path)?, serde_json::to_string_pretty(&c.level)?));
+            files.push((self.level_path(&p, &path)?, serde_json::to_string_pretty(&c.level)?));
             ops.extend(c.level.made_of.iter().rev().map(|e| json!({"op": "despawn", "entity": e})));
             ops.push(json!({"op": "spawn", "name": c.name, "components": instance_of(c, &path, size, near)}));
             told.push(json!({"name": c.name, "path": path, "entities": c.level.entities.len()}));

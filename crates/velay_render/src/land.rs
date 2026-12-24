@@ -9,10 +9,12 @@ use rustc_hash::{FxHashMap, FxHasher};
 use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use velay_core::mesh::MeshData;
 use velay_core::noise::noise;
 use velay_core::spline::Laid;
 use velay_core::{EntityId, Ground, MeshRenderer, MiddleLine, Paint, Road, Terrain, World};
+use web_time::Instant;
 
 /// The share of a piece's picture that shows the ground round it, on each side, so that its smaller
 /// levels don't bring in the opposite edge.
@@ -20,9 +22,16 @@ const MARGIN: f32 = 1.0 / 16.0;
 /// What covers the ground is looked up at every so many texels, and evened between.
 const COARSE: usize = 4;
 
+/// How often the pictures land is made with are looked at again.
+const LOOK: Duration = Duration::from_millis(500);
+
 /// What was drawn for an entity, and what it was made of.
 struct Drawn {
     of: Of,
+    /// When each picture it is made with was last written; none for one that isn't there (yet).
+    pictures: Vec<Option<SystemTime>>,
+    /// When those were last looked at.
+    looked: Instant,
     keys: Arc<[String]>,
     seen: bool,
 }
@@ -98,22 +107,35 @@ impl Lands {
                 None => return Some(Arc::new([])),
             }
         };
-        if let Some(d) = self.drawn.get_mut(&e) {
-            d.seen = true;
-            if d.of.same(&of) {
-                return Some(d.keys.clone());
-            }
-        }
-        // Pictures are read as any other is, so that one that isn't there is told of.
+        let root = res.resolve("");
         let textures: Vec<&str> = match &of {
             Of::Ground(g) => g.covers.iter().map(|c| c.texture.as_str()).collect(),
             Of::Road(_, r) => vec![&r.texture],
         };
-        for t in textures.into_iter().filter(|t| !t.is_empty()) {
+        let textures: Vec<&str> = textures.into_iter().filter(|t| !t.is_empty()).collect();
+        let stamps = || -> Vec<Option<SystemTime>> {
+            textures.iter().map(|t| velay_assets::file_stamp(&velay_assets::resolve(Some(&root), t))).collect()
+        };
+        if let Some(d) = self.drawn.get_mut(&e) {
+            d.seen = true;
+            if d.of.same(&of) {
+                // On the web a picture arrives after the land it is for; anywhere it may be painted over.
+                let wait = !velay_assets::watching_files() && d.pictures.iter().all(Option::is_some);
+                if textures.is_empty() || wait || d.looked.elapsed() < LOOK {
+                    return Some(d.keys.clone());
+                }
+                d.looked = Instant::now();
+                if d.pictures == stamps() {
+                    return Some(d.keys.clone());
+                }
+            }
+        }
+        // Pictures are read as any other is, so that one that isn't there is told of.
+        for t in &textures {
             res.texture_for(gpu.0, gpu.1, t);
         }
-        let root = res.resolve("");
-        let made = of.make(&|key| res.has_asset(key), Some(&root));
+        let pictures = stamps();
+        let made = of.make(&|key| res.has_asset(key), Some(&root), &pictures);
         let keys: Arc<[String]> = made.iter().map(|(k, _)| k.clone()).collect();
         for (key, data) in made {
             *self.users.entry(key.clone()).or_insert(0) += 1;
@@ -121,7 +143,9 @@ impl Lands {
                 res.register_model(gpu.0, gpu.1, &key, &data);
             }
         }
-        if let Some(old) = self.drawn.insert(e, Drawn { of, keys: keys.clone(), seen: true }) {
+        if let Some(old) =
+            self.drawn.insert(e, Drawn { of, pictures, looked: Instant::now(), keys: keys.clone(), seen: true })
+        {
             self.release(res, &old.keys);
         }
         Some(keys)
@@ -160,12 +184,17 @@ impl Of {
     }
 
     /// The keys of its models, with those there is no model for yet (`has`).
-    fn make(&self, has: &dyn Fn(&str) -> bool, root: Option<&std::path::Path>) -> Vec<(String, Option<ModelData>)> {
+    fn make(
+        &self,
+        has: &dyn Fn(&str) -> bool,
+        root: Option<&std::path::Path>,
+        stamps: &[Option<SystemTime>],
+    ) -> Vec<(String, Option<ModelData>)> {
         match self {
             Of::Road(laid, own) => {
                 let mut h = FxHasher::default();
                 h.write(bytemuck::cast_slice(&laid.mesh.positions));
-                h.write(format!("{own:?}").as_bytes());
+                h.write(format!("{own:?}{stamps:?}").as_bytes());
                 let key = format!("land:road:{:016x}", h.finish());
                 let data = (!has(&key)).then(|| road(laid, own, root));
                 vec![(key, data)]
@@ -178,7 +207,7 @@ impl Of {
                     37..=144 => 256,
                     _ => 128,
                 };
-                let covers = format!("{:?}", g.covers);
+                let covers = format!("{:?}{stamps:?}", g.covers);
                 let keys: Vec<String> = pieces.iter().map(|p| piece_key(g, p, texels, &covers)).collect();
                 let pictures = Pictures::of(&g.covers, root);
                 let wanted: Vec<usize> = (0..pieces.len()).filter(|i| !has(&keys[*i])).collect();
@@ -345,7 +374,7 @@ fn piece(g: &Ground, at: &[Range<usize>; 2], texels: usize, pictures: &Pictures)
             let own = picture.as_ref().map_or([1.0; 3], |t| t.at(p / tile, fine / tile));
             // No ground is one even colour, near or from afar.
             let grain = if picture.is_some() { 0.1 } else { 0.3 };
-            let k = k as u32 * 7 + seed;
+            let k = (k as u32 * 7).wrapping_add(seed);
             let light = 1.0
                 + 0.16 * noise(k ^ 0x11, p.x / 9.0, p.y / 9.0)
                 + grain * noise(k ^ 0x12, p.x * 1.3, p.y * 1.3)

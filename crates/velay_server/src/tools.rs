@@ -116,11 +116,12 @@ fn builtin_json() -> Value {
     them is listed as still_named.",
             "inputSchema": {"type": "object", "required": ["entities"], "properties": with_target(json!({
                 "entities": {"type": "array", "items": {}, "description": "Names or ids"},
-                "path": {"type": "string", "description": "Where to keep it (default assets/levels/<name>.json)"},
+                "path": {"type": "string", "description": "Where to keep it, under assets/ (default assets/levels/<name>.json)"},
                 "name": {"type": "string", "description": "What to call the instance (default: the first entity's name)"},
                 "origin": {"type": "array", "items": {"type": "number"}, "description": "The level's middle (default: where the first entity is)"},
                 "near": {"type": "number", "description": "LevelInstance.near for the instance: metres at which it comes in (default 0, always there)"},
                 "replace": {"type": "boolean", "description": "Put an instance in their place (default true); false only writes the file"},
+                "overwrite": {"type": "boolean", "description": "Write over a file that is there already (undo doesn't bring it back)"},
                 "author": {"type": "string"},
                 "override": {"type": "object", "description": "As in world.apply_ops, where a value of theirs is approved"}
             }))}
@@ -135,6 +136,7 @@ fn builtin_json() -> Value {
                 "near": {"type": "number", "description": "Metres from its edge at which a square comes in (default 1.5 cells)"},
                 "dir": {"type": "string", "description": "Where the files go (default assets/levels/world)"},
                 "keep": {"type": "array", "items": {}, "description": "Entities that must always be there, by name or id"},
+                "overwrite": {"type": "boolean", "description": "Write over files that are there already (undo doesn't bring them back)"},
                 "author": {"type": "string"},
                 "override": {"type": "object", "description": "As in world.apply_ops"}
             }))}

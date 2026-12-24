@@ -110,3 +110,34 @@ fn a_scatter_draws_its_mesh_everywhere_it_stands_and_no_further_than_its_reach()
     w.insert(posts, s);
     assert_eq!(count(&draw(&mut r, &gpu, &w), red), all);
 }
+
+#[test]
+fn hills_without_a_camera_are_seen_from_outside() {
+    for height in [5.0, 60.0] {
+        let mut w = World::new();
+        let ops = json!([{"op": "spawn", "components": {"Transform": {}, "Terrain": {"hills": [{"height": height}]}}}]);
+        apply_batch(&mut w, &serde_json::from_value::<Vec<Op>>(ops).unwrap()).unwrap();
+        let v = View::for_world(&w);
+        let land = w.entities().next().unwrap();
+        let h = velay_core::land::height_under(&w, land, v.eye).unwrap();
+        assert!(v.eye.y > h + 2.0 && !v.is_ortho() && v.eye.length() > 20.0, "{} over {h}", v.eye);
+    }
+}
+
+#[test]
+fn a_picture_that_comes_late_is_laid_on_the_ground() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_land_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_file(dir.join("clay.png"));
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir.clone());
+    r.set_watch_files(true);
+    let w = world(json!([{"op": "spawn", "name": "land", "components": {"Transform": {},
+        "Terrain": {"size": [40, 40], "seed": 4294967295u32, "hills": [], "paint": [{"color": [1, 1, 1], "texture": "clay.png"}, {"slope_deg": [80, 90]}]}}}]));
+    let red = |[r, g, b]: [i32; 3]| r > g + 40 && r > b + 40;
+    assert_eq!(count(&draw(&mut r, &gpu, &w), red), 0);
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 20, 20, 255])).save(dir.join("clay.png")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(count(&draw(&mut r, &gpu, &w), red) > 40_000);
+}

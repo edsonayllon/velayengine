@@ -5,7 +5,7 @@ use crate::entity::EntityId;
 use crate::kept::{Kept, Same};
 use crate::land::{Ground, ground, terrain_named};
 use crate::noise::{Chance, noise, smoothstep};
-use crate::spline::{Line, line_of, place_of};
+use crate::spline::{Laid, Line, line_of, place_of, road};
 use crate::world::World;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -127,7 +127,7 @@ impl Component for Scatter {
 
 /// What a scatter's places depend on. The matrices lead from its own space to the ground's and
 /// from its line's space to its own.
-type Key = (Scatter, Option<(Same<Ground>, Mat4)>, Option<(Line, Mat4)>, Vec<(u64, f32)>);
+type Key = (Scatter, Option<(Same<Ground>, Mat4)>, Option<(Line, Mat4)>, Vec<(u64, f32)>, Vec<(Same<Laid>, Mat4, f32)>);
 
 /// Where each of the things entity `e` scatters stands, in `e`'s own space, or `None` where it has
 /// no [`Scatter`].
@@ -151,10 +151,35 @@ pub fn scattered(world: &World, e: EntityId) -> Option<Arc<Vec<Mat4>>> {
         let wide = |r| world.get::<crate::Road>(r).map_or(0.0, |r| r.width * 0.5);
         g.0.beds.iter().map(|b| (b.road.0, wide(b.road))).collect()
     });
-    Some(PLACES.get(e, (Scatter { reach: 0.0, ..s }, under, line, roads), set_out))
+    // And the roads that aren't cut into it: those over other ground, or over none.
+    let others = if line.is_some() {
+        Vec::new()
+    } else {
+        let cut = |r| under.as_ref().is_some_and(|(g, _)| g.0.beds.iter().any(|b| b.road == r));
+        let mut others: Vec<_> = world.view::<crate::Road>().entities().iter().copied().filter(|r| !cut(*r)).collect();
+        others.sort_unstable();
+        let back = here.inverse();
+        let of = |r| Some((Same(road(world, r)?), back * place_of(world, r), world.get::<crate::Road>(r)?.width * 0.5));
+        others.into_iter().filter_map(of).collect()
+    };
+    Some(PLACES.get(world, e, (Scatter { reach: 0.0, ..s }, under, line, roads, others), set_out))
 }
 
-fn set_out((s, under, line, roads): &Key) -> Vec<Mat4> {
+/// Whether `q` is nearer than `far` to `line` on the ground plane.
+fn beside(line: &[Vec3], q: Vec3, far: f32) -> bool {
+    let q = q.with_y(0.0);
+    line.windows(2).any(|w| {
+        let (a, c) = (w[0].with_y(0.0), w[1].with_y(0.0));
+        let t = ((q - a).dot(c - a) / (c - a).length_squared().max(1e-12)).clamp(0.0, 1.0);
+        q.distance(a.lerp(c, t)) < far
+    })
+}
+
+fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
+    let others: Vec<(Vec<Vec3>, f32)> = others
+        .iter()
+        .map(|(laid, into, half)| (laid.0.line.points.iter().map(|p| into.transform_point3(*p)).collect(), *half))
+        .collect();
     let mut chance = Chance::new(s.seed, 0x7363_6174);
     let most = s.count.min(MOST) as usize;
     let mut out: Vec<Mat4> = Vec::new();
@@ -164,6 +189,9 @@ fn set_out((s, under, line, roads): &Key) -> Vec<Mat4> {
         let [lo, hi] = s.scale;
         let size = chance.between(lo.min(hi), hi.max(lo)).max(1e-3);
         if s.keep_out.iter().any(|k| Vec2::new(p.x - k[0], p.z - k[1]).length() < k[2]) {
+            return false;
+        }
+        if others.iter().any(|(line, half)| beside(line, p, half + s.off_road)) {
             return false;
         }
         let (mut at, mut up) = (p, Vec3::Y);
@@ -179,14 +207,8 @@ fn set_out((s, under, line, roads): &Key) -> Vec<Mat4> {
                 return false;
             }
             if line.is_none() {
-                let q = q.with_y(0.0);
-                let on_road = g.0.beds.iter().zip(roads).any(|(b, (_, half))| {
-                    b.line.points.windows(2).any(|w| {
-                        let (a, c) = (w[0].with_y(0.0), w[1].with_y(0.0));
-                        let t = ((q - a).dot(c - a) / (c - a).length_squared().max(1e-12)).clamp(0.0, 1.0);
-                        q.distance(a.lerp(c, t)) < half + s.off_road
-                    })
-                });
+                let on_road =
+                    g.0.beds.iter().zip(roads).any(|(b, (_, half))| beside(&b.line.points, q, half + s.off_road));
                 if on_road {
                     return false;
                 }
@@ -311,6 +333,18 @@ mod tests {
             assert!(p.z.abs() > 4.0 - 1e-3, "on the road at {p}");
             assert!(g.normal(p.x, p.z).y > 25f32.to_radians().cos() - 1e-3);
             assert!(Vec2::new(p.x - 13.0, p.z - 8.0).length() > 8.0 - 1e-3);
+        }
+    }
+
+    #[test]
+    fn they_keep_off_a_road_that_has_no_ground_under_it() {
+        let mut w = World::new();
+        let r = w.spawn();
+        w.insert(r, Road::default());
+        w.insert(r, Spline { points: vec![[-50.0, 0.0, 0.0], [50.0, 0.0, 0.0]], ..Default::default() });
+        for flat in [false, true] {
+            let p = at(Scatter { count: 300, off_road: 2.0, flat, ..Default::default() }, &mut w);
+            assert!(p.len() > 150 && p.iter().all(|p| p.z.abs() >= 5.0 - 1e-3));
         }
     }
 
