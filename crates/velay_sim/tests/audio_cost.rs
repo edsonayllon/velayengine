@@ -56,7 +56,9 @@ fn a_tick_never_waits_on_a_sound_file_or_the_device() {
     let mut heard = None;
     for n in 0..400u64 {
         tick(&mut world, n);
-        let sounds = world.resource::<velay_sim::events::Events>().map(|ev| ev.events.iter().filter(|x| x.kind == "sound").count());
+        let sounds = world
+            .resource::<velay_sim::events::Events>()
+            .map(|ev| ev.events.iter().filter(|x| x.kind == "sound").count());
         if sounds.unwrap_or(0) > 0 {
             heard = Some(n);
             break;

@@ -644,7 +644,6 @@ mod tests {
     }
 }
 
-
 /// Flat cards, each a quad showing its whole picture once (UVs 0..1, the picture's top row at
 /// the card's top): leaf clusters, flowers, anything drawn with a cut-out texture
 /// (`MaterialSpec::alpha_cutoff`). A modern tree's crown is mostly these. Each card faces +Z
@@ -719,7 +718,11 @@ mod card_tests {
 
     #[test]
     fn a_two_sided_card_is_two_quads_facing_apart_with_the_whole_picture() {
-        let c = Cards { quads: vec![Quad { at: [0.0, 1.0, 0.0], size: [2.0, 1.0], rotate: [0.0, 90.0, 0.0] }], two_sided: true, round_about: None };
+        let c = Cards {
+            quads: vec![Quad { at: [0.0, 1.0, 0.0], size: [2.0, 1.0], rotate: [0.0, 90.0, 0.0] }],
+            two_sided: true,
+            round_about: None,
+        };
         let m = c.build().unwrap();
         assert_eq!((m.positions.len(), m.indices.len()), (8, 12));
         // Turned to face +X, then its back to -X.

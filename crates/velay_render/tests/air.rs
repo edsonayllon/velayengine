@@ -274,13 +274,16 @@ fn mist_lies_level_in_the_space_it_is_given() {
             let e = w.find(n).unwrap();
             w.insert(e, velay_core::Parent { entity: all });
         }
-        change(&mut w, |e| e.mist = Some(velay_core::Mist { density: 0.2, patches: 1.0, space: Some(all), ..Default::default() }));
+        change(&mut w, |e| {
+            e.mist = Some(velay_core::Mist { density: 0.2, patches: 1.0, space: Some(all), ..Default::default() })
+        });
         let mut v = View::look_at(Vec3::new(0.0, 3.0, 12.0), Vec3::new(0.0, 3.0, -30.0), 40.0);
         (v.eye, v.rotation) = (at + turn * v.eye, turn * v.rotation);
         r.capture(&gpu, &w, &v, W, H).unwrap()
     };
     let plain = shot(glam::Quat::IDENTITY, Vec3::ZERO);
     let swung = shot(glam::Quat::from_rotation_x(0.7) * glam::Quat::from_rotation_y(1.1), Vec3::new(4.0, -2.0, 7.0));
-    let off = plain.pixels().zip(swung.pixels()).map(|(a, b)| (luma(&a.0) - luma(&b.0)).abs()).sum::<f32>() / (W * H) as f32;
+    let off =
+        plain.pixels().zip(swung.pixels()).map(|(a, b)| (luma(&a.0) - luma(&b.0)).abs()).sum::<f32>() / (W * H) as f32;
     assert!(off < 1.0, "{off}");
 }

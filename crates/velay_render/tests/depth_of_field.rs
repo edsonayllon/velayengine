@@ -271,7 +271,8 @@ fn both_eyes_of_a_headset_have_the_lens() {
     let mut r = Renderer::new(&gpu);
     let world = stage(2);
     let eye = |x: f32, blur: f32| {
-        let mut v = View::from_tangents(Vec3::new(x, 0.0, 4.0), glam::Quat::IDENTITY, [-0.7, 0.7, 0.47, -0.47], 0.1, 100.0);
+        let mut v =
+            View::from_tangents(Vec3::new(x, 0.0, 4.0), glam::Quat::IDENTITY, [-0.7, 0.7, 0.47, -0.47], 0.1, 100.0);
         v.depth_of_field = DepthOfField { blur, distance: 4.0, depth: 1.0, samples: 16 };
         v
     };
