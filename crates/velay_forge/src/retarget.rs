@@ -71,12 +71,14 @@ fn facing(from: &[Mat4], to: &[Mat4], pairs: &[Option<usize>], skel: &Skeleton) 
 pub(crate) fn with_clips_of(rig: &RigData, other: &RigData) -> Result<RigData, String> {
     let (from, to) = (&other.skeleton, &rig.skeleton);
     let pairs = matches(from, to);
-    let hips = root_bone(to);
+    // Some rigs have a bone on the ground above the hips.
+    let hips = to.bones.iter().position(|b| plain(&b.name) == "hips").unwrap_or_else(|| root_bone(to));
     let shared = pairs.iter().flatten().count();
     if shared < 3 || pairs[hips].is_none() {
         let names = |s: &Skeleton| s.bones.iter().take(8).map(|b| b.name.clone()).collect::<Vec<_>>();
         return Err(format!(
-            "the two skeletons have {shared} bones in common, too few to carry clips over ({:?}... and {:?}...)",
+            "the two skeletons have {shared} bones in common, too few or without the hips to carry clips over \
+             ({:?}... and {:?}...)",
             names(from),
             names(to)
         ));
@@ -85,15 +87,16 @@ pub(crate) fn with_clips_of(rig: &RigData, other: &RigData) -> Result<RigData, S
     let turn = facing(&rest_a, &rest_b, &pairs, to);
     // How each bone must turn first so that it lies as its counterpart does: one rig rests with its
     // arms out, another with them down.
-    let child = |s: &Skeleton, i: usize| s.bones.iter().position(|b| b.parent == Some(i as u16));
-    let lay: Vec<Quat> = (0..to.bones.len())
-        .map(|i| {
-            let own = child(to, i).and_then(|k| Some((k, pairs[i]?, pairs[k]?)));
-            own.map_or(Quat::IDENTITY, |(k, a, b)| {
-                arc(at(&rest_b[k]) - at(&rest_b[i]), turn * (at(&rest_a[b]) - at(&rest_a[a])))
-            })
-        })
-        .collect();
+    let mut lay: Vec<Quat> = Vec::with_capacity(to.bones.len());
+    for (i, bone) in to.bones.iter().enumerate() {
+        let below = to.bones.iter().enumerate().filter(|(_, b)| b.parent == Some(i as u16));
+        let own = below.filter_map(|(k, _)| Some((k, pairs[i]?, pairs[k]?))).next();
+        lay.push(match own {
+            Some((k, a, b)) => arc(at(&rest_b[k]) - at(&rest_b[i]), turn * (at(&rest_a[b]) - at(&rest_a[a]))),
+            // A hand lies as its arm does.
+            None => bone.parent.map_or(Quat::IDENTITY, |p| lay[p as usize]),
+        });
+    }
     let hips_from = pairs[hips].unwrap();
     let size = at(&rest_b[hips]).y / at(&rest_a[hips_from]).y;
     let size = if size.is_finite() && size > 0.0 { size } else { 1.0 };
@@ -121,8 +124,10 @@ pub(crate) fn with_clips_of(rig: &RigData, other: &RigData) -> Result<RigData, S
                     pose.rotations[i] = (above.inverse() * here).normalize();
                     tracks[n].rotations.push(pose.rotations[i]);
                     if i == hips {
+                        // In the space of the bone above, which stays where it rests.
                         let gone = turn * (at(&src[a]) - at(&rest_a[a])) * size;
-                        tracks[n].translations.push(b.rest.translation + gone);
+                        let above = b.parent.map_or(Mat4::IDENTITY, |p| rest_b[p as usize]);
+                        tracks[n].translations.push(above.inverse().transform_point3(at(&rest_b[i]) + gone));
                     }
                     n += 1;
                 }
@@ -242,6 +247,49 @@ mod tests {
             for (i, (a, b)) in a.iter().zip(&b).enumerate() {
                 let off = at(a).distance(at(b));
                 assert!(off < 0.02, "{} is {off} m away at {t}", rig.skeleton.bones[i].name);
+                let apart = turned(a).angle_between(turned(b)).to_degrees();
+                assert!(apart < 3.0, "{} is turned {apart} degrees at {t}", rig.skeleton.bones[i].name);
+            }
+        }
+    }
+
+    /// `rig` with a bone on the ground above everything, turned and moved off the middle.
+    fn on_a_root(rig: &RigData) -> RigData {
+        let mut rig =
+            RigData { skeleton: rig.skeleton.clone(), clips: Vec::new(), morph_targets: rig.morph_targets.clone() };
+        let place = velay_core::Transform {
+            translation: Vec3::new(0.1, 0.05, -0.2),
+            rotation: Quat::from_rotation_x(0.7),
+            ..Default::default()
+        };
+        let back = place.matrix().inverse();
+        for b in &mut rig.skeleton.bones {
+            b.parent = Some(b.parent.map_or(0, |p| p + 1));
+            if b.parent == Some(0) {
+                let (_, r, t) = (back * b.rest.matrix()).to_scale_rotation_translation();
+                (b.rest.rotation, b.rest.translation) = (r, t);
+            }
+        }
+        let bind = back.to_cols_array();
+        let root = velay_core::mesh::Bone { name: "root".into(), parent: None, rest: place, inverse_bind: bind };
+        rig.skeleton.bones.insert(0, root);
+        rig
+    }
+
+    #[test]
+    fn hips_under_a_bone_on_the_ground_still_go_up_and_down() {
+        let rig = standard_rig();
+        let to = on_a_root(&rig);
+        let both = with_clips_of(&to, &rig).unwrap();
+        for name in ["walk", "kneel"] {
+            let (a, b) = (rig.clip(name).unwrap(), both.clip(name).unwrap());
+            for t in [0.1, 0.45, 0.8].map(|t| t * a.duration) {
+                let a = a.sample(&rig.skeleton, t).model_matrices(&rig.skeleton);
+                let b = b.sample(&to.skeleton, t).model_matrices(&to.skeleton);
+                for (i, (a, b)) in a.iter().zip(&b[1..]).enumerate() {
+                    let off = at(a).distance(at(b));
+                    assert!(off < 0.03, "{name}: {} is {off} m away at {t}", rig.skeleton.bones[i].name);
+                }
             }
         }
     }

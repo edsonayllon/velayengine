@@ -39,7 +39,7 @@ fn flat() -> Touch {
             let t = -o.y / d.y;
             (t > 0.0 && t < far).then(|| (o + d * t, Vec3::Y))
         },
-        push: |_, _, at, r| (at.y < r).then(|| (at.with_y(r), Vec3::Y)),
+        push: |_, _, _, at, r| (at.y < r).then(|| (at.with_y(r), Vec3::Y)),
     }
 }
 
@@ -339,4 +339,61 @@ fn poses_are_the_same_every_time() {
         s.world.hash()
     };
     assert_eq!(run(), run());
+}
+
+#[test]
+fn a_figure_knocked_down_as_it_gets_up_falls_from_there() {
+    let (mut s, e) =
+        stage(Some(flat()), json!({"Transform": {}, "Animator": {"clip": "idle"}, "Ragdoll": {"limp": true}}));
+    s.run(120);
+    let set = |s: &mut Stage, limp: bool, push: [f32; 3]| {
+        let d = s.world.get::<Ragdoll>(e).unwrap();
+        s.world.insert(e, Ragdoll { limp, push, ..d });
+    };
+    set(&mut s, false, [0.0; 3]);
+    s.run(15);
+    let shown = s.world.get::<Ragdoll>(e).unwrap().shown;
+    assert!(shown > 0.05 && shown < 0.95, "half way up: {shown}");
+    let (was, hips) = (s.bones(e), s.world.get::<Ragdoll>(e).unwrap().hips);
+    set(&mut s, true, [3.0, 0.0, 0.0]);
+    s.run(1);
+    let jump = was.iter().zip(s.bones(e)).map(|(a, b)| (a.w_axis - b.w_axis).length()).fold(0.0, f32::max);
+    assert!(jump < 0.12, "it jumps {jump} m");
+    s.run(60);
+    assert!(s.world.get::<Ragdoll>(e).unwrap().hips[0] > hips[0] + 0.1, "and the push is felt");
+}
+
+#[test]
+fn a_clip_as_short_as_its_fade_is_still_seen() {
+    let long = standard_rig().clip("kneel").unwrap().duration;
+    // Played so fast that it lasts a fifth of a second, which is what its fade would take.
+    let layer = json!({"layers": [{"clip": "kneel", "speed": long / 0.2, "fade": 0.2}]});
+    let (mut s, e) = stage(None, json!({"Animator": {"clip": "idle"}, "AnimationLayers": layer}));
+    let (mut plain, p) = stage(None, json!({"Animator": {"clip": "idle"}}));
+    let mut most: f32 = 0.0;
+    for _ in 0..12 {
+        plain.run(1);
+        s.run(1);
+        most = most.max(s.at(e, "head").distance(plain.at(p, "head")));
+    }
+    assert!(most > 0.1, "it moves the head by {most}");
+}
+
+#[test]
+fn a_clip_loops_or_not_as_it_is_told() {
+    let long = standard_rig().clip("walk").unwrap().duration;
+    let ticks = (long * 1.5 * 60.0) as u64;
+    let (mut s, e) = stage(None, json!({"Animator": {"clip": "walk", "looping": false}}));
+    s.run(ticks);
+    assert!(s.world.get::<Animator>(e).unwrap().finished);
+    let held = s.bones(e);
+    s.run(10);
+    assert_eq!(held, s.bones(e), "at its end it stays");
+    let long = standard_rig().clip("kneel").unwrap().duration;
+    let (mut s, e) = stage(None, json!({"Animator": {"clip": "kneel", "looping": true}}));
+    s.run((long * 60.0) as u64 + 20);
+    assert!(!s.world.get::<Animator>(e).unwrap().finished);
+    let (mut once, o) = stage(None, json!({"Animator": {"clip": "kneel"}}));
+    once.run(20);
+    assert!(s.at(e, "head").distance(once.at(o, "head")) < 0.05, "it is at the same place a round later");
 }

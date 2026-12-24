@@ -38,7 +38,7 @@ pub use animator::{Animator, Expression, HeadLook, add_systems, setup, setup_wit
 use anyhow::{Context, Result, bail};
 pub use dangle::{BoneSprings, Ragdoll, SpringChain};
 pub use layered::{AnimationLayer, AnimationLayers, BlendPoint, BlendSpace, PoseCarry, RootMotion, Warp};
-pub use limbs::{FootPlant, Reach, ReachFor, Touch};
+pub use limbs::{Contact, FootPlant, Reach, ReachFor, Touch};
 use serde_json::{Value, json};
 use std::path::Path;
 use store::{Entry, Request, Store};

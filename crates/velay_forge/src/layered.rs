@@ -47,6 +47,9 @@ pub struct AnimationLayer {
     pub speed: f32,
     /// Seconds to come in and go out.
     pub fade: f32,
+    /// Whether the clip starts again when it ends. Unset, as the clip itself says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looping: Option<bool>,
     /// Stay in the last frame of a clip that doesn't loop. Otherwise it fades out as it ends.
     pub hold: bool,
     /// Seconds into the clip. Set it to 0 to play it again.
@@ -67,6 +70,7 @@ impl Default for AnimationLayer {
             additive: false,
             speed: 1.0,
             fade: 0.2,
+            looping: None,
             hold: false,
             time: 0.0,
             shown: 0.0,
@@ -114,17 +118,22 @@ impl AnimationLayers {
                     continue;
                 }
             };
+            let loops = clip.loops(l.looping);
             l.time += dt * l.speed;
-            l.finished = !clip.looping && l.time >= clip.duration;
-            let ending = !clip.looping && !l.hold && l.time >= clip.duration - l.fade * l.speed.abs();
+            l.finished = !loops && l.time >= clip.duration;
+            // A short clip comes in over its first third and goes over its last, or it would be
+            // leaving before it was there.
+            let once = clip.duration / l.speed.abs().max(1e-3);
+            let fade = if loops || l.hold { l.fade } else { l.fade.min(once / 3.0) };
+            let ending = !loops && !l.hold && l.time >= clip.duration - fade * l.speed.abs();
             let want = if ending { 0.0 } else { l.weight.clamp(0.0, 1.0) };
-            let step = if l.fade <= 1e-3 { 1.0 } else { dt / l.fade };
+            let step = if fade <= 1e-3 { 1.0 } else { dt / fade };
             l.shown += (want - l.shown).clamp(-step, step);
             if l.shown <= 0.0 {
                 continue;
             }
             let w = l.shown * l.shown * (3.0 - 2.0 * l.shown);
-            let over = clip.sample(&rig.skeleton, l.time);
+            let over = clip.sample(&rig.skeleton, clip.moment(l.time, loops));
             let from = l.additive.then(|| clip.sample(&rig.skeleton, 0.0));
             for i in (0..mask.len()).filter(|i| mask[*i]) {
                 let (r, t) = (over.rotations[i], over.translations[i]);
@@ -203,8 +212,9 @@ pub(crate) fn shares(points: &[Vec2], p: Vec2) -> Vec<f32> {
 }
 
 impl BlendSpace {
-    /// Moves on by `dt` at playback rate `speed` and gives the pose there.
-    pub(crate) fn play(&mut self, rig: &RigData, dt: f32, speed: f32) -> Result<LocalPose, String> {
+    /// Moves on by `dt` at playback rate `speed` and gives the pose there, and how far its clips
+    /// travelled over the ground on the way.
+    pub(crate) fn play(&mut self, rig: &RigData, dt: f32, speed: f32) -> Result<(LocalPose, Vec3), String> {
         let clips = self.clips.iter().map(|c| rig.named(&c.clip)).collect::<Result<Vec<&Clip>, _>>()?;
         let want = Vec2::from_array(self.at);
         let now = self.now.map_or(want, Vec2::from_array);
@@ -213,18 +223,21 @@ impl BlendSpace {
         let points: Vec<Vec2> = self.clips.iter().map(|c| Vec2::from_array(c.at)).collect();
         let w = shares(&points, now);
         let length: f32 = clips.iter().zip(&w).map(|(c, w)| c.duration * w).sum();
-        self.phase = (self.phase + dt * speed / length.max(1e-3)).rem_euclid(1.0);
+        let (from, to) = (self.phase, self.phase + dt * speed / length.max(1e-3));
+        self.phase = to.rem_euclid(1.0);
+        let mut gone = Vec3::ZERO;
         let mut out: Option<LocalPose> = None;
         let mut had = 0.0;
         for (c, w) in clips.iter().zip(&w).filter(|(_, w)| **w > 0.0) {
-            let pose = c.sample(&rig.skeleton, self.phase * c.duration);
+            let pose = c.sample(&rig.skeleton, c.moment(self.phase * c.duration, true));
+            gone += travel(c, &rig.skeleton, from * c.duration, to * c.duration, true) * *w;
             had += w;
             out = Some(match out {
                 Some(o) => o.blend(&pose, w / had),
                 None => pose,
             });
         }
-        out.ok_or_else(|| "the blend space has no clips".into())
+        out.map(|o| (o, gone)).ok_or_else(|| "the blend space has no clips".into())
     }
 }
 
@@ -310,7 +323,8 @@ impl PoseCarry {
 pub struct RootMotion {
     pub enabled: bool,
     /// Bend the travel so that the entity is at a place at a moment of the clip: hands on the ledge
-    /// as the climb takes hold of it, whatever distance it was started from.
+    /// as the climb takes hold of it, whatever distance it was started from. Gone once its moment is
+    /// past or its clip is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warp: Option<Warp>,
     /// How fast the clip travels now, in the entity's own space, in m/s. Kept by the engine.
@@ -320,6 +334,10 @@ pub struct RootMotion {
     /// engine.
     #[serde(skip_serializing_if = "is_still")]
     pub ahead: [f32; 3],
+    /// Seconds until the warp's moment: 0 on the tick that reaches it, none without a warp or while
+    /// the clip stands still. Kept by the engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left: Option<f32>,
 }
 
 /// Where a [`RootMotion`] has to be, and when.
@@ -330,6 +348,9 @@ pub struct Warp {
     pub point: [f32; 3],
     /// The moment of the clip, in seconds from its start.
     pub by: f32,
+    /// The clip it belongs to. Unset, the one that is playing, or being faded to, when it is given.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub clip: String,
 }
 
 fn is_still(v: &[f32; 3]) -> bool {
@@ -342,7 +363,7 @@ impl Component for RootMotion {
 
 impl Default for RootMotion {
     fn default() -> Self {
-        RootMotion { enabled: true, warp: None, velocity: [0.0; 3], ahead: [0.0; 3] }
+        RootMotion { enabled: true, warp: None, velocity: [0.0; 3], ahead: [0.0; 3], left: None }
     }
 }
 
@@ -352,19 +373,18 @@ pub(crate) fn root_bone(skel: &Skeleton) -> usize {
 }
 
 /// How far over the ground the root of `clip` has gone from the start of it to `t`, laps counted.
-fn gone(clip: &Clip, skel: &Skeleton, t: f32) -> Vec3 {
+fn gone(clip: &Clip, skel: &Skeleton, t: f32, loops: bool) -> Vec3 {
     let root = root_bone(skel);
-    let at = |t: f32| clip.sample(skel, t).translations[root];
-    // Just before the end: at the end itself a looping clip is at its start again.
     let last = clip.duration * (1.0 - 1e-6);
-    let laps = if clip.looping && clip.duration > 0.0 { (t / clip.duration).floor() } else { 0.0 };
+    let at = |t: f32| clip.sample(skel, t.min(last)).translations[root];
+    let laps = if loops && clip.duration > 0.0 { (t / clip.duration).floor() } else { 0.0 };
     let start = at(0.0);
-    let own = at(t) - start + (at(last) - start) * laps;
-    let marched = if clip.looping { t } else { t.clamp(0.0, clip.duration) };
+    let own = at(clip.moment(t, loops)) - start + (at(last) - start) * laps;
+    let marched = if loops { t } else { t.clamp(0.0, clip.duration) };
     own.with_y(0.0) + Vec3::NEG_Z * clip.speed * marched
 }
 
-/// How far `clip` travels between two moments of it.
-pub(crate) fn travel(clip: &Clip, skel: &Skeleton, from: f32, to: f32) -> Vec3 {
-    gone(clip, skel, to) - gone(clip, skel, from)
+/// How far `clip` travels between two moments of it, played over and over if it `loops`.
+pub(crate) fn travel(clip: &Clip, skel: &Skeleton, from: f32, to: f32, loops: bool) -> Vec3 {
+    gone(clip, skel, to, loops) - gone(clip, skel, from, loops)
 }

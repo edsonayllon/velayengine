@@ -400,6 +400,21 @@ impl PhysicsState {
         }
     }
 
+    /// Where a ray first meets a solid collider whose entity `counts`, and which way it faces there.
+    fn surface(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        counts: &dyn Fn(EntityId) -> bool,
+    ) -> Option<(Vec3, Vec3)> {
+        let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| counts(EntityId(c.user_data as u64));
+        let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
+        let ray = rapier3d::prelude::Ray::new(rv(origin), rv(dir));
+        let (_, hit) = self.rapier.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&ray, max_dist, true)?;
+        (hit.time_of_impact > 0.0).then(|| (origin + dir * hit.time_of_impact, gv(hit.normal)))
+    }
+
     /// Whether `e` has a body that moves.
     pub(crate) fn moves(&self, e: EntityId) -> bool {
         self.bodies.get(&e).is_some_and(|b| b.kind != BodyKind::Fixed)
@@ -415,27 +430,38 @@ fn is_own(world: &World, st: &PhysicsState, h: EntityId, who: EntityId) -> bool 
 
 /// The first solid thing a ray from `origin` along the unit vector `dir` meets within `far`, other
 /// than the figure `who` and characters: where, and which way its surface faces. For feet that look
-/// for ground.
+/// for ground, so there is none while the character they belong to is in the air.
 pub fn touch_ray(world: &World, who: EntityId, origin: Vec3, dir: Vec3, far: f32) -> Option<(Vec3, Vec3)> {
     let st = world.resource::<PhysicsState>()?;
-    let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| {
-        let h = EntityId(c.user_data as u64);
-        !world.has::<crate::CharacterController>(h) && !is_own(world, st, h, who)
-    };
-    let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
-    let ray = rapier3d::prelude::Ray::new(rv(origin), rv(dir));
-    let (_, hit) = st.rapier.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&ray, far, true)?;
-    (hit.time_of_impact > 0.0).then(|| (origin + dir * hit.time_of_impact, gv(hit.normal)))
+    let mut e = Some(who);
+    for _ in 0..64 {
+        let Some(at) = e else { break };
+        if world.get::<crate::CharacterState>(at).is_some_and(|c| !c.grounded) {
+            return None;
+        }
+        e = world.get::<Parent>(at).map(|p| p.entity);
+    }
+    let counts = |h: EntityId| !world.has::<crate::CharacterController>(h) && !is_own(world, st, h, who);
+    st.surface(origin, dir, far, &counts)
 }
 
-/// Where a ball at `at` has to move to be clear of everything solid but the figure `who`, and which
-/// way it is pushed. `None` when it is clear. For limbs that lie on things.
-pub fn touch_push(world: &World, who: EntityId, at: Vec3, radius: f32) -> Option<(Vec3, Vec3)> {
+/// Where a ball that went from `from` to `at` has to be to have passed through nothing solid but the
+/// figure `who`, and which way it is pushed. `None` when it is clear. For limbs that lie on things.
+pub fn touch_push(world: &World, who: EntityId, from: Vec3, at: Vec3, radius: f32) -> Option<(Vec3, Vec3)> {
     let st = world.resource::<PhysicsState>()?;
-    let wanted =
-        |_: ColliderHandle, c: &rapier3d::prelude::Collider| !is_own(world, st, EntityId(c.user_data as u64), who);
-    let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
+    let counts = |h: EntityId| !is_own(world, st, h, who);
     let (mut p, mut pushed) = (at, None);
+    // Ground made of a mesh or a height map has no inside, only sides: what has gone through is
+    // found by the way it went.
+    if let Some(way) = (at - from).try_normalize()
+        && let Some((on, faces)) = st.surface(from, way, from.distance(at), &counts)
+    {
+        let faces = if faces.dot(way) > 0.0 { -faces } else { faces };
+        p = at + faces * ((on - at).dot(faces) + radius);
+        pushed = Some(faces);
+    }
+    let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| counts(EntityId(c.user_data as u64));
+    let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
     // Out of one thing can be into another: a floor and a wall.
     for _ in 0..3 {
         let qp = st.rapier.query_pipeline_with_filter(filter);
@@ -443,8 +469,7 @@ pub fn touch_push(world: &World, who: EntityId, at: Vec3, radius: f32) -> Option
         let Some((_, on)) = qp.project_point(rv(p), radius.max(2.0), false) else { break };
         let near = gv(on.point);
         let away = if on.is_inside { near - p } else { p - near };
-        let far = away.length();
-        if !on.is_inside && far >= radius {
+        if !on.is_inside && away.length() >= radius {
             break;
         }
         let Some(faces) = away.try_normalize() else { break };

@@ -16,7 +16,8 @@ use velay_forge::{Animator, PoseCarry};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct AnimationStates {
-    /// The state it is in. Setting it goes there at once.
+    /// The state it is in. Setting it goes there at once. (Until a name that isn't in `states` is
+    /// put right, `error` says so and the state before goes on.)
     pub state: String,
     /// The states, by name.
     pub states: BTreeMap<String, AnimationState>,
@@ -29,9 +30,16 @@ pub struct AnimationStates {
     pub elapsed: f32,
     /// The state whose clip is playing. Kept by the engine.
     pub playing: String,
+    /// The tick up to which events have been heard, and how many of that tick's. Kept by the engine.
+    #[serde(skip_serializing_if = "is_new")]
+    pub heard: (u64, usize),
     /// What is wrong with the graph, if something is (no such state).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+fn is_new(v: &(u64, usize)) -> bool {
+    *v == (0, 0)
 }
 
 impl Component for AnimationStates {
@@ -46,6 +54,10 @@ pub struct AnimationState {
     pub clip: String,
     /// Playback rate.
     pub speed: f32,
+    /// Whether the clip starts again when it ends. Unset, as the clip itself says; one from another
+    /// tool plays once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looping: Option<bool>,
     /// The state that follows when the clip has ended.
     pub then: String,
     /// Seconds to come into this state, where the transition doesn't say.
@@ -54,7 +66,7 @@ pub struct AnimationState {
 
 impl Default for AnimationState {
     fn default() -> Self {
-        AnimationState { clip: String::new(), speed: 1.0, then: String::new(), blend: 0.2 }
+        AnimationState { clip: String::new(), speed: 1.0, looping: None, then: String::new(), blend: 0.2 }
     }
 }
 
@@ -62,7 +74,8 @@ impl Default for AnimationState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Transition {
-    /// The state it leads from; empty is any other than `to`.
+    /// The state it leads from; empty is any other than `to`. From a state to itself starts it
+    /// again (on an `event`, or `after` a time).
     pub from: String,
     /// The state it leads to.
     pub to: String,
@@ -104,9 +117,10 @@ impl AnimationStates {
     /// The state to go to now and in how many seconds, if there is one.
     fn next(&self, heard: &dyn Fn(&str) -> bool, clip_ended: bool) -> Option<(String, Option<f32>)> {
         let way = self.transitions.iter().find(|t| {
-            (t.from == self.state || (t.from.is_empty() && t.to != self.state))
-                // One that asks for nothing would leave the state as soon as it is entered.
-                && (!t.when.is_empty() || !t.event.is_empty() || t.after > 0.0)
+            (t.from == self.playing || (t.from.is_empty() && t.to != self.playing))
+                // One that asks for nothing would leave the state as soon as it is entered, and one
+                // that starts its own state again on a number would never let it go on.
+                && ((!t.when.is_empty() && t.to != self.playing) || !t.event.is_empty() || t.after > 0.0)
                 && self.elapsed >= t.after
                 && (t.before <= 0.0 || self.elapsed <= t.before)
                 && t.when.iter().all(|c| c.holds(&self.params))
@@ -115,7 +129,7 @@ impl AnimationStates {
         if let Some(t) = way {
             return Some((t.to.clone(), t.blend));
         }
-        let then = &self.states.get(&self.state)?.then;
+        let then = &self.states.get(&self.playing)?.then;
         (clip_ended && !then.is_empty()).then(|| (then.clone(), None))
     }
 }
@@ -123,6 +137,7 @@ impl AnimationStates {
 /// System: moves every [`AnimationStates`] on and has its `Animator` play the state it is in.
 /// `speeds` are the figures' speeds over the ground.
 pub(crate) fn play_states(world: &mut World, speeds: &BTreeMap<EntityId, f32>) {
+    // (Held still by a hit stop, it hears afterwards what happened meanwhile.)
     if world.view::<AnimationStates>().is_empty() || velay_core::held_still(world) {
         return;
     }
@@ -141,38 +156,41 @@ pub(crate) fn play_states(world: &mut World, speeds: &BTreeMap<EntityId, f32>) {
         }
         s.error = None;
         s.elapsed += dt;
-        let mut blend = None;
-        if s.playing == s.state {
-            let events = world.resource::<velay_sim::Events>();
-            let heard = |kind: &str| events.is_some_and(|ev| ev.on_tick(tick, kind).any(|x| x.entity == Some(e)));
-            if let Some((to, b)) = s.next(&heard, a.finished) {
-                (s.state, blend) = (to, b);
+        let (fresh, seen) = match world.resource::<velay_sim::Events>() {
+            Some(ev) => ev.unheard(s.heard.0, s.heard.1, tick),
+            None => (Vec::new(), 0),
+        };
+        s.heard = (tick, seen);
+        let known = |s: &AnimationStates| s.states.contains_key(&s.state);
+        // Sent by the game, or led on by the graph.
+        let mut go = (s.playing != s.state && known(&s)).then_some(None);
+        if go.is_none() && !s.playing.is_empty() {
+            let heard = |kind: &str| fresh.iter().any(|x| x.kind == kind && x.entity == Some(e));
+            if let Some((to, blend)) = s.next(&heard, a.finished) {
+                s.state = to;
+                go = known(&s).then_some(blend);
             }
         }
-        if s.playing != s.state {
-            match s.states.get(&s.state) {
-                Some(new) => {
-                    // The first state starts as it is; there is nothing to come from.
-                    let over = if s.playing.is_empty() { 0.0 } else { blend.unwrap_or(new.blend).max(0.0) };
-                    (a.clip, a.time, a.finished) = (new.clip.clone(), 0.0, false);
-                    (a.blend_to, a.mix, a.mix_weight) = (None, None, 0.0);
-                    let from = std::mem::replace(&mut s.playing, s.state.clone());
-                    s.elapsed = 0.0;
-                    if over > 0.0 {
-                        world.insert(e, PoseCarry { over, ..Default::default() });
-                    }
-                    let data = serde_json::json!({"from": from, "to": s.state});
-                    velay_sim::emit(world, "animation_state", Some(e), data);
-                }
-                None => {
-                    let all: Vec<_> = s.states.keys().collect();
-                    s.error = Some(format!("no state {:?}; there are {all:?}", s.state));
-                    s.state = s.playing.clone();
-                }
+        if !known(&s) && !s.states.is_empty() {
+            let all: Vec<_> = s.states.keys().collect();
+            s.error = Some(format!("no state {:?} to be in; there are {all:?}", s.state));
+        }
+        if let Some(blend) = go {
+            let new = &s.states[&s.state];
+            // The first state starts as it is; there is nothing to come from.
+            let over = if s.playing.is_empty() { 0.0 } else { blend.unwrap_or(new.blend).max(0.0) };
+            (a.clip, a.time, a.finished) = (new.clip.clone(), 0.0, false);
+            (a.blend_to, a.mix, a.mix_weight) = (None, None, 0.0);
+            let from = std::mem::replace(&mut s.playing, s.state.clone());
+            s.elapsed = 0.0;
+            if over > 0.0 {
+                world.insert(e, PoseCarry { over, ..Default::default() });
             }
+            let data = serde_json::json!({"from": from, "to": s.state});
+            velay_sim::emit(world, "animation_state", Some(e), data);
         }
         if let Some(now) = s.states.get(&s.playing) {
-            a.speed = now.speed;
+            (a.speed, a.looping) = (now.speed, now.looping);
         }
         world.insert(e, a);
         world.insert(e, s);

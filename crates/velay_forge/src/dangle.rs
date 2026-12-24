@@ -2,7 +2,7 @@
 //! whole figure gone limp ([`Ragdoll`]).
 
 use crate::clip::LocalPose;
-use crate::limbs::{arc, find, turn_bone, turned};
+use crate::limbs::{Contact, arc, find, turn_bone, turned};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use velay_core::Component;
@@ -70,7 +70,7 @@ impl BoneSprings {
         pose: &mut LocalPose,
         skel: &Skeleton,
         own: Mat4,
-        push: impl Fn(Vec3, f32) -> Option<(Vec3, Vec3)>,
+        push: impl Fn(Vec3, Vec3, f32) -> Option<Contact>,
         dt: f32,
     ) {
         self.error = None;
@@ -111,7 +111,7 @@ impl BoneSprings {
             let speed = (speed + pull * dt) / (1.0 + damp * dt + w * w * dt * dt);
             let mut to = base + (now + speed * dt - base).normalize_or((rest - base) / long) * long;
             if chain.radius > 0.0
-                && let Some((clear, _)) = push(to, chain.radius)
+                && let Some((clear, _)) = push(base, to, chain.radius)
             {
                 to = base + (clear - base).normalize_or((rest - base) / long) * long;
             }
@@ -143,6 +143,9 @@ pub struct Ragdoll {
     pub hips: [f32; 3],
     /// How limp it is now, 0 to 1. Kept by the engine.
     pub shown: f32,
+    /// It has begun to fall. Kept by the engine.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub falling: bool,
     /// Where each joint is and was a tick ago, in the world. Kept by the engine.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub joints: Vec<[f32; 6]>,
@@ -162,6 +165,7 @@ impl Default for Ragdoll {
             recover: 0.6,
             hips: [0.0; 3],
             shown: 0.0,
+            falling: false,
             joints: Vec::new(),
         }
     }
@@ -258,13 +262,18 @@ impl Ragdoll {
         pose: &mut LocalPose,
         skel: &Skeleton,
         own: Mat4,
-        push: impl Fn(Vec3, f32) -> Option<(Vec3, Vec3)>,
+        last: impl Fn() -> Option<LocalPose>,
+        push: impl Fn(Vec3, Vec3, f32) -> Option<Contact>,
         dt: f32,
     ) {
         let model = pose.model_matrices(skel);
         let f = frame(skel);
-        let mut clip: Vec<Vec3> = model.iter().map(|m| own.transform_point3(m.w_axis.truncate())).collect();
-        clip.extend(f.ends.iter().map(|e| own.transform_point3(model[*e].transform_point3(end_of(skel, *e)))));
+        let places = |model: &[Mat4]| -> Vec<Vec3> {
+            let joints = model.iter().map(|m| m.w_axis.truncate());
+            let ends = f.ends.iter().map(|e| model[*e].transform_point3(end_of(skel, *e)));
+            joints.chain(ends).map(|p| own.transform_point3(p)).collect()
+        };
+        let clip = places(&model);
         let pair = |a: Vec3, b: Vec3| [a.x, a.y, a.z, b.x, b.y, b.z];
         if self.joints.len() != clip.len() {
             self.joints = clip.iter().map(|p| pair(*p, *p)).collect();
@@ -278,7 +287,15 @@ impl Ragdoll {
             self.hips = clip[0].to_array();
             return;
         }
-        let first = self.limp && self.shown <= 0.0;
+        let first = self.limp && !self.falling;
+        self.falling = self.limp;
+        if first
+            && self.shown > 0.0
+            && let Some(shown) = last().filter(|l| l.rotations.len() == skel.bones.len())
+        {
+            // Knocked down again while getting up: it falls from where it had got to.
+            self.joints = places(&shown.model_matrices(skel)).iter().map(|p| pair(*p, *p)).collect();
+        }
         if self.limp {
             self.shown = 1.0;
         } else {
@@ -300,7 +317,10 @@ impl Ragdoll {
             // The last tick's movement, as it is in one part of a tick.
             *w.0 = *w.1 - (*w.1 - *w.0) / PARTS as f32;
         }
-        for _ in 0..PARTS {
+        for part in 0..PARTS {
+            // Where each joint is known to be on the right side of what is solid: where it was, or,
+            // as it begins to fall, at the hips, for a foot may stand in the ground.
+            let clear: Vec<Vec3> = if first && part == 0 { vec![now[0]; now.len()] } else { now.clone() };
             for (n, w) in now.iter_mut().zip(&mut was) {
                 let v = (*n - *w) * (1.0 - 0.4 * step);
                 *w = *n;
@@ -309,8 +329,8 @@ impl Ragdoll {
             for _ in 0..ROUNDS / PARTS {
                 hold(&f, &mut now, size, skel);
             }
-            for (n, w) in now.iter_mut().zip(&mut was) {
-                if let Some((clear, faces)) = push(*n, thick) {
+            for ((n, w), from) in now.iter_mut().zip(&mut was).zip(&clear) {
+                if let Some((clear, faces)) = push(*from, *n, thick) {
                     let v = *n - *w;
                     let into = v.dot(faces).min(0.0);
                     // It doesn't bounce, and what lies on the ground drags.

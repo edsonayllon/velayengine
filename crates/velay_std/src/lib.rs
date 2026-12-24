@@ -109,6 +109,7 @@ pub fn locomotion(world: &mut World) {
         let configs = world.view::<Locomotion>();
         let graphs = world.view::<AnimationStates>();
         let roots = world.view::<velay_forge::RootMotion>();
+        let spaces = world.view::<velay_forge::BlendSpace>();
         let chars = world.view::<velay_sim::CharacterState>();
         let parents = world.view::<Parent>();
         let mut transforms = world.view_mut::<Transform>();
@@ -135,9 +136,7 @@ pub fn locomotion(world: &mut World) {
             }
             speed += (v - speed) * (8.0 * dt).min(1.0);
             seen.insert(e, (at, speed));
-            // A graph picks its own clips, and where the clip moves the entity its speed can't
-            // pick the clip.
-            if !cfg.enabled || graphs.contains(e) || roots.get(e).is_some_and(|r| r.enabled) {
+            if !cfg.enabled {
                 continue;
             }
             if cfg.face_movement && v > IDLE_BELOW && !parents.contains(e) {
@@ -150,6 +149,14 @@ pub fn locomotion(world: &mut World) {
                 if let Some(tm) = transforms.get_mut(e) {
                     tm.rotation = tm.rotation.slerp(target, k).normalize();
                 }
+            }
+            // A graph or a blend space picks its own clips, and where the clip moves the entity its
+            // speed can't pick the clip.
+            if graphs.contains(e)
+                || roots.get(e).is_some_and(|r| r.enabled)
+                || spaces.get(e).is_some_and(|s| !s.clips.is_empty())
+            {
+                continue;
             }
             let a = animators.get_mut(e).expect("listed animator");
             let current = a.blend_to.as_deref().unwrap_or(&a.clip);
@@ -188,8 +195,8 @@ pub fn locomotion(world: &mut World) {
 }
 
 /// Moves every entity with a `RootMotion` as far as its clip travelled this tick. A
-/// `CharacterController` gets it as `external_velocity` and walks it next tick, through its
-/// collisions; anything else is moved by its `Transform`.
+/// `CharacterController` is carried so next tick, through its collisions (see
+/// `CharacterState::carried`); anything else is moved by its `Transform`.
 pub fn root_motion(world: &mut World) {
     if world.view::<velay_forge::RootMotion>().is_empty() || velay_core::held_still(world) {
         return;
@@ -199,23 +206,23 @@ pub fn root_motion(world: &mut World) {
     let mut ids = world.view::<velay_forge::RootMotion>().entities().to_vec();
     ids.sort_unstable();
     for e in ids {
-        let (Some(r), Some(own)) = (world.get::<velay_forge::RootMotion>(e).filter(|r| r.enabled), globals.get(&e))
+        let (Some(mut r), Some(own)) = (world.get::<velay_forge::RootMotion>(e).filter(|r| r.enabled), globals.get(&e))
         else {
             continue;
         };
         let mut v = own.transform_vector3(Vec3::from_array(r.velocity));
-        if let (Some(w), Some(a)) = (&r.warp, world.get::<velay_forge::Animator>(e))
-            && a.time < w.by
-            && a.speed > 0.0
-        {
+        if let (Some(w), Some(left)) = (&r.warp, r.left) {
             // What the clip will not cover by itself is spread over the time that is left.
             let ahead = own.transform_vector3(Vec3::from_array(r.ahead));
-            let left = ((w.by - a.time) / a.speed).max(dt);
-            v += (Vec3::from_array(w.point) - own.w_axis.truncate() - ahead - v * dt) / left;
+            v += (Vec3::from_array(w.point) - own.w_axis.truncate() - ahead - v * dt) / (left + dt);
+            if left <= 0.0 {
+                r.warp = None;
+                world.insert(e, r);
+            }
         }
-        if let Some(mut c) = world.get::<velay_sim::CharacterController>(e) {
-            // Its own gravity holds it down or lets it fall.
-            c.external_velocity = v.to_array();
+        if world.has::<velay_sim::CharacterController>(e) {
+            let mut c = world.get::<velay_sim::CharacterState>(e).unwrap_or_default();
+            c.carried = v.to_array();
             world.insert(e, c);
         } else if let Some(mut t) = world.get::<Transform>(e) {
             let up = world.get::<Parent>(e).and_then(|p| globals.get(&p.entity).copied());

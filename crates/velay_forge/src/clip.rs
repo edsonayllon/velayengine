@@ -83,12 +83,59 @@ impl LocalPose {
     }
 }
 
+impl Track {
+    /// Gives the translations their own key `times`. Where those aren't the rotations', both are
+    /// read at every time either has.
+    pub(crate) fn place(&mut self, times: Vec<f32>) {
+        if times.len() != self.translations.len() || times.is_empty() {
+            self.translations.clear();
+            return;
+        }
+        if self.rotations.is_empty() {
+            self.times = times;
+            return;
+        }
+        if self.times == times {
+            return;
+        }
+        let mut all: Vec<f32> = self.times.iter().chain(&times).copied().collect();
+        all.sort_by(f32::total_cmp);
+        all.dedup();
+        let turned = |t: &f32| {
+            let (a, b, f) = key_span(&self.times, *t);
+            slerp_short(self.rotations[a], self.rotations[b], f)
+        };
+        let rotations = all.iter().map(turned).collect();
+        let moved = |t: &f32| {
+            let (a, b, f) = key_span(&times, *t);
+            self.translations[a].lerp(self.translations[b], f)
+        };
+        self.translations = all.iter().map(moved).collect();
+        (self.rotations, self.times) = (rotations, all);
+    }
+}
+
 fn slerp_short(a: Quat, b: Quat, t: f32) -> Quat {
     let b = if a.dot(b) < 0.0 { -b } else { b };
     a.slerp(b, t).normalize()
 }
 
 impl Clip {
+    /// Whether it starts again at its end: as `asked`, or as the clip itself says.
+    pub(crate) fn loops(&self, asked: Option<bool>) -> bool {
+        asked.unwrap_or(self.looping)
+    }
+
+    /// The moment of the clip that shows at `time`, looping or not.
+    pub(crate) fn moment(&self, time: f32, looping: bool) -> f32 {
+        // Clips that loop end where they began, so its end is only just not reached.
+        if looping && self.duration > 0.0 {
+            time.rem_euclid(self.duration).min(self.duration * (1.0 - 1e-6))
+        } else {
+            time.clamp(0.0, self.duration.max(0.0))
+        }
+    }
+
     /// Samples the clip at `time` seconds onto a pose that starts as the skeleton's rest pose.
     /// Bones without a track keep their rest transform; looping clips wrap.
     pub fn sample(&self, skel: &Skeleton, time: f32) -> LocalPose {
@@ -138,6 +185,23 @@ fn key_span(times: &[f32], t: f32) -> (usize, usize, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translations_with_times_of_their_own_are_kept_in_time() {
+        let turn = |a: f32| Quat::from_rotation_y(a);
+        let mut t = Track {
+            times: vec![0.0, 0.5, 1.0, 1.5, 2.0],
+            rotations: [0.0, 0.5, 1.0, 1.5, 2.0].map(turn).to_vec(),
+            translations: vec![Vec3::ZERO, Vec3::X * 2.0],
+            ..Default::default()
+        };
+        t.place(vec![0.25, 1.75]);
+        assert_eq!(t.times.len(), 7);
+        assert_eq!((t.rotations.len(), t.translations.len()), (7, 7));
+        let i = t.times.iter().position(|t| *t == 1.0).unwrap();
+        assert!((t.translations[i].x - 1.0).abs() < 1e-5 && t.rotations[i].angle_between(turn(1.0)) < 1e-3);
+        assert_eq!(t.translations[0], Vec3::ZERO);
+    }
 
     #[test]
     fn key_span_interpolates() {

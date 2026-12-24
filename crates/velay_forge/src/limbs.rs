@@ -8,17 +8,25 @@ use std::collections::BTreeMap;
 use velay_core::mesh::Skeleton;
 use velay_core::{Component, EntityId, World};
 
+/// A place on something solid, and which way its surface faces there.
+pub type Contact = (Vec3, Vec3);
+
 /// What a figure can feel of the world's solid things. The standard game fills it in from its
 /// physics; without it figures plant no feet and ragdolls fall through the floor.
 #[derive(Clone, Copy)]
 pub struct Touch {
     /// The first solid thing a ray from `origin` along the unit vector `dir` meets within `far`,
-    /// other than the figure `who`: where, and which way its surface faces.
-    pub ray: fn(world: &World, who: EntityId, origin: Vec3, dir: Vec3, far: f32) -> Option<(Vec3, Vec3)>,
-    /// Where a ball at `at` has to move to be clear of everything solid but the figure `who`, and
-    /// which way it was pushed; `None` when it is clear.
-    pub push: fn(world: &World, who: EntityId, at: Vec3, radius: f32) -> Option<(Vec3, Vec3)>,
+    /// other than the figure `who`. Nothing while the figure is in the air.
+    pub ray: FeelRay,
+    /// Where a ball that went from `from` to `at` has to be to have passed through nothing solid but
+    /// the figure `who`, and which way it was pushed; `None` when it is clear.
+    pub push: FeelPush,
 }
+
+/// See [`Touch::ray`]: world, who, origin, dir, far.
+pub type FeelRay = fn(&World, EntityId, Vec3, Vec3, f32) -> Option<Contact>;
+/// See [`Touch::push`]: world, who, from, at, radius.
+pub type FeelPush = fn(&World, EntityId, Vec3, Vec3, f32) -> Option<Contact>;
 
 fn is_zero(v: &f32) -> bool {
     *v == 0.0
@@ -196,7 +204,7 @@ impl FootPlant {
         pose: &mut LocalPose,
         skel: &Skeleton,
         own: Mat4,
-        ray: impl Fn(Vec3, Vec3, f32) -> Option<(Vec3, Vec3)>,
+        ray: impl Fn(Vec3, Vec3, f32) -> Option<Contact>,
         dt: f32,
     ) {
         let feet = ["foot_l", "foot_r"].map(|n| find(skel, n));
