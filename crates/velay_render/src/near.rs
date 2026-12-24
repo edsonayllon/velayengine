@@ -57,7 +57,7 @@ pub(crate) struct NearPass {
     layouts: [wgpu::BindGroupLayout; 2],
     uniform: wgpu::Buffer,
     /// The first pass, for each choice of the scene shader's parts met.
-    first: Vec<(u16, wgpu::RenderPipeline)>,
+    first: Vec<(u32, wgpu::RenderPipeline)>,
     spread: wgpu::RenderPipeline,
     lay: wgpu::RenderPipeline,
     sized: Option<Sized>,
@@ -180,7 +180,7 @@ impl NearPass {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        parts: u16,
+        parts: u32,
         frame_layout: &wgpu::BindGroupLayout,
         scene: impl FnOnce(&str) -> String,
     ) {
@@ -202,7 +202,7 @@ impl NearPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
-        parts: u16,
+        parts: u32,
         frame: &wgpu::BindGroup,
         hdr: (&wgpu::Texture, &wgpu::TextureView),
         depth: &wgpu::TextureView,

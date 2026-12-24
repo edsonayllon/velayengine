@@ -138,5 +138,5 @@ fn lights_in_view_win_over_lights_that_came_first() {
     let img = r.capture(&gpu, &world(json!(ops)), &view, 160, 120).unwrap();
     let mid = img.get_pixel(80, 60).0;
     assert!(mid[0] > 80, "the wall's lamp is lit: {mid:?}");
-    assert_eq!(r.stats.lights_skipped, 17);
+    assert_eq!(r.stats.lights_skipped, 0, "there is room for them all");
 }

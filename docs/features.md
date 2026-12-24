@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 136 |
-| Partly | Some of it works; the note says what doesn't | 25 |
+| **New** | Just added | 140 |
+| Partly | Some of it works; the note says what doesn't | 24 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 67 |
+| Not yet | Not built | 64 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -51,8 +51,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Rim Light | Yes | `FigureLight {rim}` |
 | Bounce Card / Fill Light | **New** | A large, dim `rect` light |
 | Light Portals | Not yet |  |
-| Clustered Forward / Deferred Lighting | Not yet | At most 24 lights in view, and every pixel considers each |
-| Tiled Lighting | Not yet |  |
+| Clustered Forward / Deferred Lighting | **New** | Up to 1024 lamps, found by cells of space; the 24 that matter most may cast shadows |
+| Tiled Lighting | **New** | The same cells, of the world rather than of the picture |
 | Many-Light Sampling | Not yet |  |
 | ReSTIR | Not yet |  |
 | MegaLights-style Stochastic Lighting | Not yet |  |
@@ -218,8 +218,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Aerial Perspective | **New** | `atmosphere.aerial` |
 | Height Fog | Yes | `fog_falloff`, `fog_base` |
 | Exponential Height Fog | Yes |  |
-| Volumetric Fog | Partly | Banks of ground mist (`mist`) and shafts, not a lit volume |
-| Froxel Fog | Not yet |  |
+| Volumetric Fog | **New** | `Environment.lit_fog`, `FogVolume`: lit by the sun, the sky and lamps past what blocks them |
+| Froxel Fog | **New** | `lit_fog` is worked out in 160 cells across and 64 deep |
 | God Rays / Light Shafts | Yes | `light_shafts` |
 | Crepuscular Rays | Yes | `light_shafts` |
 | Volumetric Clouds | **New** | `Weather`: how much, how high, tall, broad and thick; the camera can fly through |

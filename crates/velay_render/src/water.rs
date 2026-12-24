@@ -64,7 +64,7 @@ pub(crate) struct WaterPass {
     no_depth: wgpu::TextureView,
     sized: Option<Sized>,
     /// The pipelines, by the parts of the scene's shader they have.
-    pipes: Vec<(u16, [wgpu::RenderPipeline; 2])>,
+    pipes: Vec<(u32, [wgpu::RenderPipeline; 2])>,
     /// Lay the surface's depth over the scene's, and into a depth of its own (water_depth.wgsl).
     levels: Option<(wgpu::BindGroupLayout, [wgpu::RenderPipeline; 2])>,
     /// This frame's, and which of them the camera may be in.
@@ -348,7 +348,7 @@ impl WaterPass {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        parts: u16,
+        parts: u32,
         frame_layout: &wgpu::BindGroupLayout,
         scene: impl FnOnce(&str) -> String,
     ) {
@@ -417,7 +417,7 @@ impl WaterPass {
         &mut self,
         device: &wgpu::Device,
         enc: &mut wgpu::CommandEncoder,
-        parts: u16,
+        parts: u32,
         frame: &wgpu::BindGroup,
         hdr: (&wgpu::Texture, &wgpu::TextureView),
         depth: &wgpu::TextureView,

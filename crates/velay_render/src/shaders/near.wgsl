@@ -194,6 +194,23 @@ fn fs_near(@builtin(position) clip: vec4f) -> @location(0) vec4f {
         direct_left += lamp;
     }
     // </if lights>
+    // <if crowd>
+    let crowd = crowd_bucket(wp);
+    let crowd_end = crowd_cells[crowd + 1u];
+    for (var at = crowd_cells[crowd]; at < crowd_end; at++) {
+        let k = crowd_cells[at];
+        var lamp = vec3f(0.0);
+        if (crowd_lamps[k].kind.x > 2.5) {
+            // <if area>
+            lamp = area_light(crowd_lamps[k], wp, n, v, vec3f(1.0), 0.0, 1.0);
+            // </if area>
+        } else {
+            lamp = point_light(crowd_lamps[k], wp, n, v, vec3f(1.0), 0.0, 1.0);
+        }
+        direct += lamp;
+        direct_left += lamp;
+    }
+    // </if crowd>
     let before = around + direct;
     let after = around_left + direct_left + thrown * near.fwd.w;
     // (By moonlight in real units there is next to nothing to divide by.)
