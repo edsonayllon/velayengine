@@ -1,6 +1,7 @@
 use crate::ibl::{EnvCube, SkyColors, SkyKey};
 use crate::lod::LodView;
 use crate::masks::LightMasks;
+use crate::motion::{Asked, Motion};
 use crate::post::{PostFx, PostParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
 use crate::rt::{SceneTlas, TraceParams, TracePass};
@@ -573,6 +574,8 @@ struct Targets {
     samples: u32,
     /// The effects these were made for.
     wants: Wants,
+    /// The size of the picture `Motion` finishes from this one, where it does.
+    finished: Option<(u32, u32)>,
     /// As [`MirrorTargets::hdr_msaa`].
     hdr_msaa: Option<wgpu::TextureView>,
     hdr_resolve: wgpu::TextureView,
@@ -670,7 +673,8 @@ impl Storage {
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: capacity,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // (Copied out of for the next frame to compare with: `Motion`.)
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         Storage { buf, capacity, label }
@@ -1007,6 +1011,8 @@ pub struct Renderer {
     ssao: Option<crate::ssao::Ssao>,
     shafts: Option<crate::shafts::Shafts>,
     dof: Option<crate::dof::Dof>,
+    /// How things move across the picture, and what is made of it: made when a world first asks.
+    motion: Option<Motion>,
     particles: Option<crate::particles::Particles>,
     /// The ray-traced scene, on devices with ray queries.
     rt: Option<SceneTlas>,
@@ -1455,6 +1461,7 @@ impl Renderer {
             ssao: None,
             shafts: None,
             dof: None,
+            motion: None,
             particles: None,
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
             trace: ray_tracing.then(|| TracePass::new(device)),
@@ -1677,10 +1684,14 @@ impl Renderer {
         self.direct_msaa = Some(((w, h), samples, format, tex.create_view(&Default::default())));
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32, wants: Wants) {
+    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32, wants: Wants, finished: Option<(u32, u32)>) {
         let samples = self.samples;
         let wants = self.targets.as_ref().map_or(wants, |t| wants.and(t.wants));
-        if self.targets.as_ref().is_some_and(|t| t.size == (w, h) && t.samples == samples && t.wants == wants) {
+        if self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.size == (w, h) && t.samples == samples && t.wants == wants && t.finished == finished)
+        {
             return;
         }
         let tex = |label, format, samples, usage| {
@@ -1716,7 +1727,13 @@ impl Renderer {
             view_formats: &[],
         });
         let hdr_resolve = hdr_texture.create_view(&Default::default());
-        self.post.resize(device, &hdr_resolve, w, h, wants.bloom, wants.painterly);
+        match (finished, &mut self.motion) {
+            (Some(out), Some(motion)) => {
+                let picture = motion.resize(device, (w, h), out, HDR_FORMAT, DEPTH_FORMAT);
+                self.post.resize(device, &picture, out.0, out.1, wants.bloom, wants.painterly);
+            }
+            _ => self.post.resize(device, &hdr_resolve, w, h, wants.bloom, wants.painterly),
+        }
         let read = ra | wgpu::TextureUsages::TEXTURE_BINDING;
         let depth = tex("depth", DEPTH_FORMAT, samples, if wants.depth { read } else { tile });
         if wants.ssao {
@@ -1739,7 +1756,8 @@ impl Renderer {
             dof.resize(device, &hdr_resolve, &depth, w, h);
         }
         let hdr_msaa = (samples > 1).then(|| tex("hdr msaa", HDR_FORMAT, samples, tile));
-        self.targets = Some(Targets { size: (w, h), samples, wants, hdr_msaa, hdr_resolve, hdr_texture, depth });
+        self.targets =
+            Some(Targets { size: (w, h), samples, wants, finished, hdr_msaa, hdr_resolve, hdr_texture, depth });
         // New targets hold nothing: the depth a kept frame's particles read is gone with them.
         self.still.forget();
     }
@@ -2434,7 +2452,21 @@ impl Renderer {
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         self.free_unnamed_textures(world);
         self.set_samples(env.edge_samples);
-        self.ensure_targets(device, width, height, Wants::of(world, &env, view, self.samples));
+        // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
+        let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
+        let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
+        // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
+        let asked = if self.debug == DebugView::Lit && !passthrough && self.stereo.is_none() {
+            Asked { keep: env.temporal.map(|t| t.keep), blur: env.motion_blur.max(0.0) }
+        } else {
+            Asked::default()
+        };
+        if asked.any() && self.motion.is_none() {
+            self.motion = Some(Motion::new(device, &self.res.material_layout, HDR_FORMAT, DEPTH_FORMAT));
+        }
+        let finished =
+            asked.any().then_some(if asked.keep.is_some() { (out_width, out_height) } else { (width, height) });
+        self.ensure_targets(device, width, height, Wants::of(world, &env, view, self.samples), finished);
         // A lens that asks for discs of another number of samples has its passes built again.
         if !view.depth_of_field.is_off()
             && let (Some(dof), Some(t)) = (&mut self.dof, &self.targets)
@@ -2479,7 +2511,19 @@ impl Renderer {
 
         // ----- camera, sun and cascades -----
         let aspect = width as f32 / height as f32;
-        let view_proj = view.proj_matrix(aspect) * view.view_matrix();
+        // Where things are. The frame is drawn from `view_proj`, a little to one side of it when
+        // frames are laid over each other.
+        let plain_view_proj = view.proj_matrix(aspect) * view.view_matrix();
+        let nudge = match &self.motion {
+            Some(m) if asked.keep.is_some() => m.nudge(),
+            _ => Vec2::ZERO,
+        };
+        let view_proj = if nudge == Vec2::ZERO {
+            plain_view_proj
+        } else {
+            let by = Vec3::new(2.0 * nudge.x / width as f32, -2.0 * nudge.y / height as f32, 0.0);
+            Mat4::from_translation(by) * plain_view_proj
+        };
         let fwd = view.rotation * Vec3::NEG_Z;
         let mut frame = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
@@ -2563,7 +2607,7 @@ impl Renderer {
             let days = world.view::<velay_core::TimeOfDay>();
             // Every point and spot light with how much it matters to this view.
             let mut lamps: Vec<(f32, (GpuLight, bool, u32))> = Vec::new();
-            let planes = shadow::frustum_planes(view_proj);
+            let planes = shadow::frustum_planes(plain_view_proj);
             let (eye, one_view) = match &self.stereo {
                 Some(st) => (st.cover.eye, false),
                 None => (view.eye, true),
@@ -2806,9 +2850,6 @@ impl Renderer {
             )
         };
 
-        // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
-        let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
-        let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
         // A lens's blur is not for the room behind a mixed-reality scene, a plan drawn without
         // perspective, or a channel.
         let dof_on = !view.depth_of_field.is_off() && self.debug == DebugView::Lit && !view.is_ortho() && !passthrough;
@@ -2826,7 +2867,11 @@ impl Renderer {
         // A frame drawn with one sample a pixel has its edges smoothed in the composite
         // (`Environment::edge_filter`). A direct frame has no composite, and keeps hard edges; so
         // does passthrough, whose empty pixels hold no colour to blend an edge with.
-        let edge_filter_on = env.edge_filter && self.samples == 1 && self.debug == DebugView::Lit && !passthrough;
+        let edge_filter_on = env.edge_filter
+            && self.samples == 1
+            && asked.keep.is_none()
+            && self.debug == DebugView::Lit
+            && !passthrough;
 
         // ----- particles: one uniform per emitter, farthest first -----
         let particle_count = if self.debug == DebugView::Lit {
@@ -2922,7 +2967,7 @@ impl Renderer {
         }
 
         // ----- culling -----
-        let planes = shadow::frustum_planes(view_proj);
+        let planes = shadow::frustum_planes(plain_view_proj);
         // Culled against the mirrored view narrowed to the surface's rectangle: what lies outside
         // it is never seen in the water.
         let mirror_planes = mirror_frame.as_ref().map(|(mf, _)| {
@@ -2972,6 +3017,7 @@ impl Renderer {
             && film.is_none()
             && !(env.ssao > 0.0 && !view.is_ortho())
             && !dof_on
+            && !asked.any()
             && particle_count == 0
             && mirror_frame.is_none()
             && self.splats.is_empty();
@@ -3164,10 +3210,18 @@ impl Renderer {
             // rippling water is never still but can be settled.
             let mut f = frame;
             f.water[2] = 0.0;
+            // (Nor does the nudge within a pixel, which every frame has another of.)
+            f.view_proj = plain_view_proj.to_cols_array_2d();
+            f.inv_view_proj = plain_view_proj.inverse().to_cols_array_2d();
             put(k, &f);
             if let Some((mf, size)) = &mirror_frame {
                 let mut mf = *mf;
                 mf.water[2] = 0.0;
+                if asked.keep.is_some() {
+                    // (It follows from the frame's own, and the mirror's place among the instances.)
+                    mf.view_proj = Mat4::IDENTITY.to_cols_array_2d();
+                    mf.inv_view_proj = mf.view_proj;
+                }
                 put(k, &mf);
                 put(k, &size.0);
                 put(k, &size.1);
@@ -3212,6 +3266,17 @@ impl Renderer {
             self.still.kept = false;
             StillStep::Draw
         };
+        // Frames laid over each other go on being drawn until the still picture has all its places
+        // within a pixel. Then the finished one is shown as it is.
+        let still = match &mut self.motion {
+            Some(m) if asked.keep.is_some() => {
+                self.still.kept = false;
+                let done = m.settle(same_scene && particle_count == 0 && mist.is_none());
+                if done && keepable { StillStep::Reuse } else { StillStep::Draw }
+            }
+            _ => still,
+        };
+        let finishing = asked.keep.is_some() && still != StillStep::Reuse;
         let reuse = still == StillStep::Reuse;
         // Only the water's clock moved: the scene under the water can be laid back as it was
         // kept, the reflection left as it is (it never reads the clock) and the water drawn
@@ -3219,6 +3284,7 @@ impl Renderer {
         // pass draws: no traced light, contact shadows, splats, shadow catchers or silhouettes,
         // which are drawn over the water or read the frame's own depth before it.
         let calm_possible = keepable
+            && asked.keep.is_none()
             && settled
             && self.samples == 1
             && !tracing
@@ -3494,7 +3560,10 @@ impl Renderer {
         // Contact shadows rebuild positions from a perspective depth: left out of an
         // orthographic view.
         let targets = self.targets.as_ref().unwrap();
-        if reuse && let Some((image, size)) = &self.still.image {
+        if reuse
+            && asked.keep.is_none()
+            && let Some((image, size)) = &self.still.image
+        {
             enc.copy_texture_to_texture(
                 image.as_image_copy(),
                 targets.hdr_texture.as_image_copy(),
@@ -3888,8 +3957,50 @@ impl Renderer {
             particles.draw(&mut enc, &targets.hdr_resolve, blurred, mist, &self.timer);
         }
 
-        // ----- bloom, tone map, painterly -> target -----
         let film_clock = world.resource::<Time>().map_or(0.0, |t| t.elapsed);
+        // ----- how it all moved, the frames before laid under this one, the blur of motion -----
+        if let Some(motion) = &mut self.motion {
+            if !asked.any() {
+                motion.forget();
+            } else if !(reuse && asked.keep.is_some()) {
+                let entities = s.instances.iter().map(|i| i.figure[3].to_bits());
+                motion.follow(entities, view.eye, fwd, film_clock);
+                let frame = crate::motion::Frame {
+                    jittered: view_proj,
+                    view_proj: plain_view_proj,
+                    eye: view.eye,
+                    forward: fwd,
+                    at: film_clock,
+                    near: if view.is_ortho() { -view.near } else { view.near },
+                    far: view.far,
+                    exposure,
+                    color: &targets.hdr_resolve,
+                    buffers: [&self.instance_buf.buf, &self.index_buf.buf, &self.joint_buf.buf, &res.morph_buf],
+                    used: [
+                        std::mem::size_of_val(s.instances.as_slice()) as u64,
+                        std::mem::size_of_val(s.joints.as_slice()) as u64,
+                    ],
+                };
+                motion.run(device, &gpu.queue, &mut enc, asked, &frame, nudge, &self.timer, |pass, pipes| {
+                    let (mut bound, mut maps) = (usize::MAX, u32::MAX);
+                    for d in &s.pass_draws[0] {
+                        let b = &s.buckets[d.bucket as usize];
+                        let which = b.skinned as usize + if b.cut { 2 } else { 0 };
+                        if bound != which {
+                            pass.set_pipeline(&pipes[which]);
+                            bound = which;
+                        }
+                        if maps != b.set {
+                            pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
+                            maps = b.set;
+                        }
+                        draw_bucket(pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
+                    }
+                });
+            }
+        }
+
+        // ----- bloom, tone map, painterly -> target -----
         // Grain runs and the exposure adapts with the world's clock.
         let film_moves = film.is_some_and(|f| f.grain > 0.0 || f.auto_exposure.is_some()) && self.film_at != film_clock;
         self.film_at = film_clock;
@@ -4024,7 +4135,8 @@ impl Renderer {
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.slowest_panel = self.slowest_panel.take();
-        stats.scene_unchanged = same_scene && !mist_moves && !film_moves && particle_count == 0 && sprites == 0;
+        stats.scene_unchanged =
+            same_scene && !finishing && !mist_moves && !film_moves && particle_count == 0 && sprites == 0;
         stats.unchanged = stats.scene_unchanged && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
@@ -4295,7 +4407,23 @@ impl Renderer {
         self.lamp_maps.drawn.fill(None);
         self.still.forget();
         self.capturing = true;
-        self.render(gpu, world, view, &view_tex, format, width, height);
+        // One picture of frames laid over each other is drawn as many times as it takes.
+        let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
+        let parts = if env.temporal.is_some() && self.debug == DebugView::Lit {
+            let drawn = |v: u32| ((v.max(1) as f32 * env.render_scale.clamp(0.25, 1.0)).round() as u32).max(1);
+            Motion::frames_for((drawn(width), drawn(height)), (width, height))
+        } else {
+            1
+        };
+        for i in 0..parts {
+            if let Some(m) = &mut self.motion {
+                m.set_sub((parts > 1).then_some((i, parts)));
+            }
+            self.render(gpu, world, view, &view_tex, format, width, height);
+        }
+        if let Some(m) = &mut self.motion {
+            m.set_sub(None);
+        }
         self.capturing = false;
         let image = readback(gpu, &tex, width, height);
         self.finish_timing(device);
