@@ -110,6 +110,7 @@ pub fn locomotion(world: &mut World) {
         let graphs = world.view::<AnimationStates>();
         let roots = world.view::<velay_forge::RootMotion>();
         let spaces = world.view::<velay_forge::BlendSpace>();
+        let mut matches = world.view_mut::<velay_forge::MotionMatch>();
         let chars = world.view::<velay_sim::CharacterState>();
         let parents = world.view::<Parent>();
         let mut transforms = world.view_mut::<Transform>();
@@ -136,6 +137,26 @@ pub fn locomotion(world: &mut World) {
             }
             speed += (v - speed) * (8.0 * dt).min(1.0);
             seen.insert(e, (at, speed));
+            // One whose movement is matched is told how it goes, and what it plays is its own affair.
+            let matched = matches.get_mut(e).filter(|m| m.enabled);
+            if let Some(m) = matched {
+                let moved = if step.length() / dt > TELEPORT { Vec3::ZERO } else { step / dt };
+                // (Read this tick, a character's own velocity is a tick ahead of what it did.)
+                let now = st.map_or(moved, |s| {
+                    let own = Vec3::new(s.velocity[0], 0.0, s.velocity[2]);
+                    if own.length_squared() > moved.length_squared() { own } else { moved }
+                });
+                m.going = Vec3::from_array(m.going).lerp(now, (15.0 * dt).min(1.0)).to_array();
+                let ahead = globals
+                    .as_ref()
+                    .and_then(|g| g.get(&e))
+                    .map_or(t.rotation, |g| g.to_scale_rotation_translation().1)
+                    * Vec3::NEG_Z;
+                let faces = (-ahead.x).atan2(-ahead.z).to_degrees();
+                let turned = m.faced.map_or(0.0, |was| (faces - was + 180.0).rem_euclid(360.0) - 180.0);
+                m.turning += (turned / dt - m.turning) * (10.0 * dt).min(1.0);
+                m.faced = Some(faces);
+            }
             if !cfg.enabled {
                 continue;
             }
@@ -155,6 +176,7 @@ pub fn locomotion(world: &mut World) {
             if graphs.contains(e)
                 || roots.get(e).is_some_and(|r| r.enabled)
                 || spaces.get(e).is_some_and(|s| !s.clips.is_empty())
+                || matches.get(e).is_some_and(|m| m.enabled)
             {
                 continue;
             }

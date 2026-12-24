@@ -17,10 +17,12 @@
 //! [`MorphWeights`] for the renderer, the way it writes [`Pose`] for skinning.
 
 use crate::clip::{Clip, LocalPose};
+use crate::controls::{self, BoneControls};
 use crate::dangle::{BoneSprings, Ragdoll};
 use crate::glb::read_glb;
 use crate::layered::{self, AnimationLayers, BlendSpace, PoseCarry, RootMotion};
 use crate::limbs::{FootPlant, Reach, Touch};
+use crate::matching::{self, MotionMatch, MovesKept};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -376,6 +378,8 @@ pub struct AnimationLibrary {
     /// Rigs with another file's clips made to fit them, by both paths (the standard rig's is
     /// empty), with the two they were made from.
     fitted: BTreeMap<(String, String), Fitted>,
+    /// Clips laid out for [`MotionMatch`] to look through.
+    moves: MovesKept,
 }
 
 /// A rig with another's clips, and the two it was made from.
@@ -461,6 +465,8 @@ fn register_moves(world: &mut World) {
     world.register::<RootMotion>();
     world.register::<FootPlant>();
     world.register::<Reach>();
+    world.register::<MotionMatch>();
+    world.register::<BoneControls>();
     world.register::<BoneSprings>();
     world.register::<Ragdoll>();
 }
@@ -547,10 +553,15 @@ pub fn animate(world: &mut World) {
     // Where the figures that touch the world stand in it.
     let (plants, reaches) = (world.view::<FootPlant>(), world.view::<Reach>());
     let (springs, dolls) = (world.view::<BoneSprings>(), world.view::<Ragdoll>());
-    let figures = plants.entities().iter().chain(reaches.entities()).chain(springs.entities()).chain(dolls.entities());
+    let (matches, handled) = (world.view::<MotionMatch>(), world.view::<BoneControls>());
+    let figures = (plants.entities().iter().chain(reaches.entities()).chain(springs.entities()))
+        .chain(dolls.entities())
+        .chain(matches.entities())
+        .chain(handled.entities());
     let globals: BTreeMap<EntityId, Mat4> = figures.map(|e| (*e, velay_core::global_transform(world, *e))).collect();
-    drop((plants, reaches, springs, dolls));
+    drop((plants, reaches, springs, dolls, matches, handled));
     let goals = reach_goals(world);
+    let aims = controls::aims(world);
     let mut used_up = Vec::new();
     {
         let mut anims = world.view_mut::<Animator>();
@@ -565,6 +576,8 @@ pub fn animate(world: &mut World) {
         let mut roots = world.view_mut::<RootMotion>();
         let mut plants = world.view_mut::<FootPlant>();
         let mut reaches = world.view_mut::<Reach>();
+        let mut matches = world.view_mut::<MotionMatch>();
+        let mut handled = world.view_mut::<BoneControls>();
         let mut springs = world.view_mut::<BoneSprings>();
         let mut dolls = world.view_mut::<Ragdoll>();
         for (e, a) in anims.iter_mut() {
@@ -579,6 +592,21 @@ pub fn animate(world: &mut World) {
                     continue;
                 }
             };
+            // What it plays may be chosen for it.
+            let moves = matches.get_mut(e).filter(|m| m.enabled).and_then(|m| match lib.moves.of(&rig, &m.clips) {
+                Ok(moves) => {
+                    m.error = None;
+                    let own = globals.get(&e).map_or(Quat::IDENTITY, |g| g.to_scale_rotation_translation().1);
+                    if m.choose(&moves, a, own, dt) && poses.contains(e) {
+                        carries.insert(e, matching::carried(m));
+                    }
+                    Some(moves)
+                }
+                Err(err) => {
+                    m.error = Some(err);
+                    None
+                }
+            });
             swap_gaits(&rig, a);
             let w = a.mix_weight.clamp(0.0, 1.0);
             let rate = |name: &str| gaits(&rig, name, a.mix.as_deref()).map_or(1.0, |(x, y)| mixed_rate(x, y, w));
@@ -612,6 +640,8 @@ pub fn animate(world: &mut World) {
             };
             a.finished = done;
             a.error = None;
+            let root_at = layered::root_bone(&rig.skeleton);
+            let faced = moves.as_ref().map(|m| m.stand_still(&a.clip, a.time, &mut pose, root_at));
             // How far the clips themselves travelled this tick, in the shares they show in.
             let root = roots.get_mut(e).filter(|r| r.enabled);
             let went = |name: &str, from: f32, to: f32| match (&root, rig.clip(name)) {
@@ -628,7 +658,7 @@ pub fn animate(world: &mut World) {
                 }
                 _ => Vec3::ZERO,
             };
-            let mut travelled = went(&a.clip, before.0, a.time);
+            let mut travelled = faced.unwrap_or(Quat::IDENTITY) * went(&a.clip, before.0, a.time);
             // Where a warp has to be, by the clock of the clip it belongs to.
             let mut ahead = Vec3::ZERO;
             let mut warp = None;
@@ -691,6 +721,9 @@ pub fn animate(world: &mut World) {
             }
             if let Some(l) = layers.get_mut(e) {
                 l.play(&rig, &mut pose, if a.playing { dt } else { 0.0 });
+            }
+            if let Some(b) = handled.get_mut(e) {
+                b.work(&mut pose, &rig.skeleton, aims.get(&e).map_or(&[], |a| a), dt);
             }
             if let Some(look) = heads.get_mut(e) {
                 look.error = None;

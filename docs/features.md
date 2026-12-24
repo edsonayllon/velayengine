@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 174 |
+| **New** | Just added | 176 |
 | Partly | Some of it works; the note says what doesn't | 26 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 29 |
+| Not yet | Not built | 27 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -327,11 +327,11 @@ model files with colours at their vertices, which show them now, as the format s
 | Technique | Support | How |
 |---|---|---|
 | Skeletal Animation | Yes | `Animator` |
-| Control Rig | Not yet |  |
+| Control Rig | **New** | `BoneControls`: bones turned, moved, aimed or linked, over any clip; no graph editor |
 | IK (Inverse Kinematics) | **New** | `Reach`: any limb of two bones |
 | Full-Body IK | Partly | `Reach {lean}`: the back bends to help an arm; the legs do not |
 | Foot IK / Foot Placement | **New** | `FootPlant` |
-| Motion Matching | Not yet |  |
+| Motion Matching | **New** | `MotionMatch`: ten times a second the best-fitting frame of a figure's clips |
 | Animation Blending | Yes | `Animator.blend_to`, `mix` |
 | Blend Spaces | **New** | `BlendSpace`, in one or two dimensions |
 | State Machines | **New** | `AnimationStates` |
