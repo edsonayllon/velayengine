@@ -509,7 +509,7 @@ mod tests {
         // One that nobody has painted yet isn't looked for till the end of days.
         let bare = Paint { by_hand: true, ..Default::default() };
         w.insert(t, Terrain { size: [100.0; 2], paint: vec![Paint::default(), bare], ..Default::default() });
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         assert!(at(Scatter { count: 200_000, on_paint: vec![1], ..Default::default() }, &mut w).is_empty());
         assert!(start.elapsed().as_secs_f32() < 5.0, "{:?}", start.elapsed());
         // The covers a terrain has when it names none are those the docs of `on_paint` list.
