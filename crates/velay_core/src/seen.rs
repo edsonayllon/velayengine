@@ -236,52 +236,50 @@ impl Impostor {
 
     /// The picture taken from nearest to `to`, a way from the thing in its own space.
     pub fn nearest(&self, to: Vec3) -> usize {
-        self.two(to).0.0
+        self.round(to).fold((0, f32::INFINITY), |a, b| if b.1 < a.1 { b } else { a }).0
     }
 
     /// What is drawn for an eye that way: the nearest picture, and about halfway to the next that one too,
     /// each in the pixels the other leaves.
     pub fn seen(&self, to: Vec3) -> (Card, Option<Card>) {
-        let ((a, near), (b, next)) = self.two(to);
-        let apart = self.direction(a).angle_between(self.direction(b)).max(1e-6);
-        // Of the way between the two this much, in the middle, shows both.
+        let (a, near) = self.round(to).fold((0, f32::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+        // Of the way between two this much, in the middle, shows both.
         const BOTH: f32 = 0.2;
-        let share = 0.5 * (1.0 - (next - near) / (apart * BOTH));
-        if a == b || share <= 0.0 {
+        // The other is the one it is furthest on the way to. That isn't always the second nearest: the rows
+        // are closer together than the pictures in one are.
+        let (b, share) = (self.round(to).filter(|(i, _)| *i != a))
+            .map(|(i, off)| {
+                let apart = self.direction(a).angle_between(self.direction(i)).max(1e-6);
+                (i, 0.5 * (1.0 - (off - near) / (apart * BOTH)))
+            })
+            .fold((a, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+        if share <= 0.0 {
             return (Card { index: a, shown: Shown::Whole }, None);
         }
         // (Of any two the same one always goes and the other comes, or the pixels would change hands at once
         // as the eye goes past the middle.)
-        let (going, coming) = if a < b { (share, share) } else { (1.0 - share, 1.0 - share) };
-        let (low, high) = (Shown::Going(going), Shown::Coming(1.0 - coming));
+        let gone = if a < b { share } else { 1.0 - share };
+        let (low, high) = (Shown::Going(gone), Shown::Coming(1.0 - gone));
         let (first, second) = if a < b { (low, high) } else { (high, low) };
         (Card { index: a, shown: first }, Some(Card { index: b, shown: second }))
     }
 
-    /// The two nearest pictures and how far off each is, in radians.
-    fn two(&self, to: Vec3) -> ((usize, f32), (usize, f32)) {
+    /// The pictures round `to`, in the rows under and over it to its left and right, and how far off each is,
+    /// in radians.
+    fn round(&self, to: Vec3) -> impl Iterator<Item = (usize, f32)> + '_ {
         let to = to.normalize_or(Vec3::Z);
         let (around, above) = (self.around.clamp(1, Self::MOST), self.above.clamp(1, Self::MOST));
-        // Those round the way: in the rows under and over it, to its left and right.
         let up = (to.y.clamp(0.0, 1.0).asin() / std::f32::consts::FRAC_PI_2).powf(1.0 / 1.5);
         let row = ((up * above as f32 + 1e-4) as u32).min(above - 1);
         let column = (to.x.atan2(to.z) / std::f32::consts::TAU).rem_euclid(1.0) * around as f32;
         let column = (column as u32).min(around - 1);
-        let none = (0, f32::INFINITY);
-        let (mut first, mut second) = (none, none);
-        for (r, c) in [(row, column), (row, column + 1), (row + 1, column), (row + 1, column + 1)] {
-            let i = (r * around + c % around) as usize;
-            if r >= above || i == first.0 && first.1.is_finite() || i == second.0 && second.1.is_finite() {
-                continue;
-            }
-            let off = self.direction(i).angle_between(to);
-            if off < first.1 {
-                (first, second) = ((i, off), first);
-            } else if off < second.1 {
-                second = (i, off);
-            }
-        }
-        (first, if second.1.is_finite() { second } else { first })
+        [(row, column), (row, column + 1), (row + 1, column), (row + 1, column + 1)]
+            .into_iter()
+            .filter(move |(r, _)| *r < above)
+            .map(move |(r, c)| {
+                let i = (r * around + c % around) as usize;
+                (i, self.direction(i).angle_between(to))
+            })
     }
 }
 
