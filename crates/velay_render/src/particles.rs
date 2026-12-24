@@ -18,12 +18,14 @@ use crate::flight::{Flight, KEYS, PULLS, SOLIDS, STEPS};
 use crate::resources::Resources;
 use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat3, Mat4, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
+use velay_core::mesh::MeshData;
+use velay_core::spline::Laid;
 use velay_core::{
-    EmitShape, EmitVelocity, EntityId, MeshGeometry, MeshRenderer, MeshSource, ParticleBlend, ParticleEmitter,
-    Primitive, Trail, World,
+    Displace, EmitShape, EmitVelocity, EntityId, Ground, MeshGeometry, MeshRenderer, MeshSource, ParticleBlend,
+    ParticleEmitter, Primitive, Road, Terrain, Trail, World,
 };
 
 /// Emitters and trails drawn in one frame; any more are left out, farthest first.
@@ -78,19 +80,11 @@ pub(crate) struct Cloud {
     pub p: ParticleEmitter,
     /// The picture its particles show.
     pub picture: Option<wgpu::TextureView>,
-    /// What they come off (`ParticleEmitter::surface_of`).
-    pub surface: Option<Surface>,
+    /// Where they come off a thing ([`Births::of`]).
+    pub births: Vec<[f32; 4]>,
 }
 
-/// A thing particles are born on.
-#[derive(Clone)]
-pub(crate) struct Surface {
-    pub model: Mat4,
-    /// Places on it and their normals ([`Births::on`]).
-    pub births: Arc<Vec<[f32; 4]>>,
-}
-
-/// The places on meshes that particles are born at, kept while the meshes stay the same.
+/// Places on meshes that particles are born at, each followed by its normal, kept while the meshes stay the same.
 #[derive(Default)]
 pub(crate) struct Births {
     kept: FxHashMap<EntityId, Kept>,
@@ -98,50 +92,109 @@ pub(crate) struct Births {
 
 struct Kept {
     is: MeshIs,
-    births: Arc<Vec<[f32; 4]>>,
+    /// In the thing's own space.
+    births: Vec<[f32; 4]>,
     asked: bool,
 }
 
-/// What tells one mesh of an entity from the next.
-#[derive(PartialEq)]
+/// What tells one mesh of an entity from the next: the same one is at the same place in memory, or says so.
 enum MeshIs {
     Shape(Primitive),
-    /// Where the file's lies in memory: another place, another mesh.
-    File(String, usize),
+    Mesh(Arc<MeshData>),
+    Road(Arc<Laid>),
+    Ground(Arc<Ground>),
     /// `MeshGeometry::version`.
     Built(u64),
 }
 
+impl PartialEq for MeshIs {
+    fn eq(&self, o: &MeshIs) -> bool {
+        match (self, o) {
+            (MeshIs::Shape(a), MeshIs::Shape(b)) => a == b,
+            (MeshIs::Mesh(a), MeshIs::Mesh(b)) => Arc::ptr_eq(a, b),
+            (MeshIs::Road(a), MeshIs::Road(b)) => Arc::ptr_eq(a, b),
+            (MeshIs::Ground(a), MeshIs::Ground(b)) => Arc::ptr_eq(a, b),
+            (MeshIs::Built(a), MeshIs::Built(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl MeshIs {
+    /// What entity `e` is drawn with.
+    fn of(world: &World, e: EntityId, res: &Resources) -> Option<MeshIs> {
+        if world.has::<Terrain>(e) {
+            return velay_core::ground(world, e).map(MeshIs::Ground);
+        }
+        if world.has::<Road>(e) {
+            return velay_core::road(world, e).map(MeshIs::Road);
+        }
+        if let Some(g) = world.view::<MeshGeometry>().get(e) {
+            return Some(MeshIs::Built(g.version));
+        }
+        if let Some(sheet) = velay_core::laid_out_at_first(world, e) {
+            return Some(MeshIs::Mesh(sheet));
+        }
+        match &world.view::<MeshRenderer>().get(e)?.mesh {
+            MeshSource::Primitive(p) if !world.has::<Displace>(e) => Some(MeshIs::Shape(p.clone())),
+            _ => triangles_of(world, e, res).map(MeshIs::Mesh),
+        }
+    }
+
+    fn births(&self, world: &World, e: EntityId, res: &Resources) -> Vec<[f32; 4]> {
+        const MANY: usize = 1024;
+        match self {
+            MeshIs::Shape(p) => crate::flight::births(&MeshData::from_primitive(p), MANY),
+            MeshIs::Mesh(m) => crate::flight::births(m, MANY),
+            MeshIs::Road(r) => crate::flight::births(&r.mesh, MANY),
+            MeshIs::Built(_) => triangles_of(world, e, res).map_or(Vec::new(), |m| crate::flight::births(&m, MANY)),
+            MeshIs::Ground(g) => {
+                // One in each square of a grid laid over it.
+                let side = MANY.isqrt();
+                let height = |x: f32, z: f32| g.height(x, z).unwrap_or(0.0);
+                (0..side * side)
+                    .flat_map(|i| {
+                        let r = |k| velay_core::noise::Chance::new(i as u32, k).unit();
+                        let x = (((i % side) as f32 + r(1)) / side as f32 - 0.5) * g.size[0];
+                        let z = (((i / side) as f32 + r(2)) / side as f32 - 0.5) * g.size[1];
+                        let slope = [height(x + 0.5, z) - height(x - 0.5, z), height(x, z + 0.5) - height(x, z - 0.5)];
+                        let up = Vec3::new(-slope[0], 1.0, -slope[1]).normalize();
+                        [[x, height(x, z), z, 0.0], up.extend(0.0).to_array()]
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
 impl Births {
-    /// Those on the entity emitter `p` names, if there is one with a mesh. It stands at `place`.
+    /// Those on the entity emitter `p` names, where it is in the world now. None where there is no such thing.
     pub fn of(
         &mut self,
         world: &World,
         p: &ParticleEmitter,
         res: &Resources,
         place: impl FnOnce(EntityId) -> Mat4,
-    ) -> Option<Surface> {
-        if p.surface_of.is_empty() {
-            return None;
+    ) -> Vec<[f32; 4]> {
+        let named = if p.surface_of.is_empty() { None } else { world.find(&p.surface_of) };
+        let Some((e, is)) = named.and_then(|e| Some((e, MeshIs::of(world, e, res)?))) else {
+            return Vec::new();
+        };
+        if self.kept.get(&e).is_none_or(|k| k.is != is) {
+            let births = is.births(world, e, res);
+            self.kept.insert(e, Kept { is, births, asked: true });
         }
-        let e = world.find(&p.surface_of)?;
-        let built = world.view::<MeshGeometry>().get(e).map(|g| MeshIs::Built(g.version));
-        let mut read = None;
-        let is = built.or_else(|| match world.view::<MeshRenderer>().get(e)?.mesh.clone() {
-            MeshSource::Primitive(p) => Some(MeshIs::Shape(p)),
-            MeshSource::Asset { asset } => {
-                read = triangles_of(world, e, res);
-                Some(MeshIs::File(asset, Arc::as_ptr(read.as_ref()?) as usize))
-            }
-        })?;
-        let model = place(e);
-        if let Some(k) = self.kept.get_mut(&e).filter(|k| k.is == is) {
-            k.asked = true;
-            return Some(Surface { model, births: k.births.clone() });
-        }
-        let births = Arc::new(crate::flight::births(&*read.or_else(|| triangles_of(world, e, res))?, 1024));
-        self.kept.insert(e, Kept { is, births: births.clone(), asked: true });
-        Some(Surface { model, births })
+        let kept = self.kept.get_mut(&e).unwrap();
+        kept.asked = true;
+        let place = place(e);
+        let turn = Mat3::from_mat4(place).inverse().transpose();
+        (kept.births.as_chunks::<2>().0.iter())
+            .flat_map(|[at, n]| {
+                let n = turn * Vec4::from(*n).truncate();
+                let n = if n.is_finite() { n.normalize_or(Vec3::Y) } else { Vec3::Y };
+                [place.transform_point3(Vec4::from(*at).truncate()).extend(0.0).into(), n.extend(0.0).into()]
+            })
+            .collect()
     }
 
     /// Lets go of what nothing asked for since the last time.
@@ -150,20 +203,21 @@ impl Births {
     }
 }
 
-/// Where each particle of a `ParticleEmitter::solid` stands in the world, by its slot: all zeros for one that isn't there.
-pub(crate) fn solids(p: &ParticleEmitter, model: Mat4, surface: Option<&Surface>) -> Vec<Mat4> {
+/// Where each particle of a `ParticleEmitter::solid` stands in the world: two places to a slot, for its odd lives and
+/// its even ones, so that one that ends isn't taken for the next. All zeros where there is none.
+pub(crate) fn solids(p: &ParticleEmitter, model: Mat4, births: &[[f32; 4]]) -> Vec<Mat4> {
     if !p.visible || p.intensity <= 0.0 || p.lifetime <= 0.0 {
         return Vec::new();
     }
-    let births = surface.map_or(&[][..], |s| &s.births[..]);
-    let flight = Flight {
-        p,
-        model: surface.filter(|_| !births.is_empty()).map_or(model, |s| s.model),
-        births,
-        pulls: &pulls_of(p, &model),
-        up: model.transform_vector3(Vec3::Y).normalize_or(Vec3::Y),
-    };
-    (0..p.max.min(SOLIDS)).map(|i| flight.stands(i).unwrap_or(Mat4::ZERO)).collect()
+    let up = model.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+    let flight = Flight { p, model, births, pulls: &pulls_of(p, &model), up };
+    let mut out = vec![Mat4::ZERO; p.max.min(SOLIDS) as usize * 2];
+    for (i, two) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        if let Some((at, life)) = flight.stands(i as u32) {
+            two[life as usize % 2] = at;
+        }
+    }
+    out
 }
 
 /// An emitter's pulls in the world's space, as `Flight::pulls` and the shader have them.
@@ -492,11 +546,10 @@ impl Particles {
             };
             let p = &cloud.p;
             let first_birth = births.len() as f32;
-            let on = cloud.surface.as_ref().filter(|s| !s.births.is_empty());
-            if let Some(s) = on {
-                births.extend_from_slice(&s.births);
-            }
-            let model = on.map_or(&cloud.model, |s| &s.model);
+            // (Those are in the world's space.)
+            let on = !cloud.births.is_empty();
+            births.extend_from_slice(&cloud.births);
+            let model = if on { Mat4::IDENTITY } else { cloud.model };
             let (mut pulls, mut keys) = ([[0.0; 4]; PULLS * 2], [[0.0; 4]; KEYS * 2]);
             for (i, (a, b)) in pulls_of(p, &cloud.model).into_iter().enumerate() {
                 (pulls[i * 2], pulls[i * 2 + 1]) = (a, b);
@@ -510,7 +563,7 @@ impl Particles {
             let split = p.split.filter(|s| s.into > 1);
             let count = p.max.min(ParticleEmitter::MAX);
             let age = p.age;
-            let radial = p.velocity == EmitVelocity::Radial && on.is_none();
+            let radial = p.velocity == EmitVelocity::Radial && !on;
             let u = EmitterUniform {
                 model: model.to_cols_array_2d(),
                 view_proj: f.view_proj.to_cols_array_2d(),
@@ -551,7 +604,7 @@ impl Particles {
                 ambient: f.ambient.extend(f.lens[1]).into(),
                 fog: f.fog_color.extend(f.fog_density.max(0.0)).into(),
                 extra: [
-                    if on.is_some() { 0.0 } else { p.jets.min(count) as f32 },
+                    if on { 0.0 } else { p.jets.min(count) as f32 },
                     p.fade[0].clamp(0.0, 1.0),
                     p.fade[1].clamp(0.0, 1.0),
                     0.0,
@@ -583,7 +636,7 @@ impl Particles {
                 turns: [
                     p.spin_deg.map_or(-1.0, |s| s.abs().to_radians()),
                     if picture.is_some() { 1.0 } else { 0.0 },
-                    on.map_or(0.0, |s| (s.births.len() / 2) as f32),
+                    (cloud.births.len() / 2) as f32,
                     first_birth,
                 ],
                 swirl: p.swirl.map_or([0.0; 4], |s| [s.speed, 1.0 / s.size.max(1e-3), s.change, 0.0]),

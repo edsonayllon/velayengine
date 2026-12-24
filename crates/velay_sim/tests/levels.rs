@@ -21,7 +21,7 @@ fn house() -> Value {
     json!({"entities": [
         {"name": "wall", "components": {"Transform": {"translation": [0, 1, 0]}, "Collider": {}}},
         {"name": "door", "parent": "wall", "components": {"Transform": {"translation": [1, 0, 0]}}},
-        {"name": "watcher", "components": {"Transform": {}, "LookAt": {"target": "door"}}},
+        {"name": "watcher", "components": {"Transform": {}, "LookAt": {"target": "door"}, "ParticleEmitter": {"surface_of": "wall"}}},
         {"components": {"Transform": {"translation": [0, 0, 5]}, "Tags": ["stone"]}}
     ]})
 }
@@ -58,6 +58,8 @@ fn a_level_stands_in_two_places_under_names_of_their_own() {
         spawn(&mut w, n, place);
     }
     s.step(&mut w);
+    let watcher = w.find("south/watcher").unwrap();
+    assert_eq!(w.get::<velay_core::ParticleEmitter>(watcher).unwrap().surface_of, "south/wall");
     assert_eq!(w.entity_count(), 10);
     let door = w.find("south/door").unwrap();
     assert!(place_of(&w, door).w_axis.truncate().distance(Vec3::new(52.0, 2.0, 0.0)) < 1e-4);

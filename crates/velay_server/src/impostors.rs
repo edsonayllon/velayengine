@@ -225,6 +225,12 @@ fn alone(world: &World, e: EntityId) -> Result<Alone> {
         w.remove::<velay_core::Scatter>(i);
         w.remove::<velay_core::Decal>(i);
         w.remove::<velay_core::UiWorld>(i);
+        // (Nor is what flies from it the thing.)
+        if velay_core::throws_solids(world, i) {
+            w.remove::<MeshRenderer>(i);
+        }
+        w.remove::<velay_core::ParticleEmitter>(i);
+        w.remove::<velay_core::Trail>(i);
         // A further version of a part isn't the part; what is there from near by is.
         let further = velay_core::draw_ranges(i, &ranges, &parents)
             .take_while(|(_, whose)| *whose != e && under(*whose))

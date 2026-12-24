@@ -204,13 +204,14 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("sim.squash", feel::unless_held(feel::squash))
         .add("sim.footsteps", feel::unless_held(steps::footsteps))
         .add("sim.treads", feel::unless_held(steps::treads))
-        .add("sim.trails", feel::unless_held(particles::trails))
         .add("sim.cameras", feel::unless_held(camera::follow_cameras))
         .add("sim.shake", feel::camera_shake)
         // Last of all, after whatever the game adds: a sound asked for by an event this tick
         // starts this tick. Run earlier, it would hear the event a tick late, and never at all
         // where events are taken between ticks (a session stepped one tick at a time, as the
         // studio plays a game).
+        // (Where the game's own systems have left it.)
+        .add_last("sim.trails", feel::unless_held(particles::trails))
         .add_last("audio", audio::audio)
         .add_last("controls.restore", controls::restore_input);
 }

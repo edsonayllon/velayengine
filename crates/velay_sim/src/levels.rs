@@ -105,7 +105,7 @@ pub struct LevelEntity {
 
 /// The fields by which a component names another entity. (`shown` is a vehicle's wheel; a
 /// `LevelInstance`'s own is a file, which no entity is called.)
-const NAMING: [&str; 8] = ["target", "spline", "along", "on", "of", "entity", "shown", "scatter"];
+const NAMING: [&str; 9] = ["target", "spline", "along", "on", "of", "entity", "shown", "scatter", "surface_of"];
 
 /// The same for those of one component alone: in others such a field is something else.
 const NAMING_IN: [(&str, &[&str]); 3] = [

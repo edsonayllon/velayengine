@@ -1948,7 +1948,7 @@ pub struct ParticleEmitter {
     pub drag: f32,
     /// World-space wind, metres per second: what particles drift at once drag has slowed them.
     pub wind: [f32; 3],
-    /// A particle's width in metres when born and when it dies.
+    /// A particle's width in metres when born and when it dies, give or take a third.
     pub size: [f32; 2],
     /// Colour (linear RGB) and opacity when born.
     pub color: [f32; 4],
@@ -2005,14 +2005,14 @@ pub struct ParticleEmitter {
     /// Each bursts into more on its way: a firework.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split: Option<crate::Split>,
-    /// The entity from whose mesh they come, anywhere on it and straight out of it give or take `spread_deg`, instead
-    /// of from `shape`: something burning, dissolving, shedding dust. (This emitter's own name works too. A figure
-    /// gives them off as it stands in its file, not as it is posed.) Then `velocity`, `direction`, `lift` and `jets`
-    /// aren't used.
+    /// The entity on whose surface they are born, anywhere on it and straight out of it give or take `spread_deg`,
+    /// instead of at `shape`: something burning, dissolving, shedding dust; a terrain, all over. (This emitter's own name
+    /// works too. A figure gives them off as it stands in its file, not as it is posed.) Then `velocity`, `direction`,
+    /// `lift` and `jets` aren't used, and `speed` is metres per second whatever the scale of either.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub surface_of: String,
     /// The particles are copies of this entity's own mesh, lit and shadowed like anything else, which then isn't drawn
-    /// where the entity stands: chips, shells, coins, leaves. `size` scales the mesh (so `[1, 1]` leaves it as it is),
+    /// where the entity stands: chips, shells, coins, leaves. `size` scales the mesh as it stands (so `[1, 1]` leaves it as large, give or take a third),
     /// colours come from its material, and at most 1024 are drawn. For looks only: nothing can touch them.
     #[serde(skip_serializing_if = "is_false")]
     pub solid: bool,

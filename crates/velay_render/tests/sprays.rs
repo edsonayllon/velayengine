@@ -216,3 +216,113 @@ fn trails_show_where_a_thing_has_been() {
         added(&shot(&gpu, &mut r, &trail(json!({"visible": false, "points": arc(0.0)})), "trail_off"), &none).0 < 1.0
     );
 }
+
+/// How large the things about them are makes no difference to how particles leave them.
+#[test]
+fn scale_is_minded() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let none = shot(&gpu, &mut r, &world(json!([])), "none");
+    let shed = |scale: f32, radius: f32| {
+        let mut all =
+            at(0.0, emitter(json!({"surface_of": "ball", "speed": [0.5, 0.5], "spread_deg": 0, "gravity": [0, 0, 0]})));
+        all.as_array_mut().unwrap().push(json!({"op": "spawn", "name": "ball", "components": {
+            "Transform": {"translation": [0, 1.4, 0], "scale": [scale, scale, scale]},
+            "MeshRenderer": {"visible": false, "mesh": {"shape": "sphere", "radius": radius}}}}));
+        world(all)
+    };
+    let (a, b) = (shot(&gpu, &mut r, &shed(1.0, 0.4), "shed_1"), shot(&gpu, &mut r, &shed(0.01, 40.0), "shed_100"));
+    let off = added(&a, &b).0 / added(&a, &none).0;
+    assert!(off < 0.02, "{off}");
+
+    // A chip as its entity is sized.
+    let chips = |scale: f32, side: f32| {
+        world(json!([{"op": "spawn", "name": "chips", "components": {
+            "Transform": {"translation": [0, 1, 0], "scale": [scale, scale, scale]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [side, side, side]}},
+            "ParticleEmitter": emitter(json!({"solid": true, "size": [1, 1], "speed": [2.0 / scale, 2.0 / scale], "age": 0.4}))}}]))
+    };
+    let (a, b) = (shot(&gpu, &mut r, &chips(1.0, 0.1), "chips_1"), shot(&gpu, &mut r, &chips(0.05, 2.0), "chips_20"));
+    let off = added(&a, &b).0 / added(&a, &none).0;
+    assert!(added(&a, &none).0 > 10_000.0 && off < 0.02, "{off}");
+}
+
+#[test]
+fn particles_come_off_ground_and_what_changes_shape() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let dust = |height: f32| {
+        let mut all =
+            at(0.0, emitter(json!({"surface_of": "land", "speed": [0, 0], "gravity": [0, 0, 0], "max": 800})));
+        all.as_array_mut().unwrap().push(json!({"op": "spawn", "name": "land", "components": {
+            "Transform": {"translation": [0, height, 0]}, "Terrain": {"size": [8, 8]}}}));
+        world(all)
+    };
+    let mut bare = dust(0.4);
+    let e = bare.find("spray").unwrap();
+    bare.despawn(e);
+    let (on, off) = (shot(&gpu, &mut r, &dust(0.4), "land"), shot(&gpu, &mut r, &bare, "land_bare"));
+    // All over it, not from one point.
+    let columns =
+        |x: u32| (0..320).any(|y| (0..3).any(|k| on.get_pixel(x, y).0[k].abs_diff(off.get_pixel(x, y).0[k]) > 20));
+    let wide = (0..480).filter(|x| columns(*x)).count();
+    assert!(wide > 200, "{wide}");
+}
+
+#[test]
+fn sparks_stay_seen() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let none = shot(&gpu, &mut r, &world(json!([])), "none");
+    // Come to rest on the floor, streaks are dots.
+    let rest =
+        json!({"stretch": 0.03, "floor": {"height": 0.05, "bounce": 0, "grip": 0.9}, "age": 1.9, "fade": [0, 0]});
+    let still = shot(&gpu, &mut r, &world(at(0.5, emitter(rest))), "rest");
+    assert!(added(&still, &none).0 > 20_000.0, "{:?}", added(&still, &none));
+    // Blown sideways without drag, a streak lies along the way it goes, floor or none.
+    let rain = json!({"max": 1, "speed": [0, 0], "gravity": [0, 0, 0], "wind": [2, 0, 0], "stretch": 0.4, "age": 0.1, "fade": [0, 0]});
+    let mut landing = rain.clone();
+    landing["floor"] = json!({"height": -5});
+    let (a, b) = (
+        shot(&gpu, &mut r, &world(at(1.4, emitter(rain))), "rain"),
+        shot(&gpu, &mut r, &world(at(1.4, emitter(landing))), "rain_floor"),
+    );
+    assert!(added(&a, &none).0 > 1_000.0 && added(&a, &b).0 < added(&a, &none).0 * 0.05);
+    // Of shells half thinned out, each is seen before it bursts or not at all.
+    let shells = |age: f32| {
+        let p = json!({"max": 512, "intensity": 0.5, "speed": [2, 2], "spread_deg": 80, "gravity": [0, 0, 0], "fade": [0, 0], "age": age,
+            "size": [0.1, 0.1], "split": {"at": 0.5, "into": 64, "speed": [0.2, 0.2], "keep": 0, "size": 1}});
+        world(at(1.4, emitter(p)))
+    };
+    let (before, after) =
+        (shot(&gpu, &mut r, &shells(0.98), "shells"), shot(&gpu, &mut r, &shells(1.03), "shells_burst"));
+    let (mut lost, mut all) = (0, 0);
+    for (x, y, p) in after.enumerate_pixels() {
+        if (0..3).any(|k| p.0[k].abs_diff(none.get_pixel(x, y).0[k]) > 40) {
+            all += 1;
+            let near =
+                (x.max(9) - 9..(x + 10).min(480)).flat_map(|x| (y.max(9) - 9..(y + 10).min(320)).map(move |y| (x, y)));
+            lost += !near.into_iter().any(|(x, y)| before.get_pixel(x, y).0[0].abs_diff(none.get_pixel(x, y).0[0]) > 20)
+                as u32;
+        }
+    }
+    assert!(all > 40 && lost * 20 < all, "{lost} of {all}");
+}
+
+/// Seen without perspective, what is behind a wall is hidden like anything else.
+#[test]
+fn walls_hide_them_in_a_flat_view() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let scene = |p: Value, t: Value| {
+        let mut w = world(json!([
+            {"op": "spawn", "name": "wall", "components": {"Transform": {"translation": [0, 1.5, 2]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [9, 6, 0.2]}}}},
+            {"op": "spawn", "name": "spray", "components": {"Transform": {"translation": [0, 1, 0]}, "ParticleEmitter": p, "Trail": t}}]));
+        let e = w.find("camera").unwrap();
+        w.set_json(e, "Camera", json!({"ortho_height": 4})).unwrap();
+        w
+    };
+    let trail = json!({"width": [0.3, 0.3], "points": [[-1, 1, 0, 0, 0, 0, 0.2], [0, 1.5, 0, 0, 0, 0, 0.1], [1, 1, 0, 0, 0, 0, 0]]});
+    let on = shot(&gpu, &mut r, &scene(emitter(json!({"gravity": [0, 0, 0]})), trail), "flat");
+    let off = shot(&gpu, &mut r, &scene(json!({"visible": false}), json!({"visible": false})), "flat_bare");
+    assert!(added(&on, &off).0 < 1.0, "{:?}", added(&on, &off));
+}

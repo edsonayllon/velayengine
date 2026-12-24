@@ -36,7 +36,7 @@ fn eddies(p: Vec3, t: f32) -> Vec3 {
 pub(crate) struct Flight<'a> {
     pub p: &'a ParticleEmitter,
     pub model: Mat4,
-    /// Places and normals its particles are born at, with `ParticleEmitter::surface_of`; `model` is then that thing's.
+    /// Places and normals its particles are born at in the world, with `ParticleEmitter::surface_of`.
     pub births: &'a [[f32; 4]],
     /// Each pull's place and strength, and the way round it with its whirl; its reach.
     pub pulls: &'a [([f32; 4], [f32; 4])],
@@ -51,16 +51,17 @@ impl Flight<'_> {
         pcg(pcg(slot.wrapping_add(life)).wrapping_add(k)) as f32 / 4294967295.0
     }
 
-    /// Where particle `slot` stands, how it is turned and how large it is, or `None` where it isn't in the air.
-    pub fn stands(&self, slot: u32) -> Option<Mat4> {
+    /// Where particle `slot` stands, how it is turned and how large it is, and which of its lives it is in; `None`
+    /// where it isn't in the air.
+    pub fn stands(&self, slot: u32) -> Option<(Mat4, u32)> {
         let p = self.p;
         let count = p.max.min(SOLIDS) as f32;
-        if pcg(slot.wrapping_mul(2654435761).wrapping_add(17)) as f32 / 4294967295.0 > p.intensity {
-            return None;
-        }
         // What split together was one until then, and goes by the first of them.
         let into = p.split.map_or(1, |s| s.into.max(1));
         let lead = slot / into;
+        if pcg(lead.wrapping_mul(2654435761).wrapping_add(17)) as f32 / 4294967295.0 > p.intensity {
+            return None;
+        }
         let whole = p.lifetime.max(1e-3) * (1.0 - p.lifetime_jitter.clamp(0.0, 0.95) * self.rnd(lead, 0, 9));
         let (mut age, mut life) = (p.age, 0);
         if !p.burst {
@@ -69,8 +70,7 @@ impl Flight<'_> {
             life = cycles.floor() as u32;
             age = cycles.fract() * whole;
         }
-        // (Not in its first moment: it was elsewhere, or nowhere, and would seem to have flown here.)
-        if age > p.age || age < 0.012 || age > whole {
+        if age > p.age || age > whole {
             return None;
         }
         let u = (age / whole).clamp(0.0, 1.0);
@@ -118,8 +118,10 @@ impl Flight<'_> {
             let side = axis.cross(if axis.x.abs() > 0.9 { Vec3::Z } else { Vec3::X }).normalize();
             (axis * c + (side * b.cos() + axis.cross(side) * b.sin()) * s) * speed
         };
-        let at = self.model.transform_point3(p0);
-        let going = self.model.transform_vector3(v0);
+        let (at, going) = match self.births.len() {
+            0..2 => (self.model.transform_point3(p0), self.model.transform_vector3(v0)),
+            _ => (p0, v0),
+        };
         let (at, rolled, parted) = self.fly(slot, life, at, going, age, whole)?;
 
         let turned = {
@@ -138,7 +140,10 @@ impl Flight<'_> {
         if out > 0.0 {
             size *= 1.0 - velay_core::noise::smoothstep(1.0 - out, 1.0, u);
         }
-        (size > 1e-4).then(|| Mat4::from_scale_rotation_translation(Vec3::splat(size), turned, at))
+        // (On top of how large and which way round the thing itself is.)
+        let (scale, own, _) = self.model.to_scale_rotation_translation();
+        let own = if own.is_finite() { own } else { Quat::IDENTITY };
+        (size > 1e-4).then(|| (Mat4::from_scale_rotation_translation(scale * size, turned * own, at), life))
     }
 
     /// Flies it from its birth to `age` in even steps of its life, so that every frame finds it on the same path.
@@ -266,7 +271,7 @@ mod tests {
 
     fn all(p: &ParticleEmitter, pulls: &[([f32; 4], [f32; 4])]) -> Vec<Option<Vec3>> {
         let f = Flight { p, model: Mat4::from_translation(Vec3::Y * 2.0), births: &[], pulls, up: Vec3::Y };
-        (0..p.max).map(|i| f.stands(i).map(|m| m.w_axis.truncate())).collect()
+        (0..p.max).map(|i| f.stands(i).map(|m| m.0.w_axis.truncate())).collect()
     }
 
     fn still() -> ParticleEmitter {

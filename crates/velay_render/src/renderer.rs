@@ -2373,8 +2373,8 @@ impl Renderer {
                 Some(p) => {
                     let mut at = |e| global_matrix(e, &transforms, &parents, &mut s.parent_cache);
                     let own = at(e);
-                    let surface = s.births.of(world, p, res, at);
-                    Some(std::sync::Arc::new(crate::particles::solids(p, own, surface.as_ref())))
+                    let births = s.births.of(world, p, res, at);
+                    Some(std::sync::Arc::new(crate::particles::solids(p, own, &births)))
                 }
                 None => scatter.and_then(|_| velay_core::scattered(world, e)),
             };
@@ -3983,12 +3983,12 @@ impl Renderer {
             for (e, p) in world.view::<velay_core::ParticleEmitter>().iter().filter(|(_, p)| p.visible && !p.solid) {
                 let mut at = |e| global_matrix(e, &transforms, &parents, &mut s.parent_cache);
                 let model = at(e);
-                let surface = s.births.of(world, p, &self.res, at);
+                let births = s.births.of(world, p, &self.res, at);
                 let picture = p.picture.as_ref().filter(|p| !p.texture.is_empty()).map(|p| {
                     let id = self.res.sprite_texture_for(device, &gpu.queue, &p.texture);
                     self.res.texture(id).view.clone()
                 });
-                emitters.push(crate::particles::Cloud { model, p: p.clone(), picture, surface });
+                emitters.push(crate::particles::Cloud { model, p: p.clone(), picture, births });
             }
             let trails: Vec<(Vec3, velay_core::Trail)> = (world.view::<velay_core::Trail>().iter())
                 .filter(|(_, t)| t.visible && t.points.len() > 1)

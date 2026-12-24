@@ -211,6 +211,12 @@ fn scene_depth(at: vec2i) -> f32 {
     return near * e.proj.y / (e.proj.y - d * (e.proj.y - near));
 }
 
+// How far in front of the camera a place is, from its clip position.
+fn ahead(clip: vec4f) -> f32 {
+    let near = abs(e.proj.x);
+    return select(clip.w, near + clip.z * (e.proj.y - near), e.proj.x < 0.0);
+}
+
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
     let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
@@ -253,7 +259,7 @@ fn eddies(p: vec3f, t: f32) -> vec3f {
 
 struct Flown {
     p: vec3f,
-    v: vec3f,
+    v: vec3f,   // with the air that carries it
     parted: bool,
 }
 
@@ -264,6 +270,7 @@ fn fly(slot: u32, life_no: u32, p0: vec3f, v0: vec3f, age: f32, whole: f32) -> F
     let h0 = whole / 32.0;
     let k = e.gravity.w;
     let born = e.cam_right.w - age;
+    var carried = vec3f(0.0);
     for (var i = 0; i < 32; i++) {
         let t = f32(i) * h0;
         if (t >= age) {
@@ -303,6 +310,7 @@ fn fly(slot: u32, life_no: u32, p0: vec3f, v0: vec3f, age: f32, whole: f32) -> F
         } else {
             o.p += (o.v + air) * h + acc * (0.5 * h * h);
             o.v += acc * h;
+            carried = air;
         }
         if (e.landing.w > 0.5 && o.p.y < e.landing.x) {
             let part = clamp((was_p.y - e.landing.x) / max(was_p.y - o.p.y, 1e-6), 0.0, 1.0);
@@ -315,6 +323,7 @@ fn fly(slot: u32, life_no: u32, p0: vec3f, v0: vec3f, age: f32, whole: f32) -> F
             o.v = hit;
         }
     }
+    o.v += carried;
     return o;
 }
 
@@ -325,13 +334,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     let t = e.cam_right.w;
     let count = max(e.size.z, 1.0);
     // Which slots are in use is fixed per slot, so turning intensity up or down adds and removes
-    // whole particles and never moves the others.
-    if (f32(pcg(slot * 2654435761u + 17u)) / 4294967295.0 > e.proj.w) {
-        return o;
-    }
-    // What splits together is one until then, and goes by the first of them.
+    // whole particles and never moves the others. What splits together is one until then, and goes by the first of them.
     let into = max(u32(e.split.y), 1u);
     let lead = slot / into;
+    if (f32(pcg(lead * 2654435761u + 17u)) / 4294967295.0 > e.proj.w) {
+        return o;
+    }
     let life_len = max(e.cam_up.w, 1e-3) * (1.0 - clamp(e.cam_pos.w, 0.0, 0.95) * rnd(lead, 0u, 9u));
     var age = t;
     var life_no = 0u;
@@ -457,7 +465,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     if (trail_s > 0.0) {
         // A streak: the card runs back along the way the particle is going, over `trail_s`
         // seconds of its motion, as wide as the particle, its round end at the particle.
-        let trail = vel * trail_s;
+        var trail = vel * trail_s;
+        if (e.split2.z > 0.5 && length(trail) < size) {
+            // One that has come to rest is still as long as it is wide.
+            trail = select(e.cam_up.xyz, normalize(trail), length(trail) > 1e-5) * size;
+        }
         let to_eye = normalize(e.cam_pos.xyz - pos);
         var side = cross(trail, to_eye);
         side = select(e.cam_right.xyz, normalize(side), length(side) > 1e-6) * size * 0.5;
@@ -505,7 +517,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
         }
     }
     o.blur = vec2f(disc / max(size, 1e-6), shows);
-    o.info = vec3f(o.clip.w, rnd(slot, life_no, 11u), size);
+    o.info = vec3f(ahead(o.clip), rnd(slot, life_no, 11u), size);
     o.world = pos;
     let frames = max(e.sheet.x * e.sheet.y, 1.0);
     let first = select(0.0, floor(rnd(slot, life_no, 29u) * frames), e.sheet.w > 0.5);
@@ -528,7 +540,7 @@ fn vs_ribbon(@location(0) place: vec4f, @location(1) color: vec4f) -> Out {
     o.clip = e.view_proj * vec4f(place.xyz, 1.0);
     o.uv = vec2f(place.w, 0.0);
     o.color = color;
-    o.info = vec3f(o.clip.w, 0.0, 0.0);
+    o.info = vec3f(ahead(o.clip), 0.0, 0.0);
     o.world = place.xyz;
     o.blur = vec2f(0.0, 1.0);
     o.streak = 2.0;
