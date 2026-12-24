@@ -18,6 +18,7 @@ pub const fn standard_game() -> Game {
 
 /// Registers every standard component. Hosts insert [`AssetRoot`] first so forged rigs load.
 pub fn setup(world: &mut World) {
+    velay_ai::setup(world);
     velay_sim::setup(world);
     world.register::<Locomotion>();
     let root = world.resource::<AssetRoot>().map(|r| r.0.clone());
@@ -27,6 +28,7 @@ pub fn setup(world: &mut World) {
 /// The standard systems, in order: simulation, locomotion clip choice, then animation.
 pub fn schedule() -> Schedule {
     let mut s = velay_sim::schedule();
+    velay_ai::add_systems(&mut s);
     s.add("velay.locomotion", locomotion);
     velay_forge::add_systems(&mut s);
     s

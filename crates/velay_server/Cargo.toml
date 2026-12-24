@@ -11,6 +11,7 @@ velay_render.workspace = true
 velay_forge = { workspace = true, features = ["providers"] }
 velay_platform.workspace = true
 velay_sim.workspace = true
+velay_ai.workspace = true
 velay_ui.workspace = true
 velay_net.workspace = true
 velay_assets.workspace = true

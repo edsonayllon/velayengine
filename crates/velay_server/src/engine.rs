@@ -472,6 +472,7 @@ impl Engine {
             extensions: vec![
                 ("forge".into(), Mutex::new(Box::new(velay_forge::Forge::default()))),
                 ("platform".into(), Mutex::new(Box::new(velay_platform::Platform::default()))),
+                ("ai".into(), Mutex::new(Box::new(velay_ai::Ai))),
             ],
             gpu: Mutex::new(None),
             gpu_error: Mutex::new(None),
