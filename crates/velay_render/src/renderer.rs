@@ -249,6 +249,10 @@ pub struct FrameStats {
     /// Of `panels_redrawn`, those drawn again only in the part that changed (a hovered row),
     /// not whole.
     pub panels_partial: u32,
+    /// Memory the pictures of materials take, in megabytes (those from files), and how many of them are
+    /// still wanted finer than they are held (`Environment::texture_memory_mb`).
+    pub textures_mb: f32,
+    pub textures_waiting: u32,
     /// Kept UI pictures painted this frame rather than only laid down: `UiKeep` elements, and
     /// the costly fills (stone, grain...) the renderer keeps by itself, each painted when it
     /// first shows and again only when it changes. 0 on a frame where the UI holds still.
@@ -1840,6 +1844,13 @@ impl Renderer {
         self.texture_keep = keep;
     }
 
+    /// Whether the finer levels of pictures are read away from the frame, which goes on with what there is
+    /// until they are in (`Environment::texture_memory_mb`): for a game being played. Off by default, so
+    /// a capture shows everything as fine as it is seen.
+    pub fn set_stream_in_background(&mut self, on: bool) {
+        self.res.streaming.in_background = on;
+    }
+
     /// How many textures read from files are held.
     pub fn file_textures(&self) -> usize {
         self.res.file_textures()
@@ -2012,6 +2023,9 @@ impl Renderer {
     /// into the ray-traced scene, and, if `shadows`, stay out of the shadow maps.
     fn gather(&mut self, gpu: &Gpu, world: &World, traced: Option<bool>, lod: LodView) -> (Vec3, Vec3, u32) {
         let Renderer { res, scratch: s, .. } = self;
+        let given = world.view::<Environment>().values().first().map_or(0.0, |e| e.texture_memory_mb);
+        res.streaming.begin((given > 0.0).then_some((given as f64 * (1 << 20) as f64) as u64));
+        let streams = res.streaming.on();
         s.traced.clear();
         for b in &mut s.buckets {
             b.items.clear();
@@ -2191,7 +2205,7 @@ impl Renderer {
                 let tex_override = r.material.texture.as_deref().map(|path| match last_tex {
                     Some((p, id)) if p == path => id,
                     _ => {
-                        let id = res.texture_for(&gpu.device, &gpu.queue, path);
+                        let id = res.material_texture_for(&gpu.device, &gpu.queue, path);
                         last_tex = Some((path, id));
                         id
                     }
@@ -2217,7 +2231,9 @@ impl Renderer {
                 let finer = r.material.surface.as_deref().filter(|_| r.material.silhouette.is_none());
                 let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
                 let height = match finer.and_then(|f| f.relief.as_ref()) {
-                    Some(relief) if !relief.map.is_empty() => res.texture_for(&gpu.device, &gpu.queue, &relief.map),
+                    Some(relief) if !relief.map.is_empty() => {
+                        res.material_texture_for(&gpu.device, &gpu.queue, &relief.map)
+                    }
                     _ => WHITE,
                 };
                 if from_asset && r.material.keeps_asset_materials() {
@@ -2338,6 +2354,8 @@ impl Renderer {
                 }
                 // Usually it stands in one place.
                 let (one, whole) = ([Mat4::IDENTITY], world_m);
+                // How fine its pictures are seen where it is nearest: pixels to a metre, and to one of its own.
+                let (mut to_metre, mut to_own, mut in_view) = (0.0f32, 0.0f32, false);
                 for place in places.as_ref().map_or(&one[..], |p| &p[..]) {
                     let mut world_m = whole * *place;
                     let mut shown = shown;
@@ -2392,6 +2410,17 @@ impl Renderer {
                         .max(world_m.y_axis.truncate().length())
                         .max(world_m.z_axis.truncate().length());
                     let mut radius = (lhi - llo).length() * 0.5 * max_scale;
+                    if streams {
+                        let (pixels, seen) = lod.finest(&world_m, llo, lhi);
+                        // (Where some of it is in view, what isn't may wait.)
+                        if seen && !in_view {
+                            (to_metre, to_own, in_view) = (0.0, 0.0, true);
+                        }
+                        if seen == in_view {
+                            to_metre = to_metre.max(pixels);
+                            to_own = to_own.max(pixels * max_scale);
+                        }
+                    }
                     // The wind goes with the instance, so every pass bends the plant alike and a still
                     // one costs nothing. A hand's or a glass's outline doesn't blow about.
                     let sway = if air.strength > 0.0 && r.material.silhouette.is_none() { sways.get(e) } else { None };
@@ -2633,6 +2662,16 @@ impl Renderer {
                         }
                     }
                 }
+                if to_metre > 0.0 {
+                    let (model, sides) = (res.model(model_id), finer.map_or(0.0, |f| f.triplanar));
+                    let asked: Vec<(u32, f32)> = (model.parts[..model.full_parts].iter().enumerate())
+                        .map(|(pi, p)| (s.part_sets.get(pi).copied().unwrap_or(p.material.set), p.span))
+                        .collect();
+                    for (set, span) in asked {
+                        let (metres, pixels) = if sides > 0.0 { (sides, to_metre) } else { (span, to_own) };
+                        res.ask(set, metres, pixels, in_view);
+                    }
+                }
             }
         }
         s.lands.sweep(res);
@@ -2759,11 +2798,13 @@ impl Renderer {
             }
             let Some(model_id) = res.model_for(&gpu.device, &gpu.queue, &mesh) else { continue };
             let (e, m) = (l.entity, &l.decal.material);
-            let picture = m.texture.as_deref().map_or(WHITE, |t| res.texture_for(&gpu.device, &gpu.queue, t));
+            let picture = m.texture.as_deref().map_or(WHITE, |t| res.material_texture_for(&gpu.device, &gpu.queue, t));
             let finer = m.surface.as_deref();
             let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
             let height = match finer.and_then(|f| f.relief.as_ref()) {
-                Some(relief) if !relief.map.is_empty() => res.texture_for(&gpu.device, &gpu.queue, &relief.map),
+                Some(relief) if !relief.map.is_empty() => {
+                    res.material_texture_for(&gpu.device, &gpu.queue, &relief.map)
+                }
                 _ => WHITE,
             };
             let set = res.material_set(&gpu.device, [picture, FLAT_NORMAL, WHITE, WHITE, height]);
@@ -2778,6 +2819,13 @@ impl Renderer {
             let off = if lod.ortho { 0.0 } else { (center.distance(lod.eye) - radius).max(0.0) };
             let steps = off * (off / lod.near.max(1e-4) * 3e-7).clamp(0.0005, 0.01);
             let lift = steps.max(lod.unseen(center, radius) * 1.2).max(0.0005);
+            if streams {
+                let (pixels, seen) = lod.finest(&l.place, llo, lhi);
+                let sides = finer.map_or(0.0, |f| f.triplanar);
+                let (metres, pixels) =
+                    if sides > 0.0 { (sides, pixels) } else { (model.parts[0].span, pixels * scale) };
+                res.ask(set, metres, pixels, seen);
+            }
             let up = l.place.y_axis.truncate().normalize_or(Vec3::Y);
             let mut world_m = Mat4::from_translation(up * lift) * l.place;
             if l.road && !lod.ortho {
@@ -3062,7 +3110,7 @@ impl Renderer {
         {
             self.frame_bg = None;
         }
-        let mut lod = LodView::new(view, height, env.lod_pixels);
+        let mut lod = LodView::new(view, (width, height), env.lod_pixels);
         if let Some(st) = &self.stereo {
             // Both eyes choose from the point between them, or they would see different surfaces.
             lod.eye = st.cover.eye;
@@ -3075,6 +3123,8 @@ impl Renderer {
         {
             glass.forget_targets();
         }
+        self.res.settle_textures(&gpu.device, &gpu.queue, self.capturing);
+        let pictures_wait = self.res.streaming.waiting;
 
         // ----- camera, sun and cascades -----
         let aspect = width as f32 / height as f32;
@@ -5188,8 +5238,17 @@ impl Renderer {
         (stats.panel_layout_ms, stats.panel_paint_ms) = self.ui.take_panel_times();
         stats.panel_mips_ms = std::mem::take(&mut self.panel_mips_ms);
         stats.slowest_panel = self.slowest_panel.take();
-        stats.scene_unchanged =
-            same_scene && !finishing && !mist_moves && !film_moves && particle_count == 0 && sprites == 0;
+        stats.textures_mb = self.res.streaming.held as f32 / (1 << 20) as f32;
+        stats.textures_waiting = pictures_wait;
+        // (A host that rests on a still picture would never see its finer levels in.)
+        stats.settled &= pictures_wait == 0;
+        stats.scene_unchanged = same_scene
+            && pictures_wait == 0
+            && !finishing
+            && !mist_moves
+            && !film_moves
+            && particle_count == 0
+            && sprites == 0;
         stats.unchanged = stats.scene_unchanged && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;

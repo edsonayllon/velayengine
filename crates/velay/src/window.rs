@@ -318,6 +318,7 @@ impl Gfx {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&gpu.device, &config);
         let mut renderer = Renderer::new(&gpu);
+        renderer.set_stream_in_background(true);
         if let Some(root) = asset_root {
             renderer.set_asset_root(root.to_path_buf());
         }

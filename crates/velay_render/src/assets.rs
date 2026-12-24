@@ -78,6 +78,17 @@ pub(crate) struct AssetImage {
     pub pixels: image::RgbaImage,
     /// Data, not colour (normal and ORM maps): uploaded without sRGB decoding.
     pub linear: bool,
+    /// How to read it from the model's file again; `None` for one that was made in memory.
+    pub recipe: Option<ImageRecipe>,
+}
+
+/// Which of a glTF file's images a texture is made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageRecipe {
+    /// One as it is.
+    One(usize),
+    /// Occlusion, its strength's bits, and metallic-roughness, packed into one (`pack_orm`).
+    Packed(Option<usize>, u32, Option<usize>),
 }
 
 /// A loaded model: parts in mesh space plus the skeleton skinned parts bind to.
@@ -128,7 +139,8 @@ fn read_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>> {
 }
 
 /// Loads a glTF from memory. `base` is where relative URIs resolve.
-pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<ModelData> {
+/// A glTF file's document and its buffers.
+fn open_gltf(bytes: &[u8], base: Option<&Path>) -> Result<(gltf::Document, Vec<Vec<u8>>)> {
     let bytes = velay_assets::normalize_gltf(bytes);
     let gltf::Gltf { document: doc, mut blob } = gltf::Gltf::from_slice(&bytes)?;
     let mut buffers: Vec<Vec<u8>> = Vec::new();
@@ -142,6 +154,44 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
         }
         buffers.push(data);
     }
+    Ok((doc, buffers))
+}
+
+/// One of a glTF file's images, decoded.
+fn decode_image(img: &gltf::image::Image<'_>, buffers: &[Vec<u8>], base: Option<&Path>) -> Result<image::RgbaImage> {
+    let bytes = match img.source() {
+        gltf::image::Source::View { view, .. } => {
+            let buf = buffers.get(view.buffer().index()).ok_or_else(|| anyhow!("image buffer missing"))?;
+            buf.get(view.offset()..view.offset() + view.length())
+                .ok_or_else(|| anyhow!("image view out of range"))?
+                .to_vec()
+        }
+        gltf::image::Source::Uri { uri, .. } => read_uri(uri, base)?,
+    };
+    if crate::ktx2::is_ktx2(&bytes) {
+        return crate::ktx2::decode(&bytes).with_context(|| format!("cannot decode KTX2 image {}", img.index()));
+    }
+    Ok(image::load_from_memory(&bytes).with_context(|| format!("cannot decode image {}", img.index()))?.to_rgba8())
+}
+
+/// Reads one of a model's textures from its file again.
+pub(crate) fn load_gltf_image(path: &Path, recipe: ImageRecipe) -> Result<image::RgbaImage> {
+    let bytes = velay_assets::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let (doc, buffers) = open_gltf(&bytes, path.parent())?;
+    let read = |i: usize| -> Result<image::RgbaImage> {
+        let img = doc.images().nth(i).ok_or_else(|| anyhow!("{} has no image {i}", path.display()))?;
+        decode_image(&img, &buffers, path.parent())
+    };
+    match recipe {
+        ImageRecipe::One(i) => read(i),
+        ImageRecipe::Packed(occ, strength, mr) => {
+            pack_orm(occ.map(read).transpose(), mr.map(read).transpose(), f32::from_bits(strength))
+        }
+    }
+}
+
+pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<ModelData> {
+    let (doc, buffers) = open_gltf(bytes, base)?;
     let get = |b: gltf::Buffer<'_>| buffers.get(b.index()).map(|v| v.as_slice());
 
     // Node parents and global matrices for the scene we draw.
@@ -249,26 +299,12 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
     // used as both colour and data would need both uploads).
     let mut images: Vec<AssetImage> = Vec::new();
     let mut image_slot: Vec<[Option<usize>; 2]> = vec![[None; 2]; doc.images().len()];
-    let decode = |img: &gltf::image::Image<'_>| -> Result<image::RgbaImage> {
-        let bytes = match img.source() {
-            gltf::image::Source::View { view, .. } => {
-                let buf = buffers.get(view.buffer().index()).ok_or_else(|| anyhow!("image buffer missing"))?;
-                buf.get(view.offset()..view.offset() + view.length())
-                    .ok_or_else(|| anyhow!("image view out of range"))?
-                    .to_vec()
-            }
-            gltf::image::Source::Uri { uri, .. } => read_uri(uri, base)?,
-        };
-        if crate::ktx2::is_ktx2(&bytes) {
-            return crate::ktx2::decode(&bytes).with_context(|| format!("cannot decode KTX2 image {}", img.index()));
-        }
-        Ok(image::load_from_memory(&bytes).with_context(|| format!("cannot decode image {}", img.index()))?.to_rgba8())
-    };
+    let decode = |img: &gltf::image::Image<'_>| decode_image(img, &buffers, base);
     let mut load_image = |img: gltf::image::Image<'_>, linear: bool, images: &mut Vec<AssetImage>| -> Result<usize> {
         if let Some(i) = image_slot[img.index()][linear as usize] {
             return Ok(i);
         }
-        images.push(AssetImage { pixels: decode(&img)?, linear });
+        images.push(AssetImage { pixels: decode(&img)?, linear, recipe: Some(ImageRecipe::One(img.index())) });
         image_slot[img.index()][linear as usize] = Some(images.len() - 1);
         Ok(images.len() - 1)
     };
@@ -394,7 +430,11 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
                             occ_strength,
                         ) {
                             Ok(img) => {
-                                images.push(AssetImage { pixels: img, linear: true });
+                                images.push(AssetImage {
+                                    pixels: img,
+                                    linear: true,
+                                    recipe: Some(ImageRecipe::Packed(key.0, key.1, key.2)),
+                                });
                                 packed_orm.push((key, images.len() - 1));
                                 Some(images.len() - 1)
                             }

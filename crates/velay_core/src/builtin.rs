@@ -1150,6 +1150,13 @@ pub struct Environment {
     /// were `hidden`). No effect on a GPU that can't draw from a list of its own making.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_covered: bool,
+    /// The most memory the pictures of materials may take on the GPU, in megabytes (0: no limit, every
+    /// picture held whole). Each is then held only as fine as its nearest pixel shows, so the picture on
+    /// screen is the same while there is room. Finer levels are read from the files again as the camera
+    /// comes near, away from the frame while a game runs; where the memory runs short, what is out of view
+    /// and what is largest is held coarser. For large worlds with many or large pictures.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub texture_memory_mb: f32,
     /// How far a distant model's surface may stray from its full shape, in pixels, before it is
     /// drawn with more triangles. Models from files get coarser levels when they load, and each
     /// is drawn at the coarsest one whose difference stays under this. 0 always draws every
@@ -1660,6 +1667,7 @@ impl Default for Environment {
             edge_samples: 4,
             still_frames: true,
             hide_covered: false,
+            texture_memory_mb: 0.0,
             lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
             room_blur: None,

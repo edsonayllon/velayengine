@@ -139,7 +139,7 @@ impl Lands {
         }
         // Pictures are read as any other is, so that one that isn't there is told of.
         for t in &textures {
-            res.texture_for(gpu.0, gpu.1, t);
+            res.material_texture_for(gpu.0, gpu.1, t);
         }
         let pictures = stamps();
         let made = of.make(&|key| res.has_asset(key), Some(&root), &pictures);
@@ -339,7 +339,7 @@ fn model(mesh: MeshData, fixed: Vec<bool>, picture: RgbaImage, roughness: f32) -
             fixed,
         }],
         skeleton: None,
-        images: vec![AssetImage { pixels: picture, linear: false }],
+        images: vec![AssetImage { pixels: picture, linear: false, recipe: None }],
     }
 }
 

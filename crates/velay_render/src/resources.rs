@@ -2,6 +2,7 @@
 //! the server reports to agents.
 
 use crate::assets::{self, AssetMaterial, ModelData};
+use crate::streaming::{Source, Streamed, Streaming};
 use anyhow::{Result, bail};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -80,6 +81,8 @@ pub(crate) struct GpuPart {
     /// Its coarser versions, finest first: where each is in [`GpuModel::parts`], and how far it
     /// strays from this one in the model's units (see `lod`).
     pub levels: Vec<(u16, f32)>,
+    /// How many of the model's units its texture coordinates take to go from 0 to 1 (`streaming::span`).
+    pub span: f32,
 }
 
 /// Where a model's morph target deltas live in the shared morph buffer.
@@ -139,6 +142,10 @@ pub(crate) struct GpuTexture {
     pub view: wgpu::TextureView,
     /// Width and height in pixels (of the uploaded image, before any downsampling for mips).
     pub size: (u32, u32),
+    /// What `view` shows: the picture's levels from the finest held.
+    texture: wgpu::Texture,
+    /// For a picture that can be read from its file again, and so held in part.
+    streamed: Option<Streamed>,
 }
 
 /// A texture a world-space UI panel is drawn into, with a full mip chain so the panel stays
@@ -248,6 +255,10 @@ pub(crate) struct Resources {
     pub morph_generation: u64,
     /// The device has ray queries: models get a [`GpuModel::blas`].
     ray_tracing: bool,
+    /// How much of each picture is held.
+    pub streaming: Streaming,
+    /// Pictures made so far, which tells them apart.
+    made: u64,
 }
 
 impl Resources {
@@ -368,6 +379,8 @@ impl Resources {
             models: Vec::new(),
             free_models: Vec::new(),
             model_epoch: 0,
+            streaming: Streaming::default(),
+            made: 0,
             content_epoch: 0,
             textures: Vec::new(),
             free_textures: Vec::new(),
@@ -394,10 +407,10 @@ impl Resources {
             ray_tracing: device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
         };
         let white = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
-        let id = r.upload_texture(device, queue, &white, false);
+        let id = r.upload_texture(device, queue, &white, false, None);
         debug_assert_eq!(id, WHITE);
         let flat = image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255]));
-        let id = r.upload_texture(device, queue, &flat, true);
+        let id = r.upload_texture(device, queue, &flat, true, None);
         debug_assert_eq!(id, FLAT_NORMAL);
         let id = r.material_set(device, [WHITE, FLAT_NORMAL, WHITE, WHITE, WHITE]);
         debug_assert_eq!(id, DEFAULT_SET);
@@ -425,19 +438,7 @@ impl Resources {
         if let Some(&id) = self.set_of.get(&maps) {
             return id;
         }
-        let view = |id: u32| &self.texture(id).view;
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("material maps"),
-            layout: &self.material_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view(maps[0])) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view(maps[1])) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(maps[2])) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(maps[3])) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(maps[4])) },
-            ],
-        });
+        let bg = self.set_group(device, maps);
         let id = match self.free_sets.pop() {
             Some(id) => {
                 self.sets[id as usize] = Some((maps, bg));
@@ -451,6 +452,23 @@ impl Resources {
         self.set_of.insert(maps, id);
         self.content_epoch += 1;
         id
+    }
+
+    /// What a set of maps is drawn with.
+    fn set_group(&self, device: &wgpu::Device, maps: Maps) -> wgpu::BindGroup {
+        let view = |id: u32| &self.texture(id).view;
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material maps"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view(maps[0])) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view(maps[1])) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(maps[2])) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(maps[3])) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(maps[4])) },
+            ],
+        })
     }
 
     /// The bind group of a material set (the default maps if the id went stale).
@@ -497,7 +515,7 @@ impl Resources {
                     return Some(id);
                 }
                 let data = ModelData::from_mesh(&MeshData::from_primitive(p));
-                let id = self.insert_model(device, queue, &data, false);
+                let id = self.insert_model(device, queue, &data, false, None);
                 self.prims.insert(k, id);
                 Some(id)
             }
@@ -538,10 +556,10 @@ impl Resources {
             Ok(data) => {
                 let id = match old {
                     Some(id) => {
-                        self.replace_model(device, queue, id, &data);
+                        self.replace_model(device, queue, id, &data, Some(&path));
                         id
                     }
-                    None => self.insert_model(device, queue, &data, true),
+                    None => self.insert_model(device, queue, &data, true, Some(&path)),
                 };
                 log::info!("loaded asset {key}");
                 (Some(id), None)
@@ -560,10 +578,10 @@ impl Resources {
         let old = self.assets.get(key).and_then(|s| s.id);
         let id = match old {
             Some(id) => {
-                self.replace_model(device, queue, id, &data);
+                self.replace_model(device, queue, id, &data, None);
                 id
             }
-            None => self.insert_model(device, queue, &data, false),
+            None => self.insert_model(device, queue, &data, false, None),
         };
         self.set_error(false, key, false);
         self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
@@ -571,7 +589,7 @@ impl Resources {
 
     /// Registers a model with materials and pictures of its own under `key`, as one from a file is.
     pub fn register_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str, data: &ModelData) {
-        let id = self.insert_model(device, queue, data, true);
+        let id = self.insert_model(device, queue, data, true, None);
         self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
     }
 
@@ -616,9 +634,45 @@ impl Resources {
         self.textures.get(id as usize)?.as_ref().map(|t| t.size)
     }
 
-    /// The texture for a project path, loading or reloading it as needed (white when missing).
+    /// The texture for a project path, loading or reloading it as needed (white when missing), for
+    /// whatever shows it: held whole.
     pub fn texture_for(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> u32 {
+        let id = self.texture_file(device, queue, key, key, false);
+        let streamed = self.textures.get_mut(id as usize).and_then(|t| t.as_mut()?.streamed.as_mut());
+        if let Some(s) = streamed.filter(|s| !s.whole) {
+            s.whole = true;
+            if s.top > 0 {
+                let mut streaming = std::mem::take(&mut self.streaming);
+                streaming.fetch(&mut Shelves { res: self, device, queue }, id);
+                self.streaming = streaming;
+            }
+        }
+        id
+    }
+
+    /// [`Resources::texture_for`] for the material of something in the world, which says how fine it needs
+    /// it to be ([`Resources::ask`]).
+    pub fn material_texture_for(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> u32 {
         self.texture_file(device, queue, key, key, false)
+    }
+
+    /// Something in the world shows the maps of a set where a pixel is a `metres`th of what they span
+    /// (`streaming::level_read`).
+    pub fn ask(&mut self, set: u32, metres: f32, pixels: f32, seen: bool) {
+        for id in self.set_maps(set) {
+            if let Some(Some(t)) = self.textures.get_mut(id as usize)
+                && let Some(s) = &mut t.streamed
+            {
+                self.streaming.ask(s, crate::streaming::level_read(t.size, metres, pixels), seen);
+            }
+        }
+    }
+
+    /// Holds what this frame asked for ([`Streaming::settle`]): `now`, whatever it takes, for a capture.
+    pub fn settle_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, now: bool) {
+        let mut streaming = std::mem::take(&mut self.streaming);
+        streaming.settle(&mut Shelves { res: self, device, queue }, now);
+        self.streaming = streaming;
     }
 
     /// [`Resources::texture_for`] for a `Sprite`: the same file, uploaded with the picture's
@@ -703,7 +757,8 @@ impl Resources {
                 if bleed {
                     bleed_into_clear(&mut img);
                 }
-                (Some(self.upload_texture(device, queue, &img, false)), None)
+                let source = (!bleed).then(|| Source::File(path.clone()));
+                (Some(self.upload_texture(device, queue, &img, false, source)), None)
             }
             Err(e) => (old, Some(format!("{path_key}: {e:#}"))),
         };
@@ -733,8 +788,15 @@ impl Resources {
             .collect()
     }
 
-    fn insert_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &ModelData, from_asset: bool) -> u32 {
-        let (m, morphs) = self.upload_model(device, queue, data, from_asset);
+    fn insert_model(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &ModelData,
+        from_asset: bool,
+        file: Option<&Path>,
+    ) -> u32 {
+        let (m, morphs) = self.upload_model(device, queue, data, from_asset, file);
         self.model_epoch += 1;
         let id = match self.free_models.pop() {
             Some(id) => {
@@ -776,12 +838,19 @@ impl Resources {
         self.content_epoch += 1;
     }
 
-    fn replace_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u32, data: &ModelData) {
+    fn replace_model(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u32,
+        data: &ModelData,
+        file: Option<&Path>,
+    ) {
         if let Some(old) = self.models[id as usize].take() {
             for t in old.textures {
                 self.free_texture(t);
             }
-            let (m, morphs) = self.upload_model(device, queue, data, old.from_asset);
+            let (m, morphs) = self.upload_model(device, queue, data, old.from_asset, file);
             self.model_epoch += 1;
             self.models[id as usize] = Some(m);
             self.set_morphs(device, id, morphs);
@@ -794,9 +863,14 @@ impl Resources {
         queue: &wgpu::Queue,
         data: &ModelData,
         from_asset: bool,
+        file: Option<&Path>,
     ) -> (GpuModel, Vec<[f32; 4]>) {
-        let textures: Vec<u32> =
-            data.images.iter().map(|img| self.upload_texture(device, queue, &img.pixels, img.linear)).collect();
+        let source = |img: &assets::AssetImage| Some(Source::Model(file?.to_path_buf(), img.recipe?));
+        let textures: Vec<u32> = data
+            .images
+            .iter()
+            .map(|img| self.upload_texture(device, queue, &img.pixels, img.linear, source(img)))
+            .collect();
         let mut verts: Vec<Vertex> = Vec::new();
         let mut skin_verts: Vec<SkinVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
@@ -867,6 +941,7 @@ impl Resources {
                     subsurface: a.subsurface,
                 },
                 levels: Vec::new(),
+                span: crate::streaming::span(&m.positions, &m.uvs, &m.indices),
             });
         }
         // Levels of detail, for models from files: a mesh the game builds may change every frame,
@@ -886,6 +961,7 @@ impl Resources {
                         morphed: full.morphed,
                         material: full.material.clone(),
                         levels: Vec::new(),
+                        span: full.span,
                     };
                     indices.extend_from_slice(&level.indices);
                     parts.push(part);
@@ -1032,7 +1108,14 @@ impl Resources {
         // A resized panel gets a new slot: material sets built on the old view stay valid until
         // they're dropped with their buckets, so the old slot is not reused.
         let pixel_bind_group = self.pixel_group(device, &view);
-        self.textures.push(Some(GpuTexture { bind_group, pixel_bind_group, view, size: (w, h) }));
+        self.textures.push(Some(GpuTexture {
+            bind_group,
+            pixel_bind_group,
+            view,
+            size: (w, h),
+            texture: tex.clone(),
+            streamed: None,
+        }));
         let id = (self.textures.len() - 1) as u32;
         self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources, texture: tex });
         id
@@ -1098,47 +1181,61 @@ impl Resources {
         queue: &wgpu::Queue,
         img: &image::RgbaImage,
         linear: bool,
+        source: Option<Source>,
     ) -> u32 {
         self.content_epoch += 1;
         let (w, h) = img.dimensions();
-        let levels = 32 - w.max(h).max(1).leading_zeros();
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
+        let count = crate::streaming::levels_of((w, h));
+        // The rest is kept at hand for the frame that is about to say how much of it it needs.
+        let top = if self.streaming.on() && source.is_some() { crate::streaming::tail((w, h)) } else { 0 };
+        let mut levels = crate::streaming::halved(img.clone(), linear, 0, count);
+        let tex = self.material_texture(device, (w, h), top, linear);
+        for (mip, level) in levels[top as usize..].iter().enumerate() {
+            write_rows(queue, &tex, mip as u32, level, 0..level.height());
+        }
+        self.made += 1;
+        let made = self.made;
+        let streamed = source.map(|source| Streamed::new(source, linear, count, top, made));
+        let (view, bind_group, pixel_bind_group) = self.shown(device, &tex);
+        let t = GpuTexture { bind_group, pixel_bind_group, view, size: (w, h), texture: tex, streamed };
+        let id = match self.free_textures.pop() {
+            Some(id) => {
+                self.textures[id as usize] = Some(t);
+                id
+            }
+            None => {
+                self.textures.push(Some(t));
+                (self.textures.len() - 1) as u32
+            }
+        };
+        if top > 0 {
+            levels.truncate(top as usize);
+            self.streaming.fresh.insert(id, levels);
+        }
+        id
+    }
+
+    /// An empty texture for the levels of a picture of `size` from `top` down.
+    fn material_texture(&self, device: &wgpu::Device, size: (u32, u32), top: u32, linear: bool) -> wgpu::Texture {
+        let (width, height) = crate::streaming::level_size(size, top);
+        device.create_texture(&wgpu::TextureDescriptor {
             label: Some("material texture"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: levels,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: crate::streaming::levels_of(size) - top,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: if linear { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
-        let mut level = img.clone();
-        for mip in 0..levels {
-            let (lw, lh) = level.dimensions();
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: mip,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                level.as_raw(),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
-                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
-            );
-            if mip + 1 < levels {
-                level = if linear {
-                    image::imageops::resize(
-                        &level,
-                        (lw / 2).max(1),
-                        (lh / 2).max(1),
-                        image::imageops::FilterType::Triangle,
-                    )
-                } else {
-                    downsample_srgb(&level)
-                };
-            }
-        }
+        })
+    }
+
+    /// What a texture is drawn with.
+    fn shown(
+        &self,
+        device: &wgpu::Device,
+        tex: &wgpu::Texture,
+    ) -> (wgpu::TextureView, wgpu::BindGroup, wgpu::BindGroup) {
         let view = tex.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material texture"),
@@ -1149,17 +1246,107 @@ impl Resources {
             ],
         });
         let pixel_bind_group = self.pixel_group(device, &view);
-        let t = GpuTexture { bind_group, pixel_bind_group, view, size: (w, h) };
-        match self.free_textures.pop() {
-            Some(id) => {
-                self.textures[id as usize] = Some(t);
-                id
-            }
-            None => {
-                self.textures.push(Some(t));
-                (self.textures.len() - 1) as u32
+        (view, bind_group, pixel_bind_group)
+    }
+}
+
+/// Sends some rows of one level of a picture.
+fn write_rows(queue: &wgpu::Queue, to: &wgpu::Texture, mip: u32, img: &image::RgbaImage, rows: std::ops::Range<u32>) {
+    let row = img.width() as usize * 4;
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: to,
+            mip_level: mip,
+            origin: wgpu::Origin3d { x: 0, y: rows.start, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &img.as_raw()[rows.start as usize * row..rows.end as usize * row],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: None },
+        wgpu::Extent3d { width: img.width(), height: rows.len() as u32, depth_or_array_layers: 1 },
+    );
+}
+
+/// The pictures held, for `streaming` to change.
+struct Shelves<'a> {
+    res: &'a mut Resources,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+}
+
+impl crate::streaming::Shelf for Shelves<'_> {
+    fn each(&mut self, f: &mut crate::streaming::Look<'_>) {
+        for (id, t) in self.res.textures.iter_mut().enumerate() {
+            if let Some(t) = t
+                && let Some(s) = &mut t.streamed
+            {
+                f(id as u32, t.size, s);
             }
         }
+    }
+
+    fn one(&mut self, id: u32) -> Option<((u32, u32), &mut Streamed)> {
+        let t = self.res.textures.get_mut(id as usize)?.as_mut()?;
+        Some((t.size, t.streamed.as_mut()?))
+    }
+
+    fn make(&self, size: (u32, u32), top: u32, linear: bool) -> wgpu::Texture {
+        self.res.material_texture(self.device, size, top, linear)
+    }
+
+    fn write(&self, to: &wgpu::Texture, mip: u32, img: &image::RgbaImage, rows: std::ops::Range<u32>) {
+        write_rows(self.queue, to, mip, img, rows);
+    }
+
+    fn swap(&mut self, id: u32, top: u32, texture: wgpu::Texture) {
+        let (view, bind_group, pixel_bind_group) = self.res.shown(self.device, &texture);
+        let Some(Some(t)) = self.res.textures.get_mut(id as usize) else { return };
+        let Some(s) = &mut t.streamed else { return };
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("picture") });
+        // What both hold.
+        for level in top.max(s.top)..s.levels {
+            let (width, height) = crate::streaming::level_size(t.size, level);
+            let at = |texture, mip_level| wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            };
+            enc.copy_texture_to_texture(
+                at(&t.texture, level - s.top),
+                at(&texture, level - top),
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+        }
+        self.queue.submit([enc.finish()]);
+        s.top = top;
+        (t.view, t.bind_group, t.pixel_bind_group, t.texture) = (view, bind_group, pixel_bind_group, texture);
+        // The sets it is in keep their ids.
+        for i in 0..self.res.sets.len() {
+            if let Some((maps, _)) = &self.res.sets[i]
+                && maps.contains(&id)
+            {
+                let maps = *maps;
+                self.res.sets[i] = Some((maps, self.res.set_group(self.device, maps)));
+            }
+        }
+        self.res.content_epoch += 1;
+    }
+
+    fn failed(&mut self, id: u32, why: anyhow::Error) {
+        if let Some((_, s)) = self.one(id) {
+            s.stuck = true;
+            log::warn!("a picture stays coarse, as it couldn't be read again: {why:#}");
+        }
+    }
+}
+
+/// Half a picture's size, each texel the mean of four: of light, or of `linear` data as it is.
+pub(crate) fn halve(img: &image::RgbaImage, linear: bool) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    if linear {
+        image::imageops::resize(img, (w / 2).max(1), (h / 2).max(1), image::imageops::FilterType::Triangle)
+    } else {
+        downsample_srgb(img)
     }
 }
 
