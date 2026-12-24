@@ -137,3 +137,49 @@ fn long_lists_are_packed_whole() {
     assert!(all == some);
     assert!((700..2600).contains(&r.stats.hidden), "{}", r.stats.hidden);
 }
+
+/// Numbers that large hold a wall's corners only roughly, and nothing is further off than its own surface.
+#[test]
+fn a_wall_far_from_the_origin_doesnt_hide_itself() {
+    let Some(gpu) = gpu() else { return };
+    for k in 0..12 {
+        let x = 300.0 + k as f32 * 137.31;
+        let size = json!({"shape": "cube", "size": [0.3, 5.0, 30.0]});
+        let mut wall = thing([x, 1.0, 20.0 + k as f32 * 0.7], size, [0.9, 0.2, 0.1]);
+        wall["components"]["Transform"]["rotation"] = json!([0, 1e-3 * k as f32, 0]);
+        let all = [wall];
+        let eye = Vec3::new(x + 1.0 + 0.013 * k as f32, 1.5, 20.0);
+        let view = View::look_at(eye, eye - Vec3::X, 70.0);
+        let shoot = |hide| {
+            let w = world(with(json!({}), hide), &all);
+            Renderer::new(&gpu).capture(&gpu, &w, &view, W, H).unwrap()
+        };
+        assert!(shoot(true) == shoot(false), "gone at {x}");
+    }
+}
+
+/// A crack that misses the middle of its pixels still lets some of each through.
+#[test]
+fn what_shows_through_a_hairline_crack_is_drawn() {
+    let Some(gpu) = gpu() else { return };
+    let mut shown = 0;
+    for k in 0..8 {
+        // A third of a pixel wide, at eight places across one.
+        let pixel = 2.0 * 30f32.to_radians().tan() * 5.0 / H as f32;
+        let (at, gap) = ((k as f32 / 8.0) * pixel, pixel * 0.33);
+        let slab = json!({"shape": "cube", "size": [10, 10, 0.01]});
+        let dark = [0.02, 0.02, 0.02];
+        let mut lamp = thing([0.0, 0.0, -9.0], json!({"shape": "sphere", "radius": 0.8}), [1.0; 3]);
+        lamp["components"]["MeshRenderer"]["material"]["emissive"] = json!([30, 30, 30]);
+        let all = [thing([at - 5.0, 0.0, -5.0], slab.clone(), dark), thing([at + 5.0 + gap, 0.0, -5.0], slab, dark), lamp];
+        let view = View::look_at(Vec3::ZERO, Vec3::NEG_Z, 60.0);
+        let shoot = |hide| {
+            let w = world(with(json!({}), hide), &all);
+            Renderer::new(&gpu).capture(&gpu, &w, &view, W, H).unwrap()
+        };
+        let (hid, all) = (shoot(true), shoot(false));
+        shown += all.pixels().any(|p| p[0] > 100) as u32;
+        assert!(hid == all, "the crack {k} eighths of a pixel over");
+    }
+    assert!(shown >= 4, "it showed {shown} times");
+}

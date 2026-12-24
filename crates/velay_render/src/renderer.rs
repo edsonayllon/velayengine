@@ -945,52 +945,55 @@ struct DepthPipelines {
 
 impl DepthPipelines {
     fn get(&self, device: &wgpu::Device, which: DepthOnly) -> &wgpu::RenderPipeline {
+        self.built[which as usize].get_or_init(|| self.build(device, which, 1))
+    }
+
+    /// One of them, for a target of `samples` a pixel.
+    fn build(&self, device: &wgpu::Device, which: DepthOnly, samples: u32) -> wgpu::RenderPipeline {
         use DepthOnly::*;
-        self.built[which as usize].get_or_init(|| {
-            let vertex = wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
-            };
-            let skin = wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<SkinVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
-            };
-            let skinned = matches!(which, CastSkinned | SeenSkinned);
-            let caster = matches!(which, Cast | CastSkinned);
-            let entry = if skinned { "vs_shadow_skinned" } else { "vs_shadow" };
-            let buffers = [Some(vertex), Some(skin)];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&self.layout),
-                vertex: wgpu::VertexState {
-                    module: &self.shader,
-                    entry_point: Some(entry),
-                    buffers: if skinned { &buffers } else { &buffers[..1] },
-                    compilation_options: Default::default(),
+        let vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        };
+        let skin = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
+        };
+        let skinned = matches!(which, CastSkinned | SeenSkinned);
+        let caster = matches!(which, Cast | CastSkinned);
+        let entry = if skinned { "vs_shadow_skinned" } else { "vs_shadow" };
+        let buffers = [Some(vertex), Some(skin)];
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some(entry),
+                buffers: if skinned { &buffers } else { &buffers[..1] },
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                // Shadow maps and shadow catchers keep both faces.
+                cull_mode: matches!(which, Seen | SeenSkinned).then_some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: if caster {
+                    wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
+                } else {
+                    Default::default()
                 },
-                primitive: wgpu::PrimitiveState {
-                    // Shadow maps and shadow catchers keep both faces.
-                    cull_mode: matches!(which, Seen | SeenSkinned).then_some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: if caster {
-                        wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
-                    } else {
-                        Default::default()
-                    },
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: None,
-            })
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
         })
     }
 }
@@ -3834,7 +3837,7 @@ impl Renderer {
         }
 
         // ----- uploads -----
-        let hides = env.hide_covered && self.cull_works && !self.scratch.pass_indices[0].is_empty();
+        let mut hides = env.hide_covered && self.cull_works && !self.scratch.pass_indices[0].is_empty();
         // (What of the camera's list the GPU finds can be seen goes after all the lists.)
         let listed: usize = self.scratch.pass_indices.iter().map(Vec::len).sum();
         let index_total = listed + if hides { self.scratch.pass_indices[0].len() } else { 0 };
@@ -4189,8 +4192,18 @@ impl Renderer {
         }
 
         // ----- what stands behind something else -----
-        if hides && !reuse {
-            let covered = self.covered.get_or_insert_with(|| crate::cull::CullPass::new(device));
+        // (A frame that draws only what lies over a kept scene has no use for it.)
+        hides &= !reuse && !water_only;
+        if hides {
+            let samples = self.samples;
+            let covered = match self.covered.take().filter(|c| c.samples() == samples) {
+                Some(c) => c,
+                None => {
+                    let cover = self.depth_pipes.build(device, DepthOnly::Seen, samples);
+                    crate::cull::CullPass::new(device, samples, cover)
+                }
+            };
+            let covered = self.covered.insert(covered);
             let mut covers = Vec::new();
             let (mut draws, mut args) = (Vec::new(), Vec::new());
             for (k, d) in s.pass_draws[0].iter().enumerate() {
@@ -4227,7 +4240,6 @@ impl Renderer {
             };
             let size = (width, height);
             covered.run(device, &gpu.queue, &mut enc, size, &look, &self.timer, |pass| {
-                pass.set_pipeline(self.depth_pipes.get(device, DepthOnly::Seen));
                 pass.set_bind_group(0, shadow_bg, &[(CASCADES as u64 * CASCADE_STRIDE) as u32]);
                 for run in covers.chunk_by(|a, b| a.draw == b.draw && a.at + 1 == b.at) {
                     let b = &s.buckets[s.pass_draws[0][run[0].draw as usize].bucket as usize];
@@ -4236,7 +4248,7 @@ impl Renderer {
             });
         }
         // Where the camera's draws find how many of each there are, if the GPU counted them.
-        let counted = self.covered.as_ref().filter(|_| hides && !reuse).map(|c| c.args());
+        let counted = self.covered.as_ref().filter(|_| hides).map(|c| c.args());
 
         // ----- traced light -----
         // The camera's view in depth only at the trace's size, then the trace reads it.
@@ -5157,7 +5169,7 @@ impl Renderer {
         if ends_frame {
             self.timer.submitted();
         }
-        self.hid = hides && !reuse;
+        self.hid = hides;
         if let Some(covered) = self.covered.as_mut().filter(|_| hides) {
             covered.submitted();
             stats.hidden = covered.hidden(device, false);

@@ -82,9 +82,12 @@ unsafe fn create_gpu(xr_instance: &xr::Instance, system: xr::SystemId, sdk_versi
         // Timestamp queries time each pass on the GPU (dev builds report them in `perf.stats`).
         // Adapter-specific format features let the renderer draw with 2 samples a pixel where
         // the GPU can (`Environment::edge_samples`): without them it falls back to 4, twice
-        // the tile memory on a mobile headset GPU.
+        // the tile memory on a mobile headset GPU. Indirect draws with a first instance are what
+        // `Environment::hide_covered` draws with.
         let features = exposed.features
-            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+            & (wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                | wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let dev_exts: Vec<&'static CStr> = exposed.adapter.required_device_extensions(features);
         let mut phd_features = exposed.adapter.physical_device_features(&dev_exts, features);
         let dev_ext_ptrs: Vec<_> = dev_exts.iter().map(|e| e.as_ptr()).collect();

@@ -115,6 +115,10 @@ const COMING: u8 = 1;
 const HERE: u8 = 2;
 
 pub(crate) struct CullPass {
+    /// Samples a pixel of the covers' depth: the scene's, so that they hide just what they will.
+    samples: u32,
+    /// Draws them.
+    pub cover: wgpu::RenderPipeline,
     depth_layout: wgpu::BindGroupLayout,
     first: wgpu::ComputePipeline,
     halve: wgpu::ComputePipeline,
@@ -161,17 +165,22 @@ impl CullPass {
             && flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS | wgpu::DownlevelFlags::INDIRECT_EXECUTION)
     }
 
-    pub fn new(device: &wgpu::Device) -> CullPass {
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// `cover` draws depth alone, with `samples` a pixel.
+    pub fn new(device: &wgpu::Device, samples: u32, cover: wgpu::RenderPipeline) -> CullPass {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty,
             count: None,
         };
-        let texture = |sample_type| wgpu::BindingType::Texture {
+        let texture = |sample_type, multisampled| wgpu::BindingType::Texture {
             sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
+            multisampled,
         };
         let buffer = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
         let list = |read_only| buffer(wgpu::BufferBindingType::Storage { read_only });
@@ -180,8 +189,8 @@ impl CullPass {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("cull"), entries })
         };
         let depth_layout = layout(&[
-            entry(0, texture(wgpu::TextureSampleType::Depth)),
-            entry(1, texture(far)),
+            entry(0, texture(wgpu::TextureSampleType::Depth, samples > 1)),
+            entry(1, texture(far, false)),
             entry(
                 2,
                 wgpu::BindingType::StorageTexture {
@@ -199,7 +208,7 @@ impl CullPass {
             entry(7, list(true)),
             entry(8, list(false)),
             entry(9, list(false)),
-            entry(10, texture(far)),
+            entry(10, texture(far, false)),
             entry(11, list(true)),
         ]);
         let module = |source: String| {
@@ -223,11 +232,15 @@ impl CullPass {
                 cache: None,
             })
         };
-        let depth = module(include_str!("shaders/cull_depth.wgsl").into());
+        let depth = include_str!("shaders/cull_depth.wgsl");
+        let depth = if samples > 1 { depth.into() } else { depth.replace("depth_multisampled", "depth") };
+        let depth = module(format!("const SAMPLES = {samples};\n{depth}"));
         let look = module(format!("{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/cull.wgsl")));
         use wgpu::BufferUsages as U;
         let list = |usage| Buffer::new(device, 0, usage | U::STORAGE | U::COPY_DST);
         CullPass {
+            samples,
+            cover,
             first: pipeline(&depth, &depth_layout, "cs_first"),
             halve: pipeline(&depth, &depth_layout, "cs_halve"),
             steps: ["cs_look", "cs_add", "cs_count", "cs_pack", "cs_draws"].map(|n| pipeline(&look, &look_layout, n)),
@@ -316,6 +329,7 @@ impl CullPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_pipeline(&self.cover);
             draw(&mut pass);
         }
         fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -394,23 +408,23 @@ impl CullPass {
 
     fn sized(&self, device: &wgpu::Device, size: (u32, u32)) -> Sized {
         use wgpu::TextureUsages as U;
-        let image = |format, (width, height), mip_level_count, usage| {
+        let image = |format, (width, height), mip_level_count, sample_count, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("cull"),
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count,
-                sample_count: 1,
+                sample_count,
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage: usage | U::TEXTURE_BINDING,
                 view_formats: &[],
             })
         };
-        let depth = image(DEPTH, size, 1, U::RENDER_ATTACHMENT).create_view(&Default::default());
+        let depth = image(DEPTH, size, 1, self.samples, U::RENDER_ATTACHMENT).create_view(&Default::default());
         // (`cs_first` says why a power of two.)
         let [w, h] = [size.0, size.1].map(|n| 1u32 << n.max(1).ilog2());
         let count = w.max(h).ilog2() + 1;
-        let far = image(wgpu::TextureFormat::R32Float, (w, h), count, U::STORAGE_BINDING);
+        let far = image(wgpu::TextureFormat::R32Float, (w, h), count, 1, U::STORAGE_BINDING);
         let view = |level| {
             far.create_view(&wgpu::TextureViewDescriptor {
                 base_mip_level: level,
@@ -419,7 +433,7 @@ impl CullPass {
             })
         };
         // The first level reads the depth alone, and has to be given another that it doesn't write.
-        let none = image(wgpu::TextureFormat::R32Float, (1, 1), 1, U::empty()).create_view(&Default::default());
+        let none = image(wgpu::TextureFormat::R32Float, (1, 1), 1, 1, U::empty()).create_view(&Default::default());
         let levels = (0..count)
             .map(|k| {
                 let finer = if k == 0 { none.clone() } else { view(k - 1) };

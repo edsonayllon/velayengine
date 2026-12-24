@@ -1,7 +1,7 @@
 // The nearest things' depth, halved again and again, each texel keeping the farthest of its four: what
 // cull.wgsl asks whether something can be seen past.
 
-@group(0) @binding(0) var whole: texture_depth_2d;
+@group(0) @binding(0) var whole: texture_depth_multisampled_2d;
 @group(0) @binding(1) var finer: texture_2d<f32>;
 @group(0) @binding(2) var coarser: texture_storage_2d<r32float, write>;
 
@@ -19,7 +19,10 @@ fn cs_first(@builtin(global_invocation_id) id: vec3u) {
     var far = 0.0;
     for (var y = a.y; y < b.y; y++) {
         for (var x = a.x; x < b.x; x++) {
-            far = max(far, textureLoad(whole, vec2u(x, y), 0));
+            // (Every sample: something may show through a crack that misses the pixel's middle.)
+            for (var s = 0; s < SAMPLES; s++) {
+                far = max(far, textureLoad(whole, vec2u(x, y), s));
+            }
         }
     }
     textureStore(coarser, id.xy, vec4f(far));
