@@ -639,7 +639,7 @@ impl Resources {
     pub fn texture_for(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> u32 {
         let id = self.texture_file(device, queue, key, key, false);
         let streamed = self.textures.get_mut(id as usize).and_then(|t| t.as_mut()?.streamed.as_mut());
-        if let Some(s) = streamed.filter(|s| !s.whole) {
+        if let Some(s) = streamed.filter(|s| !s.whole || (s.top > 0 && !s.resting())) {
             s.whole = true;
             if s.top > 0 {
                 let mut streaming = std::mem::take(&mut self.streaming);
@@ -657,9 +657,10 @@ impl Resources {
     }
 
     /// Something in the world shows the maps of a set where a pixel is a `metres`th of what they span
-    /// (`streaming::level_read`).
-    pub fn ask(&mut self, set: u32, metres: f32, pixels: f32, seen: bool) {
-        for id in self.set_maps(set) {
+    /// (`streaming::level_read`). Its bumps go round `tiles` times in that.
+    pub fn ask(&mut self, set: u32, metres: f32, tiles: f32, pixels: f32, seen: bool) {
+        for (i, id) in self.set_maps(set).into_iter().enumerate() {
+            let metres = if i == 4 { metres / tiles } else { metres };
             if let Some(Some(t)) = self.textures.get_mut(id as usize)
                 && let Some(s) = &mut t.streamed
             {
@@ -941,7 +942,18 @@ impl Resources {
                     subsurface: a.subsurface,
                 },
                 levels: Vec::new(),
-                span: crate::streaming::span(&m.positions, &m.uvs, &m.indices),
+                // (Of a skinned part, as it stands: its own points may be in any unit.)
+                span: if skinned {
+                    let stands = |v: &Vertex, s: &SkinVertex| {
+                        assets::skin_point(&rest_skin, Vec3::from_array(v.pos), s.joints, s.weights).to_array()
+                    };
+                    let from = base_vertex as usize;
+                    let stands: Vec<_> =
+                        verts[from..].iter().zip(&skin_verts[from..]).map(|(v, s)| stands(v, s)).collect();
+                    crate::streaming::span(&stands, &m.uvs, &m.indices)
+                } else {
+                    crate::streaming::span(&m.positions, &m.uvs, &m.indices)
+                },
             });
         }
         // Levels of detail, for models from files: a mesh the game builds may change every frame,
@@ -1334,8 +1346,8 @@ impl crate::streaming::Shelf for Shelves<'_> {
 
     fn failed(&mut self, id: u32, why: anyhow::Error) {
         if let Some((_, s)) = self.one(id) {
-            s.stuck = true;
-            log::warn!("a picture stays coarse, as it couldn't be read again: {why:#}");
+            s.rest();
+            log::warn!("a picture stays coarse for now, as it couldn't be read again: {why:#}");
         }
     }
 }

@@ -12,6 +12,22 @@ use velay_render::{Renderer, View};
 const W: u32 = 320;
 const H: u32 = 200;
 
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+fn target(gpu: &velay_render::Gpu) -> wgpu::TextureView {
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    target.create_view(&Default::default())
+}
+
 /// A folder of `n` pictures, each `side` a side with detail at every size.
 fn pictures(name: &str, n: u32, side: u32) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("velay-streaming-{name}-{}", std::process::id()));
@@ -126,26 +142,15 @@ fn finer_levels_come_in_while_the_game_goes_on() {
     let w = world(json!({"texture_memory_mb": 64}), row());
     let far = View::look_at(Vec3::new(0.0, 0.6, 40.0), Vec3::ZERO, 60.0);
     let near = View::look_at(Vec3::new(0.4, 0.6, -1.0), Vec3::new(0.2, 0.0, -9.0), 60.0);
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let target = target.create_view(&Default::default());
-    r.render(&gpu, &w, &far, &target, format, W, H);
+    let target = target(&gpu);
+    r.render(&gpu, &w, &far, &target, FORMAT, W, H);
     let little = r.stats.textures_mb;
-    r.render(&gpu, &w, &near, &target, format, W, H);
+    r.render(&gpu, &w, &near, &target, FORMAT, W, H);
     assert!(r.stats.textures_waiting > 0 && !r.stats.settled && !r.stats.unchanged);
     let mut frames = 0;
     while r.stats.textures_waiting > 0 {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        r.render(&gpu, &w, &near, &target, format, W, H);
+        r.render(&gpu, &w, &near, &target, FORMAT, W, H);
         frames += 1;
         assert!(frames < 4000, "{} still waiting", r.stats.textures_waiting);
     }
@@ -199,5 +204,73 @@ fn a_models_own_pictures_are_held_in_part_too() {
     }
     assert!(held[0] < 0.1 && held[1] > 1.0, "{held:?} of {}", whole.stats.textures_mb);
     assert_eq!(whole.asset_errors(), Vec::<String>::new());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Colours picked out of a strip of them by coordinates that don't move across a face, and bumps finer and
+/// coarser than the picture they go with.
+#[test]
+fn colours_from_a_strip_and_bumps_of_another_size_are_the_same() {
+    let Some(gpu) = gpu() else { return };
+    let dir = pictures("strip", 2, 512);
+    RgbaImage::from_fn(1024, 1, |x, _| if x % 2 == 0 { Rgba([230, 30, 20, 255]) } else { Rgba([20, 40, 230, 255]) })
+        .save(dir.join("strip.png"))
+        .unwrap();
+    let u = 301.5 / 1024.0;
+    let flat = json!({"op": "spawn", "components": {"Transform": {"translation": [-1.2, 0, 0]},
+        "MeshRenderer": {"material": {"texture": "strip.png"}},
+        "Geometry": {"positions": [[-0.8, -0.8, 0], [0.8, -0.8, 0], [0.8, 0.8, 0], [-0.8, 0.8, 0]],
+            "normals": [[0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1]],
+            "uvs": [[u, 0.5], [u, 0.5], [u, 0.5], [u, 0.5]], "indices": [0, 1, 2, 0, 2, 3]}}});
+    let mut things = vec![flat];
+    for (k, tiles) in [(0, 0.2), (1, 4.0)] {
+        let relief = json!({"relief": {"map": "1.png", "tiles": tiles, "bump": 1.0}});
+        things.push(thing(
+            k,
+            [0.6 + k as f32 * 1.4, 0.0, 0.0],
+            json!({"shape": "cube", "size": [1.2, 1.2, 0.2]}),
+            relief,
+        ));
+    }
+    let (all, some) = (world(json!({}), things.clone()), world(json!({"texture_memory_mb": 64}), things));
+    for z in [30.0, 9.0, 3.0] {
+        let view = View::look_at(Vec3::new(0.0, 0.0, z), Vec3::ZERO, 50.0);
+        let a = renderer(&gpu, &dir).capture(&gpu, &all, &view, W, H).unwrap();
+        let b = renderer(&gpu, &dir).capture(&gpu, &some, &view, W, H).unwrap();
+        assert!(furthest(&a, &b) <= 2, "{} levels off {z} m away", furthest(&a, &b));
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A capture taken while finer levels are halfway in, and a picture the screen's UI shows too.
+#[test]
+fn a_capture_waits_for_what_is_halfway_in() {
+    let Some(gpu) = gpu() else { return };
+    let dir = pictures("halfway", 1, 2048);
+    let wall = |env| world(env, vec![thing(0, [0.0; 3], json!({"shape": "cube", "size": [4, 4, 0.1]}), Value::Null)]);
+    let (all, some) = (wall(json!({})), wall(json!({"texture_memory_mb": 64})));
+    let at = |z| View::look_at(Vec3::new(0.0, 0.0, z), Vec3::ZERO, 60.0);
+    let target = target(&gpu);
+    let whole = renderer(&gpu, &dir).capture(&gpu, &all, &at(1.0), W, H).unwrap();
+    let mut r = renderer(&gpu, &dir);
+    r.set_stream_in_background(true);
+    r.render(&gpu, &some, &at(60.0), &target, FORMAT, W, H);
+    // Some way in, a level is asked for, and then a finer one before it is there.
+    for wait in [0, 60, 400] {
+        r.render(&gpu, &some, &at(4.0), &target, FORMAT, W, H);
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+    }
+    assert!(furthest(&r.capture(&gpu, &some, &at(1.0), W, H).unwrap(), &whole) <= 2);
+    // Its file gone, what there is stays, and it is tried again later.
+    let mut r = renderer(&gpu, &dir);
+    r.set_watch_files(false);
+    r.capture(&gpu, &some, &at(60.0), W, H).unwrap();
+    let (file, away) = (dir.join("0.png"), dir.join("away.png"));
+    std::fs::rename(&file, &away).unwrap();
+    assert!(furthest(&r.capture(&gpu, &some, &at(1.0), W, H).unwrap(), &whole) > 8);
+    std::fs::rename(&away, &file).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(furthest(&r.capture(&gpu, &some, &at(1.0), W, H).unwrap(), &whole) <= 2);
+    r.set_watch_files(true);
     std::fs::remove_dir_all(dir).ok();
 }

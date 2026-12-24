@@ -6,8 +6,10 @@
 //! nothing that draws with it knows.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use image::RgbaImage;
+use web_time::Instant;
 
 use crate::assets::{self, ImageRecipe};
 
@@ -55,13 +57,24 @@ pub(crate) struct Streamed {
     pub whole: bool,
     /// Told apart from what else had, or will have, the same id.
     pub made: u64,
-    /// It couldn't be read again, so it stays as it is.
-    pub stuck: bool,
+    /// It couldn't be read again: when to try next, and how long that was from the last time.
+    rest: Option<(Instant, Duration)>,
 }
 
 impl Streamed {
     pub fn new(source: Source, linear: bool, levels: u32, top: u32, made: u64) -> Streamed {
-        Streamed { source, linear, levels, top, want: levels, seen: false, asked: 0, whole: false, made, stuck: false }
+        Streamed { source, linear, levels, top, want: levels, seen: false, asked: 0, whole: false, made, rest: None }
+    }
+
+    /// It couldn't be read: not tried again for a while, longer each time.
+    pub fn rest(&mut self) {
+        let long = self.rest.map_or(Duration::from_secs(1), |(_, long)| (long * 2).min(Duration::from_secs(60)));
+        self.rest = Some((Instant::now() + long, long));
+    }
+
+    /// Whether it isn't tried now.
+    pub fn resting(&self) -> bool {
+        self.rest.is_some_and(|(until, _)| Instant::now() < until)
     }
 }
 
@@ -275,12 +288,21 @@ impl Streaming {
     /// Brings and lets go of levels for what the frame asked; all of them `now`, or as they come.
     pub fn settle(&mut self, shelf: &mut dyn Shelf, now: bool) {
         let now = now || !self.in_background;
+        if self.arriving.is_some() && (now || !self.fresh.is_empty()) {
+            // What is about to be read follows on from what is held once this is in.
+            self.go_on(shelf, u64::MAX);
+        }
         let mut asked = Vec::new();
         let mut spare = Vec::new();
         self.held = 0;
         let (frame, budget) = (self.frame, self.budget);
         shelf.each(&mut |id, size, s| {
+            // (The screen's own is none of this, once it is whole.)
+            if s.whole && s.top == 0 {
+                return;
+            }
             self.held += bytes(size, s.top);
+            let resting = s.resting();
             let tail = tail(size);
             let used = s.asked == frame;
             let level = match budget {
@@ -290,8 +312,8 @@ impl Streaming {
                 Some(_) => tail,
             };
             // (Whole or out of reach: it takes what it takes.)
-            let tail = if s.whole || s.stuck { 0 } else { tail };
-            let level = if s.stuck { s.top } else { level };
+            let tail = if s.whole || resting { 0 } else { tail };
+            let level = if resting { s.top } else { level };
             asked.push(Asked { id, size, level, tail, seen: used && s.seen });
             spare.push((s.asked, s.top));
         });
@@ -358,11 +380,14 @@ impl Streaming {
             self.receive(shelf);
         }
         self.held = 0;
-        shelf.each(&mut |_, size, s| self.held += bytes(size, s.top));
+        shelf.each(&mut |_, size, s| {
+            self.held += if s.whole { 0 } else { bytes(size, s.top) };
+        });
     }
 
     /// Brings a picture whole, now.
     pub fn fetch(&mut self, shelf: &mut dyn Shelf, id: u32) {
+        self.go_on(shelf, u64::MAX);
         let Some((size, s)) = shelf.one(id) else { return };
         let (made, linear, to) = (s.made, s.linear, s.top);
         let read = match self.fresh.remove(&id) {
@@ -423,10 +448,6 @@ impl Streaming {
 
     /// Takes in levels that were read, sending `left` bytes at most now. Returns what is left of them.
     fn take(&mut self, shelf: &mut dyn Shelf, mut read: Read, left: u64) -> u64 {
-        // (One halfway there is seen in first.)
-        if self.arriving.is_some() {
-            self.go_on(shelf, u64::MAX);
-        }
         // Gone, or something else by now, or no longer lacking just these.
         let of = shelf.one(read.id).filter(|(_, s)| s.made == read.made && s.top == read.to);
         let Some((size, linear)) = of.map(|(size, s)| (size, s.linear)) else {
@@ -483,13 +504,14 @@ impl Streaming {
 const FEW: f32 = 0.02;
 
 /// How many metres of a mesh, in its own units, its texture coordinates take to go from 0 to 1, where they
-/// are stretched the most and along the way they are; 0 where they never move.
+/// are stretched the most and along the way they are: without end where they don't move at all, or only
+/// one way (a flat colour, or a strip of them, out of a picture whose coarser levels mix it with others).
 pub(crate) fn span(positions: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32]) -> f32 {
     use glam::{Vec2, Vec3};
     let mut found: Vec<(f32, f32)> = Vec::new();
     let mut all = 0.0;
     for t in indices.as_chunks::<3>().0 {
-        let at = t.map(|i| (positions.get(i as usize), uvs.get(i as usize)));
+        let at = t.map(|i| (positions.get(i as usize), uvs.get(i as usize).or(Some(&[0.0; 2]))));
         let [(Some(p0), Some(t0)), (Some(p1), Some(t1)), (Some(p2), Some(t2))] = at else { continue };
         let (a, b) = (Vec3::from(*p1) - Vec3::from(*p0), Vec3::from(*p2) - Vec3::from(*p0));
         let (u, v) = (Vec2::from(*t1) - Vec2::from(*t0), Vec2::from(*t2) - Vec2::from(*t0));
@@ -504,11 +526,9 @@ pub(crate) fn span(positions: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32]) ->
         let dv = (v - du * x) / y;
         let (e, f, g) = (du.length_squared(), du.dot(dv), dv.length_squared());
         let least = 0.5 * (e + g - ((e - g).powi(2) + 4.0 * f * f).sqrt());
-        // (All of it one texel, or a line of them: a flat colour, which any level has.)
-        if e + g > 1e-12 && least > (e + g) * 1e-6 {
-            found.push((1.0 / least.sqrt(), area));
-            all += area;
-        }
+        let still = e + g <= 1e-12 || least <= (e + g) * 1e-6;
+        found.push((if still { f32::INFINITY } else { 1.0 / least.sqrt() }, area));
+        all += area;
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut past = 0.0;
@@ -544,7 +564,8 @@ mod tests {
         let span = |uvs: &[[f32; 2]]| super::span(&quad, uvs, &[0, 1, 2, 0, 2, 3]);
         assert!((span(&uvs) - 3.0).abs() < 1e-4, "{}", span(&uvs));
         assert!((span(&uvs.map(|t| [t[0] * 4.0, t[1] * 4.0])) - 0.75).abs() < 1e-4);
-        assert_eq!(span(&[[0.5, 0.5]; 4]), 0.0);
+        assert_eq!(span(&[[0.5, 0.5]; 4]), f32::INFINITY);
+        assert_eq!(level_read((256, 1), f32::INFINITY, 3.0), 0);
     }
 
     #[test]

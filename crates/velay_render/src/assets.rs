@@ -138,7 +138,6 @@ fn read_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>> {
     velay_assets::read(&p).with_context(|| format!("cannot read {}", p.display()))
 }
 
-/// Loads a glTF from memory. `base` is where relative URIs resolve.
 /// A glTF file's document and its buffers.
 fn open_gltf(bytes: &[u8], base: Option<&Path>) -> Result<(gltf::Document, Vec<Vec<u8>>)> {
     let bytes = velay_assets::normalize_gltf(bytes);
@@ -190,6 +189,7 @@ pub(crate) fn load_gltf_image(path: &Path, recipe: ImageRecipe) -> Result<image:
     }
 }
 
+/// Loads a glTF from memory. `base` is where relative URIs resolve.
 pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<ModelData> {
     let (doc, buffers) = open_gltf(bytes, base)?;
     let get = |b: gltf::Buffer<'_>| buffers.get(b.index()).map(|v| v.as_slice());

@@ -1154,7 +1154,9 @@ pub struct Environment {
     /// picture held whole). Each is then held only as fine as its nearest pixel shows, so the picture on
     /// screen is the same while there is room. Finer levels are read from the files again as the camera
     /// comes near, away from the frame while a game runs; where the memory runs short, what is out of view
-    /// and what is largest is held coarser. For large worlds with many or large pictures.
+    /// and what is largest is held coarser. For large worlds with many or large pictures. What the UI
+    /// and sprites show is held whole and not counted. (A web page has nowhere else to read: there a
+    /// picture is read within the frame, one at a time.)
     #[serde(skip_serializing_if = "is_zero")]
     pub texture_memory_mb: f32,
     /// How far a distant model's surface may stray from its full shape, in pixels, before it is

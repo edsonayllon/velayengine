@@ -730,6 +730,11 @@ impl Still {
 /// The bindings of the frame that the air's light is worked out from.
 const AIR_BINDINGS: [u32; 14] = [0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 21, 22];
 
+/// How often a material's bumps repeat for each repeat of its own texture.
+fn tiles_of(surface: Option<&velay_core::Surface>) -> f32 {
+    surface.and_then(|f| f.relief.as_ref()).map_or(1.0, |r| r.tiles.max(1e-3))
+}
+
 /// How far off ground mist is walked to, in metres.
 const MIST_REACH: f32 = 160.0;
 
@@ -2264,6 +2269,8 @@ impl Renderer {
 
                 // Skinning: this entity's pose (or the rest pose) appended to the frame's joints.
                 let mut joint_base = 0u32;
+                // How much larger than at rest its pose draws any of it.
+                let mut stretch = 1.0f32;
                 let (llo, lhi) = match &model.skin {
                     None => model.bounds,
                     Some(skin) => {
@@ -2286,6 +2293,10 @@ impl Renderer {
                                     .length()
                                     .max(m.y_axis.truncate().length())
                                     .max(m.z_axis.truncate().length());
+                                if streams {
+                                    let own = [rest.x_axis, rest.y_axis, rest.z_axis].map(|a| a.truncate().length());
+                                    stretch = stretch.max(scale / own[0].max(own[1]).max(own[2]).max(1e-9));
+                                }
                                 blo = blo.min(pc - rad * scale);
                                 bhi = bhi.max(pc + rad * scale);
                             }
@@ -2411,14 +2422,14 @@ impl Renderer {
                         .max(world_m.z_axis.truncate().length());
                     let mut radius = (lhi - llo).length() * 0.5 * max_scale;
                     if streams {
-                        let (pixels, seen) = lod.finest(&world_m, llo, lhi);
+                        let (pixels, seen) = lod.finest(&world_m, llo, lhi, mirror_entity.is_some());
                         // (Where some of it is in view, what isn't may wait.)
                         if seen && !in_view {
                             (to_metre, to_own, in_view) = (0.0, 0.0, true);
                         }
                         if seen == in_view {
                             to_metre = to_metre.max(pixels);
-                            to_own = to_own.max(pixels * max_scale);
+                            to_own = to_own.max(pixels * max_scale * stretch);
                         }
                     }
                     // The wind goes with the instance, so every pass bends the plant alike and a still
@@ -2663,13 +2674,14 @@ impl Renderer {
                     }
                 }
                 if to_metre > 0.0 {
+                    let tiles = tiles_of(finer);
                     let (model, sides) = (res.model(model_id), finer.map_or(0.0, |f| f.triplanar));
                     let asked: Vec<(u32, f32)> = (model.parts[..model.full_parts].iter().enumerate())
                         .map(|(pi, p)| (s.part_sets.get(pi).copied().unwrap_or(p.material.set), p.span))
                         .collect();
                     for (set, span) in asked {
                         let (metres, pixels) = if sides > 0.0 { (sides, to_metre) } else { (span, to_own) };
-                        res.ask(set, metres, pixels, in_view);
+                        res.ask(set, metres, tiles, pixels, in_view);
                     }
                 }
             }
@@ -2820,11 +2832,11 @@ impl Renderer {
             let steps = off * (off / lod.near.max(1e-4) * 3e-7).clamp(0.0005, 0.01);
             let lift = steps.max(lod.unseen(center, radius) * 1.2).max(0.0005);
             if streams {
-                let (pixels, seen) = lod.finest(&l.place, llo, lhi);
-                let sides = finer.map_or(0.0, |f| f.triplanar);
+                let (pixels, seen) = lod.finest(&l.place, llo, lhi, mirror_entity.is_some());
+                let (sides, tiles) = (finer.map_or(0.0, |f| f.triplanar), tiles_of(finer));
                 let (metres, pixels) =
                     if sides > 0.0 { (sides, pixels) } else { (model.parts[0].span, pixels * scale) };
-                res.ask(set, metres, pixels, seen);
+                res.ask(set, metres, tiles, pixels, seen);
             }
             let up = l.place.y_axis.truncate().normalize_or(Vec3::Y);
             let mut world_m = Mat4::from_translation(up * lift) * l.place;
@@ -3113,7 +3125,8 @@ impl Renderer {
         let mut lod = LodView::new(view, (width, height), env.lod_pixels);
         if let Some(st) = &self.stereo {
             // Both eyes choose from the point between them, or they would see different surfaces.
-            lod.eye = st.cover.eye;
+            (lod.eye, lod.forward) = (st.cover.eye, st.cover.rotation * Vec3::NEG_Z);
+            (lod.corner, lod.pad) = (st.cover.tan_x.hypot(st.cover.tan_y).atan(), st.cover.pad);
         }
         self.scratch.stippled = passthrough;
         self.scratch.glassy = self.debug == DebugView::Lit && !passthrough;
@@ -3123,7 +3136,10 @@ impl Renderer {
         {
             glass.forget_targets();
         }
-        self.res.settle_textures(&gpu.device, &gpu.queue, self.capturing);
+        // (The second eye sees by what the first had brought.)
+        if self.stereo.as_ref().is_none_or(|st| !st.drawn) {
+            self.res.settle_textures(&gpu.device, &gpu.queue, self.capturing);
+        }
         let pictures_wait = self.res.streaming.waiting;
 
         // ----- camera, sun and cascades -----
