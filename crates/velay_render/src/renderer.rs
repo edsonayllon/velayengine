@@ -1738,7 +1738,12 @@ impl Renderer {
                 let picture = motion.resize(device, (w, h), out, HDR_FORMAT, DEPTH_FORMAT);
                 self.post.resize(device, &picture, out.0, out.1, wants.bloom, wants.painterly);
             }
-            _ => self.post.resize(device, &hdr_resolve, w, h, wants.bloom, wants.painterly),
+            (_, motion) => {
+                if let Some(m) = motion {
+                    m.release();
+                }
+                self.post.resize(device, &hdr_resolve, w, h, wants.bloom, wants.painterly);
+            }
         }
         let read = ra | wgpu::TextureUsages::TEXTURE_BINDING;
         let depth = tex("depth", DEPTH_FORMAT, samples, if wants.depth { read } else { tile });
@@ -4430,7 +4435,10 @@ impl Renderer {
         self.capturing = true;
         // One picture of frames laid over each other is drawn as many times as it takes.
         let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
-        let parts = if env.temporal.is_some() && self.debug == DebugView::Lit {
+        // (`render` lays none over what isn't the scene's: every part would be the same.)
+        let through = env.passthrough || crate::ui::has_backdrop(world);
+        let laid = env.temporal.is_some() && self.debug == DebugView::Lit && !through;
+        let parts = if laid {
             let drawn = |v: u32| ((v.max(1) as f32 * env.render_scale.clamp(0.25, 1.0)).round() as u32).max(1);
             Motion::frames_for((drawn(width), drawn(height)), (width, height))
         } else {

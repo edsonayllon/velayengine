@@ -32,9 +32,10 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> Out {
 }
 
 // Bright light is weighed down while pixels are averaged, or one glint outshouts its neighbours and
-// its edge stays jagged.
+// its edge stays jagged. (Light too bright to store comes as infinity, which divided by itself is
+// no number at all, and would stay in the history for good.)
 fn press(c: vec3f) -> vec3f {
-    let e = max(c, vec3f(0.0)) * p.lens.z;
+    let e = clamp(c, vec3f(0.0), vec3f(65000.0)) * p.lens.z;
     return e / (1.0 + max(e.r, max(e.g, e.b)));
 }
 

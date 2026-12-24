@@ -407,6 +407,12 @@ impl Motion {
         finished
     }
 
+    /// Lets go of the images, several the size of the picture: nothing asks for motion now.
+    pub fn release(&mut self) {
+        self.sized = None;
+        self.cut();
+    }
+
     /// Forgets the frames so far: the next stands alone.
     pub fn forget(&mut self) {
         self.fresh = true;

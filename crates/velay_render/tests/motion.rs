@@ -480,3 +480,33 @@ fn a_body_swapped_for_another_and_a_cut_out_laid_from_three_sides_keep_their_sha
     sheet(&[sharp.clone(), smeared.clone()], 2).save(out_dir().join("motion_slats.png")).unwrap();
     assert!(off(&sharp, &smeared) > 30.0);
 }
+
+#[test]
+fn light_too_bright_to_store_leaves_nothing_behind() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let (screen, v) = (Screen::new(&gpu), camera());
+    let mut w = fence(json!({"temporal": {}, "motion_blur": 0.5}));
+    let ball = w.find("ball").unwrap();
+    // Past what a half float holds, the ball's colour is stored as infinity.
+    let glow = |w: &mut World, e: f32| {
+        w.view_mut::<velay_core::MeshRenderer>().get_mut(ball).unwrap().material.emissive = [e, e, e]
+    };
+    let mut blazing = None;
+    for i in 0..20 {
+        at(&mut w, i as f64 / 60.0);
+        glow(&mut w, if i < 8 { 1e6 } else { 0.0 });
+        // (Always moving, so that the frames are held to one another as they are in play.)
+        w.view_mut::<Transform>().get_mut(ball).unwrap().translation.x = i as f32 * 0.01;
+        screen.draw(&mut r, &gpu, &w, &v);
+        if i == 7 {
+            blazing = Some(screen.read(&gpu));
+        }
+    }
+    let (blazing, after) = (blazing.unwrap(), screen.read(&gpu));
+    sheet(&[blazing.clone(), after.clone()], 2).save(out_dir().join("motion_blazing.png")).unwrap();
+    let middle = mean(&blazing, [155, 105, 170, 120]);
+    assert!(middle.iter().take(3).all(|c| *c > 250.0), "it shows white: {middle:?}");
+    let best = ideal(&mut Renderer::new(&gpu), &gpu, &w, &v);
+    assert!(off(&after, &best) < 60.0, "{}", off(&after, &best));
+}
