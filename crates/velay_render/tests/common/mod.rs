@@ -338,3 +338,53 @@ pub fn rounded_box_glb(half: f32, round: f32) -> Vec<u8> {
         "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [0.25, 0.32, 0.2, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.7}}],
     }))
 }
+
+/// A window's frames, read back.
+pub struct Screen(wgpu::Texture);
+
+impl Screen {
+    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Screen {
+        Screen(gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        }))
+    }
+
+    pub fn draw(&self, r: &mut velay_render::Renderer, gpu: &Gpu, w: &velay_core::World, v: &velay_render::View) {
+        r.render(gpu, w, v, &self.0.create_view(&Default::default()), self.0.format(), self.0.width(), self.0.height());
+    }
+
+    pub fn read(&self, gpu: &Gpu) -> image::RgbaImage {
+        let (w, h) = (self.0.width(), self.0.height());
+        let row = (w * 4).next_multiple_of(256);
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            self.0.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            self.0.size(),
+        );
+        gpu.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buf.slice(..).get_mapped_range().unwrap();
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            let i = (y * row + x * 4) as usize;
+            image::Rgba([data[i], data[i + 1], data[i + 2], data[i + 3]])
+        })
+    }
+}

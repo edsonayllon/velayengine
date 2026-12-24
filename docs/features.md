@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface and motion work of December 
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 103 |
-| **New** | Just added | 70 |
+| **New** | Just added | 75 |
 | Partly | Some of it works; the note says what doesn't | 31 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 126 |
+| Not yet | Not built | 121 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -36,7 +36,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Skylight Occlusion | Yes | From the probes, and close up from ambient occlusion |
 | Bent Normals | Not yet |  |
 | Spherical Harmonics (SH) Lighting | **New** | The light of a physical or photographed sky |
-| Image-Based Lighting (IBL) | Yes | Reflections of the sky, blurred by roughness |
+| Image-Based Lighting (IBL) | Yes | Reflections of the sky or of the room (`ReflectionProbe`), blurred by roughness |
 | HDRI Environment Lighting | **New** | `Environment.hdri` (.hdr files) |
 | Physical Sun & Sky | **New** | `Environment.atmosphere` |
 | Directional Light | Yes | `Light {kind: directional}` |
@@ -85,7 +85,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Ray-Traced AO (RTAO) | Yes |  |
 | Distance Field AO | Not yet |  |
 | Baked AO | Yes | The forge bakes it into a model's maps |
-| Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light |
+| Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light; in a `ReflectionProbe` room the open sky no longer shows at all |
 | Micro-Shadowing | Not yet |  |
 | Horizon-Based Occlusion | Not yet |  |
 
@@ -93,16 +93,16 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| Screen-Space Reflections (SSR) | Not yet |  |
-| Hi-Z SSR | Not yet |  |
-| Reflection Probes | Not yet | Surfaces reflect the sky, not the room |
-| Reflection Captures | Not yet |  |
-| Box-Projected / Parallax-Corrected Cubemaps | Not yet |  |
+| Screen-Space Reflections (SSR) | **New** | `Environment.screen_reflections` |
+| Hi-Z SSR | Not yet | Rays take even steps, then close in by halves |
+| Reflection Probes | **New** | `ReflectionProbe {size}`, then `reflection.bake` |
+| Reflection Captures | **New** | The same: `reflection.bake` looks around from the probe |
+| Box-Projected / Parallax-Corrected Cubemaps | **New** | Every `ReflectionProbe`, by its `size` |
 | Planar Reflections | Yes | `Reflection` |
 | Ray-Traced Reflections | Not yet |  |
-| Hybrid Reflections (SSR + RT Fallback) | Not yet |  |
+| Hybrid Reflections (SSR + RT Fallback) | Partly | Screen reflections fall back to the baked room, then the sky; no traced ones |
 | Stochastic SSR | Not yet |  |
-| Glossy Reflections | Partly | Of the sky and of `rect` lights |
+| Glossy Reflections | **New** | Of the sky, `rect` lights, baked rooms and what is on the screen |
 | Fresnel | Yes |  |
 | Specular Highlights | Yes |  |
 | Specular Anti-Aliasing | **New** | On any material with a `surface` |

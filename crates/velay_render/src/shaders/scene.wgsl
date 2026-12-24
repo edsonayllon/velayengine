@@ -30,6 +30,14 @@ struct Figure {
 
 const MAX_FIGURES: u32 = 8u;
 
+// A room as its polished surfaces mirror it (mirrors.rs).
+struct Mirror {
+    lo: vec4f, // the box's lowest corner, w metres it fades over past its sides
+    hi: vec4f, // its highest, w strength
+    at: vec4f, // where it was seen from, w its cube of `mirror_cubes`
+}
+const MAX_MIRRORS = 4u;
+
 struct Frame {
     view_proj: mat4x4f,
     inv_view_proj: mat4x4f,
@@ -68,6 +76,10 @@ struct Frame {
     sky_sh: array<vec4f, 9>, // its light on a surface facing each way (sky_image.rs)
     sun_cookie: vec4f, // x its layer of `light_masks` + 1 (0 = none), y metres a repeat, zw its drift
     lamp_vp: array<mat4x4f, LAMP_FACES>, // each lamp shadow map's view and projection
+    // x how many baked reflections there are, y the first instance of the planar mirror's own mesh
+    // and z how many it has
+    mirror_count: vec4u,
+    mirrors: array<Mirror, MAX_MIRRORS>, // smallest box first
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -92,6 +104,8 @@ struct Frame {
 @group(0) @binding(19) var area_tables: texture_2d_array<f32>;
 const ENV_LEVELS: f32 = 6.0;
 // Material maps (glTF conventions). The water pass binds only 0 and 1 (the mirrored view).
+@group(0) @binding(20) var mirror_cubes: texture_cube_array<f32>;
+
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
 @group(1) @binding(2) var normal_tex: texture_2d<f32>;   // tangent space, linear
@@ -256,6 +270,30 @@ fn ambient_light(n: vec3f) -> vec3f {
     let own = frame.ambient.rgb * mix(0.55, 1.0, up);
     return mix(own, hemi, mix_sky);
 }
+
+// <if mirrors>
+// The room's light that a surface at `p` mirrors from direction `r`, and in w how much of the sky's
+// is left: 0 in a box, 1 past where it has faded.
+fn room_light(p: vec3f, r: vec3f, rough: f32) -> vec4f {
+    var out = vec4f(0.0, 0.0, 0.0, 1.0);
+    for (var k = 0u; k < frame.mirror_count.x && out.w > 0.0; k++) {
+        let m = frame.mirrors[k];
+        let past = max(m.lo.xyz - p, p - m.hi.xyz);
+        let share = 1.0 - clamp(max(past.x, max(past.y, past.z)) / m.lo.w, 0.0, 1.0);
+        if (share <= 0.0) {
+            continue;
+        }
+        // Where the ray meets the box's walls, as seen from where the room was seen.
+        let from_p = clamp(p, m.lo.xyz, m.hi.xyz);
+        let way = select(r, vec3f(1e-5), abs(r) < vec3f(1e-5));
+        let walls = (select(m.lo.xyz, m.hi.xyz, way > vec3f(0.0)) - from_p) / way;
+        let d = from_p + way * min(walls.x, min(walls.y, walls.z)) - m.at.xyz;
+        let c = textureSampleLevel(mirror_cubes, env_sampler, d, i32(m.at.w), rough * (ENV_LEVELS - 1.0)).rgb;
+        out = vec4f(out.rgb + c * m.hi.w * share * out.w, out.w * (1.0 - share));
+    }
+    return out;
+}
+// </if mirrors>
 
 // <if probes>
 // The baked light a surface facing `n` receives, and in w how much of it to use: 1 in the box,
@@ -1029,8 +1067,22 @@ fn mode_of(inst: u32) -> f32 {
     // </unless surface>
 }
 
+// <if gather>
+// What a polished pixel would mirror, for glance.wgsl to look for on the screen.
+struct Gathered {
+    @location(0) way: vec4f,    // xyz the way it mirrors, w roughness
+    @location(1) weight: vec4f, // rgb how much of what is there reaches the eye
+    @location(2) env: vec4f,    // rgb what `fs_main` has it mirror
+}
+// </if gather>
+
 @fragment
+// <unless gather>
 fn fs_main(i: VsOut) -> @location(0) vec4f {
+// </unless gather>
+// <if gather>
+fn fs_main(i: VsOut) -> Gathered {
+// </if gather>
     // This shader is built in several variants (`scene_variant` in renderer.rs): a block between
     // `<if name>` marks is left out of a variant that has no use for it, and one between
     // `<unless name>` marks stands in for it there. Code that is there but never run still costs
@@ -1342,7 +1394,12 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     // </if debug>
     // Unlit (1) and panels (3) show their colour as it is.
     if ((mode_of(i.inst) > 0.5 && mode_of(i.inst) < 1.5) || mode_of(i.inst) > 2.5) {
+        // <if gather>
+        return Gathered(vec4f(0.0), vec4f(0.0), vec4f(0.0));
+        // </if gather>
+        // <unless gather>
         return finish(vec4f(base + emissive, 1.0));
+        // </unless gather>
     }
     // Painted (Material::painted): the sun lights it in three flat tones, lit, halftone and
     // shade, with crisp edges; its shadow is the shade tone. Light and shade fall as shapes.
@@ -1461,6 +1518,40 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         spec_amb *= mix(1.0, seen, baked.w);
     }
     // </if probes>
+    // <if mirrors>
+    let room = room_light(i.world_pos, r, rough);
+    spec_amb = room.rgb * own_share + spec_amb * room.w;
+    // </if mirrors>
+    // <if gather>
+    var g = Gathered(vec4f(r, rough), vec4f(fr * occlusion * traced.y, 1.0), vec4f(spec_amb, 1.0));
+    // <if surface>
+    g.weight = vec4f(fr * made.keep * mix(occlusion, 1.0, under_cover * 0.7) * traced.y, 1.0);
+    if (made.coat > 0.5) {
+        // Under varnish, the varnish's own reflection is the sharp one.
+        let cv = max(dot(made.coat_n, v), 1e-4);
+        let coat_way = reflect(-v, made.coat_n);
+        let f = (0.04 + 0.96 * pow(1.0 - cv, 5.0)) * made.coat;
+        g.way = vec4f(coat_way, made.coat_rough);
+        g.weight = vec4f(vec3f(f * mix(occlusion, 1.0, under_cover * 0.7) * traced.y), 1.0);
+        var behind = textureSampleLevel(env_cube, env_sampler, coat_way, made.coat_rough * (ENV_LEVELS - 1.0)).rgb;
+        behind = mix(behind, hemi, made.coat_rough * made.coat_rough * (1.0 - frame.ambient.w)) * amb;
+        // <if mirrors>
+        let coat_sees = room_light(i.world_pos, coat_way, made.coat_rough);
+        behind = coat_sees.rgb * own_share + behind * coat_sees.w;
+        // </if mirrors>
+        g.env = vec4f(behind, 1.0);
+    }
+    // </if surface>
+    // The mesh of a planar mirror has a reflection of its own laid over it.
+    if (i.inst - frame.mirror_count.y < frame.mirror_count.z) {
+        g.weight = vec4f(0.0);
+    }
+    if (frame.ground.w > 0.0) {
+        g.weight = vec4f(g.weight.rgb * exp(-frame.ground.w * fog_to(i.world_pos)), 1.0);
+    }
+    return g;
+    // </if gather>
+    // <unless gather>
     // <unless surface>
     color += (base * (1.0 - metallic) * diffuse_amb * (1.0 - fr) + spec_amb * fr) * occlusion * traced.y;
     // </unless surface>
@@ -1482,8 +1573,14 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
     if (made.coat > 0.0) {
         let cnv = max(dot(made.coat_n, v), 1e-4);
         let f = (0.04 + 0.96 * pow(1.0 - cnv, 5.0)) * made.coat;
-        let shine = textureSampleLevel(env_cube, env_sampler, reflect(-v, made.coat_n), made.coat_rough * (ENV_LEVELS - 1.0)).rgb;
-        around = around * (1.0 - f) + mix(shine, hemi, made.coat_rough * made.coat_rough * (1.0 - frame.ambient.w)) * amb * f;
+        let coat_r = reflect(-v, made.coat_n);
+        let sky_shine = textureSampleLevel(env_cube, env_sampler, coat_r, made.coat_rough * (ENV_LEVELS - 1.0)).rgb;
+        var shine = mix(sky_shine, hemi, made.coat_rough * made.coat_rough * (1.0 - frame.ambient.w)) * amb;
+        // <if mirrors>
+        let coat_room = room_light(i.world_pos, coat_r, made.coat_rough);
+        shine = coat_room.rgb * own_share + shine * coat_room.w;
+        // </if mirrors>
+        around = around * (1.0 - f) + shine * f;
     }
     color += around * open;
     // </if surface>
@@ -1499,6 +1596,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4f {
         color = mix(frame.fog_color.rgb, color, exp(-fog * fog_to(i.world_pos)));
     }
     return finish(vec4f(color, 1.0));
+    // </unless gather>
 }
 
 // ----- sky -----
