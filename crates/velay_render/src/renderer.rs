@@ -1013,6 +1013,10 @@ pub struct Renderer {
     dof: Option<crate::dof::Dof>,
     /// How things move across the picture, and what is made of it: made when a world first asks.
     motion: Option<Motion>,
+    /// Drawn for a headset's eyes, whichever way they are drawn.
+    headset: bool,
+    /// Which part of a captured picture is being drawn (`Environment::temporal`).
+    part: u32,
     particles: Option<crate::particles::Particles>,
     /// The ray-traced scene, on devices with ray queries.
     rt: Option<SceneTlas>,
@@ -1462,6 +1466,8 @@ impl Renderer {
             shafts: None,
             dof: None,
             motion: None,
+            headset: false,
+            part: 0,
             particles: None,
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
             trace: ray_tracing.then(|| TracePass::new(device)),
@@ -2456,7 +2462,7 @@ impl Renderer {
         let backdrop = self.debug == DebugView::Lit && crate::ui::has_backdrop(world);
         let passthrough = (env.passthrough || backdrop) && self.debug == DebugView::Lit;
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
-        let asked = if self.debug == DebugView::Lit && !passthrough && self.stereo.is_none() {
+        let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {
             Asked { keep: env.temporal.map(|t| t.keep), blur: env.motion_blur.max(0.0) }
         } else {
             Asked::default()
@@ -3276,7 +3282,7 @@ impl Renderer {
         let still = match &mut self.motion {
             Some(m) if asked.keep.is_some() => {
                 self.still.kept = false;
-                let done = m.settle(same_scene && particle_count == 0 && mist.is_none());
+                let done = m.settle(same_scene && particle_count == 0 && !mist_moves);
                 if done && keepable { StillStep::Reuse } else { StillStep::Draw }
             }
             _ => still,
@@ -3967,9 +3973,18 @@ impl Renderer {
         if let Some(motion) = &mut self.motion {
             if !asked.any() {
                 motion.forget();
-            } else if !(reuse && asked.keep.is_some()) {
-                let entities = s.instances.iter().map(|i| i.figure[3].to_bits());
-                motion.follow(entities, view.eye, fwd, film_clock);
+            } else if reuse && asked.keep.is_some() {
+                motion.rest(film_clock);
+            } else {
+                let entities: Vec<u32> = s.instances.iter().map(|i| i.figure[3].to_bits()).collect();
+                let mut bent_by = vec![0; s.instances.len()];
+                for b in &s.buckets {
+                    for &i in &b.items {
+                        if b.skinned || (s.instances[i as usize].params[2] < 0.0 && !b.panel) {
+                            bent_by[i as usize] = b.model + 1;
+                        }
+                    }
+                }
                 let frame = crate::motion::Frame {
                     jittered: view_proj,
                     view_proj: plain_view_proj,
@@ -3981,10 +3996,10 @@ impl Renderer {
                     exposure,
                     color: &targets.hdr_resolve,
                     buffers: [&self.instance_buf.buf, &self.index_buf.buf, &self.joint_buf.buf, &res.morph_buf],
-                    used: [
-                        std::mem::size_of_val(s.instances.as_slice()) as u64,
-                        std::mem::size_of_val(s.joints.as_slice()) as u64,
-                    ],
+                    bytes: [bytemuck::cast_slice(&s.instances), bytemuck::cast_slice(&s.joints)],
+                    entities: &entities,
+                    bent_by: &bent_by,
+                    tick: self.capturing.then(|| world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt)),
                 };
                 motion.run(device, &gpu.queue, &mut enc, asked, &frame, nudge, &self.timer, |pass, pipes| {
                     let (mut bound, mut maps) = (usize::MAX, u32::MAX);
@@ -4026,7 +4041,8 @@ impl Renderer {
                 let clock = crate::film::FilmClock {
                     elapsed: film_clock,
                     capture: self.capturing,
-                    headset: self.stereo.is_some(),
+                    headset: self.headset,
+                    later_part: self.part > 0,
                     second_eye,
                     camera: view.exposure,
                 };
@@ -4092,7 +4108,7 @@ impl Renderer {
             gpu,
             &mut self.res,
             world,
-            view_proj,
+            plain_view_proj,
             &mut enc,
             target,
             format,
@@ -4420,18 +4436,32 @@ impl Renderer {
         } else {
             1
         };
+        let mut first = None;
         for i in 0..parts {
             if let Some(m) = &mut self.motion {
                 m.set_sub((parts > 1).then_some((i, parts)));
             }
+            self.part = i;
             self.render(gpu, world, view, &view_tex, format, width, height);
+            if parts > 1 && i == 0 {
+                // A player's frame is one part. The first has all of it, its shadow maps too.
+                self.finish_timing(device);
+                first = Some((self.stats, self.timer.latest().cloned()));
+            }
         }
         if let Some(m) = &mut self.motion {
             m.set_sub(None);
         }
+        self.part = 0;
         self.capturing = false;
         let image = readback(gpu, &tex, width, height);
-        self.finish_timing(device);
+        match first {
+            Some((stats, times)) => {
+                self.stats = stats;
+                self.timer.restore(times);
+            }
+            None => self.finish_timing(device),
+        }
         image
     }
 
@@ -4482,6 +4512,32 @@ impl Renderer {
         self.stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
     }
 
+    /// [`Renderer::render`] for one eye of a headset whose compositor asks for them apart: without
+    /// what sickens there, or would compare one eye with the other.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_eye(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        view: &View,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        self.headset = true;
+        self.render(gpu, world, view, target, format, width, height);
+        self.headset = false;
+    }
+
+    /// The next frame follows none drawn so far: it is of another world, or another shot. Without
+    /// this, what differs between the two is taken for motion (`Environment::motion_blur`).
+    pub fn cut(&mut self) {
+        if let Some(m) = &mut self.motion {
+            m.cut();
+        }
+    }
+
     /// Draws both eyes of a headset frame. The shadow maps and world-space panels are drawn once
     /// and shared: the cascades are fitted to cover both eyes, so the eyes also agree on where
     /// shadow edges fall. Eyes that aren't parallel fall back to two independent renders.
@@ -4499,6 +4555,7 @@ impl Renderer {
         height: u32,
     ) {
         let aspect = width.max(1) as f32 / height.max(1) as f32;
+        self.headset = true;
         self.stereo = shadow::Cover::both(views[0], views[1], aspect).map(|cover| StereoFrame {
             cover,
             cascades: None,
@@ -4507,7 +4564,7 @@ impl Renderer {
         self.render(gpu, world, views[0], targets[0], format, width, height);
         let first = self.stats;
         self.render(gpu, world, views[1], targets[1], format, width, height);
-        self.stereo = None;
+        (self.stereo, self.headset) = (None, false);
         let s = &mut self.stats;
         s.draw_calls += first.draw_calls;
         s.instances += first.instances;

@@ -4,7 +4,8 @@
 struct Params {
     size: vec4f,   // xy the scene's size in pixels, zw the finished picture's
     // xy how far this frame is nudged, in the scene's pixels (y down), z 1 once nothing moves (then
-    // frames are averaged as they are), w how many frames count at most
+    // frames are averaged as they are) and a half where nothing has since the last frame, whatever
+    // the motion says (it is the last tick's), w how many frames count at most
     jitter: vec4f,
     lens: vec4f,   // x near, y far (near below 0: no perspective), z exposure, w 1 to begin afresh
     // x the blur's length as a share of the motion, y its longest reach in the picture's pixels,
@@ -115,13 +116,13 @@ fn fs_resolve(i: Out) -> @location(0) vec4f {
     let now = sum.rgb / max(sum.w, 1e-6);
     let first = soft.rgb / soft.w;
     var been = i.uv;
-    if (p.jitter.z < 0.5) {
+    if (p.jitter.z < 0.25) {
         been -= textureLoad(motion, source, 0).xy;
     }
     if (p.lens.w > 0.5 || any(been < vec2f(0.0)) || any(been > vec2f(1.0))) {
         return vec4f(release(first), min(best, 1.0) * 0.5);
     }
-    if (p.jitter.z > 0.5) {
+    if (p.jitter.z > 0.75) {
         // Nothing moves: the plain average, to the texel.
         let old = textureLoad(other, vec2i(i.clip.xy), 0);
         let n = min(old.a, p.jitter.w);

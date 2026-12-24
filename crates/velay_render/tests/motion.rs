@@ -279,3 +279,204 @@ fn a_bending_limb_blurs_where_it_moves() {
     let (tip, foot) = (off(&part(&sharp, 45), &part(&smeared, 45)), off(&part(&sharp, 130), &part(&smeared, 130)));
     assert!(tip > 50.0 && foot < tip * 0.05, "tip {tip}, foot {foot}");
 }
+
+#[test]
+fn a_tick_drawn_twice_is_blurred_twice_and_a_standing_clock_blurs_nothing() {
+    let Some(gpu) = gpu() else { return };
+    for env in [json!({"motion_blur": 1.0}), json!({"motion_blur": 1.0, "temporal": {}})] {
+        let mut r = Renderer::new(&gpu);
+        let (screen, v) = (Screen::new(&gpu), camera());
+        let mut w = fence(env.clone());
+        let ball = w.find("ball").unwrap();
+        let place = |i: &RgbaImage| image::imageops::crop_imm(i, 110, 70, 130, 90).to_image();
+        let mut seen = Vec::new();
+        // A display twice as fast as the world's ticks.
+        for frame in 0..12 {
+            let tick = frame / 2;
+            at(&mut w, 1.0 + tick as f64 / 60.0);
+            w.view_mut::<Transform>().get_mut(ball).unwrap().translation.x = tick as f32 * 0.12 - 0.5;
+            screen.draw(&mut r, &gpu, &w, &v);
+            seen.push(place(&screen.read(&gpu)));
+        }
+        let (once, twice) = (&seen[10], &seen[11]);
+        environment(&w, |e| e.motion_blur = 0.0);
+        screen.draw(&mut r, &gpu, &w, &v);
+        let sharp = place(&screen.read(&gpu));
+        assert!(off(once, &sharp) > 15.0, "{env}: {}", off(once, &sharp));
+        // (Frames laid over each other shimmer a little within a pixel, whatever moves.)
+        let share = if env.get("temporal").is_some() { 0.5 } else { 0.1 };
+        assert!(off(once, twice) < off(once, &sharp) * share, "{env}: {} {}", off(once, twice), off(once, &sharp));
+        // Moved by hand while the clock stands: in no time, so without a smear, then and after.
+        let edited = |blur: f32| {
+            let mut r = Renderer::new(&gpu);
+            let mut w = fence(env.clone());
+            environment(&w, |e| e.motion_blur = blur);
+            at(&mut w, 1.0);
+            for i in 0..6 {
+                if i == 3 {
+                    w.view_mut::<Transform>().get_mut(ball).unwrap().translation.x = -0.4;
+                }
+                screen.draw(&mut r, &gpu, &w, &v);
+            }
+            place(&screen.read(&gpu))
+        };
+        let (smeared, plain) = (edited(1.0), edited(0.0));
+        assert!(off(&smeared, &plain) < 0.05, "{env}: {}", off(&smeared, &plain));
+    }
+}
+
+#[test]
+fn captures_at_one_time_or_of_another_world_are_sharp() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = camera();
+    let aside = View { rotation: v.rotation * Quat::from_rotation_y(0.05), ..v };
+    let world = |blur: f32, seconds: f64| {
+        let mut w = fence(json!({"motion_blur": blur}));
+        at(&mut w, seconds);
+        w
+    };
+    let sharp = r.capture(&gpu, &world(0.0, 1.0), &aside, W, H).unwrap();
+    r.capture(&gpu, &world(1.0, 1.0), &v, W, H).unwrap();
+    assert!(off(&r.capture(&gpu, &world(1.0, 1.0), &aside, W, H).unwrap(), &sharp) < 1e-3, "two views of a moment");
+    r.capture(&gpu, &world(1.0, 1.0), &v, W, H).unwrap();
+    r.cut();
+    assert!(off(&r.capture(&gpu, &world(1.0, 1.02), &aside, W, H).unwrap(), &sharp) < 1e-3, "another world");
+    r.capture(&gpu, &world(1.0, 1.0), &v, W, H).unwrap();
+    assert!(off(&r.capture(&gpu, &world(1.0, 1.02), &aside, W, H).unwrap(), &sharp) > 30.0, "the next frame");
+}
+
+#[test]
+fn a_picture_at_rest_stays_smooth_when_something_moves_again() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let (screen, v) = (Screen::new(&gpu), camera());
+    let mut w = fence(json!({"temporal": {}, "mist": {"density": 0.0001, "drift": [0, 0]}}));
+    for i in 0..300 {
+        at(&mut w, i as f64 / 60.0);
+        // (A player at rest draws ten times a second.)
+        if !(60..=295).contains(&i) || i % 10 == 0 {
+            screen.draw(&mut r, &gpu, &w, &v);
+        }
+    }
+    assert!(r.stats.still, "it came to rest, still mist and all: {:?}", r.stats);
+    let bars = |i: &RgbaImage| image::imageops::crop_imm(i, 0, 40, 90, 70).to_image();
+    let rest = bars(&screen.read(&gpu));
+    at(&mut w, 5.0);
+    let ball = w.find("ball").unwrap();
+    w.view_mut::<Transform>().get_mut(ball).unwrap().translation.x = 0.1;
+    screen.draw(&mut r, &gpu, &w, &v);
+    assert!(!r.stats.still);
+    let after = bars(&screen.read(&gpu));
+    let mut fresh = Renderer::new(&gpu);
+    screen.draw(&mut fresh, &gpu, &w, &v);
+    let rough = bars(&screen.read(&gpu));
+    assert!(off(&after, &rest) < off(&rough, &rest) * 0.3, "{} {}", off(&after, &rest), off(&rough, &rest));
+}
+
+#[test]
+fn a_headsets_eyes_are_left_as_they_are() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    // Eyes that aren't parallel, which are drawn one after the other.
+    let eye = |x: f32, turn: f32| {
+        let v = camera();
+        View { eye: v.eye + Vec3::X * x, rotation: v.rotation * Quat::from_rotation_y(turn), ..v }
+    };
+    let (left, right) = (eye(-0.032, 0.06), eye(0.032, -0.06));
+    let mut take = |env: Value| {
+        let mut last = None;
+        for i in 0..2 {
+            let mut w = fence(env.clone());
+            at(&mut w, 1.0 + i as f64 / 60.0);
+            last = Some(r.capture_stereo(&gpu, &w, [&left, &right], W, H).unwrap());
+        }
+        last.unwrap()
+    };
+    assert!(take(json!({})) == take(json!({"temporal": {}, "motion_blur": 1.0, "edge_filter": false})));
+}
+
+#[test]
+fn sprites_stand_still_over_nudged_frames() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let (screen, v) = (Screen::new(&gpu), camera());
+    let mut w = world_of(json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": {"temporal": {}, "render_scale": 0.5, "bloom": 0.0, "sky_zenith": [0.2, 0.2, 0.2], "sky_horizon": [0.2, 0.2, 0.2], "ground": [0.2, 0.2, 0.2]}}},
+        {"op": "spawn", "name": "mark", "components": {"Transform": {"translation": [0, 1, 0]}, "Sprite": {"size": [1, 1], "tint": [1, 0.2, 0.1, 1]}}},
+    ]));
+    let mut seen = Vec::new();
+    for i in 0..5 {
+        at(&mut w, i as f64 / 60.0);
+        screen.draw(&mut r, &gpu, &w, &v);
+        seen.push(screen.read(&gpu));
+    }
+    assert!(off(&seen[4], &seen[0]) < 0.05, "{}", off(&seen[4], &seen[0]));
+    seen[4].save(out_dir().join("motion_sprite.png")).unwrap();
+    let mid = seen[4].get_pixel(W / 2, 95);
+    assert!(mid[0] as i32 > mid[2] as i32 + 50, "the sprite shows: {mid:?}");
+}
+
+#[test]
+fn a_capture_in_parts_adapts_its_exposure_once() {
+    let Some(gpu) = gpu() else { return };
+    let second = |temporal: Value| {
+        let mut r = Renderer::new(&gpu);
+        let mut last = 0.0;
+        for (i, sun) in [0.3, 6.0].into_iter().enumerate() {
+            let mut env = json!({"film": {"auto_exposure": {"speed": 1.0}}});
+            if !temporal.is_null() {
+                env["temporal"] = temporal.clone();
+            }
+            let mut w = fence(env);
+            let e = w.find("sun").unwrap();
+            w.view_mut::<velay_core::Light>().get_mut(e).unwrap().intensity = sun;
+            at(&mut w, 1.0 + i as f64 * 0.1);
+            last = mean(&r.capture(&gpu, &w, &camera(), W, H).unwrap(), [0, 0, W, H])[1];
+        }
+        last
+    };
+    let (plain, parts) = (second(Value::Null), second(json!({})));
+    assert!((plain - parts).abs() < 2.0, "{plain} {parts}");
+}
+
+#[test]
+fn a_body_swapped_for_another_and_a_cut_out_laid_from_three_sides_keep_their_shapes() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("motion_swap_project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("column.glb"), skinned_column_glb(0.0, [0.5, 0.5, 0.5, 1.0])).unwrap();
+    std::fs::write(dir.join("other.glb"), skinned_column_glb(40.0, [0.5, 0.5, 0.5, 1.0])).unwrap();
+    RgbaImage::from_fn(64, 64, |x, _| image::Rgba([200, 180, 90, if x % 32 < 16 { 255 } else { 0 }]))
+        .save(dir.join("slats.png"))
+        .unwrap();
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir);
+    let mut last = |blur: f32, looks: [Value; 2]| {
+        r.cut();
+        let mut img = None;
+        for (i, look) in looks.into_iter().enumerate() {
+            let mut w = world_of(json!([
+                {"op": "spawn", "name": "env", "components": {"Environment": {"bloom": 0.0, "motion_blur": blur}}},
+                {"op": "spawn", "name": "thing", "components": look},
+            ]));
+            at(&mut w, 1.0 + i as f64 / 60.0);
+            img = Some(r.capture(&gpu, &w, &camera(), W, H).unwrap());
+        }
+        img.unwrap()
+    };
+    let body = |file: &str| json!({"MeshRenderer": {"mesh": {"asset": file}}, "Pose": {"joints": bend_pose(0.0)}});
+    let swap = || [body("column.glb"), body("other.glb")];
+    let (a, b) = (last(1.0, swap()), last(0.0, swap()));
+    sheet(&[a.clone(), b.clone()], 2).save(out_dir().join("motion_swap.png")).unwrap();
+    assert!(off(&a, &b) < 0.05, "a new body has no motion yet: {}", off(&a, &b));
+    // A wall of slats slides behind its own gaps: the sky in them stays sharp and the slats smear.
+    let wall = |x: f32| {
+        json!({"Transform": {"translation": [x, 1, 0]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [3, 2, 0.05]},
+        "material": {"texture": "slats.png", "alpha_cutoff": 0.5, "surface": {"triplanar": 1.0}}}})
+    };
+    let slide = || [wall(0.0), wall(0.15)];
+    let (sharp, smeared) = (last(0.0, slide()), last(1.0, slide()));
+    sheet(&[sharp.clone(), smeared.clone()], 2).save(out_dir().join("motion_slats.png")).unwrap();
+    assert!(off(&sharp, &smeared) > 30.0);
+}

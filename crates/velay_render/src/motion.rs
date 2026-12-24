@@ -37,11 +37,26 @@ struct Params {
 /// The camera a frame was drawn from, kept for the next.
 #[derive(Clone, Copy)]
 struct Seen {
+    /// Without the nudge within a pixel.
     view_proj: Mat4,
     eye: Vec3,
     forward: Vec3,
     /// The world's clock, in seconds.
     at: f64,
+}
+
+/// A frame as the ones after it compare themselves with it.
+#[derive(Default)]
+struct Kept {
+    /// `None`: there is no such frame.
+    seen: Option<Seen>,
+    /// Its instances and bones.
+    buffers: [Option<wgpu::Buffer>; 2],
+    bytes: [Vec<u8>; 2],
+    /// Each entity's first instance, and how many followed it.
+    slots: FxHashMap<u32, (u32, u32)>,
+    /// What bends each instance ([`Frame::bent_by`]).
+    bent_by: Vec<u32>,
 }
 
 /// What a frame asks of its motion.
@@ -73,8 +88,15 @@ pub(crate) struct Frame<'a> {
     pub color: &'a wgpu::TextureView,
     /// The buffers the scene is drawn from: instances, draw list, bones and blend shapes.
     pub buffers: [&'a wgpu::Buffer; 4],
-    /// How many bytes of instances and of bones this frame has.
-    pub used: [u64; 2],
+    /// This frame's instances and bones, as those buffers hold them.
+    pub bytes: [&'a [u8]; 2],
+    /// Whose each instance is. An entity's follow one another.
+    pub entities: &'a [u32],
+    /// For an instance that bones or blend shapes bend, its model plus one; 0 for a rigid one.
+    pub bent_by: &'a [u32],
+    /// How long a tick of the world is, where this is a capture: one drawn some ticks after the
+    /// last is blurred by one tick's worth of what moved, as a player would see it.
+    pub tick: Option<f32>,
 }
 
 struct Sized {
@@ -107,15 +129,18 @@ pub(crate) struct Motion {
     uniform: wgpu::Buffer,
     params: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    /// The last frame's instances and bones, and where this frame's instances stood among them.
-    was: [Option<wgpu::Buffer>; 2],
+    /// The last frame, and the one that its motion was found from.
+    latest: Kept,
+    before: Kept,
+    /// Where this frame's instances stood in `before`.
     was_index: Option<wgpu::Buffer>,
     index: Vec<u32>,
-    /// Each entity's first instance in the last frame, and how many followed it.
-    slots: FxHashMap<u32, (u32, u32)>,
-    seen: Option<Seen>,
-    /// The seen camera and slots can be compared with this frame's.
+    /// `before` can be compared with this frame.
     follows: bool,
+    /// This frame is the last one over again, drawn between two ticks of the world.
+    again: bool,
+    /// How much of what moved since `before` is blurred: 0 where no time passed.
+    share: f32,
     /// The last frame shares nothing with this one: the history starts again.
     fresh: bool,
     /// Frames drawn since anything changed.
@@ -146,6 +171,14 @@ fn before(common: &str) -> String {
         .replace("fn ", "fn was_")
         .replace(" joints[", " was_joints[")
         .replace("(joints[", "(was_joints[")
+}
+
+/// How scene.wgsl reads the maps of a finer material, for its cut-outs to leave out the same pixels.
+fn laid() -> &'static str {
+    let scene = include_str!("shaders/scene.wgsl");
+    let from = scene.find("struct Laid {").expect("scene.wgsl lays maps");
+    let to = scene.find("// The relief's height").expect("scene.wgsl reads relief");
+    &scene[from..to]
 }
 
 fn texture(
@@ -188,7 +221,10 @@ impl Motion {
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             })
         };
-        let scene = module("motion", format!("{common}\n{}\n{}", before(common), include_str!("shaders/motion.wgsl")));
+        let scene = module(
+            "motion",
+            format!("{common}\n{}\n{}\n{}", before(common), laid(), include_str!("shaders/motion.wgsl")),
+        );
         let after = module("temporal", include_str!("shaders/temporal.wgsl").into());
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
         let buffer = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
@@ -200,7 +236,7 @@ impl Motion {
                 entry(0, v | f, buffer(wgpu::BufferBindingType::Uniform)),
                 entry(1, v | f, storage),
                 entry(2, v, storage),
-                entry(3, v, storage),
+                entry(3, v | f, storage),
                 entry(6, v, storage),
                 entry(7, v, storage),
                 entry(8, v, storage),
@@ -302,7 +338,8 @@ impl Motion {
             ],
             far: pipeline(
                 &scene,
-                &[Some(&scene_layout), Some(material)],
+                // (No material: a world of sky alone has none to bind.)
+                &[Some(&scene_layout)],
                 ("vs_far", "fs_far"),
                 0,
                 MOTION_FORMAT.into(),
@@ -322,12 +359,13 @@ impl Motion {
             }),
             scene_layout,
             layout,
-            was: [None, None],
+            latest: Kept::default(),
+            before: Kept::default(),
             was_index: None,
             index: Vec::new(),
-            slots: FxHashMap::default(),
-            seen: None,
             follows: false,
+            again: false,
+            share: 0.0,
             fresh: true,
             settled: 0,
             count: 0,
@@ -375,6 +413,19 @@ impl Motion {
         self.settled = 0;
     }
 
+    /// The next frame follows none: it is of another world, or another shot.
+    pub fn cut(&mut self) {
+        self.latest.seen = None;
+        self.forget();
+    }
+
+    /// The last frame's picture is shown again as it is, at `at` on the world's clock.
+    pub fn rest(&mut self, at: f64) {
+        if let Some(s) = &mut self.latest.seen {
+            s.at = at;
+        }
+    }
+
     /// The next frame drawn is part `sub` of a captured picture. (`None`: a frame of its own.)
     pub fn set_sub(&mut self, sub: Sub) {
         self.sub = sub;
@@ -382,11 +433,6 @@ impl Motion {
             self.forget();
             self.count = 0;
         }
-    }
-
-    /// Whether this is a part of a captured picture that more parts follow.
-    fn partial(&self) -> bool {
-        self.sub.is_some_and(|(i, n)| i + 1 < n)
     }
 
     /// How many frames a still picture takes to be finished, at this scale of the scene.
@@ -414,27 +460,58 @@ impl Motion {
         self.sub.is_none() && !self.fresh && self.settled > 2 + 2 * Motion::frames_for(s.size, s.out)
     }
 
-    /// Finds where each of this frame's instances stood in the last one. `entities`: whose each is.
-    /// An entity's instances follow one another, so one is found by its entity and place among them.
-    pub fn follow(&mut self, entities: impl Iterator<Item = u32>, eye: Vec3, forward: Vec3, at: f64) {
-        self.follows = self.seen.is_some_and(|s| {
+    /// Finds where each of this frame's instances stood in the last one, by its entity and its place
+    /// among that entity's.
+    fn follow(&mut self, f: &Frame) {
+        if self.sub.is_some_and(|(i, _)| i > 0) {
+            return; // the same picture as part 0
+        }
+        // A display faster than the world draws a tick more than once. Each time shows what moved in
+        // that tick; compared with one another, every other frame would have no motion at all.
+        self.again = self.latest.seen.is_some_and(|s| s.at == f.at && s.view_proj == f.view_proj)
+            && self.latest.bent_by == f.bent_by
+            && self.latest.bytes[0] == f.bytes[0]
+            && self.latest.bytes[1] == f.bytes[1];
+        if !self.again {
+            std::mem::swap(&mut self.before, &mut self.latest);
+        }
+        let last = self.before.seen.filter(|s| {
             // A cut to another view, or to another time, has nothing before it.
-            (0.0..=0.25).contains(&(at - s.at)) && s.eye.distance(eye) < 5.0 && s.forward.dot(forward) > 0.8
+            (0.0..=0.25).contains(&(f.at - s.at)) && s.eye.distance(f.eye) < 5.0 && s.forward.dot(f.forward) > 0.8
         });
-        if !self.follows && self.sub.is_none_or(|(i, _)| i == 0) {
-            self.fresh = true;
+        self.follows = last.is_some();
+        if !self.again {
+            self.fresh |= !self.follows;
+            // What changes while the world's clock stands (an edit, a view turned by hand) has
+            // moved for the frames laid over each other, but in no time there is to blur.
+            let passed = last.map_or(0.0, |s| f.at - s.at);
+            self.share = match f.tick {
+                _ if passed <= 0.0 => 0.0,
+                Some(tick) => (tick as f64 / passed).min(1.0) as f32,
+                None => 1.0,
+            };
         }
         self.index.clear();
         let mut slots: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
-        for (i, e) in entities.enumerate() {
-            let slot = slots.entry(e).or_insert((i as u32, 0));
+        for (i, (e, bent)) in f.entities.iter().zip(f.bent_by).enumerate() {
+            let slot = slots.entry(*e).or_insert((i as u32, 0));
             let k = slot.1;
             slot.1 += 1;
-            let old = self.slots.get(&e).filter(|s| self.follows && k < s.1).map(|s| s.0 + k);
+            let old = (self.before.slots.get(e).filter(|s| self.follows && k < s.1).map(|s| s.0 + k))
+                // Bones are read by the model's own numbering: another's would be anyone's.
+                .filter(|&o| self.before.bent_by[o as usize] == *bent);
             self.index.push(old.unwrap_or(NEW));
         }
-        if !self.partial() {
-            self.slots = slots;
+        if !self.again {
+            let k = &mut self.latest;
+            k.slots = slots;
+            k.bent_by.clear();
+            k.bent_by.extend_from_slice(f.bent_by);
+            for (kept, new) in k.bytes.iter_mut().zip(f.bytes) {
+                kept.clear();
+                kept.extend_from_slice(new);
+            }
+            k.seen = Some(Seen { view_proj: f.view_proj, eye: f.eye, forward: f.forward, at: f.at });
         }
     }
 
@@ -452,7 +529,8 @@ impl Motion {
         timer: &GpuTimer,
         draw: impl FnOnce(&mut wgpu::RenderPass<'_>, &[wgpu::RenderPipeline; 4]),
     ) {
-        let last = self.seen.filter(|_| self.follows).map_or(f.view_proj, |s| s.view_proj);
+        self.follow(f);
+        let last = self.before.seen.filter(|_| self.follows).map_or(f.view_proj, |s| s.view_proj);
         queue.write_buffer(
             &self.uniform,
             0,
@@ -486,8 +564,8 @@ impl Motion {
                 whole(2, list),
                 whole(3, joints),
                 whole(6, morphs),
-                whole(7, self.was[0].as_ref().unwrap_or(instances)),
-                whole(8, self.was[1].as_ref().unwrap_or(joints)),
+                whole(7, self.before.buffers[0].as_ref().unwrap_or(instances)),
+                whole(8, self.before.buffers[1].as_ref().unwrap_or(joints)),
                 whole(9, was_index),
             ];
             let entries: Vec<_> = bound
@@ -543,9 +621,9 @@ impl Motion {
             0,
             bytemuck::bytes_of(&Params {
                 size: [w, h, s.out.0 as f32, s.out.1 as f32],
-                jitter: [nudge.x, nudge.y, if still { 1.0 } else { 0.0 }, most],
+                jitter: [nudge.x, nudge.y, if still { 1.0 } else { self.again as u32 as f32 * 0.5 }, most],
                 lens: [f.near, f.far, f.exposure.max(1e-4), if self.fresh { 1.0 } else { 0.0 }],
-                blur: [asked.blur.clamp(0.0, 2.0), s.tile as f32 * s.out.1 as f32 / h, s.tile as f32, 0.0],
+                blur: [asked.blur.clamp(0.0, 2.0) * self.share, s.tile as f32 * s.out.1 as f32 / h, s.tile as f32, 0.0],
             }),
         );
         let pass = |enc: &mut wgpu::CommandEncoder,
@@ -605,21 +683,21 @@ impl Motion {
         }
         self.flip = 1 - self.flip;
         self.count = self.count.wrapping_add(1);
-        self.fresh = false;
-        // This frame becomes the last one, unless the same picture is drawn again.
-        if self.partial() {
+        // (With no history kept, the one there is goes stale.)
+        self.fresh = asked.keep.is_none();
+        if self.again || self.sub.is_some_and(|(i, _)| i > 0) {
             return;
         }
         for (k, buf) in [instances, joints].into_iter().enumerate() {
-            let used = f.used[k];
-            if self.was[k].as_ref().is_none_or(|b| b.size() < used) {
-                self.was[k] = Some(storage(["last instances", "last joints"][k], used));
+            let used = f.bytes[k].len() as u64;
+            let kept = &mut self.latest.buffers[k];
+            if kept.as_ref().is_none_or(|b| b.size() < used) {
+                *kept = Some(storage(["last instances", "last joints"][k], used));
             }
             if used > 0 {
-                enc.copy_buffer_to_buffer(buf, 0, self.was[k].as_ref().unwrap(), 0, used);
+                enc.copy_buffer_to_buffer(buf, 0, kept.as_ref().unwrap(), 0, used);
             }
         }
-        self.seen = Some(Seen { view_proj: f.view_proj, eye: f.eye, forward: f.forward, at: f.at });
     }
 }
 
@@ -633,6 +711,11 @@ mod tests {
         assert!(s.contains("fn was_skin_matrix") && s.contains("fn was_apply_morphs"));
         let own = s.replace("was_joints[", "").replace("s.joints.", "");
         assert!(!own.contains("joints["), "{s}");
+    }
+
+    #[test]
+    fn a_cut_out_finds_its_maps_as_the_scene_does() {
+        assert!(laid().contains("fn laid_read") && laid().contains("fn hash2") && !laid().contains("<if"));
     }
 
     #[test]

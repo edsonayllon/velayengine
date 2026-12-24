@@ -25,15 +25,19 @@ struct Moved {
     @location(1) was: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) inst: u32,
+    @location(4) at: vec3f,
+    @location(5) normal: vec3f,
 }
 
-fn moved(idx: u32, uv: vec2f, at: vec3f, before: vec3f) -> Moved {
+fn moved(idx: u32, uv: vec2f, at: vec3f, before: vec3f, normal: vec3f) -> Moved {
     var o: Moved;
     o.clip = motion.view_proj * vec4f(at, 1.0);
     o.now = (motion.now * vec4f(at, 1.0)).xyw;
     o.was = (motion.was * vec4f(before, 1.0)).xyw;
     o.uv = uv;
     o.inst = idx;
+    o.at = at;
+    o.normal = model_normal(instances[idx], normal);
     return o;
 }
 
@@ -41,11 +45,11 @@ fn moved(idx: u32, uv: vec2f, at: vec3f, before: vec3f) -> Moved {
 fn vs_motion(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid: u32) -> Moved {
     let idx = draw_indices[ii];
     let inst = instances[idx];
-    var p = v.pos;
+    var p = Morphed(v.pos, v.normal);
     if (inst.params.z < 0.0) {
-        p = apply_morphs(u32(-inst.params.z), vid, p, v.normal).pos;
+        p = apply_morphs(u32(-inst.params.z), vid, p.pos, p.normal);
     }
-    let at = model_point(inst, p);
+    let at = model_point(inst, p.pos);
     var before = at;
     let old = was_index[idx];
     if (old != NEW) {
@@ -56,21 +60,22 @@ fn vs_motion(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) v
         }
         before = model_point(was, q);
     }
-    return moved(idx, v.uv, at, before);
+    return moved(idx, v.uv, at, before, p.normal);
 }
 
 @vertex
 fn vs_motion_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid: u32) -> Moved {
     let idx = draw_indices[ii];
     let inst = instances[idx];
-    var p = v.pos;
+    var p = Morphed(v.pos, v.normal);
     var base = u32(inst.params.z);
     if (inst.params.z < 0.0) {
         let h = u32(-inst.params.z);
         base = u32(joints[h][0].x);
-        p = apply_morphs(h, vid, p, v.normal).pos;
+        p = apply_morphs(h, vid, p.pos, p.normal);
     }
-    let at = model_point(inst, (skin_matrix(s, base) * vec4f(p, 1.0)).xyz);
+    let bones = skin_matrix(s, base);
+    let at = model_point(inst, (bones * vec4f(p.pos, 1.0)).xyz);
     var before = at;
     let old = was_index[idx];
     if (old != NEW) {
@@ -84,7 +89,7 @@ fn vs_motion_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @buil
         }
         before = model_point(was, (was_skin_matrix(s, was_base) * vec4f(q, 1.0)).xyz);
     }
-    return moved(idx, v.uv, at, before);
+    return moved(idx, v.uv, at, before, (bones * vec4f(p.normal, 0.0)).xyz);
 }
 
 // The way from where it was to where it is, in shares of the picture (y down).
@@ -101,11 +106,31 @@ fn fs_motion(i: Moved) -> @location(0) vec4f {
     return shift(i.now, i.was);
 }
 
-// For surfaces that leave pixels out: the same ones are left out here (`fs_main` in scene.wgsl).
+// For surfaces that leave pixels out: the same ones are left out here (`fs_main` in scene.wgsl; only
+// the shift a deep relief gives its cut-outs is not followed).
 @fragment
 fn fs_motion_cut(i: Moved) -> @location(0) vec4f {
     let inst = instances[i.inst];
-    let a = inst.base_color.a * textureSample(base_tex, base_sampler, i.uv).a;
+    // As `fs_main` lays a finer material's maps (`Finer::place` in renderer.rs).
+    let s_at = u32(inst.params.y * 0.25);
+    let s1 = joints[select(0u, s_at + 1u, s_at > 0u)];
+    let sides = select(0.0, s1[3].z, s_at > 0u);
+    let spread = max(sides, 1e-6);
+    let w = pow(abs(normalize(i.normal)), vec3f(6.0));
+    var laid: Laid;
+    laid.uv = i.uv;
+    laid.dx = dpdx(i.uv);
+    laid.dy = dpdy(i.uv);
+    laid.p = i.at / spread;
+    laid.pdx = dpdx(i.at) / spread;
+    laid.pdy = dpdy(i.at) / spread;
+    laid.side = w / (w.x + w.y + w.z);
+    if (sides > 0.0) {
+        laid.how = 1u;
+    } else if (s_at > 0u && s1[3].w > 0.5) {
+        laid.how = 2u;
+    }
+    let a = inst.base_color.a * laid_read(base_tex, laid).a;
     let dither = fract(52.9829189 * fract(dot(floor(i.clip.xy), vec2f(0.06711056, 0.00583715))));
     if (a < inst.params.w || dither < inst.veins_shape.y) {
         discard;

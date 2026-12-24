@@ -1120,8 +1120,9 @@ pub struct Environment {
     /// Blurs what moves across the picture, and the whole of it as the camera turns, as a camera's
     /// open shutter does: the share of each frame the shutter is open for. 0 is off, 0.5 is what
     /// films use, 1 smears each frame into the next. Particles and splats blur only as the camera
-    /// moves. Left out in a headset, where it sickens. (A capture blurs what moved since a capture
-    /// from about the same place, up to a quarter of a second of the world's time before.)
+    /// moves. Left out in a headset, where it sickens. (`view.record` shows it, each picture
+    /// blurred by a tick's worth of what moved since the one before; a single capture stands alone,
+    /// and is sharp.)
     #[serde(skip_serializing_if = "is_nothing")]
     pub motion_blur: f32,
     /// The tone curve, colour table, adapting exposure, grain and lens ([`crate::Film`]).
