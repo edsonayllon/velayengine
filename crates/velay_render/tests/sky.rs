@@ -150,3 +150,43 @@ fn what_a_new_sky_costs() {
         eprintln!("{moved:.1} ms with a new sky, {:.1} ms without", r.stats.cpu_ms);
     }
 }
+
+#[test]
+fn a_missing_photograph_leaves_the_atmosphere_and_stays_named() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut take = |env: Value| {
+        let img = r.capture(&gpu, &plain(env, json!({"Light": {}})), &view(false), SIZE.0, SIZE.1).unwrap();
+        (img, r.asset_errors().join("\n"))
+    };
+    let (air, _) = take(json!({"atmosphere": {}}));
+    for _ in 0..3 {
+        let (img, errors) = take(json!({"atmosphere": {}, "hdri": {"asset": "gone.hdr"}}));
+        assert!(img == air && errors.contains("gone.hdr"), "{errors}");
+    }
+}
+
+#[test]
+fn a_photograph_dims_and_turns_as_one_made_so_does_and_comes_back_after_the_atmosphere() {
+    let Some(gpu) = gpu() else { return };
+    let dir = out_dir().join("sky_turn_project");
+    std::fs::create_dir_all(&dir).unwrap();
+    panorama(&dir);
+    let take = |r: &mut Renderer, env: Value| {
+        let env = plain(env, json!({"Light": {"intensity": 0.0}}));
+        r.capture(&gpu, &env, &view(false), SIZE.0, SIZE.1).unwrap()
+    };
+    let photo = |turn: f32, k: f32| json!({"hdri": {"asset": "sky.hdr", "turn_deg": turn, "intensity": k}, "ambient_intensity": 1.0});
+    let fresh = || {
+        let mut r = Renderer::new(&gpu);
+        r.set_asset_root(dir.clone());
+        r
+    };
+    let mut r = fresh();
+    let bright = take(&mut r, photo(0.0, 1.0));
+    let dim = take(&mut r, photo(120.0, 0.3));
+    assert!(mean(&dim, [0, 0, 60, 60])[2] < mean(&bright, [0, 0, 60, 60])[2] - 20.0);
+    assert!(dim == take(&mut fresh(), photo(120.0, 0.3)));
+    take(&mut r, json!({"atmosphere": {}}));
+    assert!(bright == take(&mut r, photo(0.0, 1.0)));
+}

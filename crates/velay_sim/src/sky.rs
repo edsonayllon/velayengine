@@ -27,7 +27,7 @@ pub fn time_of_day(world: &mut World) {
             .into_iter()
             .map(|e| {
                 let mut day = *days.get(e).unwrap();
-                day.hour = (day.hour + day.hours_per_second * dt).rem_euclid(24.0);
+                day.pass(dt);
                 (e, day, day.light(atmosphere.sun, air))
             })
             .collect()

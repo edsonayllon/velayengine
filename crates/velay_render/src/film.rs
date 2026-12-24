@@ -6,6 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use velay_core::{Film, ToneCurve};
+use web_time::{Duration, Instant};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The flares are worked out at this share of the frame's size.
@@ -62,6 +63,8 @@ pub(crate) struct FilmFx {
     metered: wgpu::TextureView,
     /// The world clock it was last metered at.
     metered_at: Option<f64>,
+    /// When that clock was last seen to move, by the wall's.
+    moved: Instant,
     flares: Option<([wgpu::TextureView; 4], (u32, u32))>,
     /// A texel of nothing, to bind where a frame has no flares.
     none: wgpu::TextureView,
@@ -77,6 +80,34 @@ pub(crate) struct FilmFrame {
     pub meters: bool,
     pub flares: bool,
     pub streaks: bool,
+    /// The flares' textures are other ones than the last frame's.
+    pub remade: bool,
+}
+
+/// A world whose clock has stood this long isn't between two ticks: it is paused, or being built.
+const STANDING: Duration = Duration::from_millis(250);
+
+/// How far a frame's exposure goes toward what the meter wants (0 not at all, 1 all the way),
+/// `passed` world seconds after the last one, in a world whose clock has stood for `stood`.
+fn adapt(passed: Option<f64>, capture: bool, stood: Duration, speed: f32) -> f32 {
+    match passed {
+        // Between two ticks of the world: as it was. One that stands still has no time to adapt
+        // in, so what changes in it (an edit, the camera) is exposed for at once.
+        Some(0.0) if !capture && stood < STANDING => 0.0,
+        Some(dt) if dt > 0.0 && dt < 2.0 => 1.0 - (-(dt as f32) * speed.max(0.0)).exp(),
+        _ => 1.0,
+    }
+}
+
+/// A tone curve as film.wgsl and splat.wgsl number them.
+pub(crate) fn tone_number(tone: ToneCurve) -> f32 {
+    match tone {
+        ToneCurve::Neutral => 0.0,
+        ToneCurve::Aces => 1.0,
+        ToneCurve::Agx => 2.0,
+        ToneCurve::Filmic => 3.0,
+        ToneCurve::Linear => 4.0,
+    }
 }
 
 fn target(device: &wgpu::Device, label: &str, w: u32, h: u32) -> wgpu::TextureView {
@@ -163,6 +194,7 @@ impl FilmFx {
             longer,
             metered: target(device, "exposure", 1, 1),
             metered_at: None,
+            moved: Instant::now(),
             flares: None,
             none,
             lut,
@@ -226,10 +258,12 @@ impl FilmFx {
         let (flare, streak) = (lens(film.flare.max(0.0)), lens(film.streak.max(0.0)));
         let flares = flare > 0.0 || streak > 0.0;
         let want = ((size.0 / FLARE_SHARE).max(1), (size.1 / FLARE_SHARE).max(1));
+        let mut remade = false;
         if flares && self.flares.as_ref().is_none_or(|f| f.1 != want) {
             let make = |label| target(device, label, want.0, want.1);
             self.flares = Some(([make("bright"), make("streak"), make("streaks"), make("flares")], want));
             self.full = None;
+            remade = true;
         } else if !flares && self.flares.take().is_some() {
             self.full = None;
         }
@@ -238,25 +272,17 @@ impl FilmFx {
         let mut go = 0.0;
         if let Some(a) = auto.filter(|_| meters) {
             let passed = self.metered_at.map(|t| clock.elapsed - t);
-            go = match passed {
-                // Between two ticks of the world: as it was.
-                Some(0.0) if !clock.capture => 0.0,
-                Some(dt) if dt > 0.0 && dt < 2.0 => 1.0 - (-(dt as f32) * a.speed.max(0.0)).exp(),
-                _ => 1.0,
-            };
+            if passed != Some(0.0) {
+                self.moved = Instant::now();
+            }
+            go = adapt(passed, clock.capture, self.moved.elapsed(), a.speed);
             self.metered_at = Some(clock.elapsed);
         } else if auto.is_none() {
             self.metered_at = None;
         }
         let auto_or = auto.unwrap_or_default();
         let mut u = FilmUniform {
-            tone: match film.tone {
-                ToneCurve::Neutral => 0.0,
-                ToneCurve::Aces => 1.0,
-                ToneCurve::Agx => 2.0,
-                ToneCurve::Filmic => 3.0,
-                ToneCurve::Linear => 4.0,
-            },
+            tone: tone_number(film.tone),
             lut_amount: if has_lut { film.lut_amount.clamp(0.0, 1.0) } else { 0.0 },
             lut_size: self.lut_file.as_ref().map_or(1.0, |l| l.size.max(1) as f32),
             grain: film.grain.clamp(0.0, 1.0),
@@ -280,7 +306,7 @@ impl FilmFx {
             let flares = self.flares.as_ref().map_or(&self.none, |f| &f.0[3]);
             self.full = Some(bind(device, &self.layout, &self.uniform, &self.metered, flares, &self.lut));
         }
-        FilmFrame { meters, flares, streaks: streak > 0.0 }
+        FilmFrame { meters, flares, streaks: streak > 0.0, remade }
     }
 }
 
@@ -344,6 +370,17 @@ pub(crate) fn parse_cube(text: &str) -> Result<(u32, Vec<[f32; 3]>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_eases_with_the_clock_and_keeps_up_with_a_world_that_stands_still() {
+        let (tick, long) = (Duration::from_millis(8), Duration::from_secs(3));
+        assert_eq!(adapt(None, false, tick, 2.0), 1.0, "the first frame");
+        assert_eq!(adapt(Some(0.0), false, tick, 2.0), 0.0, "between two ticks");
+        assert_eq!(adapt(Some(0.0), false, long, 2.0), 1.0, "a paused world that is edited");
+        assert_eq!(adapt(Some(0.0), true, tick, 2.0), 1.0, "a capture");
+        let eased = adapt(Some(1.0 / 60.0), false, tick, 2.0);
+        assert!(eased > 0.0 && eased < 0.1, "{eased}");
+    }
 
     #[test]
     fn a_cube_file_is_read_and_a_broken_one_says_why() {

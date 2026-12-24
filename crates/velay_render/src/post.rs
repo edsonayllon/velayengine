@@ -6,7 +6,8 @@ use rustc_hash::FxHashMap;
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MAX_BLOOM_LEVELS: u32 = 6;
 /// The passes of film.wgsl, which bind the film's own group as well.
-const FILM_PASSES: [&str; 5] = ["fs_meter", "fs_flare_from", "fs_streak", "fs_flare", "fs_composite_film"];
+const FILM_PASSES: [&str; 6] =
+    ["fs_meter", "fs_flare_from", "fs_streak", "fs_flare", "fs_composite_film", "fs_finish_film"];
 /// The tallest image the painterly filter runs on; a taller target gets the filtered image scaled
 /// up, with the brush marks and canvas added at full resolution (`fs_finish`). The filter's cost
 /// grows with its pixel count times its radius squared, so at a Retina window's full size it took
@@ -386,9 +387,8 @@ impl PostFx {
             self.ensure_film(device, queue);
             let size = self.sized.as_ref().map_or((1, 1), |s| s.size);
             let passes = self.film.as_mut().unwrap();
-            let fresh = passes.fx.full.is_none();
             let frame = passes.fx.prepare(device, queue, root, film, clock, size);
-            if fresh || passes.fx.flare_targets().is_none() || passes.reads.is_none() {
+            if frame.remade || !frame.flares {
                 let targets = passes.fx.flare_targets().cloned();
                 let reads = targets.map(|[bright, streak, streaks, _]| {
                     [(&bright, &bright), (&streak, &bright), (&bright, &streaks)]
@@ -528,7 +528,12 @@ impl PostFx {
             let blur_h = self.pipeline(device, "fs_blur_h", WORK_FORMAT, Mix::Replace);
             let blur_v = self.pipeline(device, "fs_blur_v", WORK_FORMAT, Mix::Replace);
             let kuwahara = self.pipeline(device, "fs_kuwahara", WORK_FORMAT, Mix::Replace);
-            let finish = self.pipeline(device, "fs_finish", format, Mix::Replace);
+            let finish = self.pipeline(
+                device,
+                if film.is_some() { "fs_finish_film" } else { "fs_finish" },
+                format,
+                Mix::Replace,
+            );
             let s = self.sized.as_ref().unwrap();
             let film_bg = film.as_ref().and(self.film.as_ref()).and_then(|f| f.fx.full.as_ref());
             let glow = if skip == 1 { s.composite_quarter.as_ref().unwrap_or(&s.composite) } else { &s.composite };
@@ -537,7 +542,7 @@ impl PostFx {
             fullscreen(enc, &s.tensor[1], &blur_h, &s.blur_h, None, false, "painterly");
             fullscreen(enc, &s.tensor[0], &blur_v, &s.blur_v, None, false, "painterly");
             fullscreen(enc, &s.filtered, &kuwahara, &s.kuwahara, None, false, "painterly");
-            fullscreen(enc, target, &finish, &s.finish, None, false, "painterly");
+            fullscreen(enc, target, &finish, &s.finish, film_bg, false, "painterly");
         } else {
             let over = p.over && p.passthrough;
             let composite = self.pipeline(device, composite, format, if over { Mix::Over } else { Mix::Replace });

@@ -193,3 +193,37 @@ fn a_cine_camera_sees_as_its_lens_and_settings_say() {
     let cam: Camera = serde_json::from_value(json!({})).unwrap();
     assert_eq!((cam.fov_y(), cam.exposure()), (cam.fov_y_deg, 1.0));
 }
+
+#[test]
+fn flares_follow_the_picture_when_its_size_changes() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let w = scene(json!({"flare": 1.0, "streak": 1.0}));
+    // The lamp elsewhere in a picture of another size, then the picture asked for.
+    let aside = View::look_at(Vec3::new(3.0, 1.3, 4.5), Vec3::new(3.5, 0.8, 0.0), 45.0);
+    r.capture(&gpu, &w, &aside, 200, 120).unwrap();
+    let after = shot(&mut r, &gpu, &w);
+    let fresh = shot(&mut Renderer::new(&gpu), &gpu, &w);
+    assert!(apart(&after, &fresh) < 0.01, "{}", apart(&after, &fresh));
+}
+
+#[test]
+fn a_painted_world_has_grain_too() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut take = |film: Value, h: u32| {
+        let w = scene(film);
+        for e in w.view_mut::<Environment>().values_mut() {
+            e.painterly = 0.5;
+        }
+        r.capture(&gpu, &w, &view(), h * 3 / 2, h).unwrap()
+    };
+    // At the painting's own size, and where it is smaller than the frame.
+    for h in [240, 960] {
+        let plain = take(json!({}), h);
+        for film in [json!({"grain": 0.6}), json!({"fringe": 0.03}), json!({"sharpen": 1.0})] {
+            let d = apart(&plain, &take(film.clone(), h));
+            assert!(d > 0.05, "{film} at {h}: {d}");
+        }
+    }
+}

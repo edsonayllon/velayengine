@@ -73,14 +73,15 @@ pub fn squash(world: &mut World) {
         let y = world_pose(&world.view::<Transform>(), &world.view::<Parent>(), from).translation.y;
         let [old_y, old_rise] = s.seen.unwrap_or([y, 0.0]);
         let mut rise = (y - old_y) / dt;
-        if rise.abs() > 60.0 {
-            // Put somewhere else, not moved there.
+        // Put somewhere else, not moved there: no speed, and no blow either.
+        let put = rise.abs() > 60.0;
+        if put {
             rise = 0.0;
         }
         s.seen = Some([y, rise]);
         // A sudden change of speed is a blow (gravity's own pull isn't): stopping a fall flattens
         // it, being thrown up stretches it.
-        let blow = rise - old_rise;
+        let blow = if put { 0.0 } else { rise - old_rise };
         let amount = s.amount.max(0.0);
         if blow > 1.0 {
             s.speed += blow.min(15.0) * amount * if old_rise < -0.5 { -1.0 } else { 0.7 };

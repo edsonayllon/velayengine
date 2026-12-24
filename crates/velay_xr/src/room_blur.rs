@@ -352,7 +352,7 @@ fn upload(layer: &mut Layer, gpu: &Gpu, rgba: &[u8]) -> anyhow::Result<()> {
     let texture = &layer.textures[i];
     let swapped;
     let bytes = if layer.format == wgpu::TextureFormat::Bgra8UnormSrgb {
-        swapped = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect::<Vec<u8>>();
+        swapped = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect::<Vec<u8>>();
         &swapped[..]
     } else {
         rgba

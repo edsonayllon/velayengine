@@ -95,6 +95,10 @@ pub struct TimeOfDay {
     pub hour: f32,
     /// How many hours pass in a second of play. 0 stands still; 0.02 is a day in 20 minutes.
     pub hours_per_second: f32,
+    /// What of the hour is too fine for `hour` to hold (written by the sim), so that a day as slow
+    /// as the real one still passes.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub carry: f32,
     /// Degrees north of the equator (negative south).
     pub latitude_deg: f32,
     /// The day of the year, 1 to 365: 172 midsummer in the north, 355 midwinter.
@@ -128,11 +132,27 @@ impl Component for TimeOfDay {
 
 impl Default for TimeOfDay {
     fn default() -> Self {
-        TimeOfDay { hour: 10.0, hours_per_second: 0.0, latitude_deg: 45.0, day: 172.0, north_deg: 0.0, moonlight: 0.3 }
+        TimeOfDay {
+            hour: 10.0,
+            hours_per_second: 0.0,
+            carry: 0.0,
+            latitude_deg: 45.0,
+            day: 172.0,
+            north_deg: 0.0,
+            moonlight: 0.3,
+        }
     }
 }
 
 impl TimeOfDay {
+    /// Moves the clock on by `dt` seconds of play.
+    pub fn pass(&mut self, dt: f32) {
+        let step = self.hours_per_second as f64 * dt as f64;
+        let now = (self.hour as f64 + self.carry as f64 + step).rem_euclid(24.0);
+        self.hour = now as f32;
+        self.carry = (now - self.hour as f64) as f32;
+    }
+
     /// The light at this hour, for a sun of strength `sun` above the air `air`.
     pub fn light(&self, sun: f32, air: &Air) -> Daylight {
         let to_sun = self.sun_dir();
@@ -392,6 +412,18 @@ mod tests {
         assert!(high.x > 0.8 && high.z > 0.6, "{high}");
         assert!(low.x > 2.0 * low.z && low.x < high.x, "{low}");
         assert_eq!(air.sunlight(sun(-1.0)), Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_day_as_slow_as_the_real_one_passes_at_its_own_speed() {
+        for (from, speed) in [(17.0, 1.0 / 3600.0), (23.99, 1e-5), (3.0, 0.5)] {
+            let mut day = TimeOfDay { hour: from, hours_per_second: speed, ..Default::default() };
+            for _ in 0..60 * 600 {
+                day.pass(1.0 / 60.0);
+            }
+            let want = (from as f64 + speed as f64 * 600.0).rem_euclid(24.0);
+            assert!((day.hour as f64 - want).abs() < 1e-3, "{} for {want}", day.hour);
+        }
     }
 
     #[test]

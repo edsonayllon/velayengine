@@ -10,11 +10,14 @@
 
 use crate::assets::{self, ModelData};
 use crate::ibl::f16;
+use crate::masks::Mask;
 use crate::sky_image::Sky;
 use anyhow::{Context, Result, bail};
 use glam::{Mat3, Mat4, Vec3};
 use rustc_hash::FxHashMap;
+use std::f32::consts::{PI, TAU};
 use std::path::Path;
+use std::sync::Arc;
 use velay_core::{
     EntityId, Environment, Light, LightKind, LightProbes, Material, MeshGeometry, MeshRenderer, MeshSource, World,
     global_transforms,
@@ -271,6 +274,54 @@ struct Lamp {
     ease: f32,
     /// A piece of a glowing face, which shines less the more it is seen from the side.
     face: bool,
+    /// Its right, and what its files leave of it (`light_mask` in scene.wgsl).
+    right: Vec3,
+    profile: Option<Arc<Mask>>,
+    cookie: Option<Arc<Mask>>,
+}
+
+impl Lamp {
+    /// What its profile and cookie leave of it on its way out along `out`.
+    fn mask(&self, out: Vec3) -> Vec3 {
+        if self.profile.is_none() && self.cookie.is_none() {
+            return Vec3::ONE;
+        }
+        let (ahead, right) = (out.dot(self.dir), out.dot(self.right));
+        let up = out.dot(self.right.cross(self.dir));
+        let mut kept = Vec3::ONE;
+        if let Some(m) = &self.profile {
+            let down = ahead.clamp(-1.0, 1.0).acos() / PI;
+            kept *= m.at(down.clamp(0.002, 0.998), right.atan2(-up) / TAU + 0.5);
+        }
+        if let Some(m) = &self.cookie {
+            let (u, v) = if self.cone < -1.5 {
+                (right.atan2(ahead) / TAU + 0.5, up.clamp(-1.0, 1.0).acos() / PI)
+            } else {
+                let c = self.cone.clamp(0.05, 0.9999);
+                let wide = ahead.max(1e-3) * (1.0 - c * c).sqrt() / c;
+                (right / wide * 0.5 + 0.5, -up / wide * 0.5 + 0.5)
+            };
+            kept *= m.at(u.clamp(0.002, 0.998), v.clamp(0.002, 0.998));
+        }
+        kept
+    }
+}
+
+/// The sun's cookie, laid over the level ground (`sun_mask` in scene.wgsl).
+struct SunMask {
+    mask: Mask,
+    size: f32,
+    /// What it lets through on the whole, for one that drifts: baked light can't follow it.
+    mean: Option<Vec3>,
+}
+
+impl SunMask {
+    fn at(&self, p: Vec3, dir: Vec3) -> Vec3 {
+        self.mean.unwrap_or_else(|| {
+            let k = p.y / dir.y.min(-0.05);
+            self.mask.at((p.x - dir.x * k) / self.size, (p.z - dir.z * k) / self.size)
+        })
+    }
 }
 
 struct Scene {
@@ -281,6 +332,7 @@ struct Scene {
     top: Bvh,
     bounds: Bounds,
     sun: Option<(Vec3, Vec3)>,
+    sun_mask: Option<SunMask>,
     lamps: Vec<Lamp>,
     sky: Sky,
     ambient: Option<(Vec3, f32)>,
@@ -313,6 +365,7 @@ impl Scene {
             top: Bvh::new(&[]),
             bounds: Bounds::NONE,
             sun: None,
+            sun_mask: None,
             lamps: Vec::new(),
             sky: Sky::Colors(crate::ibl::SkyColors::of(&env)),
             ambient: env.ambient_color.map(|c| (c.into(), env.ambient_sky_mix.clamp(0.0, 1.0))),
@@ -323,23 +376,36 @@ impl Scene {
             let m = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
             let (_, rot, pos) = m.to_scale_rotation_translation();
             let mut dir = (rot * Vec3::NEG_Z).normalize();
-            let mut color = Vec3::from_array(l.tint()) * l.strength();
+            let mut strength = l.strength();
+            let mut color = Vec3::from_array(l.tint());
             if l.kind == LightKind::Directional
                 && let Some(day) = world.get::<velay_core::TimeOfDay>(e)
             {
                 let a = env.atmosphere.unwrap_or_default();
                 let lit = day.light(a.sun, &velay_core::Air::new(&a));
-                (dir, color) = (-lit.to_light, lit.color * lit.intensity);
+                (dir, color, strength) = (-lit.to_light, lit.color, lit.intensity);
                 to_sun.get_or_insert((lit.to_sun, lit.moon));
             }
-            if color == Vec3::ZERO {
+            color *= strength;
+            // One below nothing is off too, as it is on the screen.
+            if strength <= 0.0 || color == Vec3::ZERO {
                 continue;
             }
+            let mask = |asset: &str, profile| -> Result<Option<Mask>> {
+                Mask::read(root, asset, profile).with_context(|| format!("the bake can't use the light's {asset}"))
+            };
+            let right = (rot * Vec3::X).normalize();
             match l.kind {
-                LightKind::Directional => {
-                    s.sun.get_or_insert((dir, color));
+                LightKind::Directional if s.sun.is_none() => {
+                    s.sun = Some((dir, color));
+                    s.sun_mask = mask(&l.cookie, false)?.map(|mask| SunMask {
+                        mean: (l.cookie_drift != [0.0; 2]).then(|| mask.mean()),
+                        mask,
+                        size: l.cookie_size.max(0.01),
+                    });
                 }
                 LightKind::Rect if l.range > 0.0 => {
+                    let profile = mask(&l.profile, true)?.map(Arc::new);
                     let [w, h] = l.size;
                     for (x, y) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
                         s.lamps.push(Lamp {
@@ -350,10 +416,13 @@ impl Scene {
                             color: color * (w * h * 0.25),
                             ease: w * h * 0.25 / std::f32::consts::PI,
                             face: true,
+                            right,
+                            profile: profile.clone(),
+                            cookie: None,
                         });
                     }
                 }
-                _ if l.range > 0.0 => s.lamps.push(Lamp {
+                LightKind::Point | LightKind::Spot if l.range > 0.0 => s.lamps.push(Lamp {
                     pos,
                     dir,
                     cone: if l.kind == LightKind::Spot { l.spot_angle_deg.to_radians().cos() } else { -2.0 },
@@ -361,6 +430,9 @@ impl Scene {
                     color,
                     ease: if l.unit == velay_core::LightUnit::Scene { 1.0 } else { 1e-4 },
                     face: false,
+                    right,
+                    profile: mask(&l.profile, true)?.map(Arc::new),
+                    cookie: mask(&l.cookie, false)?.map(Arc::new),
                 }),
                 _ => {}
             }
@@ -604,7 +676,7 @@ impl Scene {
         if let Some((dir, color)) = self.sun {
             let nl = -n.dot(dir);
             if nl > 0.0 && !self.blocked(o, -dir, 1e4) {
-                sum += color * nl;
+                sum += color * nl * self.sun_mask.as_ref().map_or(Vec3::ONE, |m| m.at(p, dir));
             }
         }
         for l in &self.lamps {
@@ -630,7 +702,7 @@ impl Scene {
                 k *= edge * edge * (3.0 - 2.0 * edge);
             }
             if k > 1e-5 && !self.blocked(o, dir, d - 4e-3) {
-                sum += l.color * (nl * k);
+                sum += l.color * (nl * k) * l.mask(-dir);
             }
         }
         sum / std::f32::consts::PI
