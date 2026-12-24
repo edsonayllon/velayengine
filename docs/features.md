@@ -6,13 +6,14 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 168 |
-| Partly | Some of it works; the note says what doesn't | 25 |
+| **New** | Just added | 170 |
+| Partly | Some of it works; the note says what doesn't | 26 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 35 |
+| Not yet | Not built | 32 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
-Everything new is off until it is set: a game that names none of it draws the same picture as before.
+Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
+model files with colours at their vertices, which show them now, as the format says they should.)
 
 ## Lighting
 
@@ -139,13 +140,13 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Roughness Maps | Yes |  |
 | Height Maps | **New** | `surface.relief` |
 | Parallax Occlusion Mapping (POM) | **New** | `surface.relief.depth` |
-| Displacement | Partly | The forge displaces the mesh when it builds it |
-| Tessellation | Not yet |  |
-| Micro-Displacement | Not yet |  |
+| Displacement | **New** | `Displace {map, height, detail}`: a height map moves the mesh itself, outline, shadow and all |
+| Tessellation | Partly | `Displace {detail, round}` cuts a mesh finer once and rounds it, and it gets simpler with distance; the GPU cuts nothing as it draws |
+| Micro-Displacement | Partly | `Displace` with a small `detail`, up to 800 000 triangles a mesh; finer than that is `surface.relief` |
 | Triplanar Mapping | **New** | `surface.triplanar` |
 | Layered Materials | Yes | Forge material `layers`; `surface` lays more over any model |
 | Material Blending | Yes | Forge `layers`, with masks |
-| Vertex Color Blending | Not yet |  |
+| Vertex Color Blending | **New** | The colours of a file's vertices or `MeshGeometry.colors` tint it, or with `surface.corners_place` say where cover, wear and wet go |
 | Height-Based Blending | **New** | `surface.cover {hollows}`: what lies on it settles by its height map |
 | Clear Coat | **New** | `surface.coat` |
 | Anisotropy | **New** | `surface.anisotropy` |

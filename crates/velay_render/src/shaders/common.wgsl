@@ -72,6 +72,8 @@ struct VsIn {
     @location(2) uv: vec2f,
     // xyz along +U, w handedness: bitangent = cross(normal, tangent.xyz) * w
     @location(5) tangent: vec4f,
+    // The root of its colour, linear RGB
+    @location(6) color: vec4f,
 }
 
 struct SkinIn {

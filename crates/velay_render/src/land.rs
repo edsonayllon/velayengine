@@ -1,5 +1,6 @@
 //! Terrains and roads as models: each piece of ground and each road gets a mesh and a picture of
-//! its own, made when it changes and shared by whatever looks alike.
+//! its own, made when it changes and shared by whatever looks alike. So does a mesh that a height map shapes
+//! (`Displace`).
 
 use crate::assets::{AssetImage, AssetMaterial, ModelData, ModelPart, load_image};
 use crate::resources::Resources;
@@ -13,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use velay_core::mesh::MeshData;
 use velay_core::noise::noise;
 use velay_core::spline::Laid;
-use velay_core::{EntityId, Ground, MeshRenderer, MiddleLine, Paint, Road, Terrain, World};
+use velay_core::{Displace, EntityId, Ground, MeshRenderer, MeshSource, MiddleLine, Paint, Road, Terrain, World};
 use web_time::Instant;
 
 /// The share of a piece's picture that shows the ground round it, on each side, so that its smaller
@@ -39,6 +40,7 @@ struct Drawn {
 enum Of {
     Ground(Arc<Ground>),
     Road(Arc<Laid>, Road),
+    Raised(Displace, MeshSource),
 }
 
 /// The models of every terrain and road in the world.
@@ -76,11 +78,56 @@ pub(crate) fn models(world: &World, e: EntityId, root: Option<&std::path::Path>)
         let pictures = Pictures::of(&g.covers, root);
         return Some(pieces.iter().map(|p| piece(&g, p, 64, &pictures)).collect());
     }
-    let own = world.get::<Road>(e)?;
+    let Some(own) = world.get::<Road>(e) else {
+        let (d, mesh) = shaped(world, e)?;
+        return raised(&d, &mesh, root).ok().map(|m| vec![m]);
+    };
     if !own.visible {
         return Some(Vec::new());
     }
     velay_core::road(world, e).map(|laid| vec![road(&laid, &own, root)])
+}
+
+/// What a `Displace` on entity `e` is there for: the mesh its renderer draws, unless something else shapes it.
+fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource)> {
+    let d = world.get::<Displace>(e)?;
+    if world.get::<velay_core::MeshGeometry>(e).is_some() || world.get::<velay_core::Cloth>(e).is_some() {
+        return None;
+    }
+    Some((d, world.get::<MeshRenderer>(e)?.mesh))
+}
+
+/// `mesh` as `d` shapes it.
+fn raised(d: &Displace, mesh: &MeshSource, root: Option<&std::path::Path>) -> anyhow::Result<ModelData> {
+    let mut model = match mesh {
+        MeshSource::Asset { asset } => crate::resources::load_model_file(&velay_assets::resolve(root, asset))?,
+        MeshSource::Primitive(p) => {
+            let mut m = ModelData::from_mesh(&MeshData::from_primitive(p));
+            // (Drawn as a file's is, whose own material counts where the renderer's says nothing.)
+            let plain = velay_core::Material::default();
+            m.parts[0].material.base_color = plain.base_color;
+            m.parts[0].material.roughness = plain.roughness;
+            m
+        }
+    };
+    let map = match d.map.as_str() {
+        "" => None,
+        map => Some(load_image(&velay_assets::resolve(root, map))?),
+    };
+    let high = |uv: Vec2| map.as_ref().map_or(d.level, |m| crate::path::read(m, uv)[0]);
+    for part in &mut model.parts {
+        if part.mesh.is_skinned() || !part.morph_positions.is_empty() {
+            continue;
+        }
+        let bumps = !part.mesh.tangents.is_empty();
+        part.mesh = part.mesh.raised(d, map.is_some().then_some(&high as &dyn Fn(Vec2) -> f32));
+        if bumps {
+            part.mesh.tangents = velay_assets::generate_tangents(&part.mesh);
+        }
+        // (Which said of the old vertices which may not go.)
+        part.fixed.clear();
+    }
+    Ok(model)
 }
 
 impl Lands {
@@ -104,6 +151,8 @@ impl Lands {
                 return Some(Arc::new([]));
             }
             Of::Ground(velay_core::ground(world, e)?)
+        } else if let Some((d, mesh)) = shaped(world, e) {
+            Of::Raised(d, mesh)
         } else {
             let own = world.get::<Road>(e)?;
             if !own.visible {
@@ -118,6 +167,8 @@ impl Lands {
         let textures: Vec<&str> = match &of {
             Of::Ground(g) => g.covers.iter().map(|c| c.texture.as_str()).collect(),
             Of::Road(_, r) => vec![&r.texture],
+            Of::Raised(d, MeshSource::Asset { asset }) => vec![&d.map, asset],
+            Of::Raised(d, _) => vec![&d.map],
         };
         let textures: Vec<&str> = textures.into_iter().filter(|t| !t.is_empty()).collect();
         let stamps = || -> Vec<Option<SystemTime>> {
@@ -138,8 +189,19 @@ impl Lands {
             }
         }
         // Pictures are read as any other is, so that one that isn't there is told of.
-        for t in &textures {
-            res.material_texture_for(gpu.0, gpu.1, t);
+        match &of {
+            Of::Raised(d, mesh) => {
+                if !d.map.is_empty() {
+                    res.material_texture_for(gpu.0, gpu.1, &d.map);
+                }
+                // One that isn't there (yet) is drawn as it would be without this: not at all, or plain.
+                if textures.iter().any(|t| !res.is_there(t)) || res.model_for(gpu.0, gpu.1, mesh).is_none() {
+                    return None;
+                }
+            }
+            _ => textures.iter().for_each(|t| {
+                res.material_texture_for(gpu.0, gpu.1, t);
+            }),
         }
         let pictures = stamps();
         let made = of.make(&|key| res.has_asset(key), Some(&root), &pictures);
@@ -186,6 +248,7 @@ impl Of {
         match (self, other) {
             (Of::Ground(a), Of::Ground(b)) => Arc::ptr_eq(a, b),
             (Of::Road(a, x), Of::Road(b, y)) => Arc::ptr_eq(a, b) && x == y,
+            (Of::Raised(d, m), Of::Raised(e, n)) => d == e && m == n,
             _ => false,
         }
     }
@@ -198,6 +261,14 @@ impl Of {
         stamps: &[Option<SystemTime>],
     ) -> Vec<(String, Option<ModelData>)> {
         match self {
+            Of::Raised(d, mesh) => {
+                let mut h = FxHasher::default();
+                h.write(format!("{d:?}{mesh:?}{stamps:?}").as_bytes());
+                let key = format!("land:raised:{:016x}", h.finish());
+                let data = (!has(&key)).then(|| raised(d, mesh, root));
+                let data = data.and_then(|d| d.map_err(|e| log::warn!("Displace: {e:#}")).ok());
+                vec![(key, data)]
+            }
             Of::Road(laid, own) => {
                 let mut h = FxHasher::default();
                 h.write(bytemuck::cast_slice(&laid.mesh.positions));

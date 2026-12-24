@@ -336,6 +336,10 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
             if m.indices.iter().any(|&i| i as usize >= n) {
                 bail!("primitive index out of range in mesh {:?}", mesh.name());
             }
+            m.colors = r.read_colors(0).map(|c| c.into_rgb_f32().collect()).unwrap_or_default();
+            if m.colors.len() != n || m.colors.iter().all(|c| *c == [1.0; 3]) {
+                m.colors.clear();
+            }
             m.uvs = r.read_tex_coords(0).map(|t| t.into_f32().collect()).unwrap_or_else(|| vec![[0.0; 2]; n]);
             match r.read_normals() {
                 Some(nr) => m.normals = nr.collect(),
@@ -526,6 +530,12 @@ fn append_morphs(dst: &mut Vec<Vec<[f32; 3]>>, src: &[Vec<[f32; 3]>], n0: usize,
 /// Appends `other` to `m`, keeping skin attributes aligned with positions.
 fn append_mesh(m: &mut MeshData, other: &MeshData) {
     let base = m.positions.len() as u32;
+    if !m.colors.is_empty() || !other.colors.is_empty() {
+        // (A piece without any is white.)
+        m.colors.resize(m.positions.len(), [1.0; 3]);
+        m.colors.extend_from_slice(&other.colors);
+        m.colors.resize(m.positions.len() + other.positions.len(), [1.0; 3]);
+    }
     m.positions.extend_from_slice(&other.positions);
     m.normals.extend_from_slice(&other.normals);
     m.uvs.extend_from_slice(&other.uvs);

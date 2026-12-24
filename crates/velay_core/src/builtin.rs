@@ -56,6 +56,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::DrawDistance>();
     w.register::<crate::Billboard>();
     w.register::<crate::Impostor>();
+    w.register::<crate::Displace>();
     w.register::<crate::Terrain>();
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
@@ -545,6 +546,10 @@ pub struct MeshGeometry {
     pub normals: Vec<[f32; 3]>,
     /// One texture coordinate per vertex (may be empty: all zero).
     pub uvs: Vec<[f32; 2]>,
+    /// One colour per vertex, linear RGB (may be empty: all white), spread evenly between them. The material's
+    /// own is multiplied by it, or with `Surface.corners_place` it says where what lies on the surface goes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<[f32; 3]>,
     /// Triangles, three vertex indices each, counter-clockwise seen from outside.
     pub indices: Vec<u32>,
     /// Changes whenever the geometry does.

@@ -37,6 +37,18 @@ pub(crate) struct Vertex {
     pub uv: [f32; 2],
     /// xyz along +U, w handedness (see `MeshData::tangents`).
     pub tangent: [f32; 4],
+    /// Its colour (`MeshData::colors`): the root of each channel, 255 = 1, so that dark ones keep their steps.
+    pub color: [u8; 4],
+}
+
+impl Vertex {
+    pub const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4, 6 => Unorm8x4];
+
+    pub fn colored(c: [f32; 3]) -> [u8; 4] {
+        let [r, g, b] = c.map(|v| (v.clamp(0.0, 1.0).sqrt() * 255.0).round() as u8);
+        [r, g, b, 255]
+    }
 }
 
 /// Per-vertex skin attributes, in a second vertex buffer so static meshes don't pay for them.
@@ -65,6 +77,8 @@ pub(crate) struct PartMaterial {
     pub set: u32,
     /// Light scattered under the surface, 0..1 (skin).
     pub subsurface: f32,
+    /// Its vertices have colours of their own.
+    pub colored: bool,
 }
 
 /// The four maps a lit surface reads, by texture id: base colour, normal, ORM and emissive.
@@ -624,6 +638,11 @@ impl Resources {
         }
     }
 
+    /// Whether there is a file `key`, now.
+    pub fn is_there(&self, key: &str) -> bool {
+        velay_assets::file_stamp(&self.resolve(key)).is_some()
+    }
+
     pub fn has_asset(&self, key: &str) -> bool {
         self.assets.get(key).is_some_and(|s| s.id.is_some())
     }
@@ -901,6 +920,7 @@ impl Resources {
                     uv: m.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                     // Unused without a normal map (the shader skips it), but kept valid.
                     tangent: if has_tangents { m.tangents[i] } else { [1.0, 0.0, 0.0, 1.0] },
+                    color: m.colors.get(i).map_or([255; 4], |c| Vertex::colored(*c)),
                 });
                 if any_skinned {
                     skin_verts.push(if skinned {
@@ -940,6 +960,7 @@ impl Resources {
                     normal_scale: if normal == FLAT_NORMAL { 0.0 } else { a.normal_scale },
                     set,
                     subsurface: a.subsurface,
+                    colored: m.colors.len() == m.positions.len() && !m.colors.is_empty(),
                 },
                 levels: Vec::new(),
                 // (Of a skinned part, as it stands: its own points may be in any unit.)
@@ -987,7 +1008,13 @@ impl Resources {
         }
         // Empty buffers aren't allowed; a degenerate vertex keeps empty meshes valid.
         if verts.is_empty() {
-            verts.push(Vertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0] });
+            verts.push(Vertex {
+                pos: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0; 2],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                color: [255; 4],
+            });
         }
         if indices.is_empty() {
             indices.extend([0, 0, 0]);
@@ -1463,7 +1490,7 @@ fn morph_buffer(device: &wgpu::Device, data: &[[f32; 4]]) -> wgpu::Buffer {
     })
 }
 
-fn load_model_file(path: &Path) -> Result<ModelData> {
+pub(crate) fn load_model_file(path: &Path) -> Result<ModelData> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "glb" | "gltf" => assets::load_gltf(path),

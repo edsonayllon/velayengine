@@ -131,7 +131,7 @@ impl HandMesh {
             uvs: self.uvs.clone(),
             indices: self.indices.clone(),
             version: 0,
-            smooth_deg: 0.0,
+            ..Default::default()
         }
     }
 }

@@ -20,6 +20,10 @@ pub struct MeshData {
     /// none; the renderer then generates MikkTSpace tangents for parts that carry a normal map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tangents: Vec<[f32; 4]>,
+    /// A colour for each vertex, linear RGB, that the surface's own is multiplied by (glTF `COLOR_0`), or where
+    /// what lies on it goes (`Surface::corners_place`). Empty: white throughout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joints: Vec<[u16; 4]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,6 +93,12 @@ impl MeshData {
         } else {
             self.tangents.clear();
         }
+        // A side without colours is white.
+        if !self.colors.is_empty() || !other.colors.is_empty() {
+            self.colors.resize(self.positions.len(), [1.0; 3]);
+            self.colors.extend_from_slice(&other.colors);
+            self.colors.resize(self.positions.len() + other.positions.len(), [1.0; 3]);
+        }
         self.positions.extend_from_slice(&other.positions);
         self.normals.extend_from_slice(&other.normals);
         self.uvs.extend_from_slice(&other.uvs);
@@ -146,6 +156,7 @@ impl MeshData {
                     out.positions.push(self.positions[i]);
                     out.normals.push(n.to_array());
                     out.uvs.push(self.uvs.get(i).copied().unwrap_or_default());
+                    out.colors.extend(self.colors.get(i));
                     out.joints.extend(self.joints.get(i));
                     out.weights.extend(self.weights.get(i));
                     out.positions.len() as u32 - 1

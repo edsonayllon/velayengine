@@ -174,6 +174,7 @@ fn a_cloth_is_seen_from_both_sides_before_and_while_it_runs() {
         indices: m.indices,
         version: 1,
         smooth_deg: 0.0,
+        colors: Vec::new(),
     };
     w.insert(banner, own);
     let small = from(&w, 10.0);
