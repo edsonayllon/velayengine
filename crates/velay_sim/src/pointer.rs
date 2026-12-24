@@ -169,12 +169,12 @@ pub struct Pointers {
     /// Each world-space panel's layout for hit testing, with the [`panel_key`] it was made
     /// under. A hand or beam rests on a panel tick after tick: laying a full one out (a face of
     /// 81 cells) every tick took a headset several milliseconds of each 8.3 ms frame.
-    panel_layouts: BTreeMap<EntityId, ([u64; 8], Layout)>,
+    panel_layouts: BTreeMap<EntityId, ([u64; 9], Layout)>,
 }
 
 /// Everything a world-space panel's layout is made from: the stamps of the UI components it
 /// reads (any change to any of them, anywhere, lays it out again) and the panel's pixel size.
-fn panel_key(world: &World, panel: EntityId) -> [u64; 8] {
+fn panel_key(world: &World, panel: EntityId) -> [u64; 9] {
     let pixels = world.get::<velay_core::UiWorld>(panel).map_or((0, 0), |p| p.pixels());
     [
         world.view::<UiText>().stamp(),
@@ -185,6 +185,8 @@ fn panel_key(world: &World, panel: EntityId) -> [u64; 8] {
         world.view::<velay_core::Parent>().stamp(),
         world.view::<velay_core::UiSettings>().stamp() ^ (world.view::<velay_core::UiWorld>().stamp() << 32),
         ((pixels.0 as u64) << 32) | pixels.1 as u64,
+        // Its fonts and the rules it breaks lines by.
+        world.view::<velay_core::Language>().stamp(),
     ]
 }
 

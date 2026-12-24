@@ -30,6 +30,7 @@ pub fn schedule() -> Schedule {
     let mut s = velay_sim::schedule();
     velay_ai::add_systems(&mut s);
     s.add("velay.locomotion", locomotion);
+    velay_lang::add_systems(&mut s);
     velay_forge::add_systems(&mut s);
     s
 }

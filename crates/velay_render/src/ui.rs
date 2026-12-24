@@ -163,6 +163,9 @@ struct GlyphKey {
     size: u32,
     /// `UiText::weight` in sixteenths.
     weight: u8,
+    /// How far right of a whole pixel it is drawn, in quarters: 0 but for glyphs that touch
+    /// their neighbours ([`velay_ui::Glyph::touches`]).
+    shift: u8,
 }
 
 /// A glyph pixel's coverage `c` drawn at stem-darkening `weight` (`UiText::weight`, 0..1):
@@ -668,12 +671,21 @@ impl UiPass {
     }
 
     /// Rasterizes (or finds) a glyph in the atlas. `None` for empty glyphs or a full atlas.
-    fn glyph(&mut self, queue: &wgpu::Queue, font: u32, id: GlyphId, px: f32, weight: f32) -> Option<AtlasGlyph> {
+    fn glyph(
+        &mut self,
+        queue: &wgpu::Queue,
+        font: u32,
+        id: GlyphId,
+        px: f32,
+        weight: f32,
+        shift: u8,
+    ) -> Option<AtlasGlyph> {
         let key = GlyphKey {
             font,
             glyph: id.0,
             size: (px * 4.0).round() as u32,
             weight: (weight.clamp(0.0, 1.0) * 16.0).round() as u8,
+            shift,
         };
         let weight = key.weight as f32 / 16.0;
         if let Some(g) = self.atlas.glyphs.get(&key) {
@@ -681,7 +693,7 @@ impl UiPass {
         }
         let f = self.fonts.get(font);
         let scale = px_scale(f, key.size as f32 / 4.0);
-        let outlined = f.outline_glyph(id.with_scale_and_position(scale, point(0.0, 0.0)));
+        let outlined = f.outline_glyph(id.with_scale_and_position(scale, point(f32::from(shift) / 4.0, 0.0)));
         let Some(outlined) = outlined else {
             self.atlas.glyphs.insert(key, None);
             return None;
@@ -1144,16 +1156,24 @@ impl UiPass {
                 UiAlign::Right => rect[0] + rect[2] - line.width,
             };
             let baseline = (rect[1] + sf.ascent() + advance * li as f32).round();
-            for &(id, x) in &line.glyphs {
-                let Some(g) = self.glyph(&gpu.queue, font, id, px, t.weight) else {
+            for glyph in &line.glyphs {
+                // On whole pixels, so upright glyphs stay crisp; ones that touch, on quarters.
+                let x = x0 + glyph.x;
+                let (x, part) = if glyph.touches {
+                    let quarters = (x * 4.0).round();
+                    ((quarters / 4.0).floor(), quarters.rem_euclid(4.0) as u8)
+                } else {
+                    (x.round(), 0)
+                };
+                let Some(g) = self.glyph(&gpu.queue, glyph.font, glyph.id, px, t.weight, part) else {
                     if self.atlas.full {
                         return false;
                     }
                     continue;
                 };
-                // On whole pixels, so upright glyphs stay crisp; a turn's shift comes after.
-                let gx = (x0 + x).round() + g.left + shift[0];
-                let gy = baseline + g.top + shift[1];
+                // A turn's shift comes after.
+                let gx = x + g.left + shift[0];
+                let gy = baseline + glyph.y.round() + g.top + shift[1];
                 let uv = [g.x as f32 * inv, g.y as f32 * inv, (g.x + g.w) as f32 * inv, (g.y + g.h) as f32 * inv];
                 glyph_quads.push(([gx, gy, g.w as f32, g.h as f32], uv));
             }
@@ -1700,6 +1720,7 @@ impl UiPass {
         let mut h = rustc_hash::FxHasher::default();
         (panel, layer, fw.to_bits(), fh.to_bits(), self.atlas_epoch).hash(&mut h);
         world.view::<UiSettings>().stamp().hash(&mut h);
+        world.view::<velay_core::Language>().stamp().hash(&mut h);
         // Of a panel's own `UiWorld` a layout takes only its size in pixels, which is `fw` and `fh`:
         // a face shaded anew each frame as it turns (`UiWorld::tint`) isn't laid out again.
         // A layout is made from its own elements only (a world-space panel's, or the screen's):

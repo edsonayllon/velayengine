@@ -51,6 +51,7 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
 | `velay_core` | `World`, components (typed + dynamic JSON), `Op`, `OpLog`, branches/merge, `Schedule`, `Time`, `Input`, `Game`, CPU `MeshData` |
 | `velay_render` | wgpu renderer. `Renderer::render` (window), `Renderer::capture` (offscreen → image) and `capture_ids` (the ID buffer) |
 | `velay_ui` | screen-space UI layout without a GPU, hit testing and the layout checks (shared by render, sim and inspect) |
+| `velay_lang` | a game's words in every language: files, plurals and numbers, the translating system, the translation check |
 | `velay_voice` | speech to text on the device: endpointer, Whisper (candle), pinned model download, microphone (feature `mic`) |
 | `velay_sim` | physics, character controller, animation, audio, UI systems (registered through `Game`) |
 | `velay_forge` | asset creation: procedural modeling, humanoid, provider adapters, content cache |

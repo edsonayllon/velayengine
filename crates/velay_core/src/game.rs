@@ -216,6 +216,11 @@ pub struct HostState {
     /// take long (`frame_ms`) allows for it: 33 ms on a 30 Hz display is on time. 0 when the host
     /// doesn't say.
     pub max_fps: u16,
+    /// The language the player's device is set to (`fr-CA`), which [`crate::Language`] shows
+    /// when the game has it and the player hasn't chosen another. Empty when the host doesn't
+    /// say, which includes every headless run.
+    #[schemars(with = "String")]
+    pub language: crate::LanguageTag,
 }
 
 impl HostState {
@@ -681,7 +686,8 @@ mod tests {
                 backgrounded: false,
                 unfocused: false,
                 development: false,
-                max_fps: 0
+                max_fps: 0,
+                language: crate::LanguageTag::default(),
             }
         );
         assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);
