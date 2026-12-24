@@ -31,6 +31,7 @@ mod timing;
 mod ui;
 mod view;
 mod water;
+mod weather;
 
 pub use gpu::Gpu;
 pub use mirrors::MirrorCube;

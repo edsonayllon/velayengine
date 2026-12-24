@@ -1,0 +1,186 @@
+//! The weather over the scene (`Weather`): clouds, their shade, rain, snow, fog, lightning, heat.
+
+mod common;
+
+use common::*;
+use glam::Vec3;
+use image::RgbaImage;
+use serde_json::{Value, json};
+use velay_core::{Op, World, ops::apply_batch};
+use velay_render::{Renderer, View};
+
+const W: u32 = 320;
+const H: u32 = 200;
+
+/// Level ground with a roof over part of it, a wall far off, and a high sun in a blue sky.
+fn yard(weather: Value, env: Value, more: Value) -> World {
+    let mut sky =
+        json!({"sky_zenith": [0.05, 0.12, 0.4], "sky_horizon": [0.1, 0.2, 0.5], "ambient_intensity": 1, "bloom": 0});
+    sky.as_object_mut().unwrap().extend(env.as_object().unwrap().clone());
+    let mut ops = json!([
+        {"op": "spawn", "components": {"Environment": sky}},
+        {"op": "spawn", "components": {"Transform": {"rotation": [-0.6, 0.0, 0.0, 0.8]}, "Light": {"kind": "directional", "intensity": 3, "disc": 0}}},
+        {"op": "spawn", "components": {"Transform": {"translation": [0, -0.5, 0]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [400, 1, 400]}, "material": {"base_color": [0.3, 0.25, 0.2, 1], "roughness": 0.9}}}},
+        {"op": "spawn", "components": {"Transform": {"translation": [3, 3, -6]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [4, 0.2, 4]}, "material": {"base_color": [0.5, 0.1, 0.1, 1]}}}},
+        {"op": "spawn", "name": "weather", "components": {"Weather": weather}},
+    ]);
+    ops.as_array_mut().unwrap().extend(more.as_array().unwrap().iter().cloned());
+    let ops: Vec<Op> = serde_json::from_value(ops).unwrap();
+    let mut w = World::new();
+    apply_batch(&mut w, &ops).unwrap();
+    w
+}
+
+fn plain(weather: Value) -> World {
+    yard(weather, json!({}), json!([]))
+}
+
+fn view() -> View {
+    View::look_at(Vec3::new(0.0, 2.0, 4.0), Vec3::new(0.0, 2.0, -10.0), 60.0)
+}
+
+fn on_screen(p: [f32; 3]) -> (u32, u32) {
+    let v = view();
+    let n = (v.proj_matrix(W as f32 / H as f32) * v.view_matrix()).project_point3(p.into());
+    (((n.x * 0.5 + 0.5) * W as f32) as u32, ((0.5 - n.y * 0.5) * H as f32) as u32)
+}
+
+/// The mean of a few pixels round one.
+fn at(img: &RgbaImage, (x, y): (u32, u32)) -> [f32; 3] {
+    let mut sum = [0.0; 3];
+    for (dx, dy) in (0..5).flat_map(|a| (0..5).map(move |b| (a, b))) {
+        let p = img.get_pixel(x + dx - 2, y + dy - 2);
+        (0..3).for_each(|k| sum[k] += p[k] as f32 / 25.0);
+    }
+    sum
+}
+
+fn apart(a: &RgbaImage, b: &RgbaImage) -> f32 {
+    a.as_raw().iter().zip(b.as_raw()).map(|(a, b)| a.abs_diff(*b) as f32).sum::<f32>() / a.as_raw().len() as f32
+}
+
+fn mean(img: &RgbaImage, rows: std::ops::Range<u32>) -> [f32; 3] {
+    let mut sum = [0.0; 3];
+    for y in rows.clone() {
+        for x in 0..W {
+            (0..3).for_each(|k| sum[k] += img.get_pixel(x, y)[k] as f32 / (rows.len() as f32 * W as f32));
+        }
+    }
+    sum
+}
+
+#[test]
+fn clear_weather_draws_what_none_does() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let none = r
+        .capture(&gpu, &yard(json!({}), json!({}), json!([{"op": "despawn", "entity": "weather"}])), &view(), W, H)
+        .unwrap();
+    let clear = r.capture(&gpu, &plain(json!({"now": {"clouds": 0}})), &view(), W, H).unwrap();
+    assert_eq!(none.as_raw(), clear.as_raw());
+}
+
+#[test]
+fn clouds_whiten_a_blue_sky_and_shade_the_ground() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    for samples in [1, 4] {
+        let mut shot = |clouds: f32| {
+            let w = yard(json!({"now": {"clouds": clouds}}), json!({"edge_samples": samples}), json!([]));
+            r.capture(&gpu, &w, &view(), W, H).unwrap()
+        };
+        let (clear, fair, closed) = (shot(0.0), shot(0.45), shot(1.0));
+        fair.save(out_dir().join("weather_fair.png")).unwrap();
+        let blue = |c: [f32; 3]| c[2] - c[0];
+        let (sky_clear, sky_closed) = (mean(&clear, 0..60), mean(&closed, 0..60));
+        assert!(blue(sky_clear) > 60.0 && blue(sky_closed) < 25.0, "{sky_clear:?} and {sky_closed:?}");
+        assert!(apart(&clear, &fair) > 2.0);
+        // Fair weather has both cloud and blue in it.
+        let rows = |f: fn(f32) -> bool| (0..W).filter(|x| f(blue(at(&fair, ((*x).clamp(2, W - 3), 40))))).count();
+        assert!(rows(|b| b > 50.0) > 20 && rows(|b| b < 30.0) > 20);
+        let spot = on_screen([-2.0, 0.0, -4.0]);
+        assert!(at(&closed, spot)[0] < at(&clear, spot)[0] * 0.8, "the sun is behind them");
+    }
+}
+
+#[test]
+fn a_roof_keeps_the_rain_and_the_snow_off() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let (out, under) = (on_screen([-2.0, 0.0, -4.0]), on_screen([3.0, 0.0, -6.5]));
+    let mut shot = |weather: Value| r.capture(&gpu, &plain(weather), &view(), W, H).unwrap();
+    let dry = shot(json!({"now": {"clouds": 1}}));
+    let snowy = shot(json!({"now": {"clouds": 1}, "lying": 1}));
+    snowy.save(out_dir().join("weather_snow.png")).unwrap();
+    assert!(at(&snowy, out)[2] > at(&dry, out)[2] + 60.0, "white: {:?}", at(&snowy, out));
+    assert!((at(&snowy, under)[0] - at(&dry, under)[0]).abs() < 6.0, "bare under the roof");
+    let sunny = shot(json!({"now": {"clouds": 0}, "wet": 0.001}));
+    let wet = shot(json!({"now": {"clouds": 0}, "wet": 0.6}));
+    assert!((at(&wet, under)[0] - at(&sunny, under)[0]).abs() < 6.0);
+    assert!(at(&wet, out)[0] < at(&sunny, out)[0] - 8.0, "darker: {:?}", at(&wet, out));
+}
+
+#[test]
+fn rain_and_snow_fall_and_stop_with_the_clock() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    // (No clouds, whose own drawing goes by the clock too.)
+    for kind in ["rain", "snow"] {
+        let mut shot = |much: f32, clock: f32| {
+            let w = plain(json!({"now": {"clouds": 0, "fog": 0.001, (kind): much}, "clock": clock}));
+            r.capture(&gpu, &w, &view(), W, H).unwrap()
+        };
+        let (none, some, later, again) = (shot(0.0, 5.0), shot(1.0, 5.0), shot(1.0, 5.1), shot(1.0, 5.0));
+        some.save(out_dir().join(format!("weather_{kind}.png"))).unwrap();
+        assert!(apart(&none, &some) > 0.5, "{kind}");
+        assert!(apart(&some, &later) > 0.2, "{kind} falls");
+        assert_eq!(some.as_raw(), again.as_raw(), "{kind} stands with the clock");
+    }
+}
+
+#[test]
+fn fog_takes_the_distance_and_the_sky() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let far = json!([{"op": "spawn", "components": {"Transform": {"translation": [-20, 5, -120]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [30, 30, 2]}, "material": {"base_color": [0, 0, 0, 1]}}}}]);
+    let env = json!({"fog_color": [0.5, 0.5, 0.5]});
+    let mut shot = |fog: f32| {
+        r.capture(&gpu, &yard(json!({"now": {"clouds": 0, "fog": fog}}), env.clone(), far.clone()), &view(), W, H)
+            .unwrap()
+    };
+    let (clear, thick) = (shot(0.0), shot(1.0));
+    let wall = on_screen([-20.0, 8.0, -119.0]);
+    assert!(at(&clear, wall)[0] < 60.0);
+    let [sky, lost] = [at(&thick, (W - 20, 85)), at(&thick, wall)];
+    assert!((0..3).all(|k| (sky[k] - lost[k]).abs() < 12.0), "{sky:?} and {lost:?}");
+}
+
+#[test]
+fn lightning_lights_the_yard_and_hot_air_bends_only_what_is_far() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut shot = |weather: Value| r.capture(&gpu, &plain(weather), &view(), W, H).unwrap();
+    let dark = shot(json!({"now": {"clouds": 1}}));
+    let lit = shot(json!({"now": {"clouds": 1}, "flash": 1, "strike": [0, -1500]}));
+    lit.save(out_dir().join("weather_lightning.png")).unwrap();
+    assert!(mean(&lit, 0..H)[2] > mean(&dark, 0..H)[2] + 20.0);
+    let still = shot(json!({"now": {"clouds": 0}, "clock": 3}));
+    let hot = shot(json!({"now": {"clouds": 0, "heat": 1}, "clock": 3}));
+    let rows = |a: &RgbaImage, b: &RgbaImage, from: u32, to: u32| {
+        let part = |i: &RgbaImage| image::imageops::crop_imm(i, 0, from, W, to - from).to_image();
+        apart(&part(a), &part(b))
+    };
+    assert!(rows(&still, &hot, 90, 105) > 0.1, "the horizon swims");
+    assert!(rows(&still, &hot, 170, H) < 0.05, "the ground at one's feet doesn't");
+}
+
+#[test]
+fn what_is_flat_to_the_eye_has_no_weather() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut v = view();
+    v.ortho_height = 10.0;
+    let clear = r.capture(&gpu, &plain(json!({"now": {"clouds": 0}})), &v, W, H).unwrap();
+    let storm = r.capture(&gpu, &plain(json!({"now": {"clouds": 1, "rain": 1}, "wet": 1})), &v, W, H).unwrap();
+    assert_eq!(clear.as_raw(), storm.as_raw());
+}

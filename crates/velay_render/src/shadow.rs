@@ -275,6 +275,19 @@ pub(crate) fn lamp_faces(pos: Vec3, range: f32, spot: Option<(Vec3, f32)>, owner
     (faces, 2.0 * tan / LAMP_SIZE as f32)
 }
 
+/// The map that looks straight down on what is round `eye`, for what the sky lets fall: `half` metres to
+/// each side and as far up and down. It steps along with the eye a good many texels at a time, so it is
+/// seldom drawn again.
+pub(crate) fn overhead(eye: Vec3, half: f32) -> LampFace {
+    let step = half / 8.0;
+    let at = (eye / step).round() * step;
+    let top = at + Vec3::Y * half;
+    let view_proj = glam::camera::rh::proj::directx::orthographic(-half, half, -half, half, 0.0, half * 2.0)
+        * glam::camera::rh::view::look_at_mat4(top, at, Vec3::NEG_Z);
+    // (No entity has this id: everything in it gives shelter.)
+    LampFace { view_proj, planes: frustum_planes(view_proj), pos: top, range: half * 4.0, owner: u32::MAX }
+}
+
 /// Frustum planes (inward-facing, normalized) from a view-projection with 0..1 depth.
 pub(crate) fn frustum_planes(vp: Mat4) -> [Vec4; 6] {
     let r0 = vp.row(0);

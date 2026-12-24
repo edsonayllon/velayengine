@@ -284,6 +284,11 @@ impl WaterPass {
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&all));
     }
 
+    /// Whether the camera is in one of them.
+    pub fn holds_eye(&self) -> bool {
+        self.in_it.contains(&true)
+    }
+
     /// Writes a layer of a sea and each of its halves.
     fn write_sea(&self, queue: &wgpu::Queue, layer: u32, mut texels: Vec<[f32; 4]>) {
         let mut side = N;

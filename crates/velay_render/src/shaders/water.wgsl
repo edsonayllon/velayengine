@@ -148,9 +148,19 @@ fn takes(b: Body) -> vec3f {
     return mix(vec3f(3.2), vec3f(0.7), sqrt(c / most)) / b.color.w;
 }
 
+// The sky's light `c` through the weather.
+fn under_weather(c: vec3f) -> vec3f {
+    // <if weather>
+    return clouded(c);
+    // </if weather>
+    // <unless weather>
+    return c;
+    // </unless weather>
+}
+
 // What is lit all round by the sun and sky, of colour 1.
 fn daylight(p: vec3f, sunny: f32) -> vec3f {
-    return ambient_light(vec3f(0.0, 1.0, 0.0)) * frame.sky_zenith.w
+    return under_weather(ambient_light(vec3f(0.0, 1.0, 0.0))) * frame.sky_zenith.w
         + frame.sun_color.rgb * (max(-frame.sun_dir.y, 0.0) * frame.sun_dir.w * sunny / PI);
 }
 
@@ -158,7 +168,13 @@ fn sunny_at(p: vec3f, px: vec2f) -> f32 {
     if (frame.sun_dir.w < 0.5 || frame.sun_dir.y >= 0.0) {
         return 0.0;
     }
-    return sun_shadow(p, vec3f(0.0, 1.0, 0.0), -frame.sun_dir.y, rt_sun_at(p, px));
+    let shade = sun_shadow(p, vec3f(0.0, 1.0, 0.0), -frame.sun_dir.y, rt_sun_at(p, px));
+    // <if weather>
+    return shade * cloud_sun(p);
+    // </if weather>
+    // <unless weather>
+    return shade;
+    // </unless weather>
 }
 
 // The net sunlight makes through ripples: 1 on average, bright along its lines.
@@ -314,6 +330,12 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
         // The waves between the shortest of the square's and the ripples.
         small += vec3f(ripple_field(i.rest * 0.19 + 3.1, b.at.w).xy * 2.0 * clamp(1.5 - cell * 0.75, 0.0, 1.0), 0.0);
     }
+    // <if weather>
+    if (frame.weather.z > 0.0) {
+        let near = 1.0 - smoothstep(10.0, 30.0, distance(i.world_pos, frame.camera_pos.xyz));
+        small += vec3f(rain_rings(i.world_pos.xz, frame.weather.z) * near * open_to_sky(i.world_pos) * 0.6 / max(b.sea.z, 0.1), 0.0);
+    }
+    // </if weather>
     // Ripples finer than a pixel are felt as roughness.
     let fine = clamp(1.0 - cell * 4.0, 0.0, 1.0);
     let slope = w.slope / max(w.fold, 0.35) + small.xy * b.sea.z * fine;
@@ -339,7 +361,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
             // (Not where that is off the picture: then the sky there.)
             let uv = screen_of(p + out * 6.0);
             let inside = smoothstep(0.0, 0.08, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
-            let sky_there = textureSampleLevel(env_cube, env_sampler, out, 0.0).rgb * frame.sky_zenith.w;
+            let sky_there = under_weather(textureSampleLevel(env_cube, env_sampler, out, 0.0).rgb) * frame.sky_zenith.w;
             let nearer = ahead_of_eye(scene_z(uv * frame.viewport.xy), b) < i.clip.w;
             let there = picture_at(uv);
             c = mix(mix(there, sky_there, select(1.0 - inside, 1.0, nearer)), inner, share);
@@ -384,7 +406,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
     let share = 0.02 + 0.98 * pow(1.0 - nv, 5.0) * (1.0 - rough);
     var r = reflect(-v, n);
     r = normalize(vec3f(r.x, max(abs(r.y), 0.01), r.z));
-    var mirrored = textureSampleLevel(env_cube, env_sampler, r, rough * (ENV_LEVELS - 1.0)).rgb * frame.sky_zenith.w;
+    var mirrored = under_weather(textureSampleLevel(env_cube, env_sampler, r, rough * (ENV_LEVELS - 1.0)).rgb) * frame.sky_zenith.w;
     // <if mirrors>
     let room = room_light(p, r, rough);
     mirrored = room.rgb + mirrored * room.w;
