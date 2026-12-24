@@ -486,7 +486,7 @@ fn bones_are_worked_by_hand() {
         &mut w,
         "hero",
         json!({"Transform": {}, "Animator": {"clip": "idle", "playing": false}, "BoneControls": {"controls": [
-            {"bone": "upper_arm_r", "aim": {"target": "lamp", "axis": [0, -1, 0], "max_deg": 180}},
+            {"bone": "upper_arm_r", "aim": {"target": "lamp", "along": true, "max_deg": 180}},
             {"bone": "upper_arm_l", "turn_deg": [90, 0, 0], "weight": 0.5},
             {"bone": "head", "move": [0, 0.2, 0]},
         ]}}),
@@ -503,6 +503,15 @@ fn bones_are_worked_by_hand() {
     assert!((up(is) - up(was) - 45.0).abs() < 4.0, "{} {}", up(was), up(is));
     assert!((at(&w, hero, "head").y - at(&w, plain, "head").y - 0.2).abs() < 0.01);
     // A bone that follows another takes its turn over; one there isn't says so.
+    let turning = json!({"op": "patch", "entity": "hero", "component": "BoneControls",
+        "value": {"controls": [{"bone": "head", "turn_deg": [0, 40, 0]}]}});
+    let turning: velay_core::Op = serde_json::from_value(turning).unwrap();
+    // (Told again every tick, it gets there all the same.)
+    for _ in 0..90 {
+        velay_core::ops::apply_batch(&mut w, std::slice::from_ref(&turning)).unwrap();
+        s.run_ticks(&mut w, 1);
+    }
+    assert!(w.get::<velay_forge::BoneControls>(hero).unwrap().now[0].shown > 0.99);
     let follow = json!({"controls": [{"bone": "upper_arm_l", "turn_deg": [60, 0, 0], "ease_time": 0},
         {"bone": "upper_arm_r", "follow": "upper_arm_l", "ease_time": 0}, {"bone": "tail"}]});
     w.set_json(hero, "BoneControls", follow).unwrap();

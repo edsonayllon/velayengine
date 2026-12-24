@@ -561,6 +561,7 @@ pub fn animate(world: &mut World) {
     let globals: BTreeMap<EntityId, Mat4> = figures.map(|e| (*e, velay_core::global_transform(world, *e))).collect();
     drop((plants, reaches, springs, dolls, matches, handled));
     let goals = reach_goals(world);
+    lib.moves.sweep();
     let aims = controls::aims(world);
     let mut used_up = Vec::new();
     {
@@ -597,7 +598,7 @@ pub fn animate(world: &mut World) {
                 Ok(moves) => {
                     m.error = None;
                     let own = globals.get(&e).map_or(Quat::IDENTITY, |g| g.to_scale_rotation_translation().1);
-                    if m.choose(&moves, a, own, dt) && poses.contains(e) {
+                    if m.choose(&moves, &rig, a, own, dt) && poses.contains(e) {
                         carries.insert(e, matching::carried(m));
                     }
                     Some(moves)
@@ -620,9 +621,10 @@ pub fn animate(world: &mut World) {
                     a.blend_clip_time += dt * a.speed * r;
                 }
             }
-            let (mix, looping) = (a.mix.clone(), a.looping);
+            let (mix, asked) = (a.mix.clone(), a.looping);
+            let looping = |name: &str| moves.as_ref().and_then(|m| m.loops(name)).or(asked);
             let sample = |rig: &RigData, name: &str, t: f32| -> Result<(LocalPose, bool), String> {
-                let (pose, done) = sample(rig, name, t, looping)?;
+                let (pose, done) = sample(rig, name, t, looping(name))?;
                 Ok(match gaits(rig, name, mix.as_deref()) {
                     // The same point of the stride in both.
                     Some((x, y)) if w > 0.0 => {
@@ -633,6 +635,8 @@ pub fn animate(world: &mut World) {
             };
             let (mut pose, done) = match sample(&rig, &a.clip, a.time) {
                 Ok(x) => x,
+                // (A turret with no clips at all is still worked by hand.)
+                Err(_) if rig.clips.is_empty() && handled.contains(e) => (LocalPose::rest(&rig.skeleton), false),
                 Err(err) => {
                     a.error = Some(err);
                     continue;
@@ -641,12 +645,17 @@ pub fn animate(world: &mut World) {
             a.finished = done;
             a.error = None;
             let root_at = layered::root_bone(&rig.skeleton);
-            let faced = moves.as_ref().map(|m| m.stand_still(&a.clip, a.time, &mut pose, root_at));
+            if let Some(m) = &moves {
+                m.stand_still(&a.clip, a.time, &mut pose, root_at);
+            }
             // How far the clips themselves travelled this tick, in the shares they show in.
             let root = roots.get_mut(e).filter(|r| r.enabled);
             let went = |name: &str, from: f32, to: f32| match (&root, rig.clip(name)) {
+                (Some(_), Some(_)) if moves.as_ref().is_some_and(|m| m.travel(name, from, to).is_some()) => {
+                    moves.as_ref().and_then(|m| m.travel(name, from, to)).unwrap_or_default()
+                }
                 (Some(_), Some(c)) => {
-                    let own = layered::travel(c, &rig.skeleton, from, to, c.loops(looping));
+                    let own = layered::travel(c, &rig.skeleton, from, to, c.loops(looping(name)));
                     match gaits(&rig, name, mix.as_deref()) {
                         // Part of a stride of each, for a part of both strides.
                         Some((x, y)) if w > 0.0 => {
@@ -658,7 +667,7 @@ pub fn animate(world: &mut World) {
                 }
                 _ => Vec3::ZERO,
             };
-            let mut travelled = faced.unwrap_or(Quat::IDENTITY) * went(&a.clip, before.0, a.time);
+            let mut travelled = went(&a.clip, before.0, a.time);
             // Where a warp has to be, by the clock of the clip it belongs to.
             let mut ahead = Vec3::ZERO;
             let mut warp = None;
@@ -681,7 +690,10 @@ pub fn animate(world: &mut World) {
             }
             if let Some(next) = a.blend_to.clone() {
                 match sample(&rig, &next, a.blend_clip_time) {
-                    Ok((to, _)) => {
+                    Ok((mut to, _)) => {
+                        if let Some(m) = &moves {
+                            m.stand_still(&next, a.blend_clip_time, &mut to, root_at);
+                        }
                         let w = (a.blend_elapsed / a.blend_time.max(1e-3)).clamp(0.0, 1.0);
                         let share = w * w * (3.0 - 2.0 * w);
                         travelled = travelled.lerp(went(&next, before.1, a.blend_clip_time), share);
@@ -750,8 +762,17 @@ pub fn animate(world: &mut World) {
             if let (Some(f), Some(t)) = (plants.get_mut(e).filter(|_| !limp), touch) {
                 f.plant(&mut pose, skel, own, |at, dir, far| (t.ray)(world, e, at, dir, far), dt);
             }
+            // What springs swing by themselves isn't carried: they go on from where they are.
+            let unsprung = carries.get(e).and_then(|_| last()).map(|mut l| {
+                if let Some(s) = springs.get(e) {
+                    for (i, _) in s.chain_of(skel).iter().enumerate().filter(|(_, c)| c.is_some()) {
+                        (l.rotations[i], l.translations[i]) = (pose.rotations[i], pose.translations[i]);
+                    }
+                }
+                l
+            });
             if let Some(c) = carries.get_mut(e)
-                && !c.carry(&mut pose, last(), dt)
+                && !c.carry(&mut pose, unsprung, dt)
             {
                 used_up.push(e);
             }

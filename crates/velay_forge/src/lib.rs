@@ -38,7 +38,7 @@ mod tools;
 
 pub use animator::{Animator, Expression, HeadLook, add_systems, setup, setup_with_assets};
 use anyhow::{Context, Result, bail};
-pub use controls::{Aim, BoneControl, BoneControls};
+pub use controls::{Aim, BoneControl, BoneControls, ControlNow};
 pub use dangle::{BoneSprings, Ragdoll, SpringChain};
 pub use layered::{AnimationLayer, AnimationLayers, BlendPoint, BlendSpace, PoseCarry, RootMotion, Warp};
 pub use limbs::{Contact, FootPlant, Reach, ReachFor, Touch};
