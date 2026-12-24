@@ -30,6 +30,7 @@ impl Gpu {
         // where the GPU can (`Environment::edge_samples`); 1 and 4 need nothing.
         let mut wanted = wgpu::Features::PRIMITIVE_INDEX
             | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         // The usual limits, lowered to what this adapter has: a simulator's GPU offers less
         // than the defaults in places (15 inter-stage variables, not 16), and asking for more

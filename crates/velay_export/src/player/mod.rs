@@ -544,6 +544,8 @@ impl Screen {
             // And 2 samples a pixel for edges where the GPU can (`Environment::edge_samples`).
             required_features: adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY
+                    // For `Environment::hide_covered`.
+                    | wgpu::Features::INDIRECT_FIRST_INSTANCE
                     | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                     | ray_features),
             experimental_features: experimental,

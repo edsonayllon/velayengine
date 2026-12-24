@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 145 |
-| Partly | Some of it works; the note says what doesn't | 24 |
+| **New** | Just added | 148 |
+| Partly | Some of it works; the note says what doesn't | 25 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 59 |
+| Not yet | Not built | 55 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -184,8 +184,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | HLOD (Hierarchical LOD) | Partly | A `DrawDistance` on a group and one on a single stand-in for all of it; the stand-in is made by hand |
 | Virtual Geometry (Nanite-style) | Not yet |  |
 | Meshlets / Cluster Culling | Not yet |  |
-| GPU-Driven Rendering | Not yet |  |
-| Indirect Draw | Not yet |  |
+| GPU-Driven Rendering | Partly | With `hide_covered` the GPU makes the camera's list of draws; the CPU still gathers what there is and drops what is outside the view |
+| Indirect Draw | **New** | With `hide_covered`, the camera's draws |
 | Instancing | Yes | Same mesh and maps, one draw |
 | Hierarchical Instanced Meshes | Partly | Instanced, and culled one by one |
 | Impostors | Partly | A picture on a `Billboard` with a `DrawDistance` of its own; the picture isn't taken for you |
@@ -199,8 +199,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Kitbashing | Yes | `forge.def` parts, joined with `{use}` |
 | Modular Assets | Yes | `forge.def` |
 | Frustum Culling | Yes |  |
-| Occlusion Culling | Not yet |  |
-| Hi-Z Occlusion | Not yet |  |
+| Occlusion Culling | **New** | `Environment.hide_covered`: exact, from this frame's own depth, with no picking by hand |
+| Hi-Z Occlusion | **New** | How `hide_covered` looks things up |
 | Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
 | Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files load as they are needed |
 | Virtual Texturing | Not yet |  |
