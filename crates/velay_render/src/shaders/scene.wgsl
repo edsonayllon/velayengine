@@ -1431,12 +1431,22 @@ fn fs_main(i: VsOut) -> Gathered {
     let out_from = i.uv * 2.0 - 1.0;
     let round = inst.figure.x < 0.0;
     let fades = select(inst.figure.x, -1.0 - inst.figure.x, round);
-    let left = 1.0 - select(max(abs(out_from.x), abs(out_from.y)), length(out_from), round);
-    // (At least over a pixel, so that a clean edge isn't a jagged one.)
-    let cover = clamp(albedo.a, 0.0, 1.0) * smoothstep(0.0, 1.0, clamp(left / max(fades, 1e-6 + max(length(uv_dx), length(uv_dy)) * 2.0), 0.0, 1.0));
+    // (At least over a pixel, so that a clean edge isn't a jagged one: a pixel's size along each of
+    // its sides, or outward.)
+    let pixel = (abs(uv_dx) + abs(uv_dy)) * 2.0 + 1e-6;
+    let ends = (1.0 - abs(out_from)) / max(vec2f(fades), pixel);
+    let outward = out_from / max(length(out_from), 1e-6);
+    let rim = (1.0 - length(out_from)) / max(fades, abs(dot(outward, uv_dx)) * 2.0 + abs(dot(outward, uv_dy)) * 2.0 + 1e-6);
+    let cover = clamp(albedo.a, 0.0, 1.0) * smoothstep(0.0, 1.0, clamp(select(min(ends.x, ends.y), rim, round), 0.0, 1.0));
     if (cover <= 0.0) {
         discard;
     }
+    // <if gather>
+    // Which way a pixel mirrors can't be a mix of two: the decal's where it covers most of it.
+    if (cover < 0.5) {
+        discard;
+    }
+    // </if gather>
     // </if laid>
     // <unless laid>
     let cover = 1.0;
@@ -1811,6 +1821,9 @@ fn fs_main(i: VsOut) -> Gathered {
     if (frame.ground.w > 0.0) {
         g.weight = vec4f(g.weight.rgb * exp(-frame.ground.w * fog_to(i.world_pos)), 1.0);
     }
+    // <if laid>
+    g.weight = vec4f(g.weight.rgb * cover, 1.0);
+    // </if laid>
     return g;
     // </if gather>
     // <unless gather>

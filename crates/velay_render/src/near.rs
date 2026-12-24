@@ -218,7 +218,7 @@ impl NearPass {
         let s = self.sized.as_ref().unwrap();
         let whole = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
         enc.copy_texture_to_texture(hdr.0.as_image_copy(), s.before.as_image_copy(), whole);
-        let onto = [&s.made[..1], &s.made[1..], &[hdr.1.clone()]];
+        let onto = [&s.made[..1], &s.made[1..], std::slice::from_ref(hdr.1)];
         for (i, pipeline) in [first, &self.spread, &self.lay].into_iter().enumerate() {
             let load = if i == 2 { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) };
             let onto: Vec<_> = onto[i]

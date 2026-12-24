@@ -1587,6 +1587,7 @@ impl Renderer {
     /// Skinned meshes (with a skeleton) are drawn skinned.
     pub fn register_mesh(&mut self, gpu: &Gpu, key: &str, mesh: &MeshData) {
         self.res.register(&gpu.device, &gpu.queue, key, mesh);
+        self.res.keep_registered(key, mesh);
     }
 
     /// The folder that relative asset paths (`assets/tree.glb`) resolve against.
@@ -2173,7 +2174,11 @@ impl Renderer {
                     }
                     _ => 0.0,
                 };
-                let solid = r.material.silhouette.is_none() && r.material.shadow_catcher <= 0.0;
+                let solid = r.material.silhouette.is_none()
+                    && r.material.shadow_catcher <= 0.0
+                    && r.material.opacity >= 1.0
+                    && r.material.alpha_cutoff <= 0.0
+                    && model.parts[..model.full_parts].iter().all(|p| p.material.alpha_cutoff <= 0.0);
                 let stiff = model.skin.is_none() && morph_header == 0 && !cloths.contains(e) && !sways.contains(e);
                 if decals && solid && stiff && scatter.is_none() {
                     let scale = Mat3::from_mat4(world_m);
@@ -2197,11 +2202,10 @@ impl Renderer {
                         // off it is, as a step of the buffer at a distance d is d² / near · 2⁻²⁴.
                         let from = world_m.inverse().transform_point3(lod.eye);
                         let off = world_m.transform_point3(from.clamp(llo, lhi)).distance(lod.eye);
-                        let nearer = (off / lod.near.max(1e-4) * 3e-7).clamp(0.001, 0.02);
-                        let eye = Mat4::from_translation(lod.eye);
                         // (One scaled to nothing has no such place.)
+                        let nearer = road_nearer(off, lod.near);
                         if nearer.is_finite() {
-                            world_m = eye * Mat4::from_scale(Vec3::splat(1.0 - nearer)) * eye.inverse() * world_m;
+                            world_m = brought_nearer(lod.eye, nearer) * world_m;
                         }
                     }
                     // Out at the end of a scatter's reach its things shrink away, and past it there are none.
@@ -2460,13 +2464,6 @@ impl Renderer {
             }
         }
         s.lands.sweep(res);
-        if crowded && !std::mem::replace(&mut s.crowded, crowded) {
-            log::warn!(
-                "more than {most} things to draw, and those past that are left out: give each Scatter a `reach`, \
-                 or a smaller `count`"
-            );
-        }
-        s.crowded = crowded;
 
         // Geometry whose entity is gone (or no longer drawn) is dropped.
         if s.geometry.values().any(|seen| !seen.1) {
@@ -2499,6 +2496,10 @@ impl Renderer {
         for (e, p) in panel_list {
             if !p.blend.is_empty() {
                 continue;
+            }
+            if s.instances.len() >= most {
+                crowded = true;
+                break;
             }
             let (pw, ph) = p.pixels();
             let tex = res.render_target(&gpu.device, e.0, pw, ph);
@@ -2570,6 +2571,10 @@ impl Renderer {
         };
         for (i, l) in laid.iter().enumerate() {
             let mesh = MeshSource::Asset { asset: l.key.clone() };
+            if s.instances.len() >= most {
+                crowded = true;
+                break;
+            }
             let Some(model_id) = res.model_for(&gpu.device, &gpu.queue, &mesh) else { continue };
             let (e, m) = (l.entity, &l.decal.material);
             let picture = m.texture.as_deref().map_or(WHITE, |t| res.texture_for(&gpu.device, &gpu.queue, t));
@@ -2586,12 +2591,19 @@ impl Renderer {
             let scale = scale.x_axis.length().max(scale.y_axis.length()).max(scale.z_axis.length());
             let center = l.place.transform_point3((llo + lhi) * 0.5);
             let radius = (lhi - llo).length() * 0.5 * scale;
-            // Lifted off what it lies on by more than the depth buffer's steps there (see the roads).
+            // Lifted off what it lies on by more than the depth buffer's steps there, and than a
+            // coarser level of it may stand out.
             let off = if lod.ortho { 0.0 } else { (center.distance(lod.eye) - radius).max(0.0) };
-            let least = if l.road { 0.0016 } else { 0.0005 };
-            let lift = (off * (off / lod.near.max(1e-4) * 3e-7).clamp(least, 0.02)).max(0.0005);
+            let steps = off * (off / lod.near.max(1e-4) * 3e-7).clamp(0.0005, 0.01);
+            let lift = steps.max(lod.unseen(center, radius) * 1.2).max(0.0005);
             let up = l.place.y_axis.truncate().normalize_or(Vec3::Y);
-            let world_m = Mat4::from_translation(up * lift) * l.place;
+            let mut world_m = Mat4::from_translation(up * lift) * l.place;
+            if l.road && !lod.ortho {
+                // As the road, and a little more.
+                let from = world_m.inverse().transform_point3(lod.eye);
+                let off = world_m.transform_point3(from.clamp(llo, lhi)).distance(lod.eye);
+                world_m = brought_nearer(lod.eye, road_nearer(off, lod.near) + 0.0003) * world_m;
+            }
             let (veins, laid_in) = match &m.veins {
                 Some(v) if v.amount > 0.0 => (
                     [v.color[0], v.color[1], v.color[2], v.amount.min(1.0)],
@@ -2640,6 +2652,14 @@ impl Renderer {
             s.lamp_casts.push(LampCaster::No);
             s.buckets[b as usize].items.push(idx);
         }
+
+        if crowded && !std::mem::replace(&mut s.crowded, crowded) {
+            log::warn!(
+                "more than {most} things to draw, and those past that are left out: give each Scatter a `reach`, \
+                 or a smaller `count`"
+            );
+        }
+        s.crowded = crowded;
 
         // Draw order: everything that leaves no pixel out before anything that can (a tile-based
         // GPU works out what is hidden among solid surfaces before it shades any of them, and a
@@ -3516,9 +3536,6 @@ impl Renderer {
         for (pass, samples, out, frame) in passes.into_iter().take(if glancing { 3 } else { 2 }) {
             for d in &self.scratch.pass_draws[pass] {
                 let b = &self.scratch.buckets[d.bucket as usize];
-                if b.laid > 0 && frame & LeanKey::GATHER != 0 {
-                    continue;
-                }
                 let key = LeanKey {
                     samples,
                     skinned: b.skinned,
@@ -4318,9 +4335,6 @@ impl Renderer {
                 let (mut bound, mut maps) = (None, u32::MAX);
                 for d in &s.pass_draws[0] {
                     let b = &s.buckets[d.bucket as usize];
-                    if b.laid > 0 {
-                        continue;
-                    }
                     let (skinned, cut, maps_) = (b.skinned, b.cut, b.maps);
                     let frame = gathering | b.made();
                     let key = LeanKey { samples: 1, skinned, cut, maps: maps_, frame, out: None };
@@ -5774,6 +5788,16 @@ fn release_geometry(res: &mut Resources, users: &mut FxHashMap<u64, u32>, print:
     }
 }
 
+/// How much nearer, as a share of its distance `off`, a road is drawn than it lies.
+fn road_nearer(off: f32, near: f32) -> f32 {
+    (off / near.max(1e-4) * 3e-7).clamp(0.001, 0.02)
+}
+
+/// Draws things in toward the eye by `share` of their distance, which leaves them looking the same.
+fn brought_nearer(eye: Vec3, share: f32) -> Mat4 {
+    Mat4::from_translation(eye) * Mat4::from_scale(Vec3::splat(1.0 - share)) * Mat4::from_translation(-eye)
+}
+
 fn empty_bucket() -> Bucket {
     Bucket {
         model: 0,
@@ -6054,7 +6078,7 @@ mod variant_tests {
         }
         // Decals.
         for (enable, tail) in &tails {
-            for bits in 0..64u16 {
+            for bits in 0..128u16 {
                 let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
                 let frame = LeanKey::LAID
                     | on(1, LeanKey::SURFACE)
@@ -6063,6 +6087,9 @@ mod variant_tests {
                     | on(8, LeanKey::PAINTED | LeanKey::FIGURES)
                     | on(16, LeanKey::LIGHTS | LeanKey::PROBES)
                     | on(32, LeanKey::SKY | LeanKey::WEATHER);
+                // (The pass that gathers knows no debug view, nor how a finished colour is written.)
+                let gathers = frame & !(LeanKey::DEBUG | LeanKey::DIRECT | LeanKey::LIGHTS) | LeanKey::GATHER;
+                let frame = if bits & 64 != 0 { gathers } else { frame };
                 let key = LeanKey { samples: 0, skinned: false, cut: true, maps: false, frame, out: None };
                 valid(&format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key)), key);
             }

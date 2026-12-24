@@ -331,3 +331,112 @@ fn a_decal_follows_what_moves_under_it() {
     let c = r.capture(&gpu, &world(json!({}), lift(9.0)), &v, W, H).unwrap();
     assert!(!red(&c, [0.3, 0.1, 0.0]));
 }
+
+#[test]
+fn a_decal_stays_on_top_of_a_road_however_large_it_is() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    for height in [5.0, 60.0] {
+        let v = View::look_at(Vec3::new(0.0, height, 0.01), Vec3::ZERO, 50.0);
+        let ops = json!([
+            {"op": "spawn", "components": {"Spline": {"points": [[-90, 0, 0], [90, 0, 0]]}, "Road": {"width": 30}}},
+            decal(json!({}), json!({"size": [16, 16], "material": {"base_color": [0.9, 0, 0, 1], "roughness": 1}})),
+        ]);
+        let img = r.capture(&gpu, &world(json!({}), ops), &v, W, H).unwrap();
+        for p in [[0.0, 0.0, 0.0], [2.0, 0.0, 1.5], [-3.0, 0.0, -1.0]] {
+            let c = at(&img, &v, p);
+            assert!(c[0] > c[1] + 60.0, "from {height} m, at {p:?}: {c:?}");
+        }
+    }
+}
+
+#[test]
+fn a_decal_is_clean_to_its_ends_and_may_be_mirrored() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(0.0, 14.0, 0.01), Vec3::ZERO, 50.0);
+    let floor = block([0.0, -0.5, 0.0], [40.0, 1.0, 40.0], WHITE);
+    let line = json!({"size": [8, 0.3], "material": {"base_color": [0, 0, 0, 1], "roughness": 1}});
+    let shot = |r: &mut Renderer, place: Value| {
+        let ops = json!([floor.clone(), decal(place, line.clone())]);
+        r.capture(&gpu, &world(json!({}), ops), &v, W, H).unwrap()
+    };
+    let img = shot(&mut r, json!({}));
+    let dark = |p: [f32; 3]| {
+        let (x, y) = on_screen(&v, p);
+        (y - 1..=y + 1).map(|y| img.get_pixel(x, y)[0]).min().unwrap()
+    };
+    // As dark near its end as in its middle.
+    assert!(dark([3.7, 0.0, 0.0]) <= dark([0.0, 0.0, 0.0]) + 12, "{} {}", dark([3.7, 0.0, 0.0]), dark([0.0; 3]));
+    let turned = shot(&mut r, json!({"scale": [-1, 1, 1]}));
+    let most = img.as_raw().iter().zip(turned.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(most <= 4, "mirrored, it is off by {most}");
+}
+
+#[test]
+fn a_decal_minds_names_holes_and_meshes_built_by_the_game() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(0.0, 5.0, 0.01), Vec3::ZERO, 50.0);
+    let red = json!({"base_color": [0.9, 0, 0, 1], "roughness": 1});
+    let mark = decal(json!({}), json!({"size": [2, 2], "on": "floor", "material": red}));
+    let mut w = world(json!({}), json!([block([0.0, -0.5, 0.0], [20.0, 1.0, 20.0], WHITE), mark]));
+    let is_red = |img: &RgbaImage| {
+        let c = at(img, &v, [0.0; 3]);
+        c[0] > c[1] + 60.0
+    };
+    assert!(!is_red(&r.capture(&gpu, &w, &v, W, H).unwrap()));
+    // Only its name changes.
+    let floor = w.view::<velay_core::MeshRenderer>().iter().map(|(e, _)| e).next().unwrap();
+    w.set_name(floor, Some("floor".into())).unwrap();
+    assert!(is_red(&r.capture(&gpu, &w, &v, W, H).unwrap()));
+    // What is asked of a pixel is asked of the floor under it.
+    let ids = r.capture_ids(&gpu, &w, &v, W, H, None).unwrap();
+    assert_eq!(ids.ids[(H / 2 * W + W / 2) as usize], floor.0 as u32);
+    // As it fades, nothing is left hanging in the air.
+    let mut shown = w.get::<velay_core::MeshRenderer>(floor).unwrap();
+    shown.material.opacity = 0.0;
+    w.insert(floor, shown.clone());
+    assert!(!is_red(&r.capture(&gpu, &w, &v, W, H).unwrap()));
+    shown.material.opacity = 1.0;
+    shown.mesh = velay_core::MeshSource::Asset { asset: "built/floor".into() };
+    r.register_mesh(&gpu, "built/floor", &velay_core::mesh::cube(Vec3::new(6.0, 1.0, 6.0)));
+    w.insert(floor, shown);
+    assert!(is_red(&r.capture(&gpu, &w, &v, W, H).unwrap()));
+}
+
+#[test]
+fn a_rug_does_not_mirror_the_room_as_the_floor_under_it_does() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(0.0, 1.2, 4.0), Vec3::new(0.0, 0.3, 0.0), 50.0);
+    let mut floor = block([0.0, -0.5, 0.0], [20.0, 1.0, 20.0], [0.05, 0.05, 0.05]);
+    floor["components"]["MeshRenderer"]["material"]["roughness"] = json!(0.05);
+    let mut glow = block([0.0, 1.0, -2.0], [6.0, 2.0, 0.2], WHITE);
+    glow["components"]["MeshRenderer"]["material"]["emissive"] = json!([4, 0, 0]);
+    let shot = |r: &mut Renderer, reflect: f32, rug: f32| {
+        let m = json!({"base_color": [0.1, 0.1, 0.1, 1], "roughness": rug});
+        let ops = json!([floor.clone(), glow.clone(), decal(json!({}), json!({"size": [3, 2], "material": m}))]);
+        r.capture(&gpu, &world(json!({"screen_reflections": reflect}), ops), &v, W, H).unwrap()
+    };
+    let on_it = [0.0, 0.0, 0.3];
+    let (without, with) = (at(&shot(&mut r, 0.0, 1.0), &v, on_it), at(&shot(&mut r, 1.0, 1.0), &v, on_it));
+    assert!((with[0] - without[0]).abs() < 4.0, "a matte rug: {without:?}, then {with:?}");
+    let wet = at(&shot(&mut r, 1.0, 0.03), &v, on_it);
+    assert!(wet[0] > with[0] + 20.0, "a wet one: {wet:?}");
+}
+
+#[test]
+fn by_moonlight_an_open_floor_keeps_its_light() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = View::look_at(Vec3::new(0.0, 3.0, 5.0), Vec3::ZERO, 50.0);
+    let ops = json!([
+        block([0.0, -0.5, 0.0], [20.0, 1.0, 20.0], WHITE),
+        sun([-50.0, 0.0, 0.0], json!({"unit": "lux", "intensity": 0.5})),
+    ]);
+    let env = |near: Value| json!({"ambient_intensity": 0, "exposure": 3000, "near_light": near});
+    let off = at(&r.capture(&gpu, &world(env(Value::Null), ops.clone()), &v, W, H).unwrap(), &v, [0.0; 3]);
+    let on = at(&r.capture(&gpu, &world(env(json!({})), ops), &v, W, H).unwrap(), &v, [0.0; 3]);
+    assert!(off[0] > 40.0 && (off[0] - on[0]).abs() < 6.0, "{off:?}, then {on:?}");
+}

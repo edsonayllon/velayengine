@@ -106,7 +106,6 @@ impl Decals {
         met: Vec<Met>,
         mut place_of: impl FnMut(EntityId) -> Mat4,
     ) -> Vec<Laid> {
-        let root = res.resolve("");
         let parents = world.view::<Parent>();
         // What has changed since the last frame, as it was and as it is. When not even the list is the
         // same, anything may have.
@@ -130,8 +129,10 @@ impl Decals {
             let sphere = place.w_axis.truncate().extend(corner.length());
             let shape = [d.size[0], d.size[1], d.depth, d.max_angle];
             let old = self.lying.get(&e);
+            // (What has a name, and what hangs from it, may change with nothing moving.)
             let still = aligned
-                && old.is_some_and(|l| l.shape == shape && l.on == d.on && l.place == place)
+                && d.on.is_empty()
+                && old.is_some_and(|l| l.shape == shape && l.on.is_empty() && l.place == place)
                 && !changed.iter().any(|s| touch(*s, sphere));
             if !still {
                 let only = (!d.on.is_empty()).then(|| world.find(&d.on));
@@ -155,7 +156,11 @@ impl Decals {
                     let most = d.max_angle.clamp(0.0, 180.0).to_radians().cos();
                     let mut mesh = MeshData::default();
                     for u in &under {
-                        lay_over(&mut mesh, world, u, half, most, &root);
+                        lay_over(&mut mesh, world, u, half, most, res);
+                    }
+                    if place.determinant() < 0.0 {
+                        // Its own scale mirrors it, which turns its triangles over once more.
+                        mesh.indices.as_chunks_mut::<3>().0.iter_mut().for_each(|t| t.swap(1, 2));
                     }
                     let any = !mesh.indices.is_empty();
                     let road = under.iter().any(|u| world.has::<Road>(u.entity));
@@ -198,7 +203,7 @@ fn hangs_from(e: EntityId, on: Option<EntityId>, parents: &SparseSet<Parent>) ->
 }
 
 /// Adds what the box of a decal, `half` its size each way, holds of the thing `u`.
-fn lay_over(into: &mut MeshData, world: &World, u: &Under, half: Vec3, most: f32, root: &std::path::Path) {
+fn lay_over(into: &mut MeshData, world: &World, u: &Under, half: Vec3, most: f32, res: &Resources) {
     if world.get::<Terrain>(u.entity).is_some() {
         let Some(g) = velay_core::ground(world, u.entity) else { return };
         let Some([mut cols, mut rows]) = g.pieces().into_iter().nth(u.piece as usize) else { return };
@@ -239,9 +244,10 @@ fn lay_over(into: &mut MeshData, world: &World, u: &Under, half: Vec3, most: f32
         Some(MeshSource::Primitive(p)) => Arc::new(MeshData::from_primitive(&p)),
         // (One that can't be read isn't drawn either, and that is told of there.)
         Some(MeshSource::Asset { asset }) => {
-            match velay_assets::load_mesh(&velay_assets::resolve(Some(root), &asset)) {
-                Ok(m) => m,
-                Err(_) => return,
+            let own = res.registered(&asset).cloned();
+            match own.or_else(|| velay_assets::load_mesh(&res.resolve(&asset)).ok()) {
+                Some(m) => m,
+                None => return,
             }
         }
         None => return,

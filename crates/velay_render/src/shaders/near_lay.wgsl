@@ -76,6 +76,6 @@ fn fs_lay(@builtin(position) clip: vec4f) -> @location(0) vec4f {
     // More where the surface is lighter than round it, less where it is darker, as its colour gives
     // back light; but not by more than that, for the light on it may differ too, at a shadow's edge.
     let shown = textureLoad(near_picture, px, 0).rgb;
-    let own = clamp(shown * weight / max(mean, vec3f(1e-6)), vec3f(0.0), vec3f(1.5));
+    let own = clamp(shown * weight / max(mean, vec3f(1e-9)), vec3f(0.0), vec3f(1.5));
     return vec4f(max(sum / weight * own, -shown), 0.0);
 }

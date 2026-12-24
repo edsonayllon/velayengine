@@ -155,15 +155,17 @@ fn fs_near(@builtin(position) clip: vec4f) -> @location(0) vec4f {
 
     // ----- the light there without them, and with -----
     let wp = p + frame.camera_pos.xyz;
-    let around = all_round(wp, n);
-    let around_left = all_round(wp, toward) * mix(1.0, open, near.right.w);
+    // x how much of the sun, y of the light all round, rays have found to arrive already.
+    let traced = rt_light(wp, n, vec2f(px) + 0.5);
+    let around = all_round(wp, n) * traced.y;
+    let around_left = all_round(wp, toward) * traced.y * mix(1.0, open, near.right.w);
     var direct = vec3f(0.0);
     var direct_left = vec3f(0.0);
     if (frame.sun_dir.w > 0.5) {
         let l = -frame.sun_dir.xyz;
         let nl = dot(n, l);
         if (nl > 0.0) {
-            var sun = frame.sun_color.rgb * nl / PI * sun_shadow(wp, n, nl, 1.0);
+            var sun = frame.sun_color.rgb * nl / PI * sun_shadow(wp, n, nl, traced.x);
             // <if masks>
             sun *= sun_mask(wp);
             // </if masks>
@@ -194,14 +196,22 @@ fn fs_near(@builtin(position) clip: vec4f) -> @location(0) vec4f {
     // </if lights>
     let before = around + direct;
     let after = around_left + direct_left + thrown * near.fwd.w;
-    let change = clamp(after / max(before, vec3f(1e-4)), vec3f(0.0), vec3f(8.0)) - 1.0;
+    // (By moonlight in real units there is next to nothing to divide by.)
+    let least = vec3f(1e-9);
+    let change = clamp((after + least) / (before + least), vec3f(0.0), vec3f(8.0)) - 1.0;
 
     // What is brighter than the light on it glows by itself, and the air between is lit elsewhere.
     let luma = vec3f(0.2126, 0.7152, 0.0722);
     let shown = textureLoad(near_picture, px, 0).rgb;
-    var part = min(1.0, dot(before, luma) / max(dot(shown, luma), 1e-5));
+    var part = min(1.0, dot(before, luma) / max(dot(shown, luma), 1e-9));
     if (frame.ground.w > 0.0) {
         part *= exp(-frame.ground.w * fog_to(wp));
     }
-    return vec4f(shown * change * part, 1.0);
+    var sent = shown * change * part;
+    // <if sky>
+    if (frame.sky_image.w > 0.0) {
+        sent *= air_share(length(p));
+    }
+    // </if sky>
+    return vec4f(sent, 1.0);
 }

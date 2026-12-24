@@ -346,6 +346,10 @@ impl Renderer {
         pass.indices.clear();
         pass.draws.clear();
         for d in &s.pass_draws[0] {
+            // A decal is a part of what it lies on, and hides nothing.
+            if s.buckets[d.bucket as usize].laid > 0 {
+                continue;
+            }
             let first = pass.indices.len() as u32;
             let list = &s.pass_indices[0][d.first as usize..(d.first + d.count) as usize];
             match &solo_bits {

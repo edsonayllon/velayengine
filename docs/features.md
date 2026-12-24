@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 134 |
-| Partly | Some of it works; the note says what doesn't | 26 |
+| **New** | Just added | 136 |
+| Partly | Some of it works; the note says what doesn't | 25 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 68 |
+| Not yet | Not built | 67 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -44,7 +44,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | LTC Area Lights | **New** | How `rect` lights are shaded, with soft shadows |
 | IES Light Profiles | **New** | `Light.profile` |
 | Light Functions / Gobos / Cookies | **New** | `Light.cookie` |
-| Emissive Lighting | Partly | Emissive surfaces glow and bloom, but don't light what is near them |
+| Emissive Lighting | **New** | Emissive surfaces glow, bloom, and with `near_light` light what is beside them on the screen |
 | Practical Lights | By hand | A lamp model with a `Light` in it, in lumens and kelvin |
 | Motivated Lighting | By hand | Place lights where the scene has a source |
 | Three-Point Lighting | By hand | Three `rect` lights, or `FigureLight` on a character |
@@ -72,7 +72,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | PCF Soft Shadows | Yes |  |
 | PCSS (Percentage-Closer Soft Shadows) | **New** | For the sun with `Light.width_deg`, and for `rect` lights |
 | Contact Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
-| Screen-Space Shadows | Not yet |  |
+| Screen-Space Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
 | Distance Field Shadows | Not yet |  |
 | Capsule Shadows | Not yet |  |
 | Ray-Traced Shadows | Yes | The sun's, on GPUs with ray queries |

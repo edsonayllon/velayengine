@@ -1467,9 +1467,9 @@ impl Engine {
         let mut movers: Vec<velay_core::EntityId> = movers(&world).into_iter().collect();
         movers.sort_by_key(|e| e.0);
         for e in movers {
-            // (A cloth is drawn without a renderer too.)
-            let cloth = world.remove::<velay_core::Cloth>(e).is_some();
-            if world.remove::<velay_core::MeshRenderer>(e).is_some() || cloth {
+            // (A cloth and a decal are drawn without a renderer too.)
+            let bare = world.remove::<velay_core::Cloth>(e).is_some() | world.remove::<velay_core::Decal>(e).is_some();
+            if world.remove::<velay_core::MeshRenderer>(e).is_some() || bare {
                 left_out.push(world.name(e).map_or_else(|| e.0.to_string(), String::from));
             }
         }
@@ -2150,7 +2150,9 @@ fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
         false
     };
     let (shown, cloths) = (world.view::<velay_core::MeshRenderer>(), world.view::<velay_core::Cloth>());
-    shown.entities().iter().chain(cloths.entities()).copied().filter(|e| moves(*e)).collect()
+    let decals = world.view::<velay_core::Decal>();
+    let all = shown.entities().iter().chain(cloths.entities()).chain(decals.entities());
+    all.copied().filter(|e| moves(*e)).collect()
 }
 
 /// The events of a step that fit in its answer, and how many of each kind don't. The last 50 are

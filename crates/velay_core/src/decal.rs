@@ -21,8 +21,9 @@ pub enum DecalShape {
 /// faces +Z. It follows the shape under it, round corners and over bumps, and is lit as a part of it.
 ///
 /// It lies on meshes (primitives, models, built geometry), [`crate::Terrain`] and [`crate::Road`],
-/// also while they move past it; not on skinned figures, cloth, scattered plants or splats. What it
-/// is thrown on is clipped to the box on the CPU when either changes, so hundreds that stay put cost
+/// also while they move past it; not on skinned figures, cloth, scattered plants or splats, nor on
+/// what is cut out (`alpha_cutoff`) or fading (`opacity` below 1). A click on it lands on what is under
+/// it. What it is thrown on is clipped to the box on the CPU when either changes, so hundreds that stay put cost
 /// little more than their pixels. Give one that hangs on something moving a `Parent`, and `on`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
