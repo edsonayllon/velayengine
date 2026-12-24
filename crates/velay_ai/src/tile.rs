@@ -385,7 +385,7 @@ impl Scratch {
             let (a, b) = ([0, 1, 2].map(|i| v[1][i] - v[0][i]), [0, 1, 2].map(|i| v[2][i] - v[0][i]));
             let up = a[2] * b[0] - a[0] * b[2];
             let (nx, nz) = (a[1] * b[2] - a[2] * b[1], a[0] * b[1] - a[1] * b[0]);
-            (up.abs() > 1e-3).then(|| (-nx / up, -nz / up))
+            (up.abs() > 1e-3).then_some((-nx / up, -nz / up))
         };
         for z in cells(z_lo, z_hi, n) {
             let Some(row) = cut(&poly, 2, z) else { continue };
