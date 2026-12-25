@@ -2786,7 +2786,8 @@ impl Store {
 /// `steam` under Steam); the game appends a provider to `requests` (a "Sign in with Apple"
 /// button); the host runs the platform's sign-in and emits `signed_in`
 /// `{provider, ok, credential, error}`. The credential is what the game's server checks: Apple's
-/// identity token `{token}`, Game Center's identity signature `{player_id, game_player_id,
+/// identity token `{token, user, code}` (`code` is the one-time authorization code a server trades
+/// for the token that revokes the sign-in when the account is deleted), Game Center's identity signature `{player_id, game_player_id,
 /// bundle_id, public_key_url, signature, salt, timestamp}`, Steam's session ticket `{token}`
 /// (hex). It is only in the event, never kept in the world. With `test: true` a deterministic
 /// provider answers inside the simulation (`{token: "test:<provider>"}`), so playtests cover it.

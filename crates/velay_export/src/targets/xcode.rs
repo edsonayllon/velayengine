@@ -741,7 +741,10 @@ final class VelayAppleSignIn: NSObject, ASAuthorizationControllerDelegate, ASAut
             done(["type": "signed_in", "provider": "apple", "ok": false, "error": "Apple gave no identity token"])
             return
         }
-        done(["type": "signed_in", "provider": "apple", "ok": true, "credential": ["token": token, "user": c.user]])
+        var credential = ["token": token, "user": c.user]
+        // What a server trades for the refresh token that revokes the sign-in when an account is deleted.
+        if let data = c.authorizationCode, let code = String(data: data, encoding: .utf8) { credential["code"] = code }
+        done(["type": "signed_in", "provider": "apple", "ok": true, "credential": credential])
     }
 
     func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
