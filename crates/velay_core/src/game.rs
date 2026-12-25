@@ -136,6 +136,9 @@ impl XrHand {
 /// that can't do one simply doesn't; none of them can fail the game.
 /// - `open_url {url}`: opens the page in the player's browser. Only `http://` and `https://`
 ///   addresses are opened; anything else is ignored and logged.
+/// - `copy_text {text}`: puts the text on the player's clipboard.
+/// - `share {text, url}`: offers a message to the system's share sheet (a phone's, a browser's);
+///   a desktop has none, so the message goes on the clipboard. Either part may be left out.
 /// - `fullscreen {on}`: fills the screen, or returns to a window. [`HostState::fullscreen`]
 ///   follows on a later tick.
 /// - `rumble {strength, seconds}`: buzzes the gamepad in use (`strength` 0...1). Nothing
@@ -236,6 +239,11 @@ impl HostState {
 pub enum HostRequest {
     /// `open_url {url}`. Hosts open it only if [`is_web_url`] says it is a web address.
     OpenUrl(String),
+    /// `copy_text {text}`.
+    CopyText(String),
+    /// `share {text, url}`; a part left out is empty. A `url` that isn't a web address
+    /// ([`is_web_url`]) asks for nothing.
+    Share { text: String, url: String },
     /// `fullscreen {on}`.
     Fullscreen(bool),
     /// `rumble {strength, seconds, hand}`: `strength` 0...1 (1 when left out), for `seconds` (a
@@ -252,6 +260,15 @@ impl HostRequest {
     pub fn from_event(kind: &str, data: &serde_json::Value) -> Option<HostRequest> {
         match kind {
             "open_url" => Some(HostRequest::OpenUrl(data["url"].as_str()?.to_string())),
+            "copy_text" => {
+                Some(HostRequest::CopyText(data["text"].as_str().filter(|t| !t.is_empty())?.to_string()))
+            }
+            "share" => {
+                let part = |k: &str| data[k].as_str().unwrap_or_default().to_string();
+                let (text, url) = (part("text"), part("url"));
+                let sound = url.is_empty() || is_web_url(&url);
+                (sound && !(text.is_empty() && url.is_empty())).then_some(HostRequest::Share { text, url })
+            }
             "fullscreen" => Some(HostRequest::Fullscreen(data["on"].as_bool()?)),
             "rumble" => Some(HostRequest::Rumble {
                 strength: data["strength"].as_f64().unwrap_or(1.0) as f32,
@@ -646,6 +663,14 @@ mod tests {
             read("open_url", &json!({"url": "https://example.com"})),
             Some(HostRequest::OpenUrl("https://example.com".into()))
         );
+        assert_eq!(read("copy_text", &json!({"text": "K7QM"})), Some(HostRequest::CopyText("K7QM".into())));
+        assert_eq!(read("copy_text", &json!({"text": ""})), None, "nothing to copy");
+        assert_eq!(
+            read("share", &json!({"text": "Join me:", "url": "https://example.com/a"})),
+            Some(HostRequest::Share { text: "Join me:".into(), url: "https://example.com/a".into() })
+        );
+        assert_eq!(read("share", &json!({"url": "file:///etc/passwd"})), None, "only a web address is shared");
+        assert_eq!(read("share", &json!({})), None);
         assert_eq!(read("fullscreen", &json!({"on": true})), Some(HostRequest::Fullscreen(true)));
         assert_eq!(
             read("rumble", &json!({"strength": 0.5, "seconds": 0.25})),

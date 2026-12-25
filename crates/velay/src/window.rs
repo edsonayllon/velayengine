@@ -104,7 +104,9 @@ pub(crate) fn host_requests(world: &World) -> Vec<HostRequest> {
 /// Does what the game asked, as far as this host can. `window` is the one the game is shown in.
 pub(crate) fn answer(request: HostRequest, window: Option<&Window>) {
     match request {
-        HostRequest::OpenUrl(url) => open_url(&url),
+        HostRequest::OpenUrl(url) => velay_platform::handoff::open_url(&url),
+        HostRequest::CopyText(text) => velay_platform::handoff::copy_text(&text),
+        HostRequest::Share { text, url } => velay_platform::handoff::share(&text, &url),
         HostRequest::Fullscreen(on) => {
             if let Some(w) = window {
                 set_fullscreen(w, on);
@@ -169,35 +171,6 @@ pub(crate) fn utc_offset_minutes() -> i32 {
             *last = Some((Instant::now(), minutes));
             minutes
         }
-    }
-}
-
-/// Opens `url` in the player's browser. Anything but a web address is ignored and logged.
-pub(crate) fn open_url(url: &str) {
-    if !velay_core::is_web_url(url) {
-        log::warn!("open_url ignored: {url:?} is not an http or https address");
-        return;
-    }
-    // The address is one argument to the system's opener, never a shell's command line.
-    #[cfg(target_os = "macos")]
-    let opener = Some(("open", vec![url]));
-    #[cfg(target_os = "windows")]
-    let opener = Some(("rundll32", vec!["url.dll,FileProtocolHandler", url]));
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-    let opener = Some(("xdg-open", vec![url]));
-    #[cfg(not(any(unix, target_os = "windows")))]
-    let opener: Option<(&str, Vec<&str>)> = None;
-    #[cfg(target_os = "android")]
-    let opener: Option<(&str, Vec<&str>)> = None;
-    let Some((program, args)) = opener else {
-        log::warn!("open_url: this platform has no browser to open {url:?} in");
-        return;
-    };
-    use std::process::{Command, Stdio};
-    match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        // Waited for off the window's thread, so the opener never lingers as a zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => log::warn!("open_url: couldn't run {program}: {e}"),
     }
 }
 

@@ -6487,14 +6487,17 @@ name = "velay_platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "blake3",
  "image",
+ "js-sys",
  "log",
  "serde",
  "serde_json",
  "sys-locale",
  "velay_core",
  "velay_render",
+ "wasm-bindgen",
 ]
 
 [[package]]

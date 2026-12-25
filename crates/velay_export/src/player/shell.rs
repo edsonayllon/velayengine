@@ -183,11 +183,15 @@ impl App {
         }
         if let Some(events) = r.session.world.resource::<velay_sim::Events>() {
             for e in events.since(self.host_tick + 1) {
-                if let Some(velay_core::HostRequest::Fullscreen(on)) =
-                    velay_core::HostRequest::from_event(&e.kind, &e.data)
-                    && window.fullscreen().is_some() != on
-                {
-                    window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+                use velay_core::HostRequest;
+                match HostRequest::from_event(&e.kind, &e.data) {
+                    Some(HostRequest::Fullscreen(on)) if window.fullscreen().is_some() != on => {
+                        window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+                    }
+                    Some(HostRequest::OpenUrl(url)) => velay_platform::handoff::open_url(&url),
+                    Some(HostRequest::CopyText(text)) => velay_platform::handoff::copy_text(&text),
+                    Some(HostRequest::Share { text, url }) => velay_platform::handoff::share(&text, &url),
+                    _ => {}
                 }
             }
         }

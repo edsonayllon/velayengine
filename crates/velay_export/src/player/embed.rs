@@ -492,7 +492,8 @@ fn offering(world: &velay_core::World, action: &str) -> Option<velay_core::Entit
 
 /// The host's requests for events after `since` (with `buttons`, a `ui_click` taps lightly; the game's own
 /// `haptic` events carry a style), the words to say to a player with a screen reader (`announce {text}`),
-/// the store's own request for a rating (`request_review {}`) and the pages the game asks to open (`open_url`), and the last
+/// the store's own request for a rating (`request_review {}`) and the pages the game asks to open (`open_url`),
+/// what it copies and shares (`copy_text`, `share`), and the last
 /// tick seen. An event already stamped with a tick after `now` (`emit_next`) waits for it, as others
 /// may still happen on that tick.
 pub fn haptic_requests(ev: &velay_sim::Events, since: u64, now: u64, buttons: bool) -> (Vec<serde_json::Value>, u64) {
@@ -524,6 +525,15 @@ pub fn haptic_requests(ev: &velay_sim::Events, since: u64, now: u64, buttons: bo
                     taps.push(serde_json::json!({"type": "open_url", "url": url}));
                 }
             }
+            "copy_text" | "share" => match velay_core::HostRequest::from_event(&e.kind, &e.data) {
+                Some(velay_core::HostRequest::CopyText(text)) => {
+                    taps.push(serde_json::json!({"type": "copy_text", "text": text}));
+                }
+                Some(velay_core::HostRequest::Share { text, url }) => {
+                    taps.push(serde_json::json!({"type": "share", "text": text, "url": url}));
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -898,6 +908,8 @@ mod tests {
         ev.events.push_back(at(5, "request_review", serde_json::json!({})));
         ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "https://velay.dev"})));
         ev.events.push_back(at(5, "open_url", serde_json::json!({"url": "file:///etc/passwd"})));
+        ev.events.push_back(at(5, "copy_text", serde_json::json!({"text": "K7QM"})));
+        ev.events.push_back(at(5, "share", serde_json::json!({"text": "Join me:", "url": "https://velay.dev"})));
         let (taps, last) = haptic_requests(&ev, 0, 5, true);
         assert_eq!(
             taps,
@@ -907,7 +919,9 @@ mod tests {
                 serde_json::json!({"type": "haptic", "style": "soft", "intensity": 0.7}),
                 serde_json::json!({"type": "announce", "text": "Level complete"}),
                 serde_json::json!({"type": "request_review"}),
-                serde_json::json!({"type": "open_url", "url": "https://velay.dev"})
+                serde_json::json!({"type": "open_url", "url": "https://velay.dev"}),
+                serde_json::json!({"type": "copy_text", "text": "K7QM"}),
+                serde_json::json!({"type": "share", "text": "Join me:", "url": "https://velay.dev"})
             ]
         );
         assert_eq!(last, 5);

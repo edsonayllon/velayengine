@@ -880,6 +880,21 @@ final class VelayServices {
             if let text = r["url"] as? String, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) {
                 UIApplication.shared.open(url)
             }
+        case "copy_text":
+            if let text = r["text"] as? String { UIPasteboard.general.string = text }
+        case "share":
+            var items: [Any] = []
+            if let text = r["text"] as? String, !text.isEmpty { items.append(text) }
+            if let text = r["url"] as? String, let url = URL(string: text) { items.append(url) }
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+            guard !items.isEmpty, var top = window?.rootViewController else { break }
+            while let over = top.presentedViewController { top = over }
+            let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
+            // An iPad shows it as a popover, which needs somewhere to point from.
+            sheet.popoverPresentationController?.sourceView = top.view
+            sheet.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY - 80, width: 1, height: 1)
+            top.present(sheet, animated: true)
         case "announce":
             if let text = r["text"] as? String {
                 // Behind what VoiceOver is saying (the button just pressed), not over it.

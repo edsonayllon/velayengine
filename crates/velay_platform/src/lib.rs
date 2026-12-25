@@ -12,6 +12,7 @@
 //!   future Velay cloud service.
 //! - [`license`]: the plan in `velay.json` and whether the splash must show.
 //! - [`splash`]: the "Made with Velay" title card, built as a tiny world for the renderer.
+//! - [`handoff`]: a page opened, text copied or shared in the player's system, for a game.
 //! - [`ext`]: the `platform.*` engine methods.
 //!
 //! Everything under the Velay home folder honors `VELAY_HOME` (default `~/.velay`), so tests and
@@ -20,6 +21,7 @@
 pub mod account;
 pub mod agent;
 pub mod ext;
+pub mod handoff;
 pub mod keys;
 pub mod ledger;
 pub mod license;
