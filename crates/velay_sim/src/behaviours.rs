@@ -9,7 +9,7 @@ use crate::util::{find, smooth_factor, sorted, world_pose};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use velay_core::{Component, EntityId, Parent, Time, Transform, World, look_rotation};
+use velay_core::{Component, EntityId, Parent, Time, Transform, World, exact, look_rotation};
 
 fn dt(world: &World) -> f32 {
     world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0)
@@ -111,16 +111,16 @@ impl Ease {
                 };
                 if t < 0.5 { half(2.0 * t) } else { 1.0 - half(2.0 - 2.0 * t) }
             }
-            Ease::Sine => 0.5 - 0.5 * (std::f32::consts::PI * t).cos(),
+            Ease::Sine => 0.5 - 0.5 * exact::cos(std::f32::consts::PI * t),
             Ease::ExpoOut => {
                 // (Shifted so that it starts at 0 and lands on 1 exactly.)
-                (1.0 - (-10.0 * t).exp2()) / (1.0 - (-10.0f32).exp2())
+                (1.0 - exact::exp2(-10.0 * t)) / (1.0 - exact::exp2(-10.0))
             }
             Ease::ElasticOut => {
                 if t == 0.0 || t == 1.0 {
                     return t;
                 }
-                1.0 + (-10.0 * t).exp2() * ((t * 10.0 - 0.75) * std::f32::consts::TAU / 3.0).sin()
+                1.0 + exact::exp2(-10.0 * t) * exact::sin((t * 10.0 - 0.75) * std::f32::consts::TAU / 3.0)
             }
             Ease::BounceOut => {
                 let hop = |from: f32, floor: f32| 7.5625 * (t - from / 2.75).powi(2) + floor;
@@ -504,7 +504,7 @@ pub fn animate(world: &mut World) {
             let origin = *b.origin.get_or_insert(t.translation.to_array());
             // Evaluate from absolute time, not by accumulating deltas, so it never drifts.
             let phase = (elapsed * b.frequency_hz as f64 + b.phase as f64) * std::f64::consts::TAU;
-            t.translation = Vec3::from_array(origin) + Vec3::from_array(b.amplitude) * phase.sin() as f32;
+            t.translation = Vec3::from_array(origin) + Vec3::from_array(b.amplitude) * exact::sin64(phase) as f32;
         }
 
         let mut paths = world.view_mut::<Waypoints>();

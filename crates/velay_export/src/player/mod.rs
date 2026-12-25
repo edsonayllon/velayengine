@@ -141,6 +141,10 @@ pub struct Session {
     /// The game's network (HTTP and WebSockets for a `Net` component): threads natively, the
     /// browser's `fetch` and `WebSocket` on the web.
     net: velay_net::LiveNet,
+    /// Runs the ticks, alone or in a match the game asked for (`velay_netplay::Netplay`).
+    netplay: velay_netplay::Netplay,
+    /// How many ticks the last [`Session::step`] ran: in a match not always one.
+    ran: u32,
     /// The game's `LocalSave`, in the platform's per-user data folder.
     save: velay_net::SaveFile,
     /// Sign-in where it isn't the store channel's (Steam).
@@ -166,6 +170,7 @@ impl Session {
         saved.load_snapshot(&bundle.world).context("could not load the bundled world")?;
         let root = bundle.root.clone();
         let world = start_world(game, &saved, root.as_deref());
+        let netplay = velay_netplay::Netplay::new(&bundle.name, &world);
         #[cfg(feature = "dev")]
         let dev = dev::Dev::start(game, &world, root.as_deref());
         Ok(Session {
@@ -186,16 +191,27 @@ impl Session {
             dev,
             store: None,
             net: Default::default(),
+            netplay,
+            ran: 0,
             save: velay_net::SaveFile::for_game(game.name),
             auth: auth::take(),
         })
     }
 
+    fn tick(&mut self, input: Input) {
+        let matched = self.netplay.in_match();
+        self.ran = self.netplay.tick(&mut self.world, &mut self.schedule, input);
+        if matched && !self.netplay.in_match() {
+            // The world from before the match is back, and the screen's rate may have changed.
+            self.apply_tick_hz();
+        }
+    }
+
     /// One tick of the game's schedule. A tick that runs over [`SLOW_TICK_MS`] keeps its three
     /// slowest systems for the frame log (the slowest such tick of the frame).
-    fn step_timed(&mut self) {
+    fn step_timed(&mut self, input: Input) {
         let started = Instant::now();
-        self.schedule.step(&mut self.world);
+        self.tick(input);
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         if ms >= SLOW_TICK_MS && self.slow_tick.as_ref().is_none_or(|(worst, _)| ms > *worst) {
             // The slowest systems, then the slowest steps timed inside them (`velay_core::span`),
@@ -216,15 +232,15 @@ impl Session {
     /// Runs as many fixed ticks as wall-clock time allows (at most 8, so a stall can't spiral).
     pub fn advance(&mut self, input: Input) {
         self.dev_before();
-        self.world.insert_resource(stamped(input));
+        let input = stamped(input);
         let dt = self.dt();
         let now = self.t0.elapsed().as_secs_f64();
         let mut steps = 0;
         let ticking = Instant::now();
         self.slow_tick = None;
         while self.accum + dt <= now && steps < 8 {
-            self.dev_record();
-            self.step_timed();
+            self.dev_record(&input);
+            self.step_timed(input.clone());
             self.accum += dt;
             steps += 1;
         }
@@ -245,9 +261,9 @@ impl Session {
         let ticking = Instant::now();
         self.slow_tick = None;
         while self.accum + dt <= now && steps < 8 {
-            self.world.insert_resource(stamped(next()));
-            self.dev_record();
-            self.step_timed();
+            let input = stamped(next());
+            self.dev_record(&input);
+            self.step_timed(input);
             self.accum += dt;
             steps += 1;
         }
@@ -285,12 +301,19 @@ impl Session {
     /// Writes the game's local save now, if it has changed (it is otherwise written at the start
     /// of the next tick, which a game leaving the foreground may never get).
     pub fn flush_save(&mut self) {
+        // The save stays in the lobby, where it was written before the match.
+        if self.netplay.in_match() {
+            return;
+        }
         let _ = self.save.pump(&mut self.world);
     }
 
     /// Hands the game's cloud save to the host now, if it has changed (as [`Session::flush_save`],
     /// otherwise done at the start of the next tick).
     pub fn flush_cloud(&mut self) {
+        if self.netplay.in_match() {
+            return;
+        }
         if let Some((host, st)) = &mut self.store {
             let host: &mut dyn store::StoreHost = match host {
                 StoreHostKind::Channel(c) => c,
@@ -304,9 +327,9 @@ impl Session {
     pub fn step(&mut self, input: Input) {
         let leaving = input.host.backgrounded;
         self.dev_before();
-        self.world.insert_resource(stamped(input));
-        self.dev_record();
-        self.schedule.step(&mut self.world);
+        let input = stamped(input);
+        self.dev_record(&input);
+        self.tick(input);
         self.dev_after();
         // The last tick before the background: what it saved is written now, as the next
         // tick (which would write it) may never come.
@@ -315,11 +338,13 @@ impl Session {
         }
     }
 
-    /// Dev builds: records the input the next tick runs with.
-    fn dev_record(&mut self) {
+    /// Dev builds: records the input the next tick runs with. (Not a match's: it takes everyone's.)
+    fn dev_record(&mut self, _input: &Input) {
         #[cfg(feature = "dev")]
-        if let (Some(d), Some(i)) = (&self.dev, self.world.resource::<Input>()) {
-            d.record(i);
+        if let Some(d) = &self.dev
+            && !self.netplay.in_match()
+        {
+            d.record(_input);
         }
     }
 
@@ -341,6 +366,10 @@ impl Session {
         #[cfg(feature = "dev")]
         if let Some(d) = &mut self.dev {
             d.apply(&mut self.world);
+        }
+        // What the web, the store and the save tell this machine alone waits until a match is over.
+        if self.netplay.in_match() {
+            return;
         }
         {
             let mut _ops = velay_net::pump(&mut self.world, &mut self.net);
@@ -441,6 +470,7 @@ impl Session {
 
     /// Back to the saved world with a fresh schedule.
     pub fn restart(&mut self) {
+        self.netplay.leave(&mut self.world);
         self.schedule = (self.game.schedule)();
         self.world = start_world(self.game, &self.saved, self.root.as_deref());
         self.apply_tick_hz();
@@ -844,8 +874,8 @@ pub fn xr_main(
                 .events
                 .iter()
                 .rev()
-                .take_while(|e| e.tick >= tick)
-                .filter(|e| e.tick == tick)
+                .take_while(|e| e.tick + self.session.ran as u64 > tick)
+                .filter(|e| e.tick <= tick)
                 .filter_map(|e| velay_core::HostRequest::from_event(&e.kind, &e.data))
                 .collect();
             out.reverse();

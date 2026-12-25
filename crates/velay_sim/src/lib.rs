@@ -22,6 +22,7 @@
 //! | `Sprite` (in `velay_core`), [`SpriteAnimation`] | 2D pictures in the world, and their frame animation |
 //! | `ParticleEmitter` (in `velay_core`) | soft particles: dust, smoke, sparks; [`particles`] runs each one's clock |
 //! | [`AudioSource`], [`AudioListener`] | sound (windowed play only) |
+//! | [`PlayerSlot`] | which player an entity belongs to, in a game for several |
 //!
 //! Pointers (touch, mouse, Pencil, XR aim) pick the world and drive `UiButton` and `UiScroll`;
 //! see [`pointer`] and [`pick`].
@@ -40,6 +41,7 @@ mod feel;
 pub mod particles;
 pub mod physics;
 pub mod pick;
+pub mod players;
 pub mod pointer;
 mod sky;
 pub mod store;
@@ -61,6 +63,7 @@ pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsSta
 pub use pick::{
     Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray, screen_ray_ortho, sprite_at,
 };
+pub use players::{PlayerInputs, PlayerSlot, camera_yaw, player_input};
 pub use pointer::{FocusRequest, PointerTarget, Pointers, request_focus, ui_layout};
 pub use rapier3d;
 
@@ -68,6 +71,7 @@ use velay_core::{Schedule, World};
 
 /// Registers every sim component and inserts the sim's resources. Safe to call more than once.
 pub fn setup(world: &mut World) {
+    players::setup(world);
     world.register::<RigidBody>();
     world.register::<Collider>();
     world.register::<Velocity>();

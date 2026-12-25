@@ -54,6 +54,7 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
 | `velay_lang` | a game's words in every language: files, plurals and numbers, the translating system, the translation check |
 | `velay_voice` | speech to text on the device: endpointer, Whisper (candle), pinned model download, microphone (feature `mic`) |
 | `velay_sim` | physics, character controller, animation, audio, UI systems (registered through `Game`) |
+| `velay_netplay` | multiplayer: prediction and rollback, the UDP session, `velay netplay` trials (`docs/multiplayer.md`) |
 | `velay_forge` | asset creation: procedural modeling, humanoid, provider adapters, content cache |
 | `velay_assets` | GLB → `MeshData` loading without a GPU (mesh colliders, tools) |
 | `velay_ai` | character AI: navigation mesh and paths, crowds, senses, behavior trees, `ai.map` |
@@ -76,7 +77,8 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   as `images: [{png_base64, ...}]`.
 - **Determinism**: simulation runs only in `Schedule::step` on a fixed `Time::dt`. No wall-clock
   reads, no unordered-map iteration that affects results, no thread-order dependence.
-  `World::hash()` must match across runs.
+  `World::hash()` must match across runs, and across machines in a match: use `velay_core::exact` for
+  sines and powers, and `World::keep_on_rollback` for a resource that carries state between ticks.
 - **Rendering**: `Renderer::render(gpu, world, view, target, format, w, h)` and `capture(...)`.
   The renderer reads components; it never mutates the world.
 

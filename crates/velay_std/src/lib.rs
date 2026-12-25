@@ -20,6 +20,7 @@ pub const fn standard_game() -> Game {
 pub fn setup(world: &mut World) {
     velay_ai::setup(world);
     velay_sim::setup(world);
+    world.keep_on_rollback::<LocomotionState>();
     world.register::<Locomotion>();
     let root = world.resource::<AssetRoot>().map(|r| r.0.clone());
     velay_forge::setup_with_assets(world, root);
@@ -74,7 +75,7 @@ const TELEPORT: f32 = 30.0;
 /// Where each animated entity was last tick and its smoothed ground speed. Runtime only: a new
 /// session starts every entity at rest, which is deterministic because sessions always start
 /// from a saved world.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LocomotionState(BTreeMap<EntityId, (Vec3, f32)>);
 
 /// Plays idle, walk, run or a blend of walk and run on every entity with an `Animator`, from how fast it actually moves
@@ -128,8 +129,12 @@ pub fn locomotion(world: &mut World) {
                 continue;
             }
             if cfg.face_movement && v > IDLE_BELOW && !parents.contains(e) {
-                let target = Quat::from_rotation_y((-step.x).atan2(-step.z));
-                let k = if cfg.turn_smoothing <= 0.0 { 1.0 } else { 1.0 - (-cfg.turn_smoothing * dt).exp() };
+                let target = Quat::from_rotation_y(velay_core::exact::atan2(-step.x, -step.z));
+                let k = if cfg.turn_smoothing <= 0.0 {
+                    1.0
+                } else {
+                    1.0 - velay_core::exact::exp(-cfg.turn_smoothing * dt)
+                };
                 if let Some(tm) = transforms.get_mut(e) {
                     tm.rotation = tm.rotation.slerp(target, k).normalize();
                 }

@@ -99,7 +99,7 @@ impl Component for CharacterState {
 }
 
 /// The yaw-only rotation of the active camera, or identity when there is none.
-fn camera_yaw(world: &World) -> Quat {
+pub fn camera_yaw(world: &World) -> Quat {
     let Some(cam) = active_camera(world) else { return Quat::IDENTITY };
     let transforms = world.view::<Transform>();
     let parents = world.view::<Parent>();
@@ -109,7 +109,7 @@ fn camera_yaw(world: &World) -> Quat {
         return Quat::IDENTITY;
     }
     let flat = flat.normalize();
-    Quat::from_rotation_y((-flat.x).atan2(-flat.z))
+    Quat::from_rotation_y(velay_core::exact::atan2(-flat.x, -flat.z))
 }
 
 /// Input axis that walks characters along world +X (-1..1), whatever the camera does. With
@@ -212,13 +212,13 @@ fn ground_snap(
 /// While the world is held still ([`velay_core::HitStop`]) nothing moves, but a jump pressed then is
 /// kept for when it goes on.
 fn remember_jumps(world: &mut World) {
-    let jump = world.resource::<Input>().is_some_and(|i| i.held("jump"));
+    let shared = world.resource::<Input>().cloned().unwrap_or_default();
     let ccs = world.view::<CharacterController>();
     let mut states = world.view_mut::<CharacterState>();
     for e in sorted(&ccs) {
         let cc = ccs.get(e).unwrap();
         let Some(state) = states.get(e).copied() else { continue };
-        let jump = jump && !cc.disabled;
+        let jump = !cc.disabled && crate::players::input_of(world, e, &shared).held("jump");
         let wait = if jump && !state.jump_held { cc.jump_buffer.max(0.0) } else { state.jump_wait };
         states.insert(e, CharacterState { jump_held: jump, jump_wait: wait, ..state });
     }
@@ -242,6 +242,7 @@ pub fn character_move(world: &mut World) {
         let mut states = world.view_mut::<CharacterState>();
         for e in sorted(&ccs) {
             let cc = ccs.get(e).unwrap();
+            let input = crate::players::input_of(world, e, &input);
             let Some(entry) = st.bodies.get_mut(&e) else { continue };
             let Some(col) = st.rapier.colliders.get(entry.collider) else { continue };
             let shape = col.shared_shape().clone();
@@ -386,7 +387,7 @@ pub fn character_move(world: &mut World) {
             let mut new_rot = rot;
             if cc.face_movement && horizontal.length_squared() > 1e-4 {
                 let dir = horizontal.normalize();
-                let target = Quat::from_rotation_y((-dir.x).atan2(-dir.z));
+                let target = Quat::from_rotation_y(velay_core::exact::atan2(-dir.x, -dir.z));
                 new_rot = rot.slerp(target, smooth_factor(cc.turn_smoothing, dt)).normalize();
             }
 

@@ -290,7 +290,7 @@ struct ColliderKey {
     dynamic: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct BodyEntry {
     pub handle: RigidBodyHandle,
     pub collider: ColliderHandle,
@@ -304,7 +304,7 @@ pub(crate) struct BodyEntry {
     asleep: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StaticEntry {
     handle: ColliderHandle,
     key: ColliderKey,
@@ -854,6 +854,10 @@ fn integrate_kinematic_velocities(world: &mut World, dt: f32) {
         }
     }
 }
+
+// ----- saving -----
+
+mod saved;
 
 // ----- step -----
 

@@ -4,7 +4,7 @@ use crate::physics::PhysicsState;
 use crate::util::{find, set_world_tr, smooth_factor, sorted, world_pose};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use velay_core::{Component, Input, Parent, Time, Transform, World, look_rotation};
+use velay_core::{Component, Input, Parent, Time, Transform, World, exact, look_rotation};
 
 /// A third-person camera that orbits behind a target. Put it on the entity with the `Camera`.
 ///
@@ -94,7 +94,7 @@ impl Default for FollowCamera {
 /// Yaw (radians) of the direction `rotation` faces, measured like `Quat::from_rotation_y`.
 fn facing_yaw(rotation: glam::Quat) -> f32 {
     let f = rotation * Vec3::NEG_Z;
-    (-f.x).atan2(-f.z)
+    exact::atan2(-f.x, -f.z)
 }
 
 /// Shortest signed angle from `a` to `b`, radians.
@@ -133,11 +133,13 @@ fn watched(fc: &mut FollowCamera, at: Vec3, dt: f32) -> Vec3 {
 pub fn follow_cameras(world: &mut World) {
     let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0);
     let input = world.resource::<Input>().cloned().unwrap_or_default();
-    let (look_x, look_y) = (input.axis("look_x"), input.axis("look_y"));
     let ids = sorted(&world.view::<FollowCamera>());
     for e in ids {
         let mut fc = world.get::<FollowCamera>(e).unwrap();
         let Some(target) = find(world, &fc.target) else { continue };
+        // Each player turns the camera that follows them.
+        let own = crate::players::input_of(world, target, &input);
+        let (look_x, look_y) = (own.axis("look_x"), own.axis("look_y"));
         let parents = world.view::<Parent>();
         let mut transforms = world.view_mut::<Transform>();
         let tp = world_pose(&transforms, &parents, target);
@@ -150,7 +152,7 @@ pub fn follow_cameras(world: &mut World) {
         } else if fc.auto_behind {
             // Weight by how much the target faces away from the camera: walking away recentres,
             // strafing sideways doesn't, so camera-relative movement never spirals.
-            let away = (-angle_diff(yaw, target_yaw).abs()).cos().max(0.0);
+            let away = exact::cos(-angle_diff(yaw, target_yaw).abs()).max(0.0);
             yaw += angle_diff(yaw, target_yaw) * smooth_factor(3.0, dt) * away;
         }
         yaw = angle_diff(0.0, yaw);
@@ -166,7 +168,8 @@ pub fn follow_cameras(world: &mut World) {
         {
             pivot = over + (pivot - over).normalize_or_zero() * (hit - 0.2).max(0.0);
         }
-        let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+        let dir =
+            Vec3::new(exact::sin(yaw) * exact::cos(pitch), exact::sin(pitch), exact::cos(yaw) * exact::cos(pitch));
         let mut dist = fc.distance.max(0.1);
         if fc.collide
             && let Some(ps) = world.resource::<PhysicsState>()
