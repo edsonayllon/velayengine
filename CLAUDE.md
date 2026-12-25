@@ -42,7 +42,7 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   status table from those records.
 - `velay export <target> --dev` embeds the engine server in the game (port 7878): agents use
   `session: "device"` to query, inspect, tune and record the running game.
-- `cargo test -p velay_export --features dev --test dev` is the dev-build endpoint test (CI runs it).
+- `cargo test -p velay_export --features dev --test dev` is the dev-build endpoint test.
 
 ## Architecture (crate = owner boundary)
 
@@ -93,4 +93,14 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   its own. Render each state (`velay hub --capture`, `velay studio --capture`) and look at it
   before calling a screen done.
 - Commit to `main`; no feature branches. Use semantic commit messages (`feat(render): ...`).
-- CI is one Linux workflow on PRs, with timeouts. Heavy builds run only by hand (`workflow_dispatch`).
+- Nothing runs on GitHub by itself. The export builds run only by hand (`workflow_dispatch`).
+
+## GitHub Actions, tests and releases
+
+- GitHub Actions minutes are kept for semantic release and the deploy that ships with it. Never add or start a
+  workflow that tests, lints, checks or takes screenshots, on any branch.
+- Before any push or pull request, check what it would start: read `on:` in `.github/workflows` on the branch being
+  pushed and on the pull request's base. If it would start anything but a release Edson asked for, don't.
+- Tests run on our own machines, never on GitHub. Everything: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo test -p velay_export --features dev`.
+- While reviewing or fixing, run only the tests that cover the code that changed. Run the full suite once, after the
+  last review's fixes.
