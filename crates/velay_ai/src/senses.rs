@@ -6,6 +6,7 @@ use crate::{NavAgent, dt, find, place, sorted};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use velay_core::exact;
 use velay_core::{Component, EntityId, Parent, Tags, World};
 use velay_sim::{CharacterState, PhysicsState, emit};
 
@@ -113,7 +114,8 @@ pub fn sense(world: &mut World) {
                 continue;
             }
             let to = Vec2::new(there.x - at.x, there.z - at.z);
-            let off = ((-to.x).atan2(-to.y) - ahead + std::f32::consts::PI * 3.0).rem_euclid(std::f32::consts::TAU)
+            let off = (exact::atan2(-to.x, -to.y) - ahead + std::f32::consts::PI * 3.0)
+                .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
             if d > s.close && off.abs().to_degrees() > s.fov_deg * 0.5 {
                 continue;

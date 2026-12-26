@@ -6,6 +6,7 @@
 //! simulation colours the sunlight that has come through it, so the two always agree.
 
 use crate::component::Component;
+use crate::exact;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -178,12 +179,12 @@ impl TimeOfDay {
 
     /// Toward the sun.
     pub fn sun_dir(&self) -> Vec3 {
-        let tilt = -23.44f32.to_radians() * (TAU * (self.day + 10.0) / 365.0).cos();
+        let tilt = -23.44f32.to_radians() * exact::cos(TAU * (self.day + 10.0) / 365.0);
         let turn = (self.hour - 12.0) * PI / 12.0;
         let lat = self.latitude_deg.to_radians();
-        let up = lat.sin() * tilt.sin() + lat.cos() * tilt.cos() * turn.cos();
-        let north = lat.cos() * tilt.sin() - lat.sin() * tilt.cos() * turn.cos();
-        let east = -tilt.cos() * turn.sin();
+        let up = exact::sin(lat) * exact::sin(tilt) + exact::cos(lat) * exact::cos(tilt) * exact::cos(turn);
+        let north = exact::cos(lat) * exact::sin(tilt) - exact::sin(lat) * exact::cos(tilt) * exact::cos(turn);
+        let east = -exact::cos(tilt) * exact::sin(turn);
         Quat::from_rotation_y(self.north_deg.to_radians()) * Vec3::new(east, up, -north).normalize()
     }
 }
@@ -275,8 +276,8 @@ impl Air {
     /// What the air at radius `r` does over a metre: scatters (by air, by haze) and takes away.
     fn at(&self, r: f32) -> (Vec3, f32, Vec3) {
         let h = (r - GROUND).max(0.0);
-        let rayleigh = AIR * self.air * (-h / 8000.0).exp();
-        let thick = self.haze * (-h / 1200.0).exp();
+        let rayleigh = AIR * self.air * exact::exp(-h / 8000.0);
+        let thick = self.haze * exact::exp(-h / 1200.0);
         let ozone = OZONE * self.air * (1.0 - (h - 25_000.0).abs() / 15_000.0).max(0.0);
         (rayleigh, HAZE * thick, rayleigh + HAZE_LOSS * thick + ozone)
     }
@@ -323,7 +324,7 @@ impl Air {
             let y = 1.0 - 2.0 * (i as f32 + 0.5) / DIRS as f32;
             let turn = i as f32 * 2.399_963;
             let flat = (1.0 - y * y).sqrt();
-            let d = Vec3::new(flat * turn.cos(), y, flat * turn.sin());
+            let d = Vec3::new(flat * exact::cos(turn), y, flat * exact::sin(turn));
             let ground = to_ground(r, d.y);
             let len = ground.unwrap_or_else(|| out_of(r, d.y, TOP));
             let step = len / STEPS as f32;
@@ -359,7 +360,7 @@ impl Air {
         let g = HAZE_G;
         // Cornette and Shanks's phase, which keeps some light coming back toward the sun.
         let by_haze = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + c * c)
-            / ((2.0 + g * g) * (1.0 + g * g - 2.0 * g * c).max(1e-4).powf(1.5));
+            / ((2.0 + g * g) * exact::powf((1.0 + g * g - 2.0 * g * c).max(1e-4), 1.5));
         let d = Vec3::new(d.x, mu, d.z).normalize_or(Vec3::Y);
         let (mut light, mut seen, mut from) = (Vec3::ZERO, Vec3::ONE, 0.0);
         for k in 0..STEPS {

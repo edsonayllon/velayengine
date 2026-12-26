@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use velay_core::exact;
 use velay_core::{Component, EntityId, Time, World};
 use velay_sim::{Events, emit};
 
@@ -942,7 +943,7 @@ impl Run<'_> {
                         let turn = self.chance() * std::f32::consts::TAU;
                         // (Even over the ground, not crowded in the middle.)
                         let far = self.chance().sqrt() * w.radius.max(0.0);
-                        let at = around + Vec3::new(turn.cos() * far, 0.0, turn.sin() * far);
+                        let at = around + Vec3::new(exact::cos(turn) * far, 0.0, exact::sin(turn) * far);
                         if let Some(at) = self.ground(at, 1.0)
                             && self.way(at, w.radius.max(1.0) * 6.0 + at.distance(self.here()))
                         {

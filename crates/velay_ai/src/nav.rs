@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
+use velay_core::exact;
 use velay_core::{Component, EntityId, Parent, World};
 use velay_sim::PhysicsState;
 use velay_sim::rapier3d::math::Pose;
@@ -109,11 +110,11 @@ impl Profile {
     }
     /// The slope limit as the least height of a surface's normal, with half a degree to spare.
     pub(crate) fn slope_cos(&self) -> f32 {
-        (self.slope_ddeg as f32 / 10.0 + 0.5).to_radians().cos()
+        exact::cos((self.slope_ddeg as f32 / 10.0 + 0.5).to_radians())
     }
     /// The most two neighbouring cells' floors may differ by.
     pub(crate) fn climb(&self) -> f32 {
-        let slope = self.cell() * (self.slope_ddeg as f32 / 10.0).to_radians().tan() * 1.05;
+        let slope = self.cell() * exact::tan((self.slope_ddeg as f32 / 10.0).to_radians()) * 1.05;
         // (Never as much as its height, or it would step between storeys.)
         (self.step_mm as f32 / 1000.0).max(slope).min(self.height() * 0.9) + 0.005
     }
@@ -476,7 +477,7 @@ fn marks(world: &World) -> (Vec<AreaBox>, Vec<Link>) {
             let (scale, turn, at) = crate::place(world, e);
             let half = Vec3::from_array(a.size).abs() * scale.abs() * 0.5;
             let yaw = (heading(turn).to_degrees() / 2.0).round() * 2.0;
-            let (s, c) = yaw.to_radians().sin_cos();
+            let (s, c) = (exact::sin(yaw.to_radians()), exact::cos(yaw.to_radians()));
             AreaBox {
                 center: Vec3::new(round(at.x), round(at.y), round(at.z)),
                 turn: Vec2::new(c, s),
@@ -502,7 +503,7 @@ fn marks(world: &World) -> (Vec<AreaBox>, Vec<Link>) {
 /// The turn about the vertical in a rotation, in radians.
 pub(crate) fn heading(q: Quat) -> f32 {
     let f = q * Vec3::NEG_Z;
-    (-f.x).atan2(-f.z)
+    exact::atan2(-f.x, -f.z)
 }
 
 /// Where a straight walk ended.

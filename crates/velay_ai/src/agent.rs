@@ -8,6 +8,7 @@ use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use velay_core::exact;
 use velay_core::{Component, EntityId, World};
 use velay_sim::{BodyKind, CharacterController, CharacterState, Collider, ColliderShape, RigidBody, emit};
 
@@ -338,7 +339,8 @@ fn plan(world: &World, map: &mut NavMap, w: &mut Walker, dt: f32) -> Option<&'st
     // How far it really came since last tick says whether it is getting anywhere.
     let moved = s.last.map_or(0.0, |l| flat(w.at - Vec3::from_array(l)).length() / dt);
     s.last = Some(w.at.to_array());
-    s.heading = aim.face.map(|f| flat(f - w.at)).filter(|d| d.length_squared() > 1e-4).map(|d| (-d.x).atan2(-d.y));
+    s.heading =
+        aim.face.map(|f| flat(f - w.at)).filter(|d| d.length_squared() > 1e-4).map(|d| exact::atan2(-d.x, -d.y));
     w.top_speed = aim.speed;
 
     if s.leap.is_some() {
@@ -599,7 +601,7 @@ fn go(world: &mut World, map: &mut NavMap, w: Walker, dt: f32) {
         }
         state.velocity = over.to_array();
         if state.heading.is_none() && over != Vec2::ZERO {
-            state.heading = Some((-over.x).atan2(-over.y));
+            state.heading = Some(exact::atan2(-over.x, -over.y));
         }
         state.leap = if done { None } else { Some(l) };
         if done {
@@ -616,7 +618,7 @@ fn go(world: &mut World, map: &mut NavMap, w: Walker, dt: f32) {
     let active = agent.enabled || state.status != NavStatus::Idle || state.velocity != [0.0; 2];
     state.velocity = v.to_array();
     if state.heading.is_none() && v.length() > 0.2 && state.status == NavStatus::Moving {
-        state.heading = Some((-v.x).atan2(-v.y));
+        state.heading = Some(exact::atan2(-v.x, -v.y));
     }
     match legs {
         Legs::Character => {

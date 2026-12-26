@@ -118,5 +118,5 @@ pub(crate) fn find(world: &World, name: &str) -> Option<EntityId> {
 /// Frame-rate independent exponential smoothing factor: `0` snaps, higher values follow faster.
 /// `smoothing` is roughly "how many times per second the gap closes by ~63%".
 pub(crate) fn smooth_factor(smoothing: f32, dt: f32) -> f32 {
-    if smoothing <= 0.0 { 1.0 } else { 1.0 - (-smoothing * dt).exp() }
+    if smoothing <= 0.0 { 1.0 } else { 1.0 - velay_core::exact::exp(-smoothing * dt) }
 }

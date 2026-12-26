@@ -2,6 +2,7 @@
 //! the forge produces them.
 
 use crate::builtin::Primitive;
+use crate::exact;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -162,7 +163,8 @@ pub fn uv_sphere(r: f32, segments: u32, rings: u32) -> MeshData {
         for x in 0..=segments {
             let u = x as f32 / segments as f32;
             let phi = u * TAU;
-            let n = Vec3::new(theta.sin() * phi.cos(), theta.cos(), -theta.sin() * phi.sin());
+            let n =
+                Vec3::new(exact::sin(theta) * exact::cos(phi), exact::cos(theta), -exact::sin(theta) * exact::sin(phi));
             m.push(n * r, n, Vec2::new(u, v));
         }
     }
@@ -180,7 +182,7 @@ pub fn cylinder(r_bottom: f32, r_top: f32, height: f32, segments: u32) -> MeshDa
         for x in 0..=segments {
             let u = x as f32 / segments as f32;
             let a = u * TAU;
-            let dir = Vec3::new(a.cos(), 0.0, -a.sin());
+            let dir = Vec3::new(exact::cos(a), 0.0, -exact::sin(a));
             let n = (dir + Vec3::Y * slope).normalize();
             m.push(dir * r + Vec3::Y * py, n, Vec2::new(u, y as f32));
         }
@@ -194,7 +196,7 @@ pub fn cylinder(r_bottom: f32, r_top: f32, height: f32, segments: u32) -> MeshDa
         let base = m.positions.len() as u32;
         for x in 0..=segments {
             let a = x as f32 / segments as f32 * TAU;
-            let (c, s) = (a.cos(), a.sin());
+            let (c, s) = (exact::cos(a), exact::sin(a));
             m.push(Vec3::new(c * r, py, -s * r), n, Vec2::new(0.5 + c * 0.5, 0.5 + s * 0.5));
         }
         for x in 0..segments {
@@ -224,7 +226,8 @@ pub fn capsule(r: f32, height: f32, segments: u32, cap_rings: u32) -> MeshData {
         for x in 0..=segments {
             let u = x as f32 / segments as f32;
             let phi = u * TAU;
-            let n = Vec3::new(theta.sin() * phi.cos(), theta.cos(), -theta.sin() * phi.sin());
+            let n =
+                Vec3::new(exact::sin(theta) * exact::cos(phi), exact::cos(theta), -exact::sin(theta) * exact::sin(phi));
             m.push(n * r + Vec3::Y * offset, n, Vec2::new(u, v));
         }
     }
@@ -240,8 +243,8 @@ pub fn torus(radius: f32, tube: f32, segments: u32, sides: u32) -> MeshData {
         for x in 0..=segments {
             let u = x as f32 / segments as f32;
             let a = u * TAU;
-            let center = Vec3::new(a.cos(), 0.0, -a.sin()) * radius;
-            let n = Vec3::new(a.cos() * b.cos(), b.sin(), -a.sin() * b.cos());
+            let center = Vec3::new(exact::cos(a), 0.0, -exact::sin(a)) * radius;
+            let n = Vec3::new(exact::cos(a) * exact::cos(b), exact::sin(b), -exact::sin(a) * exact::cos(b));
             m.push(center + n * tube, n, Vec2::new(u, v));
         }
     }

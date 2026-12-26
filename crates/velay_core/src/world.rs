@@ -8,8 +8,12 @@ use serde_json::Value;
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
 
-/// Copies one shared resource (see [`World::insert_shared_resource`]).
+/// Copies one resource (see [`World::insert_shared_resource`] and [`World::keep_on_rollback`]).
 type CopyResource = fn(&(dyn Any + Send + Sync)) -> Box<dyn Any + Send + Sync>;
+
+fn copy<R: Any + Send + Sync + Clone>(r: &(dyn Any + Send + Sync)) -> Box<dyn Any + Send + Sync> {
+    Box::new(r.downcast_ref::<R>().expect("the resource's own type").clone())
+}
 
 #[derive(Clone, Debug, Default)]
 struct EntityMeta {
@@ -33,6 +37,8 @@ pub struct World {
     resources: FxHashMap<TypeId, Box<dyn Any + Send + Sync>>,
     /// Resources that `Clone` copies, with the function that copies each one.
     shared: FxHashMap<TypeId, CopyResource>,
+    /// Resources a saved state carries as well ([`World::keep_on_rollback`]).
+    kept: FxHashMap<TypeId, CopyResource>,
     version: u64,
 }
 
@@ -61,6 +67,7 @@ impl Clone for World {
                 .filter_map(|(t, copy)| self.resources.get(t).map(|r| (*t, copy(r.as_ref()))))
                 .collect(),
             shared: self.shared.clone(),
+            kept: self.kept.clone(),
             version: self.version,
         }
     }
@@ -107,6 +114,7 @@ impl World {
             dynamic: BTreeMap::new(),
             resources: FxHashMap::default(),
             shared: FxHashMap::default(),
+            kept: FxHashMap::default(),
             version: 0,
         };
         crate::builtin::register_builtins(&mut w);
@@ -345,9 +353,6 @@ impl World {
     /// Inserts a resource that clones of this world keep (immutable game data, usually behind an
     /// `Arc`, so a copy is cheap). Other resources are runtime state and are rebuilt per world.
     pub fn insert_shared_resource<R: Any + Send + Sync + Clone>(&mut self, r: R) {
-        fn copy<R: Any + Send + Sync + Clone>(r: &(dyn Any + Send + Sync)) -> Box<dyn Any + Send + Sync> {
-            Box::new(r.downcast_ref::<R>().expect("shared resource type").clone())
-        }
         self.shared.insert(TypeId::of::<R>(), copy::<R>);
         self.resources.insert(TypeId::of::<R>(), Box::new(r));
     }
@@ -367,6 +372,43 @@ impl World {
     pub fn take_resource<R: Any + Send + Sync>(&mut self) -> Option<R> {
         self.shared.remove(&TypeId::of::<R>());
         self.resources.remove(&TypeId::of::<R>())?.downcast().ok().map(|b| *b)
+    }
+
+    // ----- saved states (rollback) -----
+
+    /// Says that resource `R` is part of the simulation: what a later tick does depends on it, so
+    /// [`World::save_state`] copies it and [`World::restore_state`] puts it back. Call it in
+    /// `Game::setup` for every resource a game's systems carry from one tick to the next.
+    /// Components are always saved. A resource that only keeps what can be worked out again (a
+    /// cache, a sound device) needs no saving.
+    pub fn keep_on_rollback<R: Any + Send + Sync + Clone>(&mut self) {
+        self.kept.insert(TypeId::of::<R>(), copy::<R>);
+    }
+
+    /// A copy of everything the next tick depends on, to go back to with
+    /// [`World::restore_state`]: entities, components and the resources named by
+    /// [`World::keep_on_rollback`]. Unlike [`World::clone`], which starts a fresh world with the
+    /// same contents, a restored one carries on exactly where it was.
+    pub fn save_state(&self) -> World {
+        let mut state = self.clone();
+        for (t, copy) in &self.kept {
+            if let Some(r) = self.resources.get(t) {
+                state.resources.insert(*t, copy(r.as_ref()));
+            }
+        }
+        state
+    }
+
+    /// Goes back to a state from [`World::save_state`] of this world. Resources that aren't kept
+    /// stay as they are now. The version still moves on, so viewers see the change.
+    pub fn restore_state(&mut self, state: &World) {
+        let mut to = state.save_state();
+        let mut resources = std::mem::take(&mut self.resources);
+        resources.retain(|t, _| !to.kept.contains_key(t));
+        resources.extend(std::mem::take(&mut to.resources));
+        to.resources = resources;
+        to.version = to.version.max(self.version) + 1;
+        *self = to;
     }
 
     // ----- snapshots and hashing -----
@@ -395,6 +437,16 @@ impl World {
         }
         self.next_id = self.next_id.max(snap.next_id);
         self.bump_version();
+        Ok(())
+    }
+
+    /// [`World::load_snapshot`], and the next entity spawned gets the id it would have had in the
+    /// world the snapshot was taken of. For worlds that must go on alike on several machines;
+    /// elsewhere, ids of this world's past stay unused.
+    pub fn load_exactly(&mut self, snap: &WorldSnapshot) -> Result<(), WorldError> {
+        self.load_snapshot(snap)?;
+        let highest = self.entities.keys().next_back().map_or(0, |e| e.0);
+        self.next_id = snap.next_id.max(highest + 1);
         Ok(())
     }
 
