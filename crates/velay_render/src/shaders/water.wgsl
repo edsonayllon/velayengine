@@ -120,6 +120,12 @@ fn scene_z(px: vec2f) -> f32 {
     return textureLoad(scene_depth, clamp(vec2i(px), vec2i(0), size - 1), 0);
 }
 
+// The picture without the water. (Light too bright to store comes as infinity, of which deep water
+// lets through a share of nothing: no number at all.)
+fn picture_at(uv: vec2f) -> vec3f {
+    return clamp(textureSampleLevel(scene_tex, edge_sampler, uv, 0.0).rgb, vec3f(0.0), vec3f(6e4));
+}
+
 // What stands behind a pixel (w 0 where nothing does, and then far off).
 fn scene_at(px: vec2f, z: f32) -> vec4f {
     let ndc = vec2f(px.x / frame.viewport.x * 2.0 - 1.0, 1.0 - px.y / frame.viewport.y * 2.0);
@@ -265,7 +271,7 @@ fn seen_along(b: Body, from_p: vec3f, way: vec3f, side: f32) -> vec4f {
             // (The picture has both sides of the water in it.)
             let met = scene_at(uv2 * frame.viewport.xy, scene_z(uv2 * frame.viewport.xy));
             let sure = smoothstep(1.0, 0.85, max(abs(at.x), abs(at.y))) * smoothstep(-0.05, 0.05, (met.y - b.at.y) * side);
-            return vec4f(textureSampleLevel(scene_tex, edge_sampler, uv2, 0.0).rgb, sure);
+            return vec4f(picture_at(uv2), sure);
         }
         before = far;
     }
@@ -328,14 +334,14 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
         let out = refract(-v, n, WATER_TO_AIR);
         var c = inner;
         if (dot(out, out) > 0.0) {
-            let nv = max(dot(-out, n), 0.0);
+            let nv = clamp(dot(-out, n), 0.0, 1.0); // (past 1 by a hair, `pow` has no answer)
             let share = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
             // (Not where that is off the picture: then the sky there.)
             let uv = screen_of(p + out * 6.0);
             let inside = smoothstep(0.0, 0.08, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
             let sky_there = textureSampleLevel(env_cube, env_sampler, out, 0.0).rgb * frame.sky_zenith.w;
             let nearer = ahead_of_eye(scene_z(uv * frame.viewport.xy), b) < i.clip.w;
-            let there = textureSampleLevel(scene_tex, edge_sampler, uv, 0.0).rgb;
+            let there = picture_at(uv);
             c = mix(mix(there, sky_there, select(1.0 - inside, 1.0, nearer)), inner, share);
         }
         return vec4f(c, 1.0);
@@ -366,7 +372,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
     let deep = max(p.y - bottom.y, 0.0);
     // The light goes down to the bottom and then to the eye.
     let comes = exp(-take * (far + deep * 0.5));
-    let floor_color = textureSampleLevel(scene_tex, edge_sampler, under_px / frame.viewport.xy, 0.0).rgb;
+    let floor_color = picture_at(under_px / frame.viewport.xy);
     var under = floor_color * comes;
     if (bottom.w > 0.5) {
         under *= caustics(b, bottom.xyz, px);
@@ -374,7 +380,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
     under += deep_color * (1.0 - comes);
 
     // ----- what it mirrors -----
-    let nv = max(dot(n, v), 0.02);
+    let nv = clamp(dot(n, v), 0.02, 1.0);
     let share = 0.02 + 0.98 * pow(1.0 - nv, 5.0) * (1.0 - rough);
     var r = reflect(-v, n);
     r = normalize(vec3f(r.x, max(abs(r.y), 0.01), r.z));
@@ -392,7 +398,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
         let l = -frame.sun_dir.xyz;
         let half_way = normalize(l + v);
         let nl = max(dot(n, l), 0.0);
-        let vh = max(dot(v, half_way), 0.0);
+        let vh = clamp(dot(v, half_way), 0.0, 1.0);
         let shine = d_ggx(max(dot(n, half_way), 0.0), rough) * v_smith(nv, nl, rough) * (0.02 + 0.98 * pow(1.0 - vh, 5.0));
         color += frame.sun_color.rgb * min(shine * nl, 40.0) * sunny;
         // The sun through the thin top of a wave.
@@ -421,7 +427,7 @@ fn fs_body(i: WaterOut) -> @location(0) vec4f {
     color = through_the_air(color, p);
     // No hard line where it runs out over the ground.
     let wet = smoothstep(0.0, 0.015 + cell, distance(straight.xyz, p));
-    let dry = textureSampleLevel(scene_tex, edge_sampler, px / frame.viewport.xy, 0.0).rgb;
+    let dry = picture_at(px / frame.viewport.xy);
     return vec4f(mix(dry, color, wet), 1.0);
 }
 
@@ -462,7 +468,7 @@ fn fs_under(i: UnderOut) -> @location(0) vec4f {
     let z = scene_z(px);
     let surface = textureLoad(water_depth, vec2i(px), 0);
     let met = scene_at(px, min(z, surface));
-    var c = textureSampleLevel(scene_tex, edge_sampler, px / frame.viewport.xy, 0.0).rgb;
+    var c = picture_at(px / frame.viewport.xy);
     if (z < surface && met.w > 0.5) {
         c *= caustics(b, met.xyz, px);
     }

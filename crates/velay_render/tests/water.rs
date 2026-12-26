@@ -309,3 +309,28 @@ fn what_is_drawn_after_finds_the_water_and_not_the_bottom() {
         assert!(near > 40, "{near}");
     }
 }
+
+/// Light past what a half float holds is stored as infinity, and deep water lets through next to
+/// nothing of it: that must come out as a colour, and stay in its place.
+#[test]
+fn a_blazing_light_in_the_deep_spoils_nothing() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let lamp = json!([{"op": "spawn", "components": {"Transform": {"translation": [-3, -1.5, 0]},
+        "MeshRenderer": {"mesh": {"shape": "cube", "size": [1, 1, 1]}, "material": {"base_color": [0, 0, 0, 1], "emissive": [1e6, 1e6, 1e6]}}}}]);
+    // Straight down on level water too, where the eye's way and the surface's are the same.
+    let down = View::look_at(Vec3::new(0.0, 9.0, 0.01), Vec3::ZERO, 50.0);
+    for (k, clarity) in [0.05, 3.0].into_iter().enumerate() {
+        for (n, v) in [above(), down].into_iter().enumerate() {
+            let water = flat(json!({"clarity": clarity}));
+            let lit = r.capture(&gpu, &pool(water.clone(), 4, lamp.clone()), &v, W, H).unwrap();
+            let dark = r.capture(&gpu, &pool(water, 4, json!([])), &v, W, H).unwrap();
+            lit.save(out_dir().join(format!("water_blazing_{k}{n}.png"))).unwrap();
+            let away = on_screen(&v, Vec3::new(3.0, 0.0, 2.0));
+            assert_eq!(px(&lit, away), px(&dark, away), "clarity {clarity}, view {n}");
+            let over = px(&lit, on_screen(&v, Vec3::new(-3.0, -1.0, 0.0)));
+            assert!(over[2] > 250 || clarity < 1.0, "it shines through: {over:?}");
+            assert!(over.iter().sum::<i32>() > 0, "no hole in the water: {over:?}");
+        }
+    }
+}
