@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Quat, Vec3};
 use std::path::Path;
-use velay_core::{EntityId, Environment, MeshRenderer, ParticleEmitter, ReflectionProbe, World, global_transforms};
+use velay_core::{EntityId, Environment, MeshRenderer, ParticleEmitter, ReflectionProbe, World, global_transform};
 
 const MAGIC: &[u8; 8] = b"VMIRROR1";
 /// Face size of the sharpest level, in texels.
@@ -373,13 +373,11 @@ impl Mirrors {
             return (Vec::new(), false);
         }
         let probes = world.view::<ReflectionProbe>();
-        // (Most worlds have none, and needn't pay for this.)
-        let places = if probes.is_empty() { Default::default() } else { global_transforms(world) };
         let mut near: Vec<(f32, EntityId, &ReflectionProbe)> = probes
             .iter()
             .filter(|(_, p)| !p.asset.is_empty() && p.intensity > 0.0)
             .map(|(e, p)| {
-                let c = places.get(&e).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+                let c = global_transform(world, e).w_axis.truncate();
                 let past = ((eye - c).abs() - Vec3::from_array(p.size) * 0.5).max(Vec3::ZERO);
                 (past.length_squared(), e, p)
             })

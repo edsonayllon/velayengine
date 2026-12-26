@@ -1391,8 +1391,10 @@ impl Engine {
         }
         let mut file: String =
             name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '_' }).collect();
-        if file != name {
-            // Another's name may come out the same once its spaces or its letters are gone.
+        let same = |e| e != entity && world.name(e).is_some_and(|n| n != name && n.eq_ignore_ascii_case(&name));
+        if file != name || world.entities().any(same) {
+            // Another's name may come out the same once its spaces or its letters are gone, or on a
+            // disk that takes "Hall" and "hall" for one file.
             file = format!("{file}-{}", entity.0);
         }
         let name = file;
@@ -1444,7 +1446,6 @@ impl Engine {
             "no ReflectionProbe in the world: spawn {{components: {{Transform: {{translation: the room's middle}}, \
              ReflectionProbe: {{size: [width, height, depth]}}}}}} first"
         );
-        let places = velay_core::global_transforms(&world);
         let mut left_out: Vec<String> = Vec::new();
         let mut movers: Vec<velay_core::EntityId> = movers(&world).into_iter().collect();
         movers.sort_by_key(|e| e.0);
@@ -1457,7 +1458,7 @@ impl Engine {
         let mut baked = Vec::new();
         for (e, probe) in probes {
             let t0 = Instant::now();
-            let at = places.get(&e).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+            let at = velay_core::global_transform(&world, e).w_axis.truncate();
             let (cube, skipped) = gpu.bake_reflection(world.clone(), probe, at)?;
             let bytes = cube.to_bytes();
             for name in skipped.into_iter().map(|e| world.name(e).map_or_else(|| e.0.to_string(), String::from)) {
@@ -2090,8 +2091,8 @@ impl Engine {
 /// Everything that will move, or hangs on something that does, or is tagged `no_bake`: what a bake
 /// leaves out.
 fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
-    const MOVERS: [&str; 8] =
-        ["CharacterController", "Waypoints", "Spin", "Bob", "Tween", "Follow", "Velocity", "Animator"];
+    const MOVERS: [&str; 9] =
+        ["CharacterController", "NavAgent", "Waypoints", "Spin", "Bob", "Tween", "Follow", "Velocity", "Animator"];
     let parents = world.view::<velay_core::Parent>();
     let moves = |e: velay_core::EntityId| {
         let mut at = Some(e);

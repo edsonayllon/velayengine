@@ -204,6 +204,7 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
             cube("crate", json!({"RigidBody": {}})),
             cube("lid", json!({"Parent": {"entity": "crate"}})),
             cube("door", json!({"Tags": ["no_bake"]})),
+            cube("guard", json!({"NavAgent": {}})),
             {"op": "spawn", "name": "bounce", "components": {"Transform": {"translation": [0, 1, 0]}, "LightProbes": {"size": [4, 2, 4], "spacing": 2}}}
         ]}),
     )
@@ -213,7 +214,7 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
     assert_eq!(r["counts"], json!([3, 2, 3]));
     let mut out: Vec<&str> = r["left_out"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     out.sort();
-    assert_eq!(out, ["crate", "door", "lid"]);
+    assert_eq!(out, ["crate", "door", "guard", "lid"]);
     assert!(dir.join("assets/probes/bounce.probes").exists());
     let set = |e: &Engine| {
         let w = &e.trunk().world;
@@ -267,12 +268,14 @@ fn reflection_bake_writes_what_each_probe_sees() {
         "world.apply_ops",
         json!({"ops": [
             {"op": "spawn", "name": "厨房", "components": probe(20.0)},
-            {"op": "spawn", "name": "客厅", "components": probe(30.0)}
+            {"op": "spawn", "name": "客厅", "components": probe(30.0)},
+            {"op": "spawn", "name": "Attic", "components": probe(40.0)}
         ]}),
     )
     .unwrap();
     e.call("reflection.bake", json!({})).unwrap();
     assert_ne!(asset("厨房"), asset("客厅"));
+    assert!(!asset("attic").eq_ignore_ascii_case(&asset("Attic")), "one file on a Mac's disk");
     // A room with a part missing isn't baked as if it had none.
     let lost = json!({"Transform": {}, "MeshRenderer": {"mesh": {"asset": "assets/lost.glb"}}});
     e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "lost", "components": lost}]})).unwrap();

@@ -23,6 +23,8 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
     return vec4f(vec2f(f32((vi << 1u) & 2u), f32(vi & 2u)) * 2.0 - 1.0, 0.0, 1.0);
 }
 
+const BRIGHTEST = 6e4; // about what a half float holds
+
 // One mip from the last (bound as `picture`), each texel the mean of the 16 around it, so that a
 // small bright light doesn't flicker between the coarse ones.
 @fragment
@@ -32,7 +34,8 @@ fn fs_half(@builtin(position) at: vec4f) -> @location(0) vec4f {
     var sum = vec4f(0.0);
     for (var k = 0u; k < 4u; k++) {
         let off = vec2f(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0;
-        sum += textureSampleLevel(picture, picture_sampler, uv + off * texel, 0.0);
+        // (Light too bright to store comes as infinity, and would spread over every coarser one.)
+        sum += clamp(textureSampleLevel(picture, picture_sampler, uv + off * texel, 0.0), vec4f(0.0), vec4f(BRIGHTEST));
     }
     return sum * 0.25;
 }
@@ -149,7 +152,9 @@ fn fs_glance(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let spread = distance(met, from_p) * way.w * way.w;
     let wide = spread * u.lens.w / select(ahead(q.z), 1.0, u.eye.w > 0.5);
     let seen = textureSampleLevel(picture, picture_sampler, uv, log2(max(wide, 1.0))).rgb;
-    var change = (min(seen, vec3f(6e4)) - textureLoad(env_tex, px, 0).rgb) * weight * trust;
+    let had = textureLoad(env_tex, px, 0).rgb;
+    // (Infinity from infinity would leave no number at all.)
+    var change = (clamp(seen, vec3f(0.0), vec3f(BRIGHTEST)) - clamp(had, vec3f(0.0), vec3f(BRIGHTEST))) * weight * trust;
     // A pixel on an edge holds only part of this surface, and the picture's samples there may each
     // have mirrored something else: it is changed by less, and never far into the dark.
     var edge = false;

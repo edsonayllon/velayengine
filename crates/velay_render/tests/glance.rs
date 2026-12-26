@@ -272,3 +272,22 @@ fn what_dims_or_covers_a_reflection_goes_for_the_screens_too() {
     let c = *figure(&mut r, 1.0).get_pixel(px, py);
     assert!(c[2] > 40, "the block's dim blue, not black: {c:?}");
 }
+
+#[test]
+fn light_too_bright_to_store_is_mirrored_as_bright_and_nothing_worse() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = view();
+    for rough in [0.03, 0.4] {
+        let w = floor(1.0, steel(rough));
+        let block = w.find("block").unwrap();
+        w.view_mut::<velay_core::MeshRenderer>().get_mut(block).unwrap().material.emissive = [1e6; 3];
+        let img = r.capture(&gpu, &w, &v, W, H).unwrap();
+        img.save(out_dir().join(format!("glance_blazing_{rough}.png"))).unwrap();
+        let (x, y) = mirrored(&v, Vec3::new(0.0, 0.4, -0.5));
+        assert!(img.get_pixel(x, y).0[..3].iter().all(|c| *c > 240), "{rough}: {:?}", img.get_pixel(x, y));
+        // The floor to the side goes on showing the sky.
+        let far = img.get_pixel(12, H - 12);
+        assert!(far[2] > far[0] && far[2] < 240, "{rough}: {far:?}");
+    }
+}

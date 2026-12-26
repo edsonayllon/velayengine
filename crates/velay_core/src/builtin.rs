@@ -211,6 +211,21 @@ pub fn global_transforms(world: &World) -> FxHashMap<EntityId, Mat4> {
     out
 }
 
+/// One entity's matrix of [`global_transforms`], for a few entities of a world without working out
+/// every other's.
+pub fn global_transform(world: &World, e: EntityId) -> Mat4 {
+    let (transforms, parents) = (world.view::<Transform>(), world.view::<Parent>());
+    let local = |e| transforms.get(e).map_or(Mat4::IDENTITY, |t| t.matrix());
+    let (mut at, mut m) = (e, local(e));
+    // (Bounded, in case of a ring of parents.)
+    for _ in 0..64 {
+        let Some(p) = parents.get(at).filter(|p| p.entity != at) else { break };
+        at = p.entity;
+        m = local(at) * m;
+    }
+    m
+}
+
 // ----- Rendering -----
 
 /// Built-in shapes. Dimensions are in meters.

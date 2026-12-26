@@ -241,13 +241,13 @@ fn sky_light(n: vec3f) -> vec3f {
         + s[8].rgb * (n.x * n.x - n.y * n.y));
 }
 
-// `color` seen from the eye through the air between: what is far away pales into the sky behind it.
 // The share of a colour that comes through `len` metres of air and haze, at sea level (as `Air` in
 // velay_core has them).
 fn air_share(len: f32) -> vec3f {
     return exp(-vec3f(1.02e-5, 1.8e-5, 3.75e-5) * len * frame.sky_image.w);
 }
 
+// `color` seen from the eye through the air between: what is far away pales into the sky behind it.
 fn through_air(color: vec3f, world_pos: vec3f) -> vec3f {
     let way = world_pos - frame.camera_pos.xyz;
     let len = length(way);
