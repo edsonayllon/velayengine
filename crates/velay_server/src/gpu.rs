@@ -3,11 +3,12 @@
 //! rendering never holds an engine lock and never blocks commits, queries or sim steps.
 
 use anyhow::{Context, Result, anyhow};
+use glam::Vec3;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use velay_core::EntityId;
-use velay_core::World;
-use velay_render::{DebugView, FrameStats, Gpu, GpuTimes, IdBuffer, Renderer, View};
+use velay_core::{ReflectionProbe, World};
+use velay_render::{DebugView, FrameStats, Gpu, GpuTimes, IdBuffer, MirrorCube, Renderer, View};
 
 /// What one capture job produced: one image per view, with the GPU time each took.
 pub(crate) struct Rendered {
@@ -17,7 +18,12 @@ pub(crate) struct Rendered {
     pub stats: FrameStats,
     /// For an inspect job: the first view's ID buffer, then one solo buffer per requested set.
     pub ids: Option<(IdBuffer, Vec<IdBuffer>)>,
+    /// For a reflection bake: what the probe saw.
+    pub mirror: Option<Baked>,
 }
+
+/// What a reflection probe saw, and the meshes it left out itself.
+pub(crate) type Baked = (MirrorCube, Vec<EntityId>);
 
 struct Job {
     world: World,
@@ -37,6 +43,8 @@ struct Job {
     /// The frames of the same run that come after the first view of `world`: each is blurred by
     /// what moved since the one before it. (Every other picture stands alone.)
     then: Vec<(World, View)>,
+    /// Bake this probe's reflections from this place, and draw nothing else.
+    mirror: Option<(ReflectionProbe, Vec3)>,
     reply: mpsc::Sender<Result<Rendered>>,
 }
 
@@ -78,6 +86,14 @@ impl GpuWorker {
                     }
                     renderer.debug_scale = job.scale;
                     renderer.cut();
+                    if let Some((probe, at)) = &job.mirror {
+                        let cube = renderer.bake_reflection(&gpu, &job.world, probe, *at)?;
+                        if let Ok(mut e) = errors_out.lock() {
+                            *e = renderer.asset_errors();
+                        }
+                        let (images, gpu) = (Vec::new(), Vec::new());
+                        return Ok(Rendered { images, gpu, stats: renderer.stats, ids: None, mirror: Some(cube) });
+                    }
                     if let (true, Some((view, debug))) = (job.bench > 0, job.views.first()) {
                         renderer.debug = *debug;
                         let times = renderer.bench(&gpu, &job.world, view, job.width, job.height, job.bench);
@@ -86,7 +102,13 @@ impl GpuWorker {
                             *e = renderer.asset_errors();
                         }
                         let gpu_times = times.into_iter().map(Some).collect();
-                        return Ok(Rendered { images: Vec::new(), gpu: gpu_times, stats: renderer.stats, ids: None });
+                        return Ok(Rendered {
+                            images: Vec::new(),
+                            gpu: gpu_times,
+                            stats: renderer.stats,
+                            ids: None,
+                            mirror: None,
+                        });
                     }
                     if let (Some(sets), Some((view, _))) = (&job.inspect, job.views.first()) {
                         let t0 = std::time::Instant::now();
@@ -101,7 +123,13 @@ impl GpuWorker {
                         if let Ok(mut e) = errors_out.lock() {
                             *e = renderer.asset_errors();
                         }
-                        return Ok(Rendered { images, gpu: gpu_times, stats: renderer.stats, ids: Some((ids, solos)) });
+                        return Ok(Rendered {
+                            images,
+                            gpu: gpu_times,
+                            stats: renderer.stats,
+                            ids: Some((ids, solos)),
+                            mirror: None,
+                        });
                     }
                     for (view, debug) in &job.views {
                         let t0 = std::time::Instant::now();
@@ -123,7 +151,7 @@ impl GpuWorker {
                     if let Ok(mut e) = errors_out.lock() {
                         *e = renderer.asset_errors();
                     }
-                    Ok(Rendered { images, gpu: gpu_times, stats: renderer.stats, ids: None })
+                    Ok(Rendered { images, gpu: gpu_times, stats: renderer.stats, ids: None, mirror: None })
                 }))
                 .unwrap_or_else(|p| Err(anyhow!("the renderer panicked: {}", crate::engine::panic_message(&*p))));
                 let _ = job.reply.send(result);
@@ -148,9 +176,43 @@ impl GpuWorker {
         let views = vec![(view, DebugView::Lit)];
         let (refresh, then) = (Vec::new(), frames.collect());
         self.tx
-            .send(Job { world, views, refresh, scale: 1.0, width, height, inspect: None, bench: 0, then, reply })
+            .send(Job {
+                world,
+                views,
+                refresh,
+                scale: 1.0,
+                width,
+                height,
+                inspect: None,
+                bench: 0,
+                then,
+                mirror: None,
+                reply,
+            })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
         rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
+    }
+
+    /// What `probe` sees of `world` from `at`. Blocks until the GPU thread has done it.
+    pub fn bake_reflection(&self, world: World, probe: ReflectionProbe, at: Vec3) -> Result<Baked> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Job {
+                world,
+                views: Vec::new(),
+                refresh: Vec::new(),
+                scale: 1.0,
+                width: 0,
+                height: 0,
+                inspect: None,
+                bench: 0,
+                then: Vec::new(),
+                mirror: Some((probe, at)),
+                reply,
+            })
+            .map_err(|_| anyhow!("the GPU thread has stopped"))?;
+        let done = rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))??;
+        done.mirror.context("the GPU thread drew no reflection")
     }
 
     /// Renders `world` from each view showing its channel, after re-checking the `refresh`
@@ -167,7 +229,19 @@ impl GpuWorker {
     ) -> Result<Rendered> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(Job { world, views, refresh, scale, width, height, inspect: None, bench: 0, then: Vec::new(), reply })
+            .send(Job {
+                world,
+                views,
+                refresh,
+                scale,
+                width,
+                height,
+                inspect: None,
+                bench: 0,
+                then: Vec::new(),
+                mirror: None,
+                reply,
+            })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
         rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))?
     }
@@ -196,6 +270,7 @@ impl GpuWorker {
                 inspect: None,
                 bench: frames.max(1),
                 then: Vec::new(),
+                mirror: None,
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
@@ -225,6 +300,7 @@ impl GpuWorker {
                 inspect: Some(solo),
                 bench: 0,
                 then: Vec::new(),
+                mirror: None,
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;

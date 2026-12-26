@@ -204,6 +204,7 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
             cube("crate", json!({"RigidBody": {}})),
             cube("lid", json!({"Parent": {"entity": "crate"}})),
             cube("door", json!({"Tags": ["no_bake"]})),
+            cube("guard", json!({"NavAgent": {}})),
             {"op": "spawn", "name": "bounce", "components": {"Transform": {"translation": [0, 1, 0]}, "LightProbes": {"size": [4, 2, 4], "spacing": 2}}}
         ]}),
     )
@@ -213,7 +214,7 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
     assert_eq!(r["counts"], json!([3, 2, 3]));
     let mut out: Vec<&str> = r["left_out"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     out.sort();
-    assert_eq!(out, ["crate", "door", "lid"]);
+    assert_eq!(out, ["crate", "door", "guard", "lid"]);
     assert!(dir.join("assets/probes/bounce.probes").exists());
     let set = |e: &Engine| {
         let w = &e.trunk().world;
@@ -224,5 +225,66 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
     let r = e.call("light.bake", json!({"rays": 64, "branch": "dusk", "entity": "bounce"})).unwrap();
     assert_eq!(r["asset"], "assets/probes/bounce-dusk.probes");
     assert_eq!(set(&e), "assets/probes/bounce.probes");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `reflection.bake` looks around from every probe, leaves out what moves, and points each at its file.
+#[test]
+fn reflection_bake_writes_what_each_probe_sees() {
+    let (e, dir) = engine("mirror");
+    let none = e.call("reflection.bake", json!({})).unwrap_err();
+    assert!(format!("{none:#}").contains("no ReflectionProbe"), "{none:#}");
+    let cube = json!({"Transform": {"translation": [0, 0, -3]}, "MeshRenderer": {"mesh": {"shape": "cube"}}});
+    let mut crate_ = cube.clone();
+    crate_["RigidBody"] = json!({});
+    let probe = |x: f32| json!({"Transform": {"translation": [x, 0, 0]}, "ReflectionProbe": {"size": [4, 3, 8]}});
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            {"op": "spawn", "name": "wall", "components": cube},
+            {"op": "spawn", "name": "crate", "components": crate_},
+            {"op": "spawn", "name": "hall", "components": probe(0.0)},
+            {"op": "spawn", "name": "attic", "components": probe(9.0)}
+        ]}),
+    )
+    .unwrap();
+    let r = match e.call("reflection.bake", json!({})) {
+        Err(err) if format!("{err:#}").contains("no GPU") => return,
+        r => r.unwrap(),
+    };
+    assert_eq!(r["left_out"], json!(["crate"]));
+    assert_eq!(r["baked"].as_array().unwrap().len(), 2, "{r}");
+    let asset = |n: &str| {
+        let w = &e.trunk().world;
+        w.get::<velay_core::ReflectionProbe>(w.find(n).unwrap()).unwrap().asset
+    };
+    assert_eq!(
+        (asset("hall").as_str(), asset("attic").as_str()),
+        ("assets/reflections/hall.mirror", "assets/reflections/attic.mirror")
+    );
+    assert!(dir.join("assets/reflections/hall.mirror").exists());
+    // Names that lose their letters on the way to a file still get a file each.
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            {"op": "spawn", "name": "厨房", "components": probe(20.0)},
+            {"op": "spawn", "name": "客厅", "components": probe(30.0)},
+            {"op": "spawn", "name": "Attic", "components": probe(40.0)}
+        ]}),
+    )
+    .unwrap();
+    e.call("reflection.bake", json!({})).unwrap();
+    assert_ne!(asset("厨房"), asset("客厅"));
+    assert!(!asset("attic").eq_ignore_ascii_case(&asset("Attic")), "one file on a Mac's disk");
+    // A room with a part missing isn't baked as if it had none.
+    let lost = json!({"Transform": {}, "MeshRenderer": {"mesh": {"asset": "assets/lost.glb"}}});
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "lost", "components": lost}]})).unwrap();
+    let err = e.call("reflection.bake", json!({"entity": "attic"})).unwrap_err();
+    assert!(format!("{err:#}").contains("assets/lost.glb"), "{err:#}");
+    e.call("world.apply_ops", json!({"ops": [{"op": "despawn", "entity": "lost"}]})).unwrap();
+    let bad = e.call("world.apply_ops", json!({"ops": [{"op": "patch", "entity": "hall", "component": "ReflectionProbe", "value": {"size": [4, 0, 4]}}]}));
+    bad.unwrap();
+    let err = e.call("reflection.bake", json!({"entity": "hall"})).unwrap_err();
+    assert!(format!("{err:#}").contains("above 0"), "{err:#}");
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -8,7 +8,7 @@ use glam::{Quat, Vec3};
 use image::RgbaImage;
 use serde_json::{Value, json};
 use velay_core::{Environment, Time, Transform, World};
-use velay_render::{Gpu, Renderer, View, wgpu};
+use velay_render::{Gpu, Renderer, View};
 
 const W: u32 = 320;
 const H: u32 = 200;
@@ -74,55 +74,6 @@ fn fence_like(w: &World) -> World {
     out
 }
 
-/// A window's frames, read back.
-struct Screen(wgpu::Texture);
-
-impl Screen {
-    fn new(gpu: &Gpu) -> Screen {
-        Screen(gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        }))
-    }
-
-    fn draw(&self, r: &mut Renderer, gpu: &Gpu, w: &World, v: &View) {
-        r.render(gpu, w, v, &self.0.create_view(&Default::default()), self.0.format(), W, H);
-    }
-
-    fn read(&self, gpu: &Gpu) -> RgbaImage {
-        let row = (W * 4).next_multiple_of(256);
-        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (row * H) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            self.0.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-            },
-            self.0.size(),
-        );
-        gpu.queue.submit([enc.finish()]);
-        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = buf.slice(..).get_mapped_range().unwrap();
-        RgbaImage::from_fn(W, H, |x, y| {
-            let i = (y * row + x * 4) as usize;
-            image::Rgba([data[i], data[i + 1], data[i + 2], data[i + 3]])
-        })
-    }
-}
-
 #[test]
 fn a_capture_has_smooth_edges_and_builds_a_small_scene_up() {
     let Some(gpu) = gpu() else { return };
@@ -149,7 +100,7 @@ fn a_capture_has_smooth_edges_and_builds_a_small_scene_up() {
 fn frames_settle_on_the_finished_picture_and_then_rest() {
     let Some(gpu) = gpu() else { return };
     let mut r = Renderer::new(&gpu);
-    let (screen, v) = (Screen::new(&gpu), camera());
+    let (screen, v) = (Screen::new(&gpu, W, H), camera());
     let mut w = fence(json!({"temporal": {}}));
     at(&mut w, 0.0);
     let mut drawn = 0;
@@ -180,7 +131,7 @@ fn what_moves_stays_sharp_and_leaves_no_trail() {
     for (kind, scale) in [("ball", 1.0), ("ball", 0.6), ("camera", 1.0)] {
         for temporal in [false, true] {
             let mut r = Renderer::new(&gpu);
-            let screen = Screen::new(&gpu);
+            let screen = Screen::new(&gpu, W, H);
             let mut w = fence(if temporal {
                 json!({"temporal": {}, "render_scale": scale})
             } else {
@@ -285,7 +236,7 @@ fn a_tick_drawn_twice_is_blurred_twice_and_a_standing_clock_blurs_nothing() {
     let Some(gpu) = gpu() else { return };
     for env in [json!({"motion_blur": 1.0}), json!({"motion_blur": 1.0, "temporal": {}})] {
         let mut r = Renderer::new(&gpu);
-        let (screen, v) = (Screen::new(&gpu), camera());
+        let (screen, v) = (Screen::new(&gpu, W, H), camera());
         let mut w = fence(env.clone());
         let ball = w.find("ball").unwrap();
         let place = |i: &RgbaImage| image::imageops::crop_imm(i, 110, 70, 130, 90).to_image();
@@ -350,7 +301,7 @@ fn captures_at_one_time_or_of_another_world_are_sharp() {
 fn a_picture_at_rest_stays_smooth_when_something_moves_again() {
     let Some(gpu) = gpu() else { return };
     let mut r = Renderer::new(&gpu);
-    let (screen, v) = (Screen::new(&gpu), camera());
+    let (screen, v) = (Screen::new(&gpu, W, H), camera());
     let mut w = fence(json!({"temporal": {}, "mist": {"density": 0.0001, "drift": [0, 0]}}));
     for i in 0..300 {
         at(&mut w, i as f64 / 60.0);
@@ -400,7 +351,7 @@ fn a_headsets_eyes_are_left_as_they_are() {
 fn sprites_stand_still_over_nudged_frames() {
     let Some(gpu) = gpu() else { return };
     let mut r = Renderer::new(&gpu);
-    let (screen, v) = (Screen::new(&gpu), camera());
+    let (screen, v) = (Screen::new(&gpu, W, H), camera());
     let mut w = world_of(json!([
         {"op": "spawn", "name": "env", "components": {"Environment": {"temporal": {}, "render_scale": 0.5, "bloom": 0.0, "sky_zenith": [0.2, 0.2, 0.2], "sky_horizon": [0.2, 0.2, 0.2], "ground": [0.2, 0.2, 0.2]}}},
         {"op": "spawn", "name": "mark", "components": {"Transform": {"translation": [0, 1, 0]}, "Sprite": {"size": [1, 1], "tint": [1, 0.2, 0.1, 1]}}},
@@ -485,7 +436,7 @@ fn a_body_swapped_for_another_and_a_cut_out_laid_from_three_sides_keep_their_sha
 fn light_too_bright_to_store_leaves_nothing_behind() {
     let Some(gpu) = gpu() else { return };
     let mut r = Renderer::new(&gpu);
-    let (screen, v) = (Screen::new(&gpu), camera());
+    let (screen, v) = (Screen::new(&gpu, W, H), camera());
     let mut w = fence(json!({"temporal": {}, "motion_blur": 0.5}));
     let ball = w.find("ball").unwrap();
     // Past what a half float holds, the ball's colour is stored as infinity.

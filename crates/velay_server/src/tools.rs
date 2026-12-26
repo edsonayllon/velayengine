@@ -122,6 +122,17 @@ fn builtin_json() -> Value {
             }))}
         },
         {
+            "name": "reflection.bake",
+            "description": "Give a room its own reflections: looks around from a ReflectionProbe, writes what it sees to \
+    assets/reflections/ and points the probe at it. Polished floors, metal, glass and wet things in its box then mirror the room \
+    in place of the open sky. Spawn {Transform (the middle of the room, about eye height), ReflectionProbe: {size: [width, height, \
+    depth]}} first. What moves is left out (as light.bake does) and listed as left_out. Bake again after changing the room or its light; \
+    bake light first, reflections after.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "entity": {"description": "The ReflectionProbe entity, by name or id (default: every one in the world)"}
+            }))}
+        },
+        {
             "name": "world.schema",
             "description": "List component types (built-in and game-defined); pass component to get one component's JSON schema, op_schema:true for the op schema.",
             "inputSchema": {"type": "object", "properties": {"component": {"type": "string"}, "op_schema": {"type": "boolean"}}}
