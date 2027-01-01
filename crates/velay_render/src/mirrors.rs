@@ -252,6 +252,7 @@ impl Renderer {
                 live_light: v.live_light.map(|l| velay_core::LiveLight { center: l.center.or(Some(at.into())), ..l }),
                 lit_fog: None,
                 screen_reflections: 0.0,
+                skin_scatter: 0.0,
                 light_shafts: 0.0,
                 passthrough: false,
                 // It drifts, and lies over the mirroring surface as it is.

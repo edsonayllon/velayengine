@@ -1221,6 +1221,13 @@ pub struct Environment {
     /// splats, and a mesh with a [`Reflection`] of its own.
     #[serde(skip_serializing_if = "is_nothing")]
     pub screen_reflections: f32,
+    /// How far light travels under skin before it comes out again, in metres: a person's is about 0.012. 0 (the
+    /// default) is off. The light on everything whose material says it is skin (`extras.subsurface` in a model file,
+    /// which the humanoids made here have) is spread by this much, red the farthest: shadows end in red, and pores and
+    /// wrinkles are soft where the shine on them stays sharp. Costs drawing the skin once more and two passes over
+    /// it. Seen from so far that it is under a pixel, nothing changes.
+    #[serde(skip_serializing_if = "is_nothing")]
+    pub skin_scatter: f32,
     /// Frames laid over the ones before them, for smooth edges and a steady picture, and for
     /// drawing a small scene large ([`Temporal`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1792,6 +1799,7 @@ impl Default for Environment {
             atmosphere: None,
             hdri: None,
             screen_reflections: 0.0,
+            skin_scatter: 0.0,
             temporal: None,
             motion_blur: 0.0,
             film: crate::Film::default(),

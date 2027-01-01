@@ -616,6 +616,7 @@ impl Wants {
             // One sample a pixel: a calm frame lays the scene's depth back (`Still`).
             depth: ssao
                 || env.near_light.is_some()
+                || env.skin_scatter > 0.0
                 || env.lit_fog.is_some()
                 || glass
                 || !world.view::<velay_core::FogVolume>().is_empty()
@@ -1010,6 +1011,8 @@ impl LeanKey {
     const TINTED: u32 = 262144;
     /// Figures shade what is near them (limbs.rs).
     const LIMBS: u32 = 524288;
+    /// The pass that gathers the light on skin (skin.rs), in place of which way each pixel mirrors.
+    const SKIN: u32 = 1048576;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -1030,7 +1033,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 22] {
+    fn parts(self) -> [(&'static str, bool); 23] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -1054,6 +1057,7 @@ impl LeanKey {
             ("tinted", self.frame & Self::TINTED != 0),
             ("direct", self.frame & Self::DIRECT != 0),
             ("limbs", self.frame & Self::LIMBS != 0),
+            ("skin", self.frame & Self::SKIN != 0),
         ]
     }
 }
@@ -1272,6 +1276,8 @@ pub struct Renderer {
     /// Water with a depth (`WaterBody`), made with the first frame that has any.
     water: Option<crate::water::WaterPass>,
     near: Option<crate::near::NearPass>,
+    /// Light under skin, while asked for and in view (skin.rs).
+    skin: Option<crate::skin::SkinPass>,
     /// Edges smoothed by their shape, while asked for (fine_edges.rs).
     fine_edges: Option<crate::fine_edges::FineEdges>,
     /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
@@ -1841,6 +1847,7 @@ impl Renderer {
             weather: None,
             water: None,
             near: None,
+            skin: None,
             fine_edges: None,
             still_on: true,
             lights_skipped: 0,
@@ -2207,6 +2214,9 @@ impl Renderer {
         }
         if let Some(near) = &mut self.near {
             near.forget_targets();
+        }
+        if let Some(skin) = &mut self.skin {
+            skin.forget_targets();
         }
         if let Some(fog) = &mut self.fog {
             fog.forget_targets();
@@ -4198,6 +4208,15 @@ impl Renderer {
         let traced = self.over.is_some();
         let glancing =
             env.screen_reflections > 0.0 && !traced && self.debug == DebugView::Lit && self.splats.is_empty();
+        let skin_reach = env.skin_scatter.min(crate::skin::MOST);
+        let skins: Vec<bool> = if skin_reach > 0.0 && !traced && self.debug == DebugView::Lit && !passthrough {
+            let s = &self.scratch;
+            let any = |b: &Bucket| b.items.iter().any(|&i| s.instances[i as usize].figure[0] > 0.0);
+            s.buckets.iter().map(|b| b.laid == 0 && !b.glass && !b.panel && any(b)).collect()
+        } else {
+            Vec::new()
+        };
+        let skinny = skins.contains(&true);
         let wet = !waters.is_empty();
         let near_light = env.near_light.filter(|n| {
             let does = n.occlusion > 0.0 || n.bounce > 0.0 || n.contact > 0.0;
@@ -4230,6 +4249,7 @@ impl Renderer {
             && film.is_none()
             && !(env.ssao > 0.0 && !view.is_ortho())
             && !glancing
+            && !skinny
             && !dof_on
             && !wet
             && weather.is_none()
@@ -4436,15 +4456,20 @@ impl Renderer {
                 | LeanKey::SKY
                 | LeanKey::WEATHER)
             | LeanKey::GATHER;
+        let on_skin = features & !LeanKey::DIRECT | LeanKey::GATHER | LeanKey::SKIN;
         let passes = [
-            (0, self.samples, out, features),
-            (REFLECT_PASS, mirror_samples, None, features & !LeanKey::DIRECT),
-            (0, 1, None, gathering),
+            (true, 0, self.samples, out, features),
+            (true, REFLECT_PASS, mirror_samples, None, features & !LeanKey::DIRECT),
+            (glancing, 0, 1, None, gathering),
+            (skinny, 0, 1, None, on_skin),
         ];
-        for (pass, samples, out, frame) in passes.into_iter().take(if glancing { 3 } else { 2 }) {
+        for (_, pass, samples, out, frame) in passes.into_iter().filter(|p| p.0) {
             for d in &self.scratch.pass_draws[pass] {
                 let b = &self.scratch.buckets[d.bucket as usize];
                 if b.glass && frame & LeanKey::GATHER != 0 {
+                    continue;
+                }
+                if frame & LeanKey::SKIN != 0 && !skins[d.bucket as usize] {
                     continue;
                 }
                 let key = LeanKey {
@@ -4611,6 +4636,7 @@ impl Renderer {
                 put(k, &v);
             }
             put(k, &(if glancing { env.screen_reflections } else { 0.0 }));
+            put(k, &(if skinny { skin_reach } else { 0.0 }));
             // (With their clocks in it: water is still only while the world is.)
             if let Some(water) = self.water.as_ref().filter(|_| wet) {
                 k.extend_from_slice(bytemuck::cast_slice(&water.bodies));
@@ -4726,6 +4752,7 @@ impl Renderer {
             && air.is_none()
             && !s.glass
             && !glancing
+            && !skinny
             && !wet
             && weather.is_none()
             && !shafts_on
@@ -5180,6 +5207,7 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: if ssao_on
+                            || skinny
                             || near_light.is_some()
                             || air.is_some()
                             || s.glass
@@ -5347,6 +5375,45 @@ impl Renderer {
                     }
                 }
             }
+        }
+
+        // ----- light that travels under skin -----
+        if skinny && !reuse {
+            let multisampled = targets.samples > 1;
+            let pass = match self.skin.take().filter(|p| p.multisampled() == multisampled) {
+                Some(p) => p,
+                None => crate::skin::SkinPass::new(device, HDR_FORMAT, DEPTH_FORMAT, multisampled),
+            };
+            let uniform = crate::skin::SkinUniform {
+                lens: [
+                    view.near,
+                    view.far,
+                    view.is_ortho() as u32 as f32,
+                    view.proj_matrix(aspect).y_axis.y * targets.size.1 as f32 * 0.5,
+                ],
+                reach: [skin_reach, 0.0, 0.0, 0.0],
+            };
+            let (hdr, size, depth) = (&targets.hdr_resolve, targets.size, &targets.depth);
+            self.skin.insert(pass).run(device, &gpu.queue, &mut enc, hdr, size, depth, &uniform, &self.timer, |pass| {
+                pass.set_bind_group(0, self.frame_bg.as_ref().unwrap(), &[]);
+                let (mut bound, mut maps) = (None, u32::MAX);
+                for (k, d) in s.pass_draws[0].iter().enumerate().filter(|(_, d)| skins[d.bucket as usize]) {
+                    let b = &s.buckets[d.bucket as usize];
+                    let (skinned, cut, maps_) = (b.skinned, b.cut || d.clipped, b.maps);
+                    let key = LeanKey { samples: 1, skinned, cut, maps: maps_, frame: on_skin | b.made(), out: None };
+                    if bound != Some(key) {
+                        pass.set_pipeline(&self.lean[&key]);
+                        bound = Some(key);
+                    }
+                    if maps != b.set {
+                        pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
+                        maps = b.set;
+                    }
+                    draw_seen(pass, res.model(b.model), b, (k, d), pass_base[0], counted);
+                }
+            });
+        } else if !skinny {
+            self.skin = None;
         }
 
         // ----- polished surfaces mirror what is on the screen -----
@@ -6730,6 +6797,8 @@ fn lean_pipeline(
     }
     let picture = [Some(picture)];
     let gathered = crate::glance::GATHERED.map(|f| Some(f.into()));
+    // (The light on skin takes the first two.)
+    let gathered = &gathered[..if key.frame & LeanKey::SKIN != 0 { 2 } else { 3 }];
     let (entry, buffers) = if key.skinned {
         ("vs_skinned", vec![Some(vertex_layout), Some(skin_layout)])
     } else {
@@ -6764,7 +6833,7 @@ fn lean_pipeline(
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some("fs_main"),
-            targets: if key.frame & LeanKey::GATHER != 0 { &gathered } else { &picture },
+            targets: if key.frame & LeanKey::GATHER != 0 { gathered } else { &picture },
             compilation_options: Default::default(),
         }),
         multiview_mask: None,
@@ -7345,6 +7414,28 @@ mod variant_tests {
                 let mirrors = if bits & 129 == 0 { LeanKey::MIRRORS } else { on(128, LeanKey::MIRRORS) };
                 let frame = made | mirrors | on(8, LeanKey::PAINTED) | on(16, LeanKey::SKY) | on(256, LeanKey::WEATHER);
                 let key = LeanKey { cut: bits & 32 != 0, maps: bits & 64 != 0, frame, ..LeanKey::ALL };
+                let text = format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key));
+                let module = naga::front::wgsl::parse_str(&text)
+                    .unwrap_or_else(|e| panic!("{key:?}: {}", e.emit_to_string(&text)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{key:?}: {e:?}"));
+            }
+        }
+        // The pass that gathers the light on skin.
+        for (enable, tail) in &tails {
+            for bits in 0..256u32 {
+                let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
+                let frame = LeanKey::GATHER
+                    | LeanKey::SKIN
+                    | on(1, LeanKey::SURFACE)
+                    | on(2, LeanKey::LIGHTS | LeanKey::AREA | LeanKey::MASKS)
+                    | on(4, LeanKey::CROWD | LeanKey::LAMP_SHADOWS)
+                    | on(8, LeanKey::PROBES | LeanKey::FIGURES)
+                    | on(16, LeanKey::PAINTED | LeanKey::TINTED)
+                    | on(32, LeanKey::SKY | LeanKey::WEATHER)
+                    | on(64, LeanKey::MIRRORS | LeanKey::LIMBS);
+                let key = LeanKey { cut: bits & 128 != 0, maps: bits & 128 == 0, frame, ..LeanKey::ALL };
                 let text = format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key));
                 let module = naga::front::wgsl::parse_str(&text)
                     .unwrap_or_else(|e| panic!("{key:?}: {}", e.emit_to_string(&text)));

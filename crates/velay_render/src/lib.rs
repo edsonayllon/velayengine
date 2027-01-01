@@ -37,6 +37,7 @@ mod rt;
 mod sea;
 mod shadow;
 mod shafts;
+mod skin;
 mod sky_image;
 mod splat;
 mod ssao;

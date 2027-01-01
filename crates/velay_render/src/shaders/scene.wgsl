@@ -654,6 +654,12 @@ fn into_relief(uv: vec2f, way: vec2f, dx: vec2f, dy: vec2f, steep: f32) -> vec2f
 // </if surface>
 
 fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+    // <if skin>
+    // What goes into it, without what it mirrors.
+    let into = 1.0 - f_schlick(vec3f(0.04), max(dot(v, normalize(v + l)), 0.0));
+    return into * (1.0 - metallic) * base / PI * max(dot(n, l), 0.0);
+    // </if skin>
+    // <unless skin>
     // <if surface>
     return finer_brdf(n, v, l, base, metallic, rough);
     // </if surface>
@@ -673,6 +679,7 @@ fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) ->
     let kd = (1.0 - f) * (1.0 - metallic);
     return (kd * base / PI + spec) * nl;
     // </unless surface>
+    // </unless skin>
 }
 
 // What a point or spot light adds to a surface at `world_pos`: nothing beyond its range.
@@ -831,6 +838,9 @@ fn area_light(lt: Light, p: vec3f, n: vec3f, v: vec3f, base: vec3f, metallic: f3
         spec += made.coat * (0.04 * cb.x + 0.96 * cb.y) * lobe_share(clobe, c0, c1, c2, c3);
     }
     // </if surface>
+    // <if skin>
+    spec = vec3f(0.0);
+    // </if skin>
     let diffuse = base * (1.0 - metallic) * lobe_share(even, c0, c1, c2, c3);
     var light = lt.color_intensity.rgb * lt.color_intensity.w * fade;
     // <if masks>
@@ -1937,6 +1947,14 @@ fn fs_main(i: VsOut) -> Gathered {
     // <unless laid>
     let sss = inst.figure.x;
     // </unless laid>
+    // <if skin>
+    if (sss <= 0.0) {
+        discard;
+    }
+    // The light alone is spread, so that freckles stay sharp.
+    let skin_colour = base;
+    base = vec3f(1.0);
+    // </if skin>
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
     // <unless glass>
     var traced = rt_light(i.world_pos, n, i.clip.xy);
@@ -2116,6 +2134,12 @@ fn fs_main(i: VsOut) -> Gathered {
         spec_amb *= mouth;
     }
     // </if surface>
+    // <if skin>
+    color += (1.0 - fr) * (1.0 - metallic) * diffuse_amb * occlusion * traced.y;
+    let air = hazed(vec3f(1.0), i.world_pos) - hazed(vec3f(0.0), i.world_pos);
+    return Gathered(vec4f(min(color, vec3f(6e4)), 1.0), vec4f(skin_colour * air, sss), vec4f(0.0));
+    // </if skin>
+    // <unless skin>
     // <if gather>
     var g = Gathered(vec4f(r, rough), vec4f(fr * occlusion * traced.y, 1.0), vec4f(spec_amb, 1.0));
     // <if surface>
@@ -2222,6 +2246,7 @@ fn fs_main(i: VsOut) -> Gathered {
     return finish(vec4f(color, cover));
     // </unless glass>
     // </unless gather>
+    // </unless skin>
 }
 
 // ----- sky -----
