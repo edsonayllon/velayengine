@@ -246,6 +246,8 @@ pub struct FrameStats {
     pub traced_instances: u32,
     /// Things whose shadows or dimness distance fields found this frame (`RayTracing::fields`).
     pub field_instances: u32,
+    /// Of `instances`, those drawn by clusters (`Environment::fine_models`).
+    pub fine_instances: u32,
     /// Gaussian splats drawn (in front of the camera, across all clouds).
     pub splats: u32,
     /// Particle cards drawn (every slot of every visible `ParticleEmitter`), and one for each `Trail`'s ribbon.
@@ -462,6 +464,8 @@ struct Draw {
     /// with the shader that can leave out what lies under it. The rest stand wholly above it and
     /// need nothing left out.
     clipped: bool,
+    /// Drawn by clusters (fine.rs), what of them being here; `first` and `count` are then of one instance.
+    laid: Option<crate::fine::Laid>,
 }
 
 /// Per-frame working memory, kept between frames so steady-state rendering doesn't allocate.
@@ -487,6 +491,8 @@ struct Scratch {
     /// This frame's lamp shadow maps, in the order of their layers.
     lamp_faces: Vec<LampFace>,
     joints: Vec<[f32; 16]>,
+    /// The instances that are drawn by clusters, in order.
+    fines: Vec<crate::fine::One>,
     /// The draw lists, `PASSES` of each.
     pass_indices: Vec<Vec<u32>>,
     pass_draws: Vec<Vec<Draw>>,
@@ -1462,6 +1468,9 @@ pub struct Renderer {
     trace: Option<TracePass>,
     /// What distance fields know of the scene, where the device can read them.
     fields: Option<Fields>,
+    /// Finely made models, and whether the frame draws them by clusters (`Environment::fine_models`).
+    fine: Option<crate::fine::Fine>,
+    fine_models: bool,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
     ids: Option<ids::IdPass>,
     /// Timestamps around every pass (off on devices without timestamp queries).
@@ -2043,6 +2052,8 @@ impl Renderer {
             no_cast: no_cast_light(device),
             trace: (ray_tracing || fielding).then(|| TracePass::new(device)),
             fields: fielding.then(|| Fields::new(device)),
+            fine: crate::fine::Fine::works(gpu).then(|| crate::fine::Fine::new(device)),
+            fine_models: false,
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
             pace: Pace::default(),
@@ -2455,6 +2466,7 @@ impl Renderer {
         s.casts.clear();
         s.nths.clear();
         s.lamp_casts.clear();
+        s.fines.clear();
         s.joints.clear();
         s.finer.clear();
         s.parent_cache.clear();
@@ -3132,6 +3144,18 @@ impl Renderer {
                         lod.unseen(center, radius) / max_scale.max(1e-9)
                     };
 
+                    // By clusters, where nothing else has to have the same surface or moves its points about.
+                    let finely = self.fine_models
+                        && model.from_asset
+                        && model.light.is_none()
+                        && !in_rays
+                        && !is_mirror
+                        && !swaying
+                        && pictured.is_none()
+                        && own_geometry.is_none()
+                        // (The clusters are cut from the file, which doesn't know how the world has shaped it.)
+                        && land.is_none();
+
                     // Of an impostor's cards only the one or two seen from here, and the one that the sun sees.
                     let cards = pictured.filter(|p| p.count() * 2 == model.full_parts).map(|p| {
                         let own = world_m.inverse();
@@ -3329,6 +3353,21 @@ impl Renderer {
                         }
                         if stands > 0 {
                             s.settled.stands.push((idx, stands));
+                        }
+                        if finely
+                            && !part.skinned
+                            && !part.morphed
+                            && model.parts[drawn as usize].index_count / 3 >= crate::fine::WORTH
+                            && let (MeshSource::Asset { asset }, Some(fine)) = (&r.mesh, &mut self.fine)
+                        {
+                            let file = || {
+                                let whole = model.parts[..model.full_parts].iter();
+                                (res.resolve(asset), whole.map(|p| p.index_count).collect())
+                            };
+                            let one = crate::fine::One { instance: idx, model: model.made, part: pi as u16 };
+                            if fine.has(&gpu.device, (one.model, one.part), file, self.capturing) {
+                                s.fines.push(one);
+                            }
                         }
                         s.spheres.push(sphere);
                         // A part the sun's rays hit needs no place in the shadow maps.
@@ -3714,7 +3753,7 @@ impl Renderer {
                 }
                 let count = indices.len() as u32 - first;
                 if count > 0 {
-                    draws.push(Draw { bucket: b, first, count, clipped: false });
+                    draws.push(Draw { bucket: b, first, count, clipped: false, laid: None });
                 }
                 if !across.is_empty() {
                     draws.push(Draw {
@@ -3722,6 +3761,7 @@ impl Renderer {
                         first: indices.len() as u32,
                         count: across.len() as u32,
                         clipped: true,
+                        laid: None,
                     });
                     indices.append(&mut across);
                 }
@@ -3738,6 +3778,51 @@ impl Renderer {
         } else {
             for (p, (idx, dr)) in pi.iter_mut().zip(pd.iter_mut()).enumerate() {
                 run(p, idx, dr);
+            }
+        }
+    }
+
+    /// Chooses which clusters are drawn of what is drawn by them, for the camera and for each of the sun's maps, and gives
+    /// each such thing a draw of its own.
+    fn choose_fine(&mut self, lod: &LodView, planes: &[Vec4; 6], cascades: Option<&Cascades>) {
+        let s = &mut self.scratch;
+        let Some(fine) = self.fine.as_mut().filter(|_| !s.fines.is_empty()) else { return };
+        let count = cascades.map_or(0, |c| c.count);
+        let into: Vec<_> =
+            (0..count).map(|k| move |c: Vec3, r: f32| cascades.is_some_and(|all| all.casts_into(k, c, r))).collect();
+        let mut lists = Vec::new();
+        for pass in 0..=count {
+            let old = std::mem::take(&mut s.pass_draws[pass]);
+            let mut things = Vec::new();
+            for d in old {
+                let all = &s.pass_indices[pass][d.first as usize..(d.first + d.count) as usize];
+                // (Those that aren't stay together.)
+                let (mut from, buckets) = (d.first, &mut s.pass_draws[pass]);
+                for (at, i) in (d.first..).zip(all) {
+                    let Ok(k) = s.fines.binary_search_by_key(i, |f| f.instance) else { continue };
+                    if at > from {
+                        buckets.push(Draw { first: from, count: at - from, ..d });
+                    }
+                    buckets.push(Draw { first: at, count: 1, laid: Some(Default::default()), ..d });
+                    from = at + 1;
+                    let [x, y, z] = s.instances[*i as usize].rows;
+                    let world = Mat4::from_cols_array_2d(&[x, y, z, [0.0, 0.0, 0.0, 1.0]]).transpose();
+                    things.push((s.fines[k], world));
+                }
+                if d.first + d.count > from {
+                    buckets.push(Draw { first: from, count: d.first + d.count - from, ..d });
+                }
+            }
+            let within = match pass {
+                0 => crate::fine::Within::View(planes),
+                _ => crate::fine::Within::Some(&into[pass - 1]),
+            };
+            lists.push((things, within));
+        }
+        let mut chosen = fine.choose(lod, &lists).iter();
+        for d in s.pass_draws[..=count].iter_mut().flatten() {
+            if let Some(laid) = &mut d.laid {
+                *laid = chosen.next().copied().unwrap_or_default();
             }
         }
     }
@@ -3915,6 +4000,10 @@ impl Renderer {
         }
         if let Some(fields) = &mut self.fields {
             fields.begin();
+        }
+        self.fine_models = env.fine_models && self.fine.is_some();
+        if let Some(fine) = &mut self.fine {
+            fine.begin();
         }
         let gone = if by_fields { Some(rt.shadows) } else { None };
         let rays = (any_rays && (!by_fields || looking || casting)).then_some(Rays {
@@ -4570,6 +4659,8 @@ impl Renderer {
         });
         let mirror_clip = mirror_frame.as_ref().map_or(Vec4::ZERO, |(mf, _)| Vec4::from_array(mf.clip_plane));
         self.cull(&planes, cascades.as_ref(), mirror_planes.as_ref(), mirror_clip);
+        // (The sun's maps are the first eye's.)
+        self.choose_fine(&lod, &planes, cascades.as_ref().filter(|_| !second_eye));
         {
             let s = &mut self.scratch;
             s.pass_indices[WATER_PASS].clear();
@@ -4746,7 +4837,7 @@ impl Renderer {
                         }));
                         let count = list.len() as u32 - first;
                         if count > 0 {
-                            draws.push(Draw { bucket: k as u32, first, count, clipped: false });
+                            draws.push(Draw { bucket: k as u32, first, count, clipped: false, laid: None });
                         }
                     }
                 }
@@ -5127,6 +5218,7 @@ impl Renderer {
                     for v in [d.bucket, d.first, d.count, d.clipped as u32] {
                         put(k, &v);
                     }
+                    put(k, &d.laid.map_or(0, |l| l.print ^ l.count as u64));
                 }
             }
             for b in &s.buckets {
@@ -5238,12 +5330,19 @@ impl Renderer {
             splats: splat_count,
             particles: particle_count,
             traced_instances: if any_rays { s.traced.len() as u32 } else { 0 },
+            fine_instances: self.scratch.pass_draws[0].iter().filter(|d| d.laid.is_some()).count() as u32,
             field_instances: if by_fields { self.fields.as_ref().map_or(0, |f| f.live() as u32) } else { 0 },
             ..Default::default()
         };
         let res = &self.res;
         let frame_bg = self.frame_bg.as_ref().unwrap();
         let shadow_bg = self.shadow_bg.as_ref().unwrap();
+
+        // ----- what is drawn by clusters -----
+        if let Some(fine) = self.fine.as_mut().filter(|_| !reuse) {
+            fine.lay(device, &gpu.queue, &mut enc);
+        }
+        let unhidden = Seen { args: None, corners: self.fine.as_ref().map(|f| f.corners()) };
 
         // ----- shadow cascades -----
         for c in 0..if second_eye || reuse { 0 } else { CASCADES } {
@@ -5281,7 +5380,7 @@ impl Renderer {
                     );
                     skinned_bound = Some(b.skinned);
                 }
-                draw_bucket(&mut pass, res.model(b.model), b, pass_base[c + 1] + d.first, d.count);
+                draw_seen(&mut pass, res.model(b.model), b, (0, d), pass_base[c + 1], unhidden);
                 stats.shadow_draw_calls += 1;
             }
         }
@@ -5377,7 +5476,11 @@ impl Renderer {
                 let (lo, hi) = if b.skinned { (Vec3::ONE, Vec3::ZERO) } else { model.bounds };
                 draws.push(crate::cull::Drawn { lo: lo.into(), first: d.first, hi: hi.into(), count: d.count });
                 let first = (listed as u32) + d.first;
-                args.push([part.index_count, 0, part.first_index, part.base_vertex as u32, first]);
+                let (from, corners) = match d.laid {
+                    Some(l) => (l.first, l.count),
+                    None => (part.first_index, part.index_count),
+                };
+                args.push([corners, 0, from, part.base_vertex as u32, first]);
                 // What hides others is solid, and stays in one shape.
                 if b.cut || b.skinned || b.glass || b.panel || b.laid > 0 {
                     continue;
@@ -5387,7 +5490,7 @@ impl Renderer {
                     looks: crate::cull::looks(view.eye, ortho, s.spheres[s.pass_indices[0][at as usize] as usize]),
                     at,
                     draw: k as u32,
-                    triangles: part.index_count / 3,
+                    triangles: corners / 3,
                 }));
             }
             let covers = crate::cull::covers(covers);
@@ -5406,13 +5509,18 @@ impl Renderer {
             covered.run(device, &gpu.queue, &mut enc, size, &look, &self.timer, |pass| {
                 pass.set_bind_group(0, shadow_bg, &[(CASCADES as u64 * CASCADE_STRIDE) as u32]);
                 for run in covers.chunk_by(|a, b| a.draw == b.draw && a.at + 1 == b.at) {
-                    let b = &s.buckets[s.pass_draws[0][run[0].draw as usize].bucket as usize];
-                    draw_bucket(pass, res.model(b.model), b, pass_base[0] + run[0].at, run.len() as u32);
+                    let d = &s.pass_draws[0][run[0].draw as usize];
+                    let b = &s.buckets[d.bucket as usize];
+                    let some = Draw { first: run[0].at, count: run.len() as u32, ..*d };
+                    draw_seen(pass, res.model(b.model), b, (0, &some), pass_base[0], unhidden);
                 }
             });
+            if let (Some(fine), Some(depths)) = (&self.fine, covered.depths()) {
+                fine.hide(device, &gpu.queue, &mut enc, depths, frame.view_proj, size);
+            }
         }
         // Where the camera's draws find how many of each there are, if the GPU counted them.
-        let counted = self.covered.as_ref().filter(|_| hides).map(|c| c.args());
+        let counted = Seen { args: self.covered.as_ref().filter(|_| hides).map(|c| c.args()), ..unhidden };
 
         // ----- traced light -----
         // The camera's view in depth only at the trace's size, then the trace reads it.
@@ -5733,7 +5841,7 @@ impl Renderer {
                 stats.draw_calls += 1;
                 stats.cut_draw_calls += b.cut as u32;
                 stats.instances += d.count;
-                stats.triangles += (model.parts[b.part as usize].index_count / 3) as u64 * d.count as u64;
+                stats.triangles += triangles_of(model, b, d);
             }
             let clear: u32 =
                 s.pass_draws[0].iter().filter(|d| s.buckets[d.bucket as usize].glass).map(|d| d.count).sum();
@@ -6117,7 +6225,7 @@ impl Renderer {
                     draw_seen(pass, model, b, (k, d), pass_base[0], counted);
                     stats.draw_calls += 1;
                     stats.instances += d.count;
-                    stats.triangles += (model.parts[b.part as usize].index_count / 3) as u64 * d.count as u64;
+                    stats.triangles += triangles_of(model, b, d);
                 }
             });
         }
@@ -7434,6 +7542,7 @@ fn shadow_print(s: &Scratch, res: &Resources, view_proj: &Mat4, list: usize) -> 
         h.write_u32(b.model);
         h.write_u32(b.part as u32);
         h.write_u32(d.count);
+        h.write_u64(d.laid.map_or(0, |l| l.print));
         for &i in &s.pass_indices[list][d.first as usize..(d.first + d.count) as usize] {
             let inst = &s.instances[i as usize];
             if inst.params[2] < 0.0 {
@@ -7573,18 +7682,45 @@ fn debug_code(d: DebugView) -> f32 {
 }
 
 /// Draws the `k`th draw of the camera's list, which begins at `base`: all of it, or as many as the GPU
-/// `counted` (`CullPass::args`).
+/// `counted`.
 fn draw_seen(
     pass: &mut wgpu::RenderPass<'_>,
     model: &GpuModel,
     b: &Bucket,
     (k, d): (usize, &Draw),
     base: u32,
-    counted: Option<&wgpu::Buffer>,
+    counted: Seen<'_>,
 ) {
-    let Some(args) = counted else { return draw_bucket(pass, model, b, base + d.first, d.count) };
+    let Some(laid) = d.laid else {
+        let Some(args) = counted.args else { return draw_bucket(pass, model, b, base + d.first, d.count) };
+        bind_model(pass, model, b);
+        return pass.draw_indexed_indirect(args, k as u64 * crate::cull::ARGS);
+    };
+    let Some(corners) = counted.corners.filter(|_| laid.count > 0) else { return };
     bind_model(pass, model, b);
-    pass.draw_indexed_indirect(args, k as u64 * crate::cull::ARGS);
+    pass.set_index_buffer(corners.slice(..), wgpu::IndexFormat::Uint32);
+    match counted.args {
+        Some(args) => pass.draw_indexed_indirect(args, k as u64 * crate::cull::ARGS),
+        None => {
+            let vertex = model.parts[b.part as usize].base_vertex;
+            let one = base + d.first..base + d.first + d.count;
+            pass.draw_indexed(laid.first..laid.first + laid.count, vertex, one);
+        }
+    }
+}
+
+/// What the camera's draws read beside their models: how many there are of each, if the GPU counted them
+/// (`CullPass::args`), and the corners of what is drawn by clusters.
+#[derive(Clone, Copy)]
+struct Seen<'a> {
+    args: Option<&'a wgpu::Buffer>,
+    corners: Option<&'a wgpu::Buffer>,
+}
+
+/// How many triangles a draw has.
+fn triangles_of(model: &GpuModel, b: &Bucket, d: &Draw) -> u64 {
+    let corners = d.laid.map_or(model.parts[b.part as usize].index_count, |l| l.count);
+    (corners / 3) as u64 * d.count as u64
 }
 
 fn bind_model(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket) {

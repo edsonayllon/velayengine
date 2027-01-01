@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 211 |
-| Partly | Some of it works; the note says what doesn't | 9 |
+| **New** | Just added | 217 |
+| Partly | Some of it works; the note says what doesn't | 10 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 9 |
+| Not yet | Not built | 8 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -183,8 +183,8 @@ model files with colours at their vertices, which show them now, as the format s
 |---|---|---|
 | Level of Detail (LOD) | Yes | Made and chosen by the engine, by error on screen |
 | HLOD (Hierarchical LOD) | **New** | `impostor.bake` on the parent of a house's parts: one stand-in for all of them, from where the difference stops showing |
-| Virtual Geometry (Nanite-style) | Not yet |  |
-| Meshlets / Cluster Culling | Not yet |  |
+| Virtual Geometry (Nanite-style) | Partly | `Environment.fine_models`: models of millions of triangles, each patch as fine as the screen shows, in the camera's view and the sun's shadows. The whole model is held in memory (no streaming), and triangles smaller than a pixel go through the usual hardware |
+| Meshlets / Cluster Culling | **New** | With `fine_models`: clusters of 128 triangles, left out when out of view, turned away or, with `hide_covered`, behind something |
 | GPU-Driven Rendering | Partly | With `hide_covered` the GPU makes the camera's list of draws; the CPU still gathers what there is and drops what is outside the view |
 | Indirect Draw | **New** | With `hide_covered`, the camera's draws |
 | Instancing | Yes | Same mesh and maps, one draw |

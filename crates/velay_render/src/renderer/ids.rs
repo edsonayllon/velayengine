@@ -362,7 +362,7 @@ impl Renderer {
             }
             let count = pass.indices.len() as u32 - first;
             if count > 0 {
-                pass.draws.push(Draw { bucket: d.bucket, first, count, clipped: false });
+                pass.draws.push(Draw { bucket: d.bucket, first, count, clipped: false, laid: None });
             }
         }
         // Ordered after any frame already submitted, so it never changes what that frame drew.

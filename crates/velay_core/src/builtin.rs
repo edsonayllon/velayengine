@@ -1197,6 +1197,14 @@ pub struct Environment {
     /// were `hidden`). No effect on a GPU that can't draw from a list of its own making.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_covered: bool,
+    /// Draws finely made models (from files, with parts of more than about 6,000 triangles) cluster by cluster, each
+    /// patch only as finely as the screen can show by `lod_pixels`: a cliff or a statue of millions of triangles is
+    /// fine at one's feet and coarse at its far end, and what of it is out of view, turned away or (with
+    /// `hide_covered`) behind something isn't drawn. Each such model is worked out in the background when it first
+    /// shows, a few seconds for millions of triangles, and drawn as before until then. Figures, things that bend or
+    /// change shape and what the rays of `ray_tracing` meet keep their levels, as everything does on a web page.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fine_models: bool,
     /// The most memory the pictures of materials may take on the GPU, in megabytes (0: no limit, every
     /// picture held whole). Each is then held only as fine as its nearest pixel shows, so the picture on
     /// screen is the same while there is room. Finer levels are read from the files again as the camera
@@ -1913,6 +1921,7 @@ impl Default for Environment {
             edge_samples: 4,
             still_frames: true,
             hide_covered: false,
+            fine_models: false,
             texture_memory_mb: 0.0,
             model_memory_mb: 0.0,
             lod_pixels: DEFAULT_LOD_PIXELS,
