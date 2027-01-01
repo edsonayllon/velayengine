@@ -528,7 +528,7 @@ Example: {\"name\":\"lion\",\"kind\":\"text_to_mesh\",\"prompt\":\"a maned lion 
                     "image_paths": {"type": "array", "items": {"type": "string"}, "description": "image_to_mesh (Meshy): up to 4 project paths showing one object from different angles, front first."},
                     "reference_images": {"type": "array", "items": {"type": "string"}, "description": "text_to_image: project paths of PNG/JPEG images the new one should resemble (a character's face, a style sheet, a sketch). Sent with the prompt."},
                     "provider": {"type": "string", "enum": ["meshy", "tripo", "marble", "elevenlabs", "google", "trellis"], "description": "Pick one; default is the first with a key. trellis: open-weights TRELLIS.2 image_to_mesh through a Velay GPU worker (workers/trellis/worker.py), key = your Hugging Face token."},
-                    "options": {"type": "object", "description": "Provider extras merged into the request, e.g. {\"art_style\":\"sculpture\"} (Meshy), {\"voice_id\":\"...\"} or {\"duration_seconds\":4} (ElevenLabs)."},
+                    "options": {"type": "object", "description": "Provider extras merged into the request, e.g. {\"art_style\":\"sculpture\"} (Meshy), {\"voice_id\":\"...\"} or {\"duration_seconds\":4} (ElevenLabs), {\"decimation_target\":20000} (trellis: the triangle count, 700000 without it; add \"fov\" when you know the camera: the degrees the object itself spans, 49 without it, and far too wide a guess grows stray lumps at the back)."},
                     "spawn": spawn_schema()
                 },
                 "required": ["name", "kind"]

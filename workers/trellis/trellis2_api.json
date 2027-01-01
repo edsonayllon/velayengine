@@ -166,41 +166,6 @@
       "ver": "0.33.0"
     }
   },
-  "55": {
-    "inputs": {
-      "model_name": "moge_2_vitl_normal_fp16.safetensors"
-    },
-    "class_type": "LoadMoGeModel",
-    "_meta": {
-      "title": "Load MoGe Model",
-      "cnr_id": "comfy-core",
-      "ver": "0.33.0"
-    }
-  },
-  "56": {
-    "inputs": {
-      "resolution_level": 9,
-      "fov_x_degrees": 0,
-      "batch_size": 4,
-      "force_projection": true,
-      "apply_mask": true,
-      "refine_steps": 3,
-      "moge_model": [
-        "55",
-        0
-      ],
-      "image": [
-        "302",
-        0
-      ]
-    },
-    "class_type": "MoGeInference",
-    "_meta": {
-      "title": "Run MoGe Inference",
-      "cnr_id": "comfy-core",
-      "ver": "0.33.0"
-    }
-  },
   "87": {
     "inputs": {
       "batch_size": 1
@@ -730,22 +695,6 @@
       "ver": "0.33.0"
     }
   },
-  "242": {
-    "inputs": {
-      "axis": "horizontal",
-      "unit": "degrees",
-      "moge_geometry": [
-        "56",
-        0
-      ]
-    },
-    "class_type": "MoGeGeometryToFOV",
-    "_meta": {
-      "title": "Get FoV from MoGe Geometry",
-      "cnr_id": "comfy-core",
-      "ver": "0.33.0"
-    }
-  },
   "246": {
     "inputs": {
       "viewport_state": {
@@ -952,10 +901,7 @@
   },
   "298": {
     "inputs": {
-      "camera_angle_x": [
-        "242",
-        0
-      ],
+      "camera_angle_x": 49.13,
       "clip_vision_model": [
         "15",
         0

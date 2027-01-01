@@ -7,6 +7,7 @@
 import base64
 import json
 import pathlib
+import re
 import threading
 import time
 import unittest
@@ -178,6 +179,25 @@ class ComfyBackend(unittest.TestCase):
         # One primitive gives both the bake and the unwrap their texture size.
         self.assertEqual([n["texture_size"] for n in node("BakeTextureFromVoxel")], [1024])
         self.assertEqual([n["resolution"] for n in node("UnwrapMesh")], [1024])
+
+    def test_the_shipped_graph_loads_only_the_listed_models(self):
+        # Each file in modal_app.py's list had its licence checked; anything else may bar commercial use.
+        here = pathlib.Path(__file__).parent
+        listed = set(re.findall(r'"[\w-]+/([\w.-]+\.safetensors)"', (here / "modal_app.py").read_text()))
+        graph = json.loads((here / "trellis2_api.json").read_text())
+        loaded = {v for n in graph.values() for v in n["inputs"].values() if str(v).endswith(".safetensors")}
+        self.assertEqual(loaded, listed)
+        self.assertFalse([n["class_type"] for n in graph.values() if "MoGe" in n["class_type"]])
+
+    def test_the_shipped_graph_takes_a_camera_angle(self):
+        shipped = json.loads((pathlib.Path(__file__).parent / "trellis2_api.json").read_text())
+
+        def angle(p):
+            graph = worker.build_graph(shipped, "a.png", p)
+            return [n["inputs"]["camera_angle_x"] for n in graph.values() if n["class_type"] == "Pixal3DConditioning"]
+
+        self.assertEqual(angle({}), [49.13], "ComfyUI's own default")
+        self.assertEqual(angle({"fov": 21}), [21.0])
 
     def test_a_shared_number_changes_only_where_it_means_the_setting(self):
         graph = {
