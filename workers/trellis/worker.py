@@ -18,9 +18,9 @@ uses NVIDIA's nvdiffrast and nvdiffrec, whose licence is non-commercial.
 same machine. TRELLIS.2's code and weights are MIT, and ComfyUI's built-in TRELLIS.2 nodes
 replace the NVIDIA libraries, so nothing in this path is non-commercial. `--workflow` is the
 image-to-3D graph saved from ComfyUI in API format (Workflow > Export (API)); the worker puts
-the uploaded image in its `LoadImage` node, sets any `seed`, `decimation_target` and
-`texture_size` inputs the request names, and returns the first .glb the graph saves. The
-request's `resolution` is left to the graph: there the name belongs to several unrelated inputs
+the uploaded image in its `LoadImage` node, sets any `seed`, `decimation_target` (ComfyUI's
+`target_face_count`) and `texture_size` inputs the request names, and returns the first .glb
+the graph saves. The request's `resolution` is left to the graph: there the name belongs to several unrelated inputs
 (voxel grid, remesh, bakes), each with its own range. On a
 rented GPU, bind it to the network and give it a key the engine must send:
 
@@ -69,9 +69,13 @@ CONFIG = {
     "poll": 1.0,
 }
 
-# Request fields copied into the graph: every node input with the same name gets the value.
+# Request fields copied into the graph, each with the node inputs that take its value.
 # Not `resolution`: in a TRELLIS.2 graph that name is on unrelated inputs with their own ranges.
-GRAPH_PARAMS = ("seed", "decimation_target", "texture_size")
+GRAPH_PARAMS = {
+    "seed": ("seed",),
+    "decimation_target": ("decimation_target", "target_face_count"),
+    "texture_size": ("texture_size",),
+}
 
 
 def update(job_id, **kw):
@@ -127,6 +131,29 @@ def comfy_upload(image_path):
     return f"{res['subfolder']}/{stored}" if res.get("subfolder") else stored
 
 
+def set_input(graph, inputs, name, value):
+    """Writes `value` into a node input.
+
+    A list is a link to another node's output, and stays, unless it leads to a primitive: a bare
+    number that several inputs share. Then only this input gets `value`, along with the
+    `UnwrapMesh` that packs the UVs for the same texture; anything else that reads the primitive
+    keeps its number."""
+    link = inputs[name]
+    if not isinstance(link, list):
+        inputs[name] = type(link)(value) if isinstance(link, (int, float, str)) else value
+        return
+    source = graph.get(str(link[0]), {})
+    if not source.get("class_type", "").startswith("Primitive"):
+        return
+    old = source["inputs"].get("value")
+    value = type(old)(value) if isinstance(old, (int, float, str)) else value
+    inputs[name] = value
+    if name == "texture_size":
+        for node in graph.values():
+            if node.get("class_type") == "UnwrapMesh" and node["inputs"].get("resolution") == link:
+                node["inputs"]["resolution"] = value
+
+
 def build_graph(workflow, image_name, p):
     """The workflow with this request's image and settings written into it."""
     graph = copy.deepcopy(workflow)
@@ -136,10 +163,10 @@ def build_graph(workflow, image_name, p):
     loaders[0]["inputs"]["image"] = image_name
     for node in graph.values():
         inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
-        for key in GRAPH_PARAMS:
-            # A list is a link to another node's output, not a value to overwrite.
-            if key in p and key in inputs and not isinstance(inputs[key], list):
-                inputs[key] = type(inputs[key])(p[key]) if isinstance(inputs[key], (int, float, str)) else p[key]
+        for key, names in GRAPH_PARAMS.items():
+            for name in names:
+                if key in p and name in inputs:
+                    set_input(graph, inputs, name, p[key])
     return graph
 
 
