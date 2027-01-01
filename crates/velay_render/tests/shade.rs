@@ -455,3 +455,36 @@ fn a_glare_past_all_numbers_leaves_no_holes() {
     assert!(on.pixels().all(|p| p[0] > 60), "{:?}", on.pixels().map(|p| p[0]).min());
     assert!(at(&on, &v, [0.0, 0.5, 0.5])[0] > 250.0);
 }
+
+/// The ground under a figure is darker, whichever way the scene is drawn; far off it is as it was, and so is the
+/// figure itself.
+#[test]
+fn a_figure_shades_the_ground_it_stands_on() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_limbs_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets/column.glb"), skinned_column_glb(0.0, [1.0, 1.0, 1.0, 1.0])).unwrap();
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir.clone());
+    let figure = json!({"op": "spawn", "components": {
+        "Transform": {}, "MeshRenderer": {"mesh": {"asset": "assets/column.glb"}}}});
+    let ground = block([0.0, -0.45, 0.0], [20.0, 1.0, 20.0], WHITE);
+    let scene = |shade: Value, samples: u32| {
+        world(json!({"edge_samples": samples, "figure_shade": shade}), json!([figure, ground]))
+    };
+    for (samples, ortho) in [(1, false), (4, true)] {
+        let mut v = View::look_at(Vec3::new(0.0, 4.0, 5.0), Vec3::new(0.0, 0.0, 0.0), 50.0);
+        if ortho {
+            v.ortho_height = 6.0;
+        }
+        let off = r.capture(&gpu, &scene(Value::Null, samples), &v, W, H).unwrap();
+        let on = r.capture(&gpu, &scene(json!({}), samples), &v, W, H).unwrap();
+        on.save(out_dir().join(format!("limbs_{samples}.png"))).unwrap();
+        let change = |p: [f32; 3]| at(&on, &v, p)[0] / at(&off, &v, p)[0];
+        let (beside, away, itself) = (change([0.4, 0.05, 0.4]), change([3.0, 0.05, 0.0]), change([0.0, 1.0, 0.25]));
+        assert!(beside < 0.93 && away > 0.995 && itself > 0.99, "{samples}: {beside} {away} {itself}");
+        let none = r.capture(&gpu, &scene(json!({"strength": 0}), samples), &v, W, H).unwrap();
+        assert!(none == off, "nothing asked for changes nothing");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

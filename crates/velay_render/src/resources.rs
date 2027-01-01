@@ -120,6 +120,8 @@ pub(crate) struct MorphInfo {
 pub(crate) struct SkinInfo {
     pub rest_skin: Vec<Mat4>,
     pub spheres: Vec<(Vec3, f32)>,
+    /// Its bones' parts as capsules (limbs.rs).
+    pub limbs: Vec<crate::limbs::Limb>,
 }
 
 pub(crate) struct GpuModel {
@@ -1064,6 +1066,7 @@ impl Resources {
         let blas = trace.then(|| build_blas(device, queue, &vertices, &index_buf, &traced));
         let skin = (any_skinned).then(|| SkinInfo {
             spheres: assets::bone_spheres(&data.parts, rest_skin.len()),
+            limbs: crate::limbs::of_model(&data.parts, rest_skin.len()),
             rest_skin: rest_skin.clone(),
         });
         let (morph, block) = morph_block(data, &parts);

@@ -1108,6 +1108,11 @@ pub struct Environment {
     /// it on, in place of `ssao`. None (default): off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub near_light: Option<NearLight>,
+    /// The soft shade figures throw on what is near them, where no lamp or sun does it ([`FigureShade`]): a
+    /// walker in an overcast street, or in the shadow of a house, stands on the ground instead of floating over
+    /// it. `{}` turns it on. None (default): off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub figure_shade: Option<FigureShade>,
     /// Light that goes from surface to surface as the game runs, with nothing baked ([`LiveLight`]):
     /// a sunlit floor lights the ceiling, a red wall its corner, a shut door darkens the room. `{}`
     /// turns it on. None (default): off.
@@ -1278,6 +1283,24 @@ pub struct NearLight {
 impl Default for NearLight {
     fn default() -> Self {
         NearLight { occlusion: 1.0, radius: 1.5, bounce: 1.0, contact: 1.0, contact_length: 0.25 }
+    }
+}
+
+/// How figures shade what is near them ([`Environment::figure_shade`]). Every skinned mesh is taken for a capsule to a
+/// bone, and covers that much of what the ground, a wall or another figure gets its light from all round
+/// from, seen or not. Direct light keeps its own shadows. The 16 figures nearest the camera throw it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct FigureShade {
+    /// How dark it is, 0 to 1 (as it is).
+    pub strength: f32,
+    /// How far from a figure it reaches, in metres.
+    pub reach: f32,
+}
+
+impl Default for FigureShade {
+    fn default() -> Self {
+        FigureShade { strength: 1.0, reach: 1.5 }
     }
 }
 
@@ -1742,6 +1765,7 @@ impl Default for Environment {
             ssao: 0.0,
             ssao_radius: 0.5,
             near_light: None,
+            figure_shade: None,
             live_light: None,
             lit_fog: None,
             passthrough: false,

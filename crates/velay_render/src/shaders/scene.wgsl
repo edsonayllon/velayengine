@@ -945,6 +945,40 @@ fn lamp_shadow(lt: Light, world_pos: vec3f, n: vec3f, nl: f32, out: vec3f) -> f3
 }
 // </if lamp_shadows>
 
+// <if limbs>
+// What figures near `p` leave of the light from all round on a surface facing `n` (limbs.rs): each limb is a
+// capsule, which hides as much as the ball on its line nearest the point does (after Inigo Quilez). `own` is where
+// the joints of the figure it is itself part of begin (below 0: its morph header), whose occlusion is baked.
+fn limb_shade(p: vec3f, n: vec3f, own: f32) -> f32 {
+    let table = u32(frame.rainfall.w);
+    let head = joints[table][0];
+    var me = own;
+    if (own < 0.0) {
+        me = joints[u32(-own)][0].x;
+    }
+    var open = 1.0;
+    for (var k = 1u; k <= u32(head.x); k++) {
+        let ball = joints[table + k][0];
+        let of_it = joints[table + k][1];
+        if (distance(p, ball.xyz) > ball.w + head.z || of_it.z == me) {
+            continue;
+        }
+        for (var l = 0u; l < u32(of_it.y); l++) {
+            let two = joints[table + u32(of_it.x) + l / 2u];
+            let a = two[(l % 2u) * 2u];
+            let line = two[(l % 2u) * 2u + 1u].xyz - a.xyz;
+            let t = clamp(dot(p - a.xyz, line) / max(dot(line, line), 1e-8), 0.0, 1.0);
+            let to = a.xyz + line * t - p;
+            let far = max(length(to), a.w);
+            let share = a.w / far;
+            let fade = 1.0 - smoothstep(0.5, 1.0, (far - a.w) / head.z);
+            open *= 1.0 - clamp(dot(to, n) / far * share * share, 0.0, 1.0) * fade;
+        }
+    }
+    return mix(1.0, open, head.y);
+}
+// </if limbs>
+
 // Skin: wrapped diffuse minus Lambert, the light that travels under the skin past the
 // terminator. Reddened, because blood scatters red farthest; this is what keeps a shadowed
 // cheek warm instead of grey (art direction: shadows are never cold).
@@ -1905,12 +1939,15 @@ fn fs_main(i: VsOut) -> Gathered {
     // </unless laid>
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
     // <unless glass>
-    let traced = rt_light(i.world_pos, n, i.clip.xy);
+    var traced = rt_light(i.world_pos, n, i.clip.xy);
     // </unless glass>
     // <if glass>
     // (The traced picture is of what is behind it.)
-    let traced = vec2f(rt_sun_at(i.world_pos + n * 0.01, i.clip.xy), 1.0);
+    var traced = vec2f(rt_sun_at(i.world_pos + n * 0.01, i.clip.xy), 1.0);
     // </if glass>
+    // <if limbs>
+    traced.y *= limb_shade(i.world_pos, n, inst.params.z);
+    // </if limbs>
     var color = vec3f(0.0);
     var sunlight = frame.sun_color.rgb;
     // <if masks>

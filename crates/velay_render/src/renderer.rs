@@ -505,6 +505,9 @@ struct Scratch {
     settled: crate::land::Settled,
     /// Where the ground under things begins in `joints` ([`crate::land::Settled::finish`]; 0: there is none).
     grounds: usize,
+    /// The figures that shade what is near them, and where their table begins in `joints` (0: there is none).
+    shaders: Vec<crate::limbs::Figure>,
+    shades: usize,
     decals: crate::decals::Decals,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
     /// fingerprint of its arrays). Entities whose arrays are the same share one uploaded model
@@ -1005,6 +1008,8 @@ impl LeanKey {
     const GLASS_FOG: u32 = 131072;
     /// The bucket's meshes have colours at their vertices (`Bucket::tinted`).
     const TINTED: u32 = 262144;
+    /// Figures shade what is near them (limbs.rs).
+    const LIMBS: u32 = 524288;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -1025,7 +1030,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 21] {
+    fn parts(self) -> [(&'static str, bool); 22] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -1048,6 +1053,7 @@ impl LeanKey {
             ("glass_fog", self.frame & Self::GLASS_FOG != 0),
             ("tinted", self.frame & Self::TINTED != 0),
             ("direct", self.frame & Self::DIRECT != 0),
+            ("limbs", self.frame & Self::LIMBS != 0),
         ]
     }
 }
@@ -2218,6 +2224,7 @@ impl Renderer {
         let given = world.view::<Environment>().values().first().map_or(0.0, |e| e.texture_memory_mb);
         res.streaming.begin((given > 0.0).then_some((given as f64 * (1 << 20) as f64) as u64));
         let streams = res.streaming.on();
+        let figure_shade = world.view::<Environment>().values().first().and_then(|e| e.figure_shade);
         s.traced.clear();
         for b in &mut s.buckets {
             b.items.clear();
@@ -2231,6 +2238,7 @@ impl Renderer {
         s.finer.clear();
         s.parent_cache.clear();
         s.figures.clear();
+        s.shaders.clear();
         s.mirror = None;
         s.painted = false;
         s.glass = false;
@@ -2536,6 +2544,14 @@ impl Renderer {
                                 blo = blo.min(pc - rad * scale);
                                 bhi = bhi.max(pc + rad * scale);
                             }
+                        }
+                        if figure_shade.is_some() {
+                            s.shaders.push(crate::limbs::Figure::new(
+                                joint_base as usize,
+                                &skin.limbs,
+                                &s.joints[joint_base as usize..],
+                                world_m,
+                            ));
                         }
                         if blo.x.is_finite() { (blo, bhi) } else { model.bounds }
                     }
@@ -3269,6 +3285,10 @@ impl Renderer {
             s.order = (0..s.buckets.len() as u32).collect();
         }
         s.grounds = s.settled.finish(&mut s.joints, s.instances.len());
+        s.shades = match &figure_shade {
+            Some(shade) => crate::limbs::lay(&mut s.joints, &mut s.shaders, shade, lod.eye),
+            None => 0,
+        };
         (lo, hi, missing)
     }
 
@@ -3911,6 +3931,7 @@ impl Renderer {
             None => overhead,
         };
         frame.weather.rainfall[2] = self.scratch.grounds as f32;
+        frame.weather.rainfall[3] = self.scratch.shades as f32;
         // How much of the sun the air is lit by.
         let sun_left = weather.as_ref().map_or(1.0, |w| w.sun_left());
         for (slot, f) in self.scratch.figures.iter().enumerate() {
@@ -4329,6 +4350,7 @@ impl Renderer {
             | (if weather.is_some() { LeanKey::WEATHER } else { 0 })
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
             | (if self.scratch.painted { LeanKey::PAINTED } else { 0 })
+            | (if self.scratch.shades > 0 { LeanKey::LIMBS } else { 0 })
             | (if frame.sky_image[0] > 0.5 { LeanKey::SKY } else { 0 })
             | (if crowd_area || lights.iter().any(|l| l.kind[0] > 2.5) { LeanKey::AREA } else { 0 })
             | (if crowd_masks || frame.sun_cookie[0] > 0.0 || lights.iter().any(|l| l.shape[2] + l.shape[3] > 0.0) {
@@ -4406,6 +4428,7 @@ impl Renderer {
                 | LeanKey::FIGURES
                 | LeanKey::MIRRORS
                 | LeanKey::PAINTED
+                | LeanKey::LIMBS
                 | LeanKey::SKY
                 | LeanKey::WEATHER)
             | LeanKey::GATHER;
