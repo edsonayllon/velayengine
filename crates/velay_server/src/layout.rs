@@ -29,6 +29,14 @@ fn made_before(world: &World, e: EntityId) -> Vec<EntityId> {
     all
 }
 
+/// Sets a field of one of `components`, which begins empty if it isn't there.
+fn fill(components: &mut Map<String, Value>, name: &str, field: &str, value: Value) -> Result<()> {
+    let of = components.entry(name).or_insert_with(|| json!({}));
+    let Some(of) = of.as_object_mut() else { bail!("{name} is an object of its fields, not {of}") };
+    of.insert(field.into(), value);
+    Ok(())
+}
+
 impl Engine {
     /// `layout.make {entity, seed?, steps?, dry_run?, branch?}`.
     pub(crate) fn layout_make(&self, p: Value) -> Result<Value> {
@@ -66,6 +74,7 @@ impl Engine {
         }
         let old = made_before(&world, e);
         let gone: BTreeSet<EntityId> = old.iter().copied().collect();
+        let at = |step: &str| format!("step {step:?}");
         let mut ops: Vec<Value> = old.iter().map(|e| json!({"op": "despawn", "entity": e})).collect();
         ops.push(json!({"op": "set", "entity": e, "component": "Layout", "value": layout}));
         for place in &places {
@@ -76,12 +85,11 @@ impl Engine {
             n[1] += 1;
             let mut components: Map<String, Value> = put.components.clone();
             if !put.level.is_empty() {
-                let level = components.entry("LevelInstance").or_insert_with(|| json!({}));
-                level["level"] = json!(put.level);
+                fill(&mut components, "LevelInstance", "level", json!(put.level)).with_context(|| at(&step.id))?;
             }
             if !put.mesh.is_empty() {
-                let drawn = components.entry("MeshRenderer").or_insert_with(|| json!({}));
-                drawn["mesh"] = json!({"asset": put.mesh});
+                fill(&mut components, "MeshRenderer", "mesh", json!({"asset": put.mesh}))
+                    .with_context(|| at(&step.id))?;
             }
             components.insert("Transform".into(), serde_json::to_value(place.transform)?);
             components.insert("Parent".into(), json!({"entity": e}));
