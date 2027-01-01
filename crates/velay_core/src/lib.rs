@@ -27,6 +27,7 @@ pub mod storage;
 pub mod surface;
 pub mod time;
 pub mod water;
+pub mod weather;
 pub mod world;
 
 pub mod language;
@@ -49,6 +50,7 @@ pub use sky::{Air, Atmosphere, Daylight, Hdri, TimeOfDay};
 pub use surface::{Cover, Relief, Surface, Wear};
 pub use time::Time;
 pub use water::{WaterBody, Waves};
+pub use weather::{Conditions, Weather};
 pub use world::{World, WorldSnapshot, stderr_line};
 
 pub use language::{Language, LanguageTag, UiTranslate};

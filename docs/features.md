@@ -1,15 +1,15 @@
 # What the engine supports
 
 A checklist of rendering, animation, audio and world-building techniques, and where Velay stands on
-each. "New" came with the film, sky, light, surface, motion and water work of December 2026.
+each. "New" came with the film, sky, light, surface, motion, water and weather work of December 2026.
 
 | | Means | Items |
 |---|---|---|
-| Yes | It was here already | 103 |
-| **New** | Just added | 84 |
-| Partly | Some of it works; the note says what doesn't | 31 |
+| Yes | It was here already | 102 |
+| **New** | Just added | 88 |
+| Partly | Some of it works; the note says what doesn't | 30 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 112 |
+| Not yet | Not built | 110 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -76,7 +76,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Distance Field Shadows | Not yet |  |
 | Capsule Shadows | Not yet |  |
 | Ray-Traced Shadows | Yes | The sun's, on GPUs with ray queries |
-| Cloud Shadows | **New** | A drifting `cookie` on the sun |
+| Cloud Shadows | **New** | `Weather`, or a drifting `cookie` on the sun |
 | Shadow Bias / Slope Bias | Yes | Set by the engine |
 | Ambient Occlusion (AO) | Yes |  |
 | SSAO | Yes |  |
@@ -171,8 +171,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Weathering | **New** | `surface`: `wear`, `grime`, `wet`, `cover` |
 | Grime / Dirt Masks | **New** | `surface.grime` |
 | Curvature Maps | Yes | The forge bakes them, for `layers` masks |
-| Wetness / Rain Puddles | **New** | `surface.wet`, `surface.puddles` |
-| Snow Accumulation | **New** | `surface.cover`; raise `amount` over time |
+| Wetness / Rain Puddles | **New** | `Weather` over everything outdoors; `surface.wet`, `surface.puddles` on one |
+| Snow Accumulation | **New** | `Weather` lets it lie by itself; `surface.cover` on one |
 | Moss / Age Layers | **New** | `surface.cover` in moss's colours |
 | Procedural Materials | Yes | Veins, patches, forge textures and layers |
 
@@ -222,16 +222,16 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Froxel Fog | Not yet |  |
 | God Rays / Light Shafts | Yes | `light_shafts` |
 | Crepuscular Rays | Yes | `light_shafts` |
-| Volumetric Clouds | Not yet |  |
-| Cloud Shadows | **New** | A drifting `cookie` on the sun |
+| Volumetric Clouds | **New** | `Weather`: how much, how high, tall, broad and thick; the camera can fly through |
+| Cloud Shadows | **New** | `Weather`, or a drifting `cookie` on the sun |
 | Sky Dome | Yes |  |
 | Star Field / Night Sky | **New** | `atmosphere.stars` |
 | Moonlight | **New** | `TimeOfDay.moonlight` |
-| Weather System | Partly | The parts are here (rain, wet, snow cover, wind, haze); nothing drives them together |
-| Rain / Snow Particles | Yes | `ParticleEmitter` |
+| Weather System | **New** | `Weather`: clouds, rain, snow, fog, gusts, lightning and thunder, turning from one to the next |
+| Rain / Snow Particles | **New** | `Weather`, kept off by roofs; `ParticleEmitter` for a place of its own |
 | Wind System | Yes | `Environment.wind` |
 | Dust / Haze | Yes | `atmosphere.haze`, `mist`, particles |
-| Heat Shimmer | Not yet |  |
+| Heat Shimmer | **New** | `Weather.now.heat` |
 
 ## Water
 
@@ -247,7 +247,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Flow Maps | **New** | `WaterBody.flow_map`, `flow` |
 | Depth-Based Water Color | **New** | `WaterBody.color`, `clarity` |
 | Water Reflections | Yes | `Reflection` on still water; `WaterBody` mirrors the sky and what is on the screen |
-| Wet Surfaces | **New** | `surface.wet` |
+| Wet Surfaces | **New** | `Weather`, `surface.wet` |
 | Ripples | Yes | `Reflection.ripple`, `WaterBody.ripples` |
 
 ## Foliage & Nature

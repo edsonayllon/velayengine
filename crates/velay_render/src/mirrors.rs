@@ -218,6 +218,11 @@ impl Renderer {
         for e in dust {
             world.remove::<ParticleEmitter>(e);
         }
+        // (Nor today's weather.)
+        let weathers: Vec<EntityId> = world.view::<velay_core::Weather>().iter().map(|(e, _)| e).collect();
+        for e in weathers {
+            world.remove::<velay_core::Weather>(e);
+        }
         // The light itself: nothing of a lens, nor what is worked out from one view of the scene.
         let envs: Vec<(EntityId, Environment)> =
             world.view::<Environment>().iter().map(|(e, v)| (e, v.clone())).collect();

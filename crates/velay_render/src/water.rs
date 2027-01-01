@@ -70,6 +70,8 @@ pub(crate) struct WaterPass {
     /// This frame's, and which of them the camera may be in.
     pub bodies: Vec<GpuBody>,
     in_it: Vec<bool>,
+    /// The eye is under the mean level of one of them.
+    under: bool,
 }
 
 /// The camera, as the water needs it.
@@ -198,6 +200,7 @@ impl WaterPass {
             levels: None,
             bodies: Vec::new(),
             in_it: Vec::new(),
+            under: false,
         }
     }
 
@@ -217,6 +220,7 @@ impl WaterPass {
     ) {
         self.bodies.clear();
         self.in_it.clear();
+        self.under = false;
         let mut near: Vec<(f32, usize)> = Vec::new();
         for (i, (w, m, _)) in found.iter().enumerate() {
             let Footprint { half, eye, .. } = Footprint::of(w, m, view.eye);
@@ -267,6 +271,9 @@ impl WaterPass {
             let margin = view.near * 2.0;
             let within = (under.abs() - half).max_element() < margin;
             let above_bottom = w.depth <= 0.0 || view.eye.y > at.y - w.depth - margin;
+            self.under |= (under.abs() - half).max_element() < 0.0
+                && view.eye.y < at.y
+                && (w.depth <= 0.0 || view.eye.y > at.y - w.depth);
             self.in_it.push(within && above_bottom && view.eye.y < at.y + high * 1.5 + margin);
         }
         self.seas.truncate(tiles.len());
@@ -282,6 +289,17 @@ impl WaterPass {
         let mut all = [GpuBody::default(); MAX_BODIES];
         all[..self.bodies.len()].copy_from_slice(&self.bodies);
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&all));
+    }
+
+    /// Whether the camera is in one of them. (`in_it` says where it may be, waves and all.)
+    pub fn holds_eye(&self) -> bool {
+        self.under
+    }
+
+    /// Where the water is: the middle and level of each and how far down it goes (0 = to the bottom),
+    /// then its x axis on the ground and half its size.
+    pub fn footprints(&self) -> impl Iterator<Item = [[f32; 4]; 2]> {
+        self.bodies.iter().map(|b| [[b.at[0], b.at[1], b.at[2], b.under[0]], b.turn])
     }
 
     /// Writes a layer of a sea and each of its halves.

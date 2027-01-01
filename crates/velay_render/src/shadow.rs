@@ -214,8 +214,10 @@ pub(crate) fn fit_cover(view: &Cover, dir: Vec3, lo: Vec3, hi: Vec3) -> Cascades
 }
 
 /// Shadow maps for point and spot lights in one frame: six for a point light, one for a spot.
-/// Matches `LAMP_FACES` in scene.wgsl.
 pub(crate) const LAMP_FACES: usize = 24;
+/// Those and the two the weather looks straight down with ([`overhead`]). Matches `LAMP_LAYERS` in
+/// scene.wgsl.
+pub(crate) const LAMP_LAYERS: usize = LAMP_FACES + 2;
 pub(crate) const LAMP_SIZE: u32 = 512;
 
 /// One shadow map of a point or spot light: where it looks from, and what it can see.
@@ -273,6 +275,19 @@ pub(crate) fn lamp_faces(pos: Vec3, range: f32, spot: Option<(Vec3, f32)>, owner
         })
         .collect();
     (faces, 2.0 * tan / LAMP_SIZE as f32)
+}
+
+/// The map that looks straight down on what is round `eye`, for what the sky lets fall: `half` metres to
+/// each side and as far up and down. It steps along with the eye a good many texels at a time, so it is
+/// seldom drawn again.
+pub(crate) fn overhead(eye: Vec3, half: f32) -> LampFace {
+    let step = half / 8.0;
+    let at = (eye / step).round() * step;
+    let top = at + Vec3::Y * half;
+    let view_proj = glam::camera::rh::proj::directx::orthographic(-half, half, -half, half, 0.0, half * 2.0)
+        * glam::camera::rh::view::look_at_mat4(top, at, Vec3::NEG_Z);
+    // (No entity has this id: everything in it gives shelter.)
+    LampFace { view_proj, planes: frustum_planes(view_proj), pos: top, range: half * 4.0, owner: u32::MAX }
 }
 
 /// Frustum planes (inward-facing, normalized) from a view-projection with 0..1 depth.
