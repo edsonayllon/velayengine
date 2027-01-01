@@ -461,3 +461,113 @@ fn a_bake_takes_in_far_levels_and_leaves_their_probes() {
     let err = e.call("light.bake", json!({"rays": 16})).unwrap_err().to_string();
     assert!(err.contains("lit/glow comes from the level of lit"), "{err}");
 }
+
+#[test]
+fn a_land_is_cut_up_with_what_grows_on_it_and_the_road_over_it() {
+    let (e, dir) = standard("level_ground");
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            {"op": "spawn", "name": "land", "components": {"Transform": {"translation": [10, 2, 0]}, "Collider": {},
+                "Terrain": {"size": [128, 64], "spacing": 1, "hills": [{"height": 8, "breadth": 40}]}}},
+            {"op": "spawn", "name": "path", "components": {"Transform": {}, "Road": {"width": 3}, "Spline": {"points": [[-40, 0, 5], [60, 0, 5]]}}},
+            {"op": "spawn", "name": "posts", "components": {"Transform": {}, "Scatter": {"along": "path", "every": 10, "beside": 3}}},
+            {"op": "spawn", "name": "grass", "components": {"Transform": {"translation": [10, 0, 0]}, "Scatter": {"area": [100, 50], "count": 400, "on": "land"}}},
+            {"op": "spawn", "name": "inn", "components": {"Transform": {"translation": [1, 0, 0]}}},
+            {"op": "spawn", "name": "stall", "components": {"Transform": {"translation": [2, 0, 0]}, "Tags": ["market"]}},
+        ]}),
+    )
+    .unwrap();
+    let before = e.trunk().world.clone();
+    let at = velay_core::glam::Vec3::new(21.3, 0.0, -14.2);
+    let land = before.find("land").unwrap();
+    let high = velay_core::land::height_under(&before, land, at).unwrap();
+    let posts = velay_core::scattered(&before, before.find("posts").unwrap()).unwrap();
+    let r = e
+        .call(
+            "level.partition",
+            json!({"cell": 64, "near": 30, "ground": true, "ground_cell": 64, "layers": ["market"]}),
+        )
+        .unwrap();
+    assert_eq!(r["ground"].as_array().unwrap().len(), 2);
+    assert_eq!(r["layers"], json!(["market"]));
+    assert!(r["note"].as_str().unwrap().contains("Layers"));
+    let names: Vec<&str> = r["cells"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["cell_0_0", "cell_0_0_market"]);
+    let stayed = r["stayed"].as_array().unwrap();
+    assert!(stayed.contains(&json!("land")) && !stayed.contains(&json!("grass")), "{stayed:?}");
+
+    let mut w = e.trunk().world.clone();
+    w.insert_resource(velay_core::AssetRoot(dir.clone()));
+    velay_sim::bring_in_levels(&mut w, &[]);
+    // The same ground where it was, now in the square that is there.
+    let square = w.find("land_1_0/ground").unwrap();
+    assert!((velay_core::land::height_under(&w, square, at).unwrap() - high).abs() < 2e-3);
+    assert!(w.has::<velay_sim::Collider>(square) && !w.has::<velay_sim::Collider>(land));
+    assert!(velay_core::land::height_under(&w, land, at).unwrap() < high);
+    assert!(w.get::<velay_core::Terrain>(land).unwrap().backdrop);
+    // The grass is shared out, on the ground and off the road.
+    let mut blades = 0;
+    for n in ["land_0_0", "land_1_0"] {
+        let (g, t) = (w.find(&format!("{n}/grass")).unwrap(), w.find(&format!("{n}/ground")).unwrap());
+        let place = velay_core::place_of(&w, g);
+        for m in velay_core::scattered(&w, g).unwrap().iter() {
+            let p = (place * *m).w_axis.truncate();
+            assert!((velay_core::land::height_under(&w, t, p).unwrap() - p.y).abs() < 1e-2);
+            assert!((p.z - 5.0).abs() > 2.0 || !(-42.0..62.0).contains(&p.x), "{p}");
+            blades += 1;
+        }
+    }
+    assert!((340..=400).contains(&blades), "{blades}");
+    // The posts by the road stand where they stood.
+    let now = velay_core::scattered(&w, w.find("posts").unwrap()).unwrap();
+    assert_eq!(now.len(), posts.len());
+    for (a, b) in now.iter().zip(posts.iter()) {
+        assert!((a.w_axis - b.w_axis).truncate().with_y(0.0).length() < 0.15, "{} {}", a.w_axis, b.w_axis);
+        assert!((a.w_axis.y - b.w_axis.y).abs() < 0.35, "{} {}", a.w_axis, b.w_axis);
+    }
+    assert!(w.find("cell_0_0/inn").is_some() && w.find("cell_0_0_market/stall").is_none());
+    e.call("world.undo", json!({"n": r["ops"]})).unwrap();
+    assert_eq!(e.trunk().world.hash(), before.hash());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_layout_is_made_and_made_again() {
+    let (e, dir) = standard("layout");
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [{"op": "spawn", "name": "camp", "components": {"Transform": {"translation": [5, 0, 0]}}}]}),
+    )
+    .unwrap();
+    let steps = json!([
+        {"id": "tent", "places": {"ring": {"radius": 6, "count": 5}}, "face": "in", "put": [{"components": {"Tags": ["tent"]}}]},
+        {"id": "spot", "from": "tent", "offset": [0, 0, -2]},
+        {"id": "pack", "from": "spot", "places": {"anywhere": {"area": [2, 2], "count": 2}}, "put": [{"components": {"Tags": ["pack"]}}]}
+    ]);
+    let r = e.call("layout.make", json!({"entity": "camp", "steps": steps})).unwrap();
+    assert_eq!(r["steps"][0], json!({"id": "tent", "places": 5, "made": 5}));
+    assert_eq!(r["steps"][1], json!({"id": "spot", "places": 5, "made": 0}));
+    let w = e.trunk().world.clone();
+    let (tent, pack) = (w.find("camp/tent_2").unwrap(), w.find("camp/pack_10").unwrap());
+    let from = velay_core::place_of(&w, tent).w_axis.truncate().distance(velay_core::glam::Vec3::X * 5.0);
+    assert!((from - 6.0).abs() < 1e-3 && w.has::<velay_core::FromLayout>(pack));
+    // One taken out of its hands stays; the others are made anew.
+    e.call("world.apply_ops", json!({"ops": [{"op": "remove", "entity": "camp/tent_2", "component": "FromLayout"}]}))
+        .unwrap();
+    let r = e.call("layout.make", json!({"entity": "camp", "seed": 9})).unwrap();
+    assert_eq!(r["replaced"], 14);
+    let w = e.trunk().world.clone();
+    assert!(w.contains(tent) && !w.contains(pack) && w.find("camp/tent_2b").is_some());
+    let n = w.entities().count();
+    let dry = e.call("layout.make", json!({"entity": "camp", "dry_run": true})).unwrap();
+    assert_eq!((dry["places"].as_array().unwrap().len(), e.trunk().world.entities().count()), (20, n));
+    let missing = json!({"entity": "camp", "steps": [{"id": "a", "put": [{"level": "assets/no.json"}]}]});
+    assert!(e.call("layout.make", missing).unwrap_err().to_string().contains("assets/no.json"));
+    // (A component written as something else than its fields is said, with the step it is in.)
+    std::fs::write(dir.join("box.glb"), b"").unwrap();
+    let odd = json!({"id": "b", "places": {"ring": {"radius": 1, "count": 1}}, "put": [{"mesh": "box.glb", "components": {"MeshRenderer": "box"}}]});
+    let why = format!("{:#}", e.call("layout.make", json!({"entity": "camp", "steps": [odd]})).unwrap_err());
+    assert!(why.contains("step \"b\"") && why.contains("MeshRenderer is an object"), "{why}");
+    std::fs::remove_dir_all(&dir).ok();
+}

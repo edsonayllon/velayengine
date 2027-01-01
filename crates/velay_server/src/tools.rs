@@ -130,13 +130,37 @@ fn builtin_json() -> Value {
             "name": "level.partition",
             "description": "Cut a wide world into square levels that come in as the camera or player nears and go again behind them, so only \
     what is near is simulated and drawn. What belongs to the whole world stays (cameras, sun, sky, terrain, roads, scatters, player, UI), and so does \
-    whatever another entity names; tell it what else must stay with keep. The level files are written to dir; undo with world.undo {n: the ops returned}.",
+    whatever another entity names; tell it what else must stay with keep. ground: true cuts the ground too: worked out at its full spacing however wide it is \
+    (up to 8192 heights a side, where a Terrain alone stops at 1024), in squares with the grass and trees scattered on them, with a coarse one behind them to be seen from afar. \
+    layers puts what is tagged with one of those names into squares that are only there while a Layers {active: [names]} says so. The level files are written to dir; undo with world.undo {n: the ops returned}.",
             "inputSchema": {"type": "object", "properties": with_target(json!({
                 "cell": {"type": "number", "description": "Metres to a side of a square (default 64)"},
                 "near": {"type": "number", "description": "Metres from its edge at which a square comes in (default 1.5 cells)"},
                 "dir": {"type": "string", "description": "Where the files go (default assets/levels/world)"},
                 "keep": {"type": "array", "items": {}, "description": "Entities that must always be there, by name or id"},
+                "layers": {"type": "array", "items": {"type": "string"}, "description": "Tags whose entities go into layers of their own, turned on and off while the game runs"},
+                "ground": {"description": "true, or the name of a Terrain: cut its ground up too. Roads on it keep their way and become part of it"},
+                "ground_cell": {"type": "number", "description": "Metres to a side of a square of ground (default 256)"},
+                "ground_near": {"type": "number", "description": "Metres from its edge at which a square of ground comes in (default its side, and no less than near)"},
                 "overwrite": {"type": "boolean", "description": "Write over files that are there already (undo doesn't bring them back)"},
+                "author": {"type": "string"},
+                "override": {"type": "object", "description": "As in world.apply_ops"}
+            }))}
+        },
+        {
+            "name": "layout.make",
+            "description": "Lay out a village, a camp, an orchard, a ruin by rules that build on each other, as entities you can then move and change one by one. \
+    steps run in order, each {id, from, places, offset, face, turn_deg, scale, only, put}. places finds them: {along: {line: a road or spline, every, beside, both_sides, stray}}, \
+    {grid: {area, cell, stray}}, {anywhere: {area, count, spacing}}, {ring: {radius, count}}, {around: {size, every}} (the sides of a yard) or same; from: an earlier step's id does it again at each of that one's places, turned as it is. \
+    only drops places: slope_deg, height, off_road, near: [{to: step or entity, metres: [from, to]}], inside: a closed spline, patches, chance, most. \
+    put is one of [{weight, level | mesh | components}] by chance; none only finds places for later steps. Example: houses {along road, every 18, beside 12, both_sides} put a house level; fence {from houses, around {size:[14,16], every 2}} put a fence mesh; \
+    trees {from houses, anywhere {area:[12,8], count 3}, offset [0,0,12], only near houses [5,0]}. The rules stay on the entity as Layout: call again with another seed or changed steps and what it made before is replaced \
+    (remove FromLayout from one you changed by hand to keep it). For thousands of one thing use Scatter.",
+            "inputSchema": {"type": "object", "required": ["entity"], "properties": with_target(json!({
+                "entity": {"description": "The entity whose place it starts from, by name or id; spawn one with a Transform first"},
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "The rules (default: those its Layout has); world.schema has LayoutStep under Layout"},
+                "seed": {"type": "integer", "description": "Another seed, another order (default: its Layout's)"},
+                "dry_run": {"type": "boolean", "description": "Only say where things would go (the first 200)"},
                 "author": {"type": "string"},
                 "override": {"type": "object", "description": "As in world.apply_ops"}
             }))}

@@ -266,9 +266,19 @@ fn set_out((s, under, line, roads, others, near): &Key) -> Vec<Mat4> {
         })
         .collect();
     let mut shares = Vec::new();
-    let others: Vec<(Vec<Vec3>, f32)> = others
+    // Of each road the legs that come near: one may cross a whole land of which this is a small part.
+    let around = Vec2::from(s.area.map(|v| if v.is_finite() { v.abs() } else { 0.0 })) * 0.5;
+    let others: Vec<(Vec<[Vec3; 2]>, f32)> = others
         .iter()
-        .map(|(laid, into, half)| (laid.0.line.points.iter().map(|p| into.transform_point3(*p)).collect(), *half))
+        .map(|(laid, into, half)| {
+            let far = half + s.off_road.max(0.0);
+            let line: Vec<Vec3> = laid.0.line.points.iter().map(|p| into.transform_point3(*p)).collect();
+            let close = |w: &[Vec3]| {
+                let (lo, hi) = (w[0].min(w[1]) - far, w[0].max(w[1]) + far);
+                hi.x >= -around.x && lo.x <= around.x && hi.z >= -around.y && lo.z <= around.y
+            };
+            (line.windows(2).filter(|w| close(w)).map(|w| [w[0], w[1]]).collect(), *half)
+        })
         .collect();
     let mut chance = Chance::new(s.seed, 0x7363_6174);
     let most = s.count.min(MOST) as usize;
@@ -283,7 +293,7 @@ fn set_out((s, under, line, roads, others, near): &Key) -> Vec<Mat4> {
         if s.keep_out.iter().any(|k| Vec2::new(p.x - k[0], p.z - k[1]).length() < k[2]) {
             return false;
         }
-        if others.iter().any(|(line, half)| beside(line, p, half + s.off_road)) {
+        if others.iter().any(|(legs, half)| legs.iter().any(|leg| beside(leg, p, half + s.off_road))) {
             return false;
         }
         let flat = Vec2::new(p.x, p.z);
