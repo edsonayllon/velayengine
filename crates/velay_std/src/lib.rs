@@ -202,14 +202,14 @@ pub fn root_motion(world: &mut World) {
         return;
     }
     let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0);
-    let globals = velay_core::global_transforms(world);
     let mut ids = world.view::<velay_forge::RootMotion>().entities().to_vec();
     ids.sort_unstable();
     for e in ids {
-        let (Some(mut r), Some(own)) = (world.get::<velay_forge::RootMotion>(e).filter(|r| r.enabled), globals.get(&e))
+        let Some(mut r) = world.get::<velay_forge::RootMotion>(e).filter(|r| r.enabled && world.has::<Transform>(e))
         else {
             continue;
         };
+        let own = velay_core::global_transform(world, e);
         let mut v = own.transform_vector3(Vec3::from_array(r.velocity));
         if let (Some(w), Some(left)) = (&r.warp, r.left) {
             // What the clip will not cover by itself is spread over the time that is left.
@@ -225,7 +225,7 @@ pub fn root_motion(world: &mut World) {
             c.carried = v.to_array();
             world.insert(e, c);
         } else if let Some(mut t) = world.get::<Transform>(e) {
-            let up = world.get::<Parent>(e).and_then(|p| globals.get(&p.entity).copied());
+            let up = world.get::<Parent>(e).map(|p| velay_core::global_transform(world, p.entity));
             t.translation += up.map_or(v, |p| p.inverse().transform_vector3(v)) * dt;
             world.insert(e, t);
         }

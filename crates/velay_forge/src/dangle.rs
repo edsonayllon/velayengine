@@ -422,7 +422,7 @@ fn lie(skel: &Skeleton, f: &Frame, at: &[Vec3]) -> LocalPose {
         {
             let (from, to) = (flat(r * *rest), flat(*goal - here));
             if from.length() > 1e-3 && to.length() > 1e-3 {
-                let angle = from.cross(to).dot(along).atan2(from.dot(to));
+                let angle = velay_core::exact::atan2(from.cross(to).dot(along), from.dot(to));
                 turn_bone(&mut pose, skel, &mut model, i, Quat::from_axis_angle(along, angle));
             }
         }

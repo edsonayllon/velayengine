@@ -540,7 +540,10 @@ pub fn read_glb(bytes: &[u8]) -> Result<LoadedGlb> {
             // exporter's "Armature" that turns the figure upright and scales it.
             let mut over = Mat4::IDENTITY;
             let mut up = parent_of.get(&j.index()).copied();
-            while let Some(p) = up.filter(|p| !node_to_bone.contains_key(p)) {
+            // (Counted, in case a broken file has nodes in a ring.)
+            let mut left = g.nodes().len();
+            while let Some(p) = up.filter(|p| left > 0 && !node_to_bone.contains_key(p)) {
+                left -= 1;
                 over = Mat4::from_cols_array_2d(&g.nodes().nth(p).unwrap().transform().matrix()) * over;
                 up = parent_of.get(&p).copied();
             }

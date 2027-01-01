@@ -134,7 +134,7 @@ impl Default for ReachFor {
 
 /// The share of the way made in `dt` when most of it takes `time`.
 pub(crate) fn ease(dt: f32, time: f32) -> f32 {
-    if time <= 1e-3 { 1.0 } else { 1.0 - (-3.0 * dt / time).exp() }
+    if time <= 1e-3 { 1.0 } else { 1.0 - velay_core::exact::exp(-3.0 * dt / time) }
 }
 
 pub(crate) fn find(skel: &Skeleton, name: &str) -> Option<usize> {

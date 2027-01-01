@@ -62,7 +62,7 @@ fn facing(from: &[Mat4], to: &[Mat4], pairs: &[Option<usize>], skel: &Skeleton) 
         let (l, r) = (i(l)?, i(r)?);
         let (a, b) = (at(&from[pairs[r]?]) - at(&from[pairs[l]?]), at(&to[r]) - at(&to[l]));
         let (a, b) = (a.with_y(0.0).try_normalize()?, b.with_y(0.0).try_normalize()?);
-        Some(Quat::from_rotation_y(a.cross(b).y.atan2(a.dot(b))))
+        Some(Quat::from_rotation_y(velay_core::exact::atan2(a.cross(b).y, a.dot(b))))
     };
     side("thigh_l", "thigh_r").or_else(|| side("upper_arm_l", "upper_arm_r")).unwrap_or(Quat::IDENTITY)
 }

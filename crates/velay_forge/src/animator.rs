@@ -545,12 +545,12 @@ pub fn animate(world: &mut World) {
     let looks = look_points(world, &mut lib, recheck);
     let touch = world.resource::<Touch>().copied();
     // Where the figures that touch the world stand in it.
-    let placed = !world.view::<FootPlant>().is_empty()
-        || !world.view::<Reach>().is_empty()
-        || !world.view::<BoneSprings>().is_empty()
-        || !world.view::<Ragdoll>().is_empty();
-    let globals = if placed { velay_core::global_transforms(world) } else { Default::default() };
-    let goals = reach_goals(world, |e| globals.get(&e).copied());
+    let (plants, reaches) = (world.view::<FootPlant>(), world.view::<Reach>());
+    let (springs, dolls) = (world.view::<BoneSprings>(), world.view::<Ragdoll>());
+    let figures = plants.entities().iter().chain(reaches.entities()).chain(springs.entities()).chain(dolls.entities());
+    let globals: BTreeMap<EntityId, Mat4> = figures.map(|e| (*e, velay_core::global_transform(world, *e))).collect();
+    drop((plants, reaches, springs, dolls));
+    let goals = reach_goals(world);
     let mut used_up = Vec::new();
     {
         let mut anims = world.view_mut::<Animator>();
@@ -743,23 +743,22 @@ pub fn animate(world: &mut World) {
 }
 
 /// Where every limb of every [`Reach`] goes, in its own figure's space.
-fn reach_goals(
-    world: &World,
-    global: impl Fn(EntityId) -> Option<Mat4>,
-) -> BTreeMap<EntityId, BTreeMap<String, Result<Option<Vec3>, String>>> {
+fn reach_goals(world: &World) -> BTreeMap<EntityId, BTreeMap<String, Result<Option<Vec3>, String>>> {
     let goal = |limb: &crate::limbs::ReachFor| {
         if limb.target.is_empty() {
             return Ok(limb.point.map(Vec3::from_array));
         }
         let e = world.find(&limb.target).ok_or_else(|| format!("no entity {:?} to reach for", limb.target))?;
-        let m = global(e).ok_or_else(|| format!("{:?} has no Transform to reach for", limb.target))?;
-        Ok(Some(m.transform_point3(Vec3::from_array(limb.offset))))
+        if !world.has::<velay_core::Transform>(e) {
+            return Err(format!("{:?} has no Transform to reach for", limb.target));
+        }
+        Ok(Some(velay_core::global_transform(world, e).transform_point3(Vec3::from_array(limb.offset))))
     };
     let reaches = world.view::<Reach>();
     reaches
         .iter()
         .map(|(e, r)| {
-            let back = global(e).unwrap_or(Mat4::IDENTITY).inverse();
+            let back = velay_core::global_transform(world, e).inverse();
             let own = |g: Result<Option<Vec3>, String>| g.map(|g| g.map(|g| back.transform_point3(g)));
             (e, r.limbs.iter().map(|(name, limb)| (name.clone(), own(goal(limb)))).collect())
         })
