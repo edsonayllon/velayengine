@@ -88,6 +88,10 @@ pub struct Reach {
     /// How far the back bends to bring a hand nearer to what is out of its reach, 0 (stays as the
     /// clip has it) to 1.
     pub lean: f32,
+    /// How far the legs help where the back alone doesn't bring a hand there, 0 (not at all, the default) to 1: the
+    /// hips go down and across over feet that stay where they are, as far as the knees allow.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub crouch: f32,
     /// Seconds to get most of the way to a new place.
     pub ease_time: f32,
     /// Why a limb isn't reaching, if something is wrong (no such entity, no such bone).
@@ -101,7 +105,7 @@ impl Component for Reach {
 
 impl Default for Reach {
     fn default() -> Self {
-        Reach { limbs: BTreeMap::new(), lean: 0.5, ease_time: 0.25, error: None }
+        Reach { limbs: BTreeMap::new(), lean: 0.5, crouch: 0.0, ease_time: 0.25, error: None }
     }
 }
 
@@ -290,6 +294,7 @@ impl Reach {
     ) {
         self.error = None;
         let k = ease(dt, self.ease_time);
+        let mut hands: Vec<(usize, Vec3, f32)> = Vec::new();
         for (name, limb) in &mut self.limbs {
             let goal = match goals.get(name) {
                 Some(Ok(g)) => *g,
@@ -314,6 +319,16 @@ impl Reach {
                 (limb.shown, limb.going) = (0.0, [0.0; 3]);
                 continue;
             }
+            if name.starts_with("hand") {
+                hands.push((end, Vec3::from_array(limb.going), limb.shown));
+            }
+        }
+        let crouch = if self.crouch.is_finite() { self.crouch.clamp(0.0, 1.0) } else { 0.0 };
+        if crouch > 0.0 && !hands.is_empty() {
+            self::crouch(pose, skel, &hands, self.lean.clamp(0.0, 1.0), crouch);
+        }
+        for (name, limb) in &self.limbs {
+            let Some(end) = find(skel, name).filter(|_| limb.shown > 0.0) else { continue };
             let mut model = pose.model_matrices(skel);
             let hand = turned(&model[end]);
             let at = model[end].w_axis.truncate().lerp(Vec3::from_array(limb.going), limb.shown);
@@ -330,6 +345,72 @@ impl Reach {
             let now = turned(&model[end]);
             turn_bone(pose, skel, &mut model, end, hand * now.inverse());
         }
+    }
+}
+
+/// Takes the hips nearer to what the `hands` (each bone with its place and how much of the way it makes) can't reach
+/// by leaning, over feet that stay where they are.
+fn crouch(pose: &mut LocalPose, skel: &Skeleton, hands: &[(usize, Vec3, f32)], back: f32, share: f32) {
+    let up = |i: usize| skel.bones[i].parent.map(|p| p as usize);
+    let place = |m: &[Mat4], i: usize| m[i].w_axis.truncate();
+    let Some(hips) = skel.bones.iter().position(|b| b.parent.is_none()) else { return };
+    let mut model = pose.model_matrices(skel);
+    // Each leg: its foot, and the joint it hangs from.
+    let legs: Vec<(usize, usize, f32)> = ["foot_l", "foot_r"]
+        .iter()
+        .filter_map(|n| {
+            let foot = find(skel, n)?;
+            let knee = up(foot)?;
+            let top = up(knee)?;
+            let long =
+                place(&model, foot).distance(place(&model, knee)) + place(&model, knee).distance(place(&model, top));
+            Some((foot, top, long))
+        })
+        .collect();
+    let Some(long) = legs.iter().map(|l| l.2).min_by(f32::total_cmp).filter(|l| *l > 1e-4) else { return };
+    let feet: Vec<(Vec3, Quat)> = legs.iter().map(|l| (place(&model, l.0), turned(&model[l.0]))).collect();
+    let tops: Vec<Vec3> = legs.iter().map(|l| place(&model, l.1)).collect();
+    let mut shift = Vec3::ZERO;
+    for _ in 0..4 {
+        // What the back leaves over, tried on a copy.
+        let mut tried = pose.clone();
+        tried.translations[hips] += shift;
+        let mut m = tried.model_matrices(skel);
+        let mut left = Vec3::ZERO;
+        for &(end, going, shown) in hands {
+            let Some((low, top)) = up(end).and_then(|m| Some((m, up(m)?))) else { continue };
+            let at = place(&model, end).lerp(going, shown);
+            lean(&mut tried, skel, &mut m, end, at, back * shown);
+            let arm = place(&m, end).distance(place(&m, low)) + place(&m, low).distance(place(&m, top));
+            let way = at - place(&m, top);
+            left += way.normalize_or_zero() * (way.length() - arm * 0.98).max(0.0) / hands.len() as f32;
+        }
+        if left.length() < 1e-4 {
+            break;
+        }
+        shift += left;
+        // Not so far to a side that it would fall over, nor lower than a squat.
+        let side = (shift * Vec3::new(1.0, 0.0, 1.0)).clamp_length_max(long * 0.35);
+        shift = side.with_y(shift.y.clamp(-long * 0.7, long * 0.05));
+        // And only as far as both feet stay down.
+        for (top, ((foot, _), leg)) in tops.iter().zip(feet.iter().zip(&legs)) {
+            let hangs = *top + shift - *foot;
+            let most = leg.2 * 0.998;
+            if hangs.length() > most.max(top.distance(*foot)) {
+                shift = *foot + hangs.normalize_or_zero() * most - *top;
+            }
+        }
+    }
+    shift *= share;
+    if shift == Vec3::ZERO {
+        return;
+    }
+    pose.translations[hips] += shift;
+    model = pose.model_matrices(skel);
+    for ((foot, ..), (at, faced)) in legs.into_iter().zip(feet) {
+        bend_to(pose, skel, &mut model, foot, at, Vec3::NEG_Z);
+        let now = turned(&model[foot]);
+        turn_bone(pose, skel, &mut model, foot, faced * now.inverse());
     }
 }
 

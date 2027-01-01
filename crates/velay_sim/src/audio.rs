@@ -2,6 +2,7 @@
 //! components. It is off unless the world has an [`AudioEnabled`] resource, which only the
 //! windowed player inserts, so headless sessions, tests and the dev server never open a device.
 
+mod around;
 mod effects;
 mod scene;
 mod synth;
@@ -13,6 +14,7 @@ use crate::events::Events;
 use crate::physics::PhysicsState;
 use crate::steps::{Footsteps, within};
 use crate::util::{sorted, world_pose};
+use around::{Around, AroundHandle, Bed};
 use effects::{Echo, Recorded, Room, RoomDials, Way, WayDials};
 use glam::Vec3;
 use kira::backend::Backend;
@@ -64,6 +66,12 @@ pub struct AudioSource {
     /// A sound made from numbers, played when `asset` is empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub synth: Option<Synth>,
+    /// The file holds sound from every side at once (first-order ambisonics: a WAV with the channels W, Y, Z, X
+    /// that AmbiX recorders and tools write): a forest or a crowd all around the listener, which stays where it
+    /// is as they turn their head. Turning the entity turns it. Heard the same everywhere, so `spatial` and
+    /// what goes with it isn't used. It is read whole, `stream` or not: a minute is about 45 MB.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ambisonic: bool,
     /// The group in `AudioMix` this sound belongs to, e.g. `music` or `voice`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub bus: String,
@@ -114,6 +122,7 @@ impl Default for AudioSource {
             pitch: 1.0,
             stream: false,
             synth: None,
+            ambisonic: false,
             bus: String::new(),
             occlusion: 0.0,
             doppler: 0.0,
@@ -128,7 +137,8 @@ impl Default for AudioSource {
 #[serde(default)]
 pub struct AudioListener {
     /// The person wears headphones: spatial sounds reach each ear as they would around a head,
-    /// later and duller at the far one, so they are heard outside it. Over loudspeakers leave it
+    /// later and duller at the far one and coloured by the shape of the ear, so they are heard outside it, in
+    /// front or behind, above or below. Over loudspeakers leave it
     /// off. Counts for sounds that start after it is set.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub headphones: bool,
@@ -201,15 +211,17 @@ macro_rules! either {
             Sound::Whole($h) => $do,
             #[cfg(not(target_arch = "wasm32"))]
             Sound::Streamed($h) => $do,
+            Sound::Around($h) => $do,
         }
     };
 }
 
-/// A sound that is playing: decoded whole, or streamed from its file.
+/// A sound that is playing: decoded whole, streamed from its file, or all around.
 enum Sound {
     Whole(StaticSoundHandle),
     #[cfg(not(target_arch = "wasm32"))]
     Streamed(StreamingSoundHandle<FromFileError>),
+    Around(AroundHandle),
 }
 
 impl Sound {
@@ -291,6 +303,7 @@ enum Loaded {
     Whole(StaticSoundData),
     #[cfg(not(target_arch = "wasm32"))]
     Streamed(StreamingSoundData<FromFileError>),
+    Around(Arc<Bed>),
     /// A room's recorded echo.
     Echo(Arc<Recorded>),
 }
@@ -299,6 +312,8 @@ enum Loaded {
 enum Job {
     /// Decode a file whole, or open it for streaming (never on the web).
     File(PathBuf, bool),
+    /// Read a recording from every side.
+    Around(PathBuf),
     /// Make a sound, to be looped or not.
     Synth(Box<Synth>, bool),
     /// Read a recorded echo for a device that plays this many samples a second.
@@ -322,6 +337,7 @@ fn key_of(s: &AudioSource) -> String {
         Some(m) if s.asset.is_empty() => {
             format!("synth:{}:{}", s.looping, serde_json::to_string(m).unwrap_or_default())
         }
+        _ if s.ambisonic => format!("around:{}", s.asset),
         _ => s.asset.clone(),
     }
 }
@@ -396,6 +412,10 @@ fn load(job: Job) -> Result<Loaded, String> {
         #[cfg(not(target_arch = "wasm32"))]
         Job::File(path, true) => StreamingSoundData::from_file(path).map(Loaded::Streamed).map_err(|e| e.to_string()),
         Job::File(path, _stream) => load_sound(&path).map(Loaded::Whole),
+        Job::Around(path) => {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            Bed::read(&bytes).map(|b| Loaded::Around(Arc::new(b)))
+        }
         Job::Synth(s, looping) => {
             let frames = s.samples(looping).into_iter().map(kira::Frame::from_mono).collect();
             Ok(Loaded::Whole(StaticSoundData {
@@ -430,6 +450,8 @@ struct AudioState<B: Backend = DefaultBackend> {
     failed: bool,
     loader: Option<Mutex<Loader>>,
     cache: HashMap<String, StaticSoundData>,
+    /// As `cache`, for recordings from every side.
+    beds: HashMap<String, Arc<Bed>>,
     /// Sounds being decoded or made whole: what each job's is kept under.
     decoding: HashMap<u64, String>,
     /// Streams opened and not yet started, by job (a Mutex as `device`: a stream is Send, not
@@ -474,6 +496,7 @@ impl<B: Backend> Default for AudioState<B> {
             failed: false,
             loader: None,
             cache: HashMap::new(),
+            beds: HashMap::new(),
             decoding: HashMap::new(),
             opened: Mutex::default(),
             unloadable: Default::default(),
@@ -725,11 +748,15 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
         }
         let data = match w.job {
             Some(job) => st.opened.get_mut().unwrap_or_else(|e| e.into_inner()).remove(&job).unwrap(),
-            None => Loaded::Whole(st.cache[&w.key].clone()),
+            None => match st.beds.get(&w.key) {
+                Some(b) => Loaded::Around(b.clone()),
+                None => Loaded::Whole(st.cache[&w.key].clone()),
+            },
         };
+        let own = world_pose(&transforms, &parents, w.entity);
         let pos = match w.of {
             Of::Place(p) => p,
-            _ => world_pose(&transforms, &parents, w.entity).translation,
+            _ => own.translation,
         };
         let level = match w.of {
             Of::Layer(i) => scores.get(w.entity).map_or(0.0, |m| layer_volume(m, i)),
@@ -741,7 +768,8 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
         let name = if s.asset.is_empty() { "a made sound" } else { &s.asset };
         let whose = (w.entity, listener);
         let muffle = if s.spatial { in_the_way(world, whose, pos, &head, s.occlusion) } else { 0.0 };
-        let hear = Hear { pos, head: &head, headphones, volume, muffle, wet: st.echoing.wet, start };
+        let hear =
+            Hear { pos, facing: own.rotation, head: &head, headphones, volume, muffle, wet: st.echoing.wet, start };
         if let Some(mut p) = begin(dev, s, hear, data) {
             // Said in the log, because whoever is building the game may not be able to hear it.
             log::debug!("audio: playing {name} at volume {:.2}", s.volume);
@@ -801,6 +829,9 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
                     p.volume = volume;
                     p.sound.set_volume(volume);
                 }
+            }
+            if let Sound::Around(h) = &mut p.sound {
+                h.face(world_pose(&transforms, &parents, e).rotation.inverse() * head.rotation);
             }
             let mut rate = rate_of(pitch);
             if let Some(t) = &mut p.track {
@@ -867,6 +898,9 @@ fn take_finished<B: Backend>(st: &mut AudioState<B>) {
                 st.cache.insert(key, d);
                 forget(st);
             }
+            (Ok(Loaded::Around(b)), Some(key)) => {
+                st.beds.insert(key, b);
+            }
             (Ok(Loaded::Echo(_)), _) => {}
             #[cfg(not(target_arch = "wasm32"))]
             (Ok(Loaded::Streamed(_)), Some(_)) => {}
@@ -905,7 +939,7 @@ fn forget<B: Backend>(st: &mut AudioState<B>) {
 fn ready<B: Backend>(st: &AudioState<B>, w: &Waiting) -> bool {
     match w.job {
         Some(job) => st.opened.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&job),
-        None => st.cache.contains_key(&w.key),
+        None => st.cache.contains_key(&w.key) || st.beds.contains_key(&w.key),
     }
 }
 
@@ -929,13 +963,14 @@ fn queue<B: Backend>(
         st.made.push(key.clone());
     }
     let file = |stream| Job::File(velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset), stream);
-    let streamed = cfg!(not(target_arch = "wasm32")) && s.stream && made.is_none();
+    let streamed = cfg!(not(target_arch = "wasm32")) && s.stream && made.is_none() && !s.ambisonic;
     let job = if streamed {
         Some(loader.submit(file(true)))
     } else {
-        if !st.cache.contains_key(&key) && !st.decoding.values().any(|a| *a == key) {
+        if !st.cache.contains_key(&key) && !st.beds.contains_key(&key) && !st.decoding.values().any(|a| *a == key) {
             let id = loader.submit(match made {
                 Some(m) => Job::Synth(Box::new(m), s.looping),
+                None if s.ambisonic => Job::Around(velay_assets::resolve(enabled.asset_root.as_deref(), &s.asset)),
                 None => file(false),
             });
             st.decoding.insert(id, key.clone());
@@ -1192,6 +1227,8 @@ fn turn(way: &WayDials, pos: Vec3, head: &crate::util::WorldPose, muffle: f32) {
 /// How a sound is heard as it begins.
 struct Hear<'a> {
     pos: Vec3,
+    /// How its entity is turned.
+    facing: glam::Quat,
     head: &'a crate::util::WorldPose,
     headphones: bool,
     volume: f32,
@@ -1217,7 +1254,7 @@ fn begin<B: Backend>(dev: &mut Device<B>, s: &AudioSource, hear: Hear, data: Loa
     let rate = rate_of(s.pitch);
     let (mut track, mut way) = (None, None);
     let send = share(hear.wet, s.reverb, hear.muffle);
-    if s.spatial {
+    if s.spatial && !matches!(data, Loaded::Around(_)) {
         let mut builder = SpatialTrackBuilder::new()
             .distances((1.0, s.max_distance.max(1.1)))
             .with_send(dev.room.id(), volume_db(send));
@@ -1262,6 +1299,11 @@ fn begin<B: Backend>(dev: &mut Device<B>, s: &AudioSource, hear: Hear, data: Loa
         Loaded::Whole(data) => Sound::Whole(play!(data)?),
         #[cfg(not(target_arch = "wasm32"))]
         Loaded::Streamed(data) => Sound::Streamed(play!(data)?),
+        Loaded::Around(bed) => {
+            let turn = hear.facing.inverse() * hear.head.rotation;
+            let (looping, headphones, volume) = (s.looping, hear.headphones, volume_db(hear.volume));
+            Sound::Around(dev.manager.play(Around { bed, looping, headphones, volume, rate, turn }).ok()?)
+        }
         Loaded::Echo(_) => return None,
     };
     Some(Playing {

@@ -857,7 +857,7 @@ impl Engine {
             _ => {
                 // Forged meshes come back with their lookdev sheet and measures by default, so
                 // every change is seen without asking (`preview: false` opts out).
-                let preview = matches!(method, "forge.model" | "forge.humanoid" | "forge.rig")
+                let preview = matches!(method, "forge.model" | "forge.humanoid" | "forge.rig" | "forge.strands")
                     && p.get("preview").and_then(Value::as_bool) != Some(false);
                 let r = self.call_extension(method, p)?;
                 Ok(if preview { self.attach_preview(r) } else { r })

@@ -332,3 +332,20 @@ fn lightning_at_night_doesnt_blaze_in_a_lamplit_room() {
     assert!(a[1] > 30.0, "the lamp lights it: {a:?}");
     assert!((b[1] - a[1]).abs() < 25.0, "and the sky hardly does: {a:?} then {b:?}");
 }
+
+#[test]
+fn snow_under_a_closed_sky_is_white() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    for (name, env) in [("air", json!({"atmosphere": {}})), ("plain", json!({}))] {
+        for c in [0.0, 0.8, 1.0] {
+            let w = yard(json!({"now": {"clouds": c, "snow": 0.8}, "lying": 1}), env.clone(), json!([]));
+            let img = r.capture(&gpu, &w, &view(), W, H).unwrap();
+            img.save(out_dir().join(format!("weather_closed_{name}_{c}.png"))).unwrap();
+            let (sky, ground) = (mean(&img, 0..60)[1], at(&img, on_screen([-2.0, 0.0, -4.0]))[1]);
+            println!("{name} {c}: sky {sky} ground {ground}");
+            // White ground is nearly as bright as the white sky that lights it, and no brighter.
+            assert!(c == 0.0 || (ground > sky * 0.8 && ground < sky), "{name} {c}: {ground} under {sky}");
+        }
+    }
+}

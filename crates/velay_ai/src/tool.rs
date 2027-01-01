@@ -1,6 +1,7 @@
 //! `ai.map`: what an agent asks to see where characters can go, and whether there is a way.
 
-use crate::nav::{NavMap, Profile};
+use crate::nav::{NavMap, Path, Profile};
+use crate::space::{Space, Through, Traveller};
 use crate::{NavAgent, find, place};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -55,7 +56,8 @@ another. Returns a map from above ([x, z], +x right, +z down; grey is walkable, 
 baked: characters walk on whatever has a Collider or RigidBody and stays put.\n\
 Components for characters that act by themselves (world_schema has every field):\n\
 NavAgent {target:name or goal:[x,y,z], speed, stop_distance, radius, height, step_height, max_slope_deg, face:name, avoid, priority} walks there \
-around walls and other agents; put it with a CharacterController for gravity and collisions, or alone for cheap crowds. State in NavState; \
+around walls and other agents; put it with a CharacterController for gravity and collisions, or alone for cheap crowds. through:\"air\" flies and \"water\" swims, \
+round what is solid in every direction (alone, without a CharacterController). State in NavState; \
 events nav_arrived, nav_blocked, nav_stuck. NavArea {size, cost, blocked} on mud, fire or a shut door. NavLink {to:[dx,dy,dz], two_way} is a jump or a drop.\n\
 Senses {notices:[names or tags], sight, fov_deg, hearing, memory_seconds} sees and hears; state in Awareness; events spotted, lost, heard; \
 emit an event `noise` {at, radius} to be heard.\n\
@@ -137,7 +139,15 @@ fn map(world: &mut World, p: MapParams) -> Result<Value> {
     let mut out = json!({"radius": round(agent.radius), "height": round(agent.height)});
     let mut line: Vec<Vec3> = Vec::new();
     if let (Some(a), Some(b)) = (from, to) {
-        out["way"] = match nav.path(profile, a, b) {
+        let found = if agent.through == Through::Ground {
+            nav.path(profile, a, b)
+        } else {
+            // (The map itself is of the ground, whoever asks.)
+            let who = Traveller { through: agent.through, radius: agent.radius, layers: 1, collides_with: u32::MAX };
+            let way = Space::new(world).seen_by(world, who).and_then(|s| s.way(a, b));
+            way.map(|w| Path { points: w.points, complete: w.complete, length: w.length })
+        };
+        out["way"] = match found {
             Some(w) => {
                 line.push(a);
                 line.extend(w.points.iter().map(|q| Vec3::from_array(q.at)));
@@ -150,6 +160,9 @@ fn map(world: &mut World, p: MapParams) -> Result<Value> {
                     })
                     .collect();
                 json!({"complete": w.complete, "length": round(w.length), "points": points})
+            }
+            None if agent.through != Through::Ground => {
+                json!({"complete": false, "why": "there is no room for it at `from` (one that swims needs a WaterBody there)"})
             }
             None => json!({"complete": false, "why": match nav.nearest(profile, a, 2.5) {
                 None => "there is no ground to stand on at `from`",
