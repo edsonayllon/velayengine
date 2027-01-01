@@ -524,6 +524,9 @@ fn dev_permission(dev: bool) -> &'static str {
     if dev { "    <uses-permission android:name=\"android.permission.INTERNET\" />\n" } else { "" }
 }
 
+/// A phone taps under a button's press and for the game's `haptic` events.
+const VIBRATE: &str = "    <uses-permission android:name=\"android.permission.VIBRATE\" />\n";
+
 /// The manifest: NativeActivity loading `libvelay_game.so`, Vulkan required; Quest adds the
 /// OpenXR permissions, runtime-broker queries, head-tracking feature and the VR intent categories,
 /// and asks for passthrough, hand tracking and the controllers' models. Horizon OS gives an app none unless its manifest
@@ -606,7 +609,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     android:installLocation="auto">
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
     <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true" />
-{dev_net}{xr_head}    <application
+{dev_net}{vibrate}{xr_head}    <application
         android:label="{name}"
         android:icon="@mipmap/ic_launcher"
         android:hasCode="{has_code}"
@@ -632,6 +635,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
 </manifest>
 "#,
         dev_net = dev_permission(ctx.opts.dev || online(ctx, quest)),
+        vibrate = if quest { "" } else { VIBRATE },
         // A headset's recent apps would show a 2D thumbnail of an immersive game.
         recents = if quest { "            android:excludeFromRecents=\"true\"\n" } else { "" },
         has_code = !java_sources(ctx).is_empty(),

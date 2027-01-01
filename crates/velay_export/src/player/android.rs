@@ -60,6 +60,37 @@ pub fn poll_links() {
     }
 }
 
+/// Android's own touch for a `haptic` event's style (`VibrationEffect.createPredefined`).
+fn effect(style: &str) -> i32 {
+    match style {
+        "light" | "soft" | "selection" => 2,  // EFFECT_TICK
+        "heavy" => 5,                         // EFFECT_HEAVY_CLICK
+        "success" | "warning" | "error" => 1, // EFFECT_DOUBLE_CLICK
+        _ => 0,                               // EFFECT_CLICK
+    }
+}
+
+/// Taps the phone for a button's press (with `buttons`, [`velay_core::UiSettings::haptics`]) and
+/// for the game's own `haptic {style}` events. A device without a motor does nothing.
+pub fn feel(kind: &str, data: &serde_json::Value, buttons: bool) {
+    let style = match kind {
+        "ui_click" if buttons => "light",
+        "haptic" => data["style"].as_str().unwrap_or("medium"),
+        _ => return,
+    };
+    let done = java::with(|j| {
+        let name = [jni_sys::jvalue { l: j.string("vibrator")? }];
+        let motor = j.call(java::context(), "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &name)?;
+        let class = j.class("android/os/VibrationEffect")?;
+        let id = [jni_sys::jvalue { i: effect(style) }];
+        let tap = j.call_static(class, "createPredefined", "(I)Landroid/os/VibrationEffect;", &id)?;
+        j.run(motor, "vibrate", "(Landroid/os/VibrationEffect;)V", &[jni_sys::jvalue { l: tap }])
+    });
+    if let Err(e) = done {
+        log::warn!("the phone couldn't vibrate: {e}");
+    }
+}
+
 /// Copies `assets/project/**` (listed in its manifest) to internal storage; returns the folder.
 /// Skips the copy when the manifest is unchanged since the last launch.
 pub fn extract_project(app: &AndroidApp) -> Result<PathBuf> {

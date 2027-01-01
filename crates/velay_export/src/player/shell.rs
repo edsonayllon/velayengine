@@ -182,7 +182,11 @@ impl App {
             self.host_tick = 0;
         }
         if let Some(events) = r.session.world.resource::<velay_sim::Events>() {
+            #[cfg(all(target_os = "android", not(feature = "xr")))]
+            let taps = r.session.world.view::<velay_core::UiSettings>().values().first().is_none_or(|s| s.haptics);
             for e in events.since(self.host_tick + 1) {
+                #[cfg(all(target_os = "android", not(feature = "xr")))]
+                super::android::feel(&e.kind, &e.data, taps);
                 use velay_core::HostRequest;
                 match HostRequest::from_event(&e.kind, &e.data).and_then(super::requests::answer) {
                     Some(HostRequest::Fullscreen(on)) if window.fullscreen().is_some() != on => {
