@@ -33,8 +33,10 @@ pub mod rigging;
 pub mod sdf;
 pub mod splatting;
 pub mod store;
+pub mod strands;
 pub mod texture;
 mod tools;
+pub mod worn;
 
 pub use animator::{Animator, Expression, HeadLook, add_systems, setup, setup_with_assets};
 use anyhow::{Context, Result, bail};
@@ -48,6 +50,7 @@ use std::path::Path;
 use store::{Entry, Request, Store};
 pub use velay_core::MorphWeights;
 use velay_core::{EntityRef, ExtContext, Extension, Op, ToolDef};
+pub use worn::Worn;
 
 /// The forge extension. Holds the generation providers, the network and metering hooks, and
 /// in-flight provider jobs; everything else lives on disk.
@@ -342,6 +345,20 @@ impl Extension for Forge {
                 }
                 forge_asset(ctx, "forge.rig", params, rigging::build)
             }
+            "strands" => {
+                // A source made again is another source.
+                let mut params = params;
+                if let (Some(s), Some(r)) = (params.get("source").and_then(Value::as_str), ctx.project_root)
+                    && let Ok(bytes) = std::fs::read(r.join(s))
+                {
+                    params["source_hash"] = json!(blake3::hash(&bytes).to_hex().to_string());
+                }
+                forge_asset(ctx, "forge.strands", params, |p, root| {
+                    let p: strands::StrandParams =
+                        serde_json::from_value(p.clone()).context("forge.strands parameters")?;
+                    strands::build(&p, root)
+                })
+            }
             "splat_from_mesh" => forge_splat(ctx, params),
             "texture" => forge_texture(ctx, params),
             "portrait_check" => humanoid::portrait_check(&params, ctx.project_root),
@@ -458,6 +475,15 @@ fn spawn(ctx: &mut ExtContext<'_>, params: &Value, e: &Entry) -> Result<Option<S
         // Characters come with their animation state, idling until the game says otherwise.
         extra.push(("Animator".into(), json!({"clip": "idle"})));
     }
+    if e.method == "forge.strands" {
+        extra.push(("MeshRenderer".into(), json!({"surface": {"anisotropy": 0.8, "translucent": [0.05, 0.03, 0.02]}})));
+        extra.push(("BoneSprings".into(), json!({"chains": e.info["chains"]})));
+        if let Some(w) = sp.get("worn_by").and_then(Value::as_str) {
+            let by = ctx.trunk.world.find(w).with_context(|| format!("no entity {w:?} to wear it"))?;
+            extra.push(("Parent".into(), json!({"entity": by.0})));
+            extra.push(("Worn".into(), json!({})));
+        }
+    }
     let ops = if ctx.trunk.world.find(&ename).is_some() {
         let r = EntityRef::Name(ename.clone());
         let mut ops = vec![Op::Patch { entity: r.clone(), component: "MeshRenderer".into(), value: mesh }];
@@ -469,7 +495,10 @@ fn spawn(ctx: &mut ExtContext<'_>, params: &Value, e: &Entry) -> Result<Option<S
         let mut components = std::collections::BTreeMap::new();
         components.insert("MeshRenderer".to_string(), mesh);
         for (c, v) in extra {
-            components.insert(c, v);
+            match components.get_mut(&c).and_then(Value::as_object_mut) {
+                Some(has) => has.extend(v.as_object().cloned().unwrap_or_default()),
+                None => _ = components.insert(c, v),
+            }
         }
         vec![Op::Spawn { id: None, name: Some(ename.clone()), components }]
     };

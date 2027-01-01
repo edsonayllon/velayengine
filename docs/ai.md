@@ -72,6 +72,15 @@ changes a number in one, such as health. A misspelt field is refused when the tr
 `{"like": "guard"}` in place of a tree shares another entity's: write one, and a whole squad uses it.
 `BrainState.doing` says what a character is at, such as `["chase", "move_to"]`.
 
+## Flying and swimming
+
+`NavAgent {through: "air"}` is a bird, a drone or a ghost: it goes straight to `goal` or `target` where nothing
+solid is in its way, and round it, over it or under it where something is. `through: "water"` is a fish: the
+same, and it stays inside the `WaterBody` it is in. Nothing is baked for them. They need no
+`CharacterController`; `radius` and `height` are the room they take, and `Brain` and its places work for them as
+for walkers. A way through a maze longer than they can work out in a tick is reported as incomplete in
+`NavState`, and they go as near as they found.
+
 ## Looking at it
 
 `ai.map` (`ai_map` over MCP) draws the walkable ground from above, and says whether there is a way
@@ -94,5 +103,4 @@ Measured on a 4-core cloud Linux machine, release build, on 200 x 200 m of groun
 ## Not here yet
 
 - Changing `velay_sim`'s own behaviours (`Waypoints`, `Follow`) to use paths. They still go straight.
-- Swimming and flying. Paths are over ground.
 - Riding moving platforms. The mesh is only what stays put.

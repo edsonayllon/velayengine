@@ -3,6 +3,7 @@
 //! (`Displace`).
 
 use crate::assets::{AssetImage, AssetMaterial, ModelData, ModelPart, load_image};
+use crate::lightmap::LightMapFile;
 use crate::resources::Resources;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use image::{Rgba, RgbaImage};
@@ -14,7 +15,9 @@ use std::time::{Duration, SystemTime};
 use velay_core::mesh::MeshData;
 use velay_core::noise::noise;
 use velay_core::spline::Laid;
-use velay_core::{Displace, EntityId, Ground, MeshRenderer, MeshSource, MiddleLine, Paint, Road, Terrain, World};
+use velay_core::{
+    Displace, EntityId, Ground, LightMap, MeshRenderer, MeshSource, MiddleLine, Paint, Road, Terrain, Trim, World,
+};
 use web_time::Instant;
 
 /// The share of a piece's picture that shows the ground round it, on each side, so that its smaller
@@ -37,12 +40,43 @@ struct Drawn {
     /// The key of one that couldn't be made, which is told of under it.
     failed: Option<String>,
     seen: bool,
+    /// Its pieces with finer pictures, as they are made.
+    finer: Option<Finer>,
 }
+
+/// A piece made away from the frame: which, its key and the model.
+type Made = (usize, String, ModelData);
+type Finer = std::sync::mpsc::Receiver<Made>;
+
+/// Texels along the picture of a piece that stands in for a finer one.
+const FIRST: usize = 64;
+/// How many finer pieces a frame takes in.
+const A_FRAME: usize = 2;
 
 impl Drawn {
     /// Its models: none for a mesh that couldn't be shaped, which is then drawn as it is.
     fn models(&self) -> Option<Arc<[String]>> {
-        (!self.keys.is_empty() || !matches!(self.of, Of::Raised(..))).then(|| self.keys.clone())
+        (!self.keys.is_empty() || !matches!(self.of, Of::Raised(..) | Of::Lit(..) | Of::Swings(..)))
+            .then(|| self.keys.clone())
+    }
+}
+
+/// What changes a renderer's mesh before it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Shape {
+    trim: Option<Trim>,
+    displace: Option<Displace>,
+}
+
+impl Shape {
+    /// The height map, if there is one.
+    fn map(&self) -> &str {
+        self.displace.as_ref().map_or("", |d| &d.map)
+    }
+
+    /// What of it is told of when it can't be done.
+    fn what(&self) -> &'static str {
+        if self.displace.is_some() { "Displace" } else { "Trim" }
     }
 }
 
@@ -50,7 +84,11 @@ enum Of {
     Ground(Arc<Ground>),
     Road(Arc<Laid>, Road),
     /// (The last is the mesh itself, where a game registered it.)
-    Raised(Displace, MeshSource, Option<Arc<MeshData>>),
+    Raised(Shape, MeshSource, Option<Arc<MeshData>>),
+    /// (The same.)
+    Lit(LightMap, MeshSource, Option<Arc<MeshData>>),
+    /// A plant whose branches swing (`Sway::branches`).
+    Swings(MeshSource, Option<Arc<MeshData>>),
 }
 
 /// The models of every terrain and road in the world.
@@ -59,6 +97,8 @@ pub(crate) struct Lands {
     drawn: FxHashMap<EntityId, Drawn>,
     /// How many of them use each model.
     users: FxHashMap<String, u32>,
+    /// The frame is a picture to keep: everything in it is as fine as it gets, however long that takes.
+    pub at_once: bool,
 }
 
 /// The entities that are drawn though they have no `MeshRenderer`, each with one to draw it by.
@@ -98,9 +138,13 @@ pub(crate) fn models(world: &World, e: EntityId, root: Option<&std::path::Path>)
     velay_core::road(world, e).map(|laid| vec![road(&laid, &own, root)])
 }
 
-/// What a `Displace` on entity `e` is there for: the mesh its renderer draws, unless something else shapes it.
-pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource)> {
-    let d = world.get::<Displace>(e)?;
+/// What a `Trim` or a `Displace` on entity `e` is there for: the mesh its renderer draws, unless something else shapes
+/// it.
+pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Shape, MeshSource)> {
+    let d = Shape { trim: world.get::<Trim>(e), displace: world.get::<Displace>(e) };
+    if d.trim.is_none() && d.displace.is_none() {
+        return None;
+    }
     let own = world.has::<velay_core::MeshGeometry>(e)
         || world.has::<velay_core::Cloth>(e)
         || world.has::<velay_core::Liquid>(e);
@@ -110,28 +154,86 @@ pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource
     Some((d, world.get::<MeshRenderer>(e)?.mesh))
 }
 
-/// `mesh` as `d` shapes it. `own` is the mesh itself where a game registered it.
-fn raised(
-    d: &Displace,
+/// The model of a `MeshRenderer`'s mesh, as it is.
+pub(crate) fn plain(
     mesh: &MeshSource,
     own: Option<&MeshData>,
     root: Option<&std::path::Path>,
 ) -> anyhow::Result<ModelData> {
-    let mut model = match (own, mesh) {
+    Ok(match (own, mesh) {
         (Some(m), _) => ModelData::from_mesh(m),
         (_, MeshSource::Asset { asset }) => crate::resources::load_model_file(&velay_assets::resolve(root, asset))?,
         (_, MeshSource::Primitive(p)) => ModelData::from_mesh(&MeshData::from_primitive(p)),
-    };
-    let map = match d.map.as_str() {
+    })
+}
+
+/// The light baked onto entity `e`, if its mesh is one that light can lie on, and that mesh.
+fn lit(world: &World, e: EntityId) -> Option<(LightMap, MeshSource)> {
+    let map = world.get::<LightMap>(e).filter(|m| !m.asset.is_empty())?;
+    let own = world.has::<velay_core::MeshGeometry>(e)
+        || world.has::<velay_core::Cloth>(e)
+        || world.has::<velay_core::Liquid>(e);
+    Some((map, world.get::<MeshRenderer>(e).filter(|_| !own)?.mesh))
+}
+
+/// The mesh of entity `e`, if its branches are to swing by themselves.
+fn swings(world: &World, e: EntityId) -> Option<MeshSource> {
+    world.get::<velay_core::Sway>(e).filter(|s| s.branches > 0.0 && s.amount > 0.0)?;
+    let own = world.has::<velay_core::MeshGeometry>(e)
+        || world.has::<velay_core::Cloth>(e)
+        || world.has::<velay_core::Liquid>(e);
+    Some(world.get::<MeshRenderer>(e).filter(|_| !own)?.mesh)
+}
+
+/// `mesh` with what its branches and leaves turn about, where it has any.
+fn swinging(mesh: &MeshSource, own: Option<&MeshData>, root: Option<&std::path::Path>) -> anyhow::Result<ModelData> {
+    let mut model = plain(mesh, own, root)?;
+    let stiff = model.parts.iter().all(|p| !p.mesh.is_skinned() && p.morph_positions.is_empty());
+    let meshes: Vec<&MeshData> = model.parts.iter().map(|p| &p.mesh).collect();
+    let swing = if stiff { crate::swing::pieces(&meshes) } else { None };
+    model.swing = swing;
+    Ok(model)
+}
+
+/// `mesh` cut as the light baked onto it lies, with that light.
+fn lighted(
+    map: &LightMap,
+    mesh: &MeshSource,
+    own: Option<&MeshData>,
+    root: Option<&std::path::Path>,
+) -> anyhow::Result<ModelData> {
+    use anyhow::Context;
+    let mut model = plain(mesh, own, root)?;
+    let file = velay_assets::read(&velay_assets::resolve(root, &map.asset))
+        .with_context(|| format!("can't read {}", map.asset))?;
+    Arc::new(LightMapFile::from_bytes(&file).with_context(|| map.asset.clone())?).lay(&mut model)?;
+    model.light_scale = if map.intensity.is_finite() { map.intensity.max(0.0) } else { 1.0 };
+    Ok(model)
+}
+
+/// `mesh` as `d` shapes it. `own` is the mesh itself where a game registered it.
+fn raised(
+    d: &Shape,
+    mesh: &MeshSource,
+    own: Option<&MeshData>,
+    root: Option<&std::path::Path>,
+) -> anyhow::Result<ModelData> {
+    let mut model = plain(mesh, own, root)?;
+    let map = match d.map() {
         "" => None,
         map => Some(load_image(&velay_assets::resolve(root, map))?),
     };
-    let high = |uv: Vec2| map.as_ref().map_or(d.level, |m| crate::path::read(m, uv)[0]);
+    let high = |uv: Vec2| map.as_ref().map_or(0.0, |m| crate::path::read(m, uv)[0]);
     let mut stiff: Vec<&mut ModelPart> =
         model.parts.iter_mut().filter(|p| !p.mesh.is_skinned() && p.morph_positions.is_empty()).collect();
     let bumps: Vec<bool> = stiff.iter().map(|p| !p.mesh.tangents.is_empty()).collect();
     let mut meshes: Vec<&mut MeshData> = stiff.iter_mut().map(|p| &mut p.mesh).collect();
-    d.shape(&mut meshes, map.is_some().then_some(&high as &dyn Fn(Vec2) -> f32));
+    if let Some(t) = &d.trim {
+        meshes.iter_mut().for_each(|m| t.lay(m));
+    }
+    if let Some(d) = &d.displace {
+        d.shape(&mut meshes, map.is_some().then_some(&high as &dyn Fn(Vec2) -> f32));
+    }
     for (part, bumps) in stiff.into_iter().zip(bumps) {
         if bumps {
             part.mesh.tangents = velay_assets::generate_tangents(&part.mesh);
@@ -143,9 +245,9 @@ fn raised(
 }
 
 /// When the files a shaped mesh is made of were last written.
-fn written(d: &Displace, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<Option<SystemTime>> {
+fn written(d: &Shape, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<Option<SystemTime>> {
     let stamp = |key: &str| velay_assets::file_stamp(&res.resolve(key));
-    let map = (!d.map.is_empty()).then(|| stamp(&d.map));
+    let map = (!d.map().is_empty()).then(|| stamp(d.map()));
     let file = match mesh {
         MeshSource::Asset { asset } if !own => Some(stamp(asset)),
         _ => None,
@@ -153,7 +255,18 @@ fn written(d: &Displace, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<O
     map.into_iter().chain(file).collect()
 }
 
-fn raised_key(d: &Displace, mesh: &MeshSource, own: Option<&MeshData>, stamps: &[Option<SystemTime>]) -> String {
+fn raised_key(d: &Shape, mesh: &MeshSource, own: Option<&MeshData>, stamps: &[Option<SystemTime>]) -> String {
+    made_key("raised", d, mesh, own, stamps)
+}
+
+/// What the model made of `mesh` by `d` is kept under.
+fn made_key(
+    how: &str,
+    d: &impl std::fmt::Debug,
+    mesh: &MeshSource,
+    own: Option<&MeshData>,
+    stamps: &[Option<SystemTime>],
+) -> String {
     let mut h = FxHasher::default();
     h.write(format!("{d:?}{mesh:?}{stamps:?}").as_bytes());
     if let Some(m) = own {
@@ -163,10 +276,10 @@ fn raised_key(d: &Displace, mesh: &MeshSource, own: Option<&MeshData>, stamps: &
         h.write(bytemuck::cast_slice(&m.uvs));
         h.write(bytemuck::cast_slice(&m.colors));
     }
-    format!("land:raised:{:016x}", h.finish())
+    format!("land:{how}:{:016x}", h.finish())
 }
 
-/// The triangles entity `e` is drawn with, where a height map shapes it, for what lies on them.
+/// The triangles entity `e` is drawn with, where a `Trim` or a `Displace` shapes it, for what lies on them.
 pub(crate) fn raised_triangles(world: &World, e: EntityId, res: &Resources) -> Option<Arc<MeshData>> {
     let (d, mesh) = shaped(world, e)?;
     let own = registered(&mesh, res);
@@ -219,6 +332,12 @@ impl Lands {
         } else if let Some((d, mesh)) = shaped(world, e) {
             let own = registered(&mesh, res);
             Of::Raised(d, mesh, own)
+        } else if let Some((map, mesh)) = lit(world, e).filter(|_| !world.has::<Road>(e)) {
+            let own = registered(&mesh, res);
+            Of::Lit(map, mesh, own)
+        } else if let Some(mesh) = swings(world, e).filter(|_| !world.has::<Road>(e)) {
+            let own = registered(&mesh, res);
+            Of::Swings(mesh, own)
         } else {
             let own = world.get::<Road>(e)?;
             if !own.visible {
@@ -233,13 +352,18 @@ impl Lands {
         let textures: Vec<&str> = match &of {
             Of::Ground(g) => g.covers.iter().map(|c| c.texture.as_str()).collect(),
             Of::Road(_, r) => vec![&r.texture],
-            Of::Raised(d, MeshSource::Asset { asset }, None) => vec![&d.map, asset],
-            Of::Raised(d, ..) => vec![&d.map],
+            Of::Raised(d, MeshSource::Asset { asset }, None) => vec![d.map(), asset],
+            Of::Raised(d, ..) => vec![d.map()],
+            Of::Lit(l, MeshSource::Asset { asset }, None) => vec![&l.asset, asset],
+            Of::Lit(l, ..) => vec![&l.asset],
+            Of::Swings(MeshSource::Asset { asset }, None) => vec![asset],
+            Of::Swings(..) => vec![],
         };
         let textures: Vec<&str> = textures.into_iter().filter(|t| !t.is_empty()).collect();
         let stamps = || -> Vec<Option<SystemTime>> {
             textures.iter().map(|t| velay_assets::file_stamp(&velay_assets::resolve(Some(&root), t))).collect()
         };
+        self.refine(res, gpu, e);
         if let Some(d) = self.drawn.get_mut(&e) {
             d.seen = true;
             if d.of.same(&of) {
@@ -257,11 +381,21 @@ impl Lands {
         // Pictures are read as any other is, so that one that isn't there is told of.
         match &of {
             Of::Raised(d, mesh, _) => {
-                if !d.map.is_empty() {
-                    res.material_texture_for(gpu.0, gpu.1, &d.map);
+                if !d.map().is_empty() {
+                    res.material_texture_for(gpu.0, gpu.1, d.map());
                 }
                 // One that isn't there (yet) is drawn as it would be without this: not at all, or plain.
                 if textures.iter().any(|t| !res.is_there(t)) || res.model_for(gpu.0, gpu.1, mesh).is_none() {
+                    return None;
+                }
+            }
+            Of::Lit(_, mesh, _) => {
+                if !textures.iter().skip(1).all(|t| res.is_there(t)) || res.model_for(gpu.0, gpu.1, mesh).is_none() {
+                    return None;
+                }
+            }
+            Of::Swings(mesh, _) => {
+                if !textures.iter().all(|t| res.is_there(t)) || res.model_for(gpu.0, gpu.1, mesh).is_none() {
                     return None;
                 }
             }
@@ -270,26 +404,53 @@ impl Lands {
             }),
         }
         let pictures = stamps();
+        // A square of a land comes in while the game runs: with small pictures first, made in a moment, and fine ones
+        // as they are ready. (What is there from the start is worth waiting for.)
+        let later = match &of {
+            Of::Ground(g) if res.streaming.in_background && !self.at_once && g.is_from_file() => {
+                finer(g, &root, &pictures, &|key| res.has_asset(key))
+            }
+            _ => None,
+        };
+        let first = later.is_some().then_some(FIRST);
         let (made, failed) = match &of {
-            Of::Raised(d, mesh, own) => {
-                let key = raised_key(d, mesh, own.as_deref(), &pictures);
-                let data = (!res.has_asset(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
+            Of::Raised(..) | Of::Lit(..) | Of::Swings(..) => {
+                let (key, data, what) = match &of {
+                    Of::Lit(l, mesh, own) => {
+                        let key = made_key("lit", l, mesh, own.as_deref(), &pictures);
+                        let data = (!res.has_asset(&key)).then(|| lighted(l, mesh, own.as_deref(), Some(&root)));
+                        (key, data, "LightMap")
+                    }
+                    Of::Swings(mesh, own) => {
+                        let key = made_key("swings", &"", mesh, own.as_deref(), &pictures);
+                        let data = (!res.has_asset(&key)).then(|| swinging(mesh, own.as_deref(), Some(&root)));
+                        (key, data, "Sway")
+                    }
+                    Of::Raised(d, mesh, own) => {
+                        let key = raised_key(d, mesh, own.as_deref(), &pictures);
+                        let data = (!res.has_asset(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
+                        (key, data, d.what())
+                    }
+                    _ => unreachable!(),
+                };
                 match data.transpose() {
                     Ok(data) => (vec![(key, data)], None),
                     Err(why) => {
-                        res.tell(&key, format!("Displace: {why:#}"));
+                        res.tell(&key, format!("{what}: {why:#}"));
                         // The last one that could be made stays; without one it is drawn plain.
                         let old = self.drawn.get(&e).map_or(Vec::new(), |d| d.keys.to_vec());
                         (old.into_iter().map(|k| (k, None)).collect(), Some(key))
                     }
                 }
             }
-            _ => (of.make(&|key| res.has_asset(key), Some(&root), &pictures), None),
+            _ => (of.make(&|key| res.has_asset(key), Some(&root), &pictures, first), None),
         };
         // A file's materials count as they do in the file; what has none is as its renderer says.
         let (file, own) = match &of {
-            Of::Raised(_, MeshSource::Asset { asset }, None) => (Some(res.resolve(asset)), true),
-            Of::Raised(..) => (None, false),
+            Of::Raised(_, MeshSource::Asset { asset }, None)
+            | Of::Lit(_, MeshSource::Asset { asset }, None)
+            | Of::Swings(MeshSource::Asset { asset }, None) => (Some(res.resolve(asset)), true),
+            Of::Raised(..) | Of::Lit(..) | Of::Swings(..) => (None, false),
             _ => (None, true),
         };
         let keys: Arc<[String]> = made.iter().map(|(k, _)| k.clone()).collect();
@@ -302,11 +463,53 @@ impl Lands {
         if let Some(k) = &failed {
             *self.users.entry(k.clone()).or_insert(0) += 1;
         }
-        let new = Drawn { of, pictures, looked: Instant::now(), keys: keys.clone(), failed, seen: true };
+        let new = Drawn { of, pictures, looked: Instant::now(), keys: keys.clone(), failed, seen: true, finer: later };
         if let Some(old) = self.drawn.insert(e, new) {
             self.release(res, &old);
         }
         self.drawn[&e].models()
+    }
+
+    /// How many grounds are still waiting for finer pieces.
+    pub fn waiting(&self) -> u32 {
+        self.drawn.values().filter(|d| d.finer.is_some()).count() as u32
+    }
+
+    /// Takes in the finer pieces of `e` that are ready, a few at a time.
+    fn refine(&mut self, res: &mut Resources, gpu: (&wgpu::Device, &wgpu::Queue), e: EntityId) {
+        let Some(d) = self.drawn.get_mut(&e) else { return };
+        let Some(finer) = &d.finer else { return };
+        let mut ready: Vec<Made> = Vec::new();
+        while self.at_once || ready.len() < A_FRAME {
+            let next = match self.at_once {
+                true => finer.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected),
+                false => finer.try_recv(),
+            };
+            match next {
+                Ok(m) => ready.push(m),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    d.finer = None;
+                    break;
+                }
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let mut keys = d.keys.to_vec();
+        let mut old = Vec::new();
+        for (i, key, data) in ready {
+            *self.users.entry(key.clone()).or_insert(0) += 1;
+            if !res.has_asset(&key) {
+                res.register_model(gpu.0, gpu.1, &key, &data, None, true);
+            }
+            old.push(std::mem::replace(&mut keys[i], key));
+        }
+        d.keys = keys.into();
+        for k in &old {
+            self.let_go(res, k);
+        }
     }
 
     /// Lets go of what no entity drew this frame.
@@ -321,12 +524,16 @@ impl Lands {
 
     fn release(&mut self, res: &mut Resources, was: &Drawn) {
         for k in was.keys.iter().chain(&was.failed) {
-            if let Some(n) = self.users.get_mut(k) {
-                *n -= 1;
-                if *n == 0 {
-                    self.users.remove(k);
-                    res.unregister(k);
-                }
+            self.let_go(res, k);
+        }
+    }
+
+    fn let_go(&mut self, res: &mut Resources, k: &str) {
+        if let Some(n) = self.users.get_mut(k) {
+            *n -= 1;
+            if *n == 0 {
+                self.users.remove(k);
+                res.unregister(k);
             }
         }
     }
@@ -334,30 +541,32 @@ impl Lands {
 
 impl Of {
     fn same(&self, other: &Of) -> bool {
+        let alike = |own: &Option<Arc<MeshData>>, other: &Option<Arc<MeshData>>| match (own, other) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         match (self, other) {
             (Of::Ground(a), Of::Ground(b)) => Arc::ptr_eq(a, b),
             (Of::Road(a, x), Of::Road(b, y)) => Arc::ptr_eq(a, b) && x == y,
-            (Of::Raised(d, m, own), Of::Raised(e, n, other)) => {
-                let same = match (own, other) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (None, None) => true,
-                    _ => false,
-                };
-                same && d == e && m == n
-            }
+            (Of::Raised(d, m, own), Of::Raised(e, n, other)) => alike(own, other) && d == e && m == n,
+            (Of::Lit(d, m, own), Of::Lit(e, n, other)) => alike(own, other) && d == e && m == n,
+            (Of::Swings(m, own), Of::Swings(n, other)) => alike(own, other) && m == n,
             _ => false,
         }
     }
 
-    /// The keys of its models, with those there is no model for yet (`has`).
+    /// The keys of its models, with those there is no model for yet (`has`). `texels` is how large the pictures of a
+    /// ground's pieces are; by itself, as fine as there is room for.
     fn make(
         &self,
         has: &dyn Fn(&str) -> bool,
         root: Option<&std::path::Path>,
         stamps: &[Option<SystemTime>],
+        texels: Option<usize>,
     ) -> Vec<(String, Option<ModelData>)> {
         match self {
-            Of::Raised(..) => Vec::new(),
+            Of::Raised(..) | Of::Lit(..) | Of::Swings(..) => Vec::new(),
             Of::Road(laid, own) => {
                 let mut h = FxHasher::default();
                 h.write(bytemuck::cast_slice(&laid.mesh.positions));
@@ -368,12 +577,7 @@ impl Of {
             }
             Of::Ground(g) => {
                 let pieces = g.pieces();
-                // Finer where there is less of it: all its pictures together stay under 64 MB.
-                let texels = match pieces.len() {
-                    0..=36 => 512,
-                    37..=144 => 256,
-                    _ => 128,
-                };
+                let texels = texels.unwrap_or(fine_texels(pieces.len()));
                 let covers = format!("{:?}{stamps:?}", g.covers);
                 let keys: Vec<String> = pieces.iter().map(|p| piece_key(g, p, texels, &covers)).collect();
                 let pictures = Pictures::of(&g.covers, root);
@@ -389,6 +593,52 @@ impl Of {
     }
 }
 
+/// How many texels along the picture of each of so many pieces is. Finer where there is less of it: all the
+/// pictures of a ground together stay under 64 MB.
+fn fine_texels(pieces: usize) -> usize {
+    match pieces {
+        0..=36 => 512,
+        37..=144 => 256,
+        _ => 128,
+    }
+}
+
+/// Starts making the pieces of `g` with their fine pictures, one after the other, away from the frame. `None` where
+/// there is a model for each already (`has`), or no thread to do it on.
+#[cfg(not(target_arch = "wasm32"))]
+fn finer(
+    g: &Arc<Ground>,
+    root: &std::path::Path,
+    stamps: &[Option<SystemTime>],
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Finer> {
+    let pieces = g.pieces();
+    let texels = fine_texels(pieces.len());
+    let covers = format!("{:?}{stamps:?}", g.covers);
+    let keys: Vec<String> = pieces.iter().map(|p| piece_key(g, p, texels, &covers)).collect();
+    if keys.iter().all(|k| has(k)) {
+        return None;
+    }
+    let (tell, made) = std::sync::mpsc::channel();
+    let (g, root) = (g.clone(), root.to_path_buf());
+    let run = move || {
+        let pictures = Pictures::of(&g.covers, Some(&root));
+        for (i, (p, key)) in pieces.iter().zip(keys).enumerate() {
+            // (It has gone again, or changed.)
+            if tell.send((i, key, piece(&g, p, texels, &pictures))).is_err() {
+                break;
+            }
+        }
+    };
+    std::thread::Builder::new().name("velay ground".into()).spawn(run).ok()?;
+    Some(made)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn finer(_: &Arc<Ground>, _: &std::path::Path, _: &[Option<SystemTime>], _: &dyn Fn(&str) -> bool) -> Option<Finer> {
+    None
+}
+
 /// The ground under things that are blended into it (`Surface::into_ground`): for each place one stands at, its
 /// heights and colours at the points of a square, as `ground_node` in scene.wgsl reads them.
 ///
@@ -397,10 +647,10 @@ impl Of {
 #[derive(Default)]
 pub(crate) struct Settled {
     /// This frame's ground, looked up when first asked for.
-    now: Option<Option<Lies>>,
-    /// The last one asked for, which `under` was made for.
-    was: Option<Lies>,
-    colors: Colors,
+    now: Option<Vec<Lies>>,
+    /// The last asked for, which `under` was made for.
+    was: Vec<Lies>,
+    colors: Vec<Colors>,
     /// What each entity's things stood at, in the order they are drawn, and what is under them there.
     under: FxHashMap<EntityId, (bool, Vec<Under>)>,
     /// This frame's squares, and the instances that stand on each, by its place in `blocks` + 1.
@@ -455,8 +705,16 @@ struct Lies {
 }
 
 impl Lies {
-    fn find(world: &World, root: &std::path::Path, colors: &mut Colors) -> Option<Lies> {
-        let t = velay_core::terrain_named(world, "")?;
+    /// Every ground things may stand on, in the order of their entities.
+    fn all(world: &World, root: &std::path::Path, colors: &mut Vec<Colors>) -> Vec<Lies> {
+        let terrains = world.view::<Terrain>();
+        let mut all: Vec<EntityId> = terrains.iter().filter(|(_, t)| !t.backdrop).map(|(e, _)| e).collect();
+        all.sort_unstable();
+        colors.resize_with(all.len().max(colors.len()), Colors::default);
+        all.into_iter().zip(colors).filter_map(|(t, c)| Lies::of(world, t, root, c)).collect()
+    }
+
+    fn of(world: &World, t: EntityId, root: &std::path::Path, colors: &mut Colors) -> Option<Lies> {
         let ground = velay_core::ground(world, t)?;
         let tint = world.get::<MeshRenderer>(t).map_or(Vec3::ONE, |r| {
             let own = !r.material.keeps_asset_materials();
@@ -506,7 +764,7 @@ impl Lies {
             g.covered(x, z, &mut shares);
             let seed = |k: usize| (k as u32 * 7).wrapping_add(g.seed());
             let c: Vec3 = (shares.iter().zip(self.colors.iter()).enumerate())
-                .map(|(k, (s, c))| *c * *s * broad(seed(k), Vec2::new(x, z)))
+                .map(|(k, (s, c))| *c * *s * broad(seed(k), g.in_the_land(Vec2::new(x, z))))
                 .sum();
             // (Its square root, which goes round in steps too small to see, in one whole number.)
             let c = ((c * self.tint).clamp(Vec3::ZERO, Vec3::ONE).powf(0.5) * 255.0).round();
@@ -541,20 +799,20 @@ impl Settled {
         share: f32,
     ) -> u32 {
         if self.now.is_none() {
-            let now = Lies::find(world, &root(), &mut self.colors);
-            if !matches!((&now, &self.was), (Some(a), Some(b)) if a.same(b)) {
+            let now = Lies::all(world, &root(), &mut self.colors);
+            if now.len() != self.was.len() || now.iter().zip(&self.was).any(|(a, b)| !a.same(b)) {
                 self.under.clear();
             }
             self.now = Some(now);
         }
-        let Some(lies) = self.now.as_ref().unwrap() else { return 0 };
+        let Some(lies) = self.now.as_ref().filter(|l| !l.is_empty()) else { return 0 };
         let (seen, all) = self.under.entry(e).or_default();
         *seen = true;
         if all.len() <= nth {
             all.resize(nth + 1, (Vec4::NAN, None));
         }
         if all[nth].0 != at {
-            all[nth] = (at, lies.under(at));
+            all[nth] = (at, lies.iter().find_map(|l| l.under(at)));
         }
         let Some(square) = all[nth].1.as_ref().filter(|s| self.blocks.len() + s.len() <= Self::MOST) else { return 0 };
         let first = self.blocks.len();
@@ -617,6 +875,10 @@ fn piece_key(g: &Ground, [cols, rows]: &[Range<usize>; 2], texels: usize, covers
         h.write_usize(v);
     }
     h.write(bytemuck::cast_slice(&g.size));
+    let land = g.in_the_land(Vec2::ZERO);
+    if land != Vec2::ZERO {
+        h.write(bytemuck::bytes_of(&land.to_array()));
+    }
     h.write(covers.as_bytes());
     let wide = |r: &Range<usize>, n: usize| r.start.saturating_sub(6)..(r.end + 6).min(n);
     for row in wide(rows, g.rows) {
@@ -634,7 +896,7 @@ fn piece_key(g: &Ground, [cols, rows]: &[Range<usize>; 2], texels: usize, covers
 }
 
 /// The covers of a ground, each with its picture in linear light.
-struct Pictures<'a>(Vec<(&'a Paint, Option<Picture>)>);
+struct Pictures<'a>(Vec<(&'a Paint, Option<Arc<Picture>>)>);
 
 struct Picture {
     size: [usize; 2],
@@ -665,6 +927,29 @@ impl Picture {
         })
     }
 
+    /// As [`Picture::read`], or the one read before: the squares of a land are covered alike. The last few are kept.
+    fn kept(path: &str, root: Option<&std::path::Path>) -> Option<Arc<Picture>> {
+        type Kept = (std::path::PathBuf, Option<SystemTime>, Arc<Picture>);
+        static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+        if path.is_empty() {
+            return None;
+        }
+        let lock = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let file = velay_assets::resolve(root, path);
+        let stamp = velay_assets::file_stamp(&file);
+        if let Some((.., p)) = lock().iter().find(|(f, s, _)| *f == file && *s == stamp) {
+            return Some(p.clone());
+        }
+        let read = Arc::new(Picture::read(path, root)?);
+        let mut kept = lock();
+        kept.retain(|(f, ..)| *f != file);
+        if kept.len() >= 6 {
+            kept.remove(0);
+        }
+        kept.push((file, stamp, read.clone()));
+        Some(read)
+    }
+
     /// Its colour over a square `span` of it across round `at`, both in repeats.
     fn at(&self, at: Vec2, span: f32) -> [f32; 3] {
         let [w, h] = self.size;
@@ -684,7 +969,7 @@ impl Picture {
 
 impl<'a> Pictures<'a> {
     fn of(covers: &'a [Paint], root: Option<&std::path::Path>) -> Pictures<'a> {
-        Pictures(covers.iter().map(|c| (c, Picture::read(&c.texture, root))).collect())
+        Pictures(covers.iter().map(|c| (c, Picture::kept(&c.texture, root))).collect())
     }
 }
 
@@ -696,7 +981,11 @@ fn model(mesh: MeshData, fixed: Vec<bool>, picture: RgbaImage, roughness: f32) -
             morph_positions: Vec::new(),
             morph_normals: Vec::new(),
             fixed,
+            light_at: Vec::new(),
         }],
+        light: None,
+        light_scale: 1.0,
+        swing: None,
         skeleton: None,
         images: vec![AssetImage { pixels: picture, linear: false, recipe: None }],
     }
@@ -730,6 +1019,7 @@ fn piece(g: &Ground, at: &[Range<usize>; 2], texels: usize, pictures: &Pictures)
             let at = |i: usize, j: usize| shares[((cy + j) * wide + cx + i) * n + k];
             (at(0, 0) * (1.0 - fx) + at(1, 0) * fx) * (1.0 - fy) + (at(0, 1) * (1.0 - fx) + at(1, 1) * fx) * fy
         };
+        let p = g.in_the_land(p);
         let mut c = [0.0f32; 3];
         for (k, (paint, picture)) in pictures.0.iter().enumerate() {
             let s = share(k);
@@ -838,6 +1128,6 @@ mod tests {
         // Nothing near it for a frame, and it is still known what the covers look like.
         s.begin();
         assert_eq!(s.finish(&mut Vec::new(), 20), 0);
-        assert!(s.was.is_some() && !s.colors.colors.is_empty());
+        assert!(!s.was.is_empty() && !s.colors[0].colors.is_empty());
     }
 }

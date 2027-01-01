@@ -519,8 +519,10 @@ pub struct Screen {
 
 impl Screen {
     /// Opens a device that can present to `surface` and configures it at `width`×`height`
-    /// pixels. Async because the web can't block on the GPU; native callers use `pollster`.
+    /// pixels, for the game `name`, whose compiled shaders are kept beside its save. Async because the web can't
+    /// block on the GPU; native callers use `pollster`.
     pub async fn new(
+        name: &str,
         instance: wgpu::Instance,
         surface: wgpu::Surface<'static>,
         width: u32,
@@ -547,6 +549,8 @@ impl Screen {
                     // For `Environment::hide_covered`.
                     | wgpu::Features::INDIRECT_FIRST_INSTANCE
                     | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    // For `Gpu::keep_compiled`.
+                    | wgpu::Features::PIPELINE_CACHE
                     | ray_features),
             experimental_features: experimental,
             // Whatever the adapter offers: mobile GPUs and the iOS simulator fall short of
@@ -570,12 +574,25 @@ impl Screen {
             .context("the window surface is not supported by this GPU")?;
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&gpu.device, &config);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(own) = velay_net::SaveFile::for_game(name).path().and_then(Path::parent) {
+            gpu.keep_compiled(&own.join("compiled"));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = name;
         let mut renderer = Renderer::new(&gpu);
         renderer.set_stream_in_background(true);
         // A shipped native game's files don't change under it; the web's arrive late.
         renderer.set_watch_files(cfg!(feature = "dev") || cfg!(target_arch = "wasm32"));
         log::info!("player on {}", gpu.adapter_name());
         Ok(Screen { gpu, surface: Some(surface), config, renderer })
+    }
+
+    /// Reads the game's files under `root` from now on, and starts to make the pipelines that the game drew with
+    /// where it was made, if its bundle lists them.
+    pub fn set_asset_root(&mut self, root: &Path) {
+        self.renderer.set_asset_root(root.to_path_buf());
+        self.renderer.warm(&self.gpu, &root.join(velay_render::kept::PIPELINES), Some(self.config.format));
     }
 
     /// Swaps in a new surface (Android recreates its window on every resume).

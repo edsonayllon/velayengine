@@ -3,7 +3,8 @@
 
 use crate::component::Component;
 use crate::entity::EntityId;
-use crate::kept::Kept;
+use crate::heights::{self, Heights};
+use crate::kept::{Kept, Same};
 use crate::mesh::MeshData;
 use crate::noise::{Chance, noise, smoothstep};
 use crate::spline::{Line, Road, STEP, Spline, place_of};
@@ -17,6 +18,9 @@ fn is_zero(v: &f32) -> bool {
 }
 fn is_false(v: &bool) -> bool {
     !*v
+}
+fn is_here(v: &[f32; 2]) -> bool {
+    *v == [0.0; 2]
 }
 fn is_first(v: &usize) -> bool {
     *v == 0
@@ -55,6 +59,18 @@ pub struct Terrain {
     /// What covers it, each over the ones before.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paint: Vec<Paint>,
+    /// Where its middle is in a wider land it is a square of, in metres: hills, patches and pictures go on
+    /// from there, so that squares side by side meet.
+    #[serde(skip_serializing_if = "is_here")]
+    pub offset: [f32; 2],
+    /// A file its heights are read from in place of `hills` and `erosion`, a project path. `level.partition
+    /// {ground}` makes one for each square it cuts a land into; `strokes` still go over them.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub heights: String,
+    /// It is only what is seen of a wide land from afar, where its squares aren't in: nothing stands on it
+    /// unless it names it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub backdrop: bool,
     pub visible: bool,
 }
 
@@ -68,6 +84,9 @@ impl Default for Terrain {
             erosion: 0.0,
             strokes: Vec::new(),
             paint: Vec::new(),
+            offset: [0.0; 2],
+            heights: String::new(),
+            backdrop: false,
             visible: true,
         }
     }
@@ -219,9 +238,14 @@ impl Terrain {
     }
 
     fn grid(&self) -> Grid {
+        self.grid_of(MOST)
+    }
+
+    /// Its samples, at most `most` of them along a side.
+    fn grid_of(&self, most: u32) -> Grid {
         let size = self.size.map(|v| if v.is_finite() { v.clamp(0.1, 100_000.0) } else { 200.0 });
         let spacing = if self.spacing.is_finite() { self.spacing.max(0.01) } else { 1.0 };
-        let [cols, rows] = size.map(|v| ((v / spacing).round() as u32 + 1).clamp(2, MOST) as usize);
+        let [cols, rows] = size.map(|v| ((v / spacing).round() as u32 + 1).clamp(2, most) as usize);
         Grid { cols, rows, size }
     }
 }
@@ -286,6 +310,9 @@ pub struct Ground {
     /// The roads on it, in the order they were laid.
     pub beds: Vec<Bed>,
     seed: u32,
+    offset: Vec2,
+    /// The heights of its file, where it has one, which know the ground just beside it too.
+    file: Option<Arc<Heights>>,
 }
 
 /// A road as a terrain sees it: whose, what, along which curve, and that curve's place.
@@ -317,9 +344,13 @@ fn terrain_of_road(world: &World, e: EntityId, road: &Road) -> Option<EntityId> 
     if !road.on.is_empty() {
         return world.find(&road.on).filter(|t| terrains.contains(*t));
     }
+    // (One that goes its own way and leaves the ground alone has nothing to do with it.)
+    if road.own_height && road.uncut {
+        return None;
+    }
     let spline = world.get::<Spline>(e)?;
     let here = place_of(world, e);
-    let mut all: Vec<EntityId> = terrains.entities().to_vec();
+    let mut all: Vec<EntityId> = terrains.iter().filter(|(_, t)| !t.backdrop).map(|(e, _)| e).collect();
     all.sort_unstable();
     all.into_iter().find(|t| {
         let into = place_of(world, *t).inverse() * here;
@@ -337,11 +368,11 @@ pub(crate) fn ground_of_road(world: &World, e: EntityId, road: &Road) -> Option<
     Some((t, ground(world, t)?))
 }
 
-/// The terrain called `name`, or with no name the first there is.
+/// The terrain called `name`, or with no name the first there is that isn't a backdrop.
 pub fn terrain_named(world: &World, name: &str) -> Option<EntityId> {
     let terrains = world.view::<Terrain>();
     if name.is_empty() {
-        terrains.entities().iter().min().copied()
+        terrains.iter().filter(|(_, t)| !t.backdrop).map(|(e, _)| e).min()
     } else {
         world.find(name).filter(|t| terrains.contains(*t))
     }
@@ -350,14 +381,152 @@ pub fn terrain_named(world: &World, name: &str) -> Option<EntityId> {
 /// The ground of terrain entity `e`, roads cut in, or `None` where `e` has no `Terrain`.
 pub fn ground(world: &World, e: EntityId) -> Option<Arc<Ground>> {
     static WILD: Kept<Terrain, Vec<f32>> = Kept::new();
-    static GROUND: Kept<(Terrain, Vec<Crossing>), Ground> = Kept::new();
+    type Key = (Terrain, Vec<Crossing>, Option<Same<Heights>>);
+    static GROUND: Kept<Key, Ground> = Kept::new();
     let terrain = Terrain { visible: true, ..world.get::<Terrain>(e)? };
     let roads = crossings(world, e);
-    Some(GROUND.get(world, e, (terrain, roads), |(terrain, roads)| {
+    // (A file that can't be read leaves the ground its hills.)
+    let file = (!terrain.heights.is_empty())
+        .then(|| heights::read(world.resource::<crate::AssetRoot>().map(|r| r.0.as_path()), &terrain.heights))
+        .flatten();
+    Some(GROUND.get(world, e, (terrain, roads, file.map(Same)), |(terrain, roads, file)| {
+        if let Some(Same(file)) = file {
+            let grid = Grid { cols: file.cols, rows: file.rows, ..terrain.grid() };
+            return build(terrain, grid, file.own(), Some(file.clone()), roads);
+        }
         // Rain takes far longer than sculpting, which is done stroke by stroke.
-        let wild = WILD.get_alike(world, e, terrain.wild(), wild_heights);
-        build(terrain, (*wild).clone(), roads)
+        let wild = WILD.get_alike(world, e, terrain.wild(), |t| wild_heights(t, t.grid()));
+        build(terrain, terrain.grid(), (*wild).clone(), None, roads)
     }))
+}
+
+/// One square of a land cut up by [`cut`].
+pub struct Square {
+    /// Its column and row.
+    pub at: [usize; 2],
+    /// Its middle in the land's own space.
+    pub middle: Vec2,
+    /// What it is without its heights, which the caller keeps in a file and names here.
+    pub terrain: Terrain,
+    pub heights: Heights,
+}
+
+/// A land cut into squares.
+pub struct Cut {
+    pub squares: Vec<Square>,
+    /// All of it, coarse and everywhere a little lower than the squares are: what is seen of it from afar.
+    pub backdrop: Terrain,
+    pub backdrop_heights: Heights,
+    /// Where the roads on it lie now that they are part of it: whose, and the middle in the land's space.
+    pub roads: Vec<(EntityId, Vec<Vec3>, bool)>,
+}
+
+/// The most samples a land to be cut has along a side.
+const MOST_CUT: u32 = 8193;
+/// The most samples a backdrop has along a side.
+const MOST_FAR: usize = 513;
+/// Metres a backdrop keeps under the lowest ground near each of its samples.
+const UNDER: f32 = 0.25;
+
+/// Works out the land of terrain `e` at its full `spacing`, however wide it is, with its rain, strokes and roads,
+/// and cuts it into squares about `square` metres to a side.
+pub fn cut(world: &World, e: EntityId, square: f32) -> Result<Cut, String> {
+    let t = world.get::<Terrain>(e).ok_or("it has no Terrain")?;
+    if !t.heights.is_empty() {
+        return Err("it is cut already: its heights are in a file".into());
+    }
+    let coarse = t.grid();
+    let spacing = if t.spacing.is_finite() { t.spacing.max(0.01) } else { 1.0 };
+    let n = coarse.size.map(|s| (s / square.max(1.0)).round().max(1.0) as usize);
+    let per = [0, 1].map(|i| ((coarse.size[i] / n[i] as f32 / spacing).ceil() as usize).max(2));
+    let [cols, rows] = [0, 1].map(|i| n[i] * per[i] + 1);
+    if cols.max(rows) > MOST_CUT as usize {
+        let fits = coarse.size[0].max(coarse.size[1]) / (MOST_CUT - 1) as f32;
+        return Err(format!(
+            "{cols} by {rows} heights are more than can be worked out at once: make its spacing {fits:.2} or more"
+        ));
+    }
+    if per[0].max(per[1]) >= MOST as usize {
+        return Err(format!(
+            "squares of {square} m hold too many heights at a spacing of {spacing}: make them smaller"
+        ));
+    }
+    let grid = Grid { cols, rows, size: coarse.size };
+    let g = build(&t, grid, wild_heights(&t, grid), None, &crossings(world, e));
+    let cell = grid.cell();
+    let crop = |of: &[f32], c: usize, r: usize| -> Vec<f32> {
+        (r..=r + per[1]).flat_map(|r| &of[r * cols + c..=r * cols + c + per[0]]).copied().collect()
+    };
+    let plain = Terrain { strokes: Vec::new(), erosion: 0.0, ..t.clone() };
+    let mut squares = Vec::new();
+    for j in 0..n[1] {
+        for i in 0..n[0] {
+            let (c, r) = (i * per[0], j * per[1]);
+            let size = Vec2::new(per[0] as f32, per[1] as f32) * cell;
+            let middle = grid.at(c, r) + size * 0.5;
+            let near = |v: usize, by: usize, n: usize| (v + by).saturating_sub(1).min(n - 1);
+            let around = (0..per[1] + 3)
+                .flat_map(|y| (0..per[0] + 3).map(move |x| [x, y]))
+                .map(|[x, y]| g.heights[near(r, y, rows) * cols + near(c, x, cols)])
+                .collect();
+            let painted = (g.painted.iter().enumerate())
+                .filter_map(|(k, p)| Some((k, crop(p.as_ref()?, c, r))))
+                .filter(|(_, p)| p.iter().any(|v| *v > 0.0))
+                .collect();
+            let firm = if g.firm.is_empty() { Vec::new() } else { crop(&g.firm, c, r) };
+            squares.push(Square {
+                at: [i, j],
+                middle,
+                terrain: Terrain {
+                    size: size.to_array(),
+                    spacing: cell.max_element(),
+                    offset: (middle + Vec2::from(t.offset)).to_array(),
+                    ..plain.clone()
+                },
+                heights: Heights {
+                    cols: per[0] + 1,
+                    rows: per[1] + 1,
+                    around,
+                    painted,
+                    firm: if firm.iter().any(|f| *f > 0.0) { firm } else { Vec::new() },
+                },
+            });
+        }
+    }
+    let far = [cols, rows].map(|n| n.min(MOST_FAR));
+    // The sample of the land at place `i` of `n` along its `of`.
+    let at = |i: usize, n: usize, of: usize| (i * (of - 1)).div_euclid(n - 1);
+    let span = |i: usize, n: usize, of: usize| at(i.saturating_sub(1), n, of)..=at((i + 1).min(n - 1), n, of);
+    let mut low = Vec::with_capacity(far[0] * far[1]);
+    for r in 0..far[1] {
+        for c in 0..far[0] {
+            let least = span(r, far[1], rows)
+                .flat_map(|y| span(c, far[0], cols).map(move |x| y * cols + x))
+                .map(|k| g.heights[k])
+                .fold(f32::MAX, f32::min);
+            low.push(least - UNDER);
+        }
+    }
+    let pick = |p: &[f32]| -> Vec<f32> {
+        (0..far[1])
+            .flat_map(|r| (0..far[0]).map(move |c| at(r, far[1], rows) * cols + at(c, far[0], cols)))
+            .map(|k| p[k])
+            .collect()
+    };
+    let edge = |v: usize, n: usize| v.saturating_sub(1).min(n - 1);
+    let backdrop_heights = Heights {
+        cols: far[0],
+        rows: far[1],
+        around: (0..far[1] + 2)
+            .flat_map(|y| (0..far[0] + 2).map(move |x| edge(y, far[1]) * far[0] + edge(x, far[0])))
+            .map(|k| low[k])
+            .collect(),
+        painted: g.painted.iter().enumerate().filter_map(|(k, p)| Some((k, pick(p.as_ref()?)))).collect(),
+        firm: Vec::new(),
+    };
+    let backdrop = Terrain { spacing: coarse.size[0] / (far[0] - 1) as f32, backdrop: true, ..plain };
+    let roads = g.beds.iter().map(|b| (b.road, b.line.points.clone(), b.line.closed)).collect();
+    Ok(Cut { squares, backdrop, backdrop_heights, roads })
 }
 
 /// The height of the ground of terrain `e` under the world's point `at`, in the world, or `None`
@@ -370,8 +539,7 @@ pub fn height_under(world: &World, e: EntityId, at: Vec3) -> Option<f32> {
     Some(place.transform_point3(Vec3::new(p.x, h, p.z)).y)
 }
 
-fn wild_heights(t: &Terrain) -> Vec<f32> {
-    let grid = t.grid();
+fn wild_heights(t: &Terrain, grid: Grid) -> Vec<f32> {
     let cell = grid.cell();
     let mut out = vec![0.0f32; grid.cols * grid.rows];
     for (n, hills) in t.hills.iter().enumerate() {
@@ -382,7 +550,7 @@ fn wild_heights(t: &Terrain) -> Vec<f32> {
         let whole: f32 = std::iter::successors(Some(1.0), |s| Some(s * rough)).take(octaves).sum();
         for row in 0..grid.rows {
             for col in 0..grid.cols {
-                let p = grid.at(col, row) / breadth;
+                let p = (grid.at(col, row) + Vec2::from(t.offset)) / breadth;
                 let (mut v, mut share, mut times) = (0.0, 1.0, 1.0);
                 for o in 0..octaves {
                     let seed = t.seed.wrapping_mul(31).wrapping_add((n * 16 + o) as u32);
@@ -479,8 +647,7 @@ fn reach(s: &Stroke, p: Vec2) -> (f32, f32) {
     (if far > r { 0.0 } else { whole * s.strength.clamp(0.0, 1.0) }, t)
 }
 
-fn build(t: &Terrain, heights: Vec<f32>, roads: &[Crossing]) -> Ground {
-    let grid = t.grid();
+fn build(t: &Terrain, grid: Grid, heights: Vec<f32>, file: Option<Arc<Heights>>, roads: &[Crossing]) -> Ground {
     let covers = t.covers();
     let mut g = Ground {
         cols: grid.cols,
@@ -492,12 +659,25 @@ fn build(t: &Terrain, heights: Vec<f32>, roads: &[Crossing]) -> Ground {
         firm: Vec::new(),
         beds: Vec::new(),
         seed: t.seed,
+        offset: Vec2::from(t.offset),
+        file,
     };
+    let mut firm = Vec::new();
+    if let Some(f) = g.file.clone() {
+        for (i, layer) in &f.painted {
+            if let Some(own) = g.painted.get_mut(*i) {
+                *own = Some(layer.clone());
+            }
+        }
+        firm = f.firm.clone();
+    }
     for (n, s) in t.strokes.iter().enumerate() {
         g.stroke(&grid, s, t.seed.wrapping_add(977 * (n as u32 + 1)));
     }
     // Where roads already lie, and how firmly: a road that crosses another meets it at its height.
-    let mut firm = if roads.is_empty() { Vec::new() } else { vec![0.0f32; g.heights.len()] };
+    if firm.is_empty() && !roads.is_empty() {
+        firm = vec![0.0f32; g.heights.len()];
+    }
     for (e, road, spline, place) in roads {
         g.lay(&grid, *e, road, spline.line(*place, STEP), &mut firm);
     }
@@ -551,7 +731,7 @@ impl Ground {
                     StrokeTool::Flatten => (level.0 + (level.1 - level.0) * along - *h) * w,
                     StrokeTool::Roughen => {
                         let fine = (s.radius * 0.35).clamp(grid.cell().max_element() * 2.5, 6.0);
-                        let q = p / fine;
+                        let q = (p + self.offset) / fine;
                         (noise(seed, q.x, q.y) + 0.5 * noise(seed ^ 1, q.x * 2.0, q.y * 2.0))
                             * s.height.unwrap_or(0.5)
                             * 0.4
@@ -677,6 +857,24 @@ impl Ground {
         self.sampled(&self.heights, x, z)
     }
 
+    /// Whether its heights were read from a file (`Terrain.heights`).
+    pub fn is_from_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Where the point `p` of its own space is in the wider land it is a square of.
+    pub fn in_the_land(&self, p: Vec2) -> Vec2 {
+        p + self.offset
+    }
+
+    /// How high the ground beside it stands above its edge where the file says so, `c` and `r` samples from its
+    /// corner and outside it.
+    fn beside(&self, c: isize, r: isize) -> Option<f32> {
+        let f = self.file.as_ref()?;
+        let (c, r) = (usize::try_from(c + 1).ok()?, usize::try_from(r + 1).ok()?);
+        (c < f.cols + 2 && r < f.rows + 2).then(|| f.around[r * (f.cols + 2) + c])
+    }
+
     /// What its noise is made from.
     pub fn seed(&self) -> u32 {
         self.seed
@@ -690,8 +888,27 @@ impl Ground {
     /// Which way it faces at `x`, `z`, smoothly from sample to sample.
     pub fn normal(&self, x: f32, z: f32) -> Vec3 {
         let c = self.grid().cell();
-        let dx = self.held(x + c.x, z) - self.held(x - c.x, z);
-        let dz = self.held(x, z + c.y) - self.held(x, z - c.y);
+        let half = Vec2::from(self.size) * 0.5;
+        let high = |x: f32, z: f32| {
+            let edge = (half.x - x.abs()).min(half.y - z.abs());
+            if edge < -1e-3 * c.min_element() && self.file.is_some() {
+                let p = (Vec2::new(x, z) + half) / c;
+                let (i, j) = (p.x.floor(), p.y.floor());
+                let [u, v] = [p.x - i, p.y - j];
+                let at = |a: isize, b: isize| {
+                    let c = (i as isize + a).clamp(-1, self.cols as isize);
+                    let r = (j as isize + b).clamp(-1, self.rows as isize);
+                    let inside = c >= 0 && r >= 0 && (c as usize) < self.cols && (r as usize) < self.rows;
+                    if inside { Some(self.heights[r as usize * self.cols + c as usize]) } else { self.beside(c, r) }
+                };
+                if let (Some(a), Some(b), Some(d), Some(e)) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1)) {
+                    return (a + (b - a) * u) * (1.0 - v) + (d + (e - d) * u) * v;
+                }
+            }
+            self.held(x, z)
+        };
+        let dx = high(x + c.x, z) - high(x - c.x, z);
+        let dz = high(x, z + c.y) - high(x, z - c.y);
         Vec3::new(-dx / (2.0 * c.x), 1.0, -dz / (2.0 * c.y)).normalize()
     }
 
@@ -701,10 +918,11 @@ impl Ground {
         let up = self.normal(x, z).y;
         let steep = steepness(up);
         let height = self.held(x, z);
+        let Vec2 { x: lx, y: lz } = self.in_the_land(Vec2::new(x, z));
         for (i, c) in self.covers.iter().enumerate() {
             // Edges wander and run into each other over a few metres and degrees.
-            let stray = noise(self.seed ^ 0x51ed ^ i as u32, x * 0.35, z * 0.35)
-                + 0.6 * noise(self.seed ^ 0x2b1 ^ i as u32, x * 1.7, z * 1.7);
+            let stray = noise(self.seed ^ 0x51ed ^ i as u32, lx * 0.35, lz * 0.35)
+                + 0.6 * noise(self.seed ^ 0x2b1 ^ i as u32, lx * 1.7, lz * 1.7);
             let within = |v: f32, [lo, hi]: [f32; 2], soft: f32, least: f32, most: f32| {
                 let v = v + stray * soft;
                 let from = if lo <= least { 1.0 } else { smoothstep(lo - soft, lo + soft, v) };
@@ -717,7 +935,7 @@ impl Ground {
             }
             if c.patches > 0.0 {
                 let seed = self.seed ^ 0x9a7c ^ i as u32;
-                let q = Vec2::new(x, z) / c.patches;
+                let q = Vec2::new(lx, lz) / c.patches;
                 share *= smoothstep(-0.25, 0.35, noise(seed, q.x, q.y) + 0.35 * noise(seed ^ 1, q.x * 3.1, q.y * 3.1));
             }
             if let Some(Some(by_hand)) = self.painted.get(i) {
@@ -906,7 +1124,7 @@ mod tests {
     }
 
     fn of(t: &Terrain) -> Ground {
-        build(t, wild_heights(t), &[])
+        build(t, t.grid(), wild_heights(t, t.grid()), None, &[])
     }
 
     #[test]
@@ -1102,5 +1320,82 @@ mod tests {
             assert!((b - a).cross(c - a).y > 0.0);
         }
         assert!(m.uvs.iter().flatten().all(|u| (0.0999..=0.9001).contains(u)));
+    }
+
+    /// The land of `t` cut up, and each of its squares as the ground it is once its file is read.
+    fn cut_of(t: Terrain, side: f32) -> (Ground, Cut, Vec<Ground>) {
+        let mut w = World::new();
+        let e = w.spawn();
+        w.insert(e, Transform::default());
+        w.insert(e, t.clone());
+        let c = cut(&w, e, side).unwrap();
+        let squares = (c.squares.iter())
+            .map(|s| {
+                let h = Heights::from_bytes(&s.heights.to_bytes()).unwrap();
+                let grid = Grid { cols: h.cols, rows: h.rows, ..s.terrain.grid() };
+                build(&s.terrain, grid, h.own(), Some(Arc::new(h)), &[])
+            })
+            .collect();
+        (of(&t), c, squares)
+    }
+
+    #[test]
+    fn a_land_cut_up_is_the_land_it_was_and_its_squares_meet() {
+        let paint = vec![
+            Paint::default(),
+            Paint { by_hand: true, ..Default::default() },
+            Paint { patches: 9.0, ..Default::default() },
+        ];
+        let strokes = vec![
+            Stroke { at: [3.0, 2.0], radius: 14.0, height: Some(6.0), ..Default::default() },
+            Stroke { tool: StrokeTool::Paint, at: [0.0, 0.0], radius: 12.0, layer: 1, ..Default::default() },
+        ];
+        let t = Terrain { strokes, paint, erosion: 0.4, hills: vec![Hills::default()], ..flat(128.0) };
+        let (whole, c, squares) = cut_of(t, 64.0);
+        assert_eq!(squares.len(), 4);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (g, s) in squares.iter().zip(&c.squares) {
+            for p in [[-31.9, -7.3], [0.0, 0.0], [32.0, 11.5], [20.2, 32.0], [-32.0, -32.0]] {
+                let p = Vec2::from(p);
+                let q = p + s.middle;
+                assert!((g.height(p.x, p.y).unwrap() - whole.height(q.x, q.y).unwrap()).abs() < 1e-3);
+                // At an edge too it faces as it did in the middle of the land.
+                assert!(g.normal(p.x, p.y).distance(whole.normal(q.x, q.y)) < 2e-3, "{p} of {:?}", s.at);
+                g.covered(p.x, p.y, &mut a);
+                whole.covered(q.x, q.y, &mut b);
+                assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 0.02), "{a:?} {b:?}");
+            }
+        }
+        // What is seen from afar lies under all of it.
+        let h = &c.backdrop_heights;
+        let far = build(&c.backdrop, Grid { cols: h.cols, rows: h.rows, size: whole.size }, h.own(), None, &[]);
+        for i in 0..400 {
+            let (x, z) = ((i % 20) as f32 * 6.7 - 64.0, (i / 20) as f32 * 6.7 - 64.0);
+            assert!(far.held(x, z) < whole.held(x, z) - 0.2, "{x} {z}");
+        }
+    }
+
+    #[test]
+    fn a_land_wider_than_one_terrain_can_be_is_cut_at_its_full_spacing() {
+        let t = Terrain { hills: vec![Hills::default()], size: [1600.0, 40.0], ..Default::default() };
+        let (whole, c, squares) = cut_of(t, 400.0);
+        assert!(whole.cols == 1025 && squares.iter().all(|g| g.cols == 401), "{}", whole.cols);
+        assert_eq!(c.squares[1].terrain.offset, [-200.0, 0.0]);
+        let wide = Terrain { size: [20_000.0, 20_000.0], ..Default::default() };
+        let mut w = World::new();
+        let e = w.spawn();
+        w.insert(e, wide);
+        assert!(cut(&w, e, 256.0).err().unwrap().contains("spacing 2.44 or more"));
+    }
+
+    #[test]
+    fn a_height_file_that_is_none_is_refused() {
+        assert!(Heights::from_bytes(b"glTF").is_err());
+        let good = Heights { cols: 2, rows: 2, around: vec![1.0; 16], ..Default::default() }.to_bytes();
+        assert!(Heights::from_bytes(&good).is_ok());
+        assert!(Heights::from_bytes(&good[..good.len() - 1]).is_err());
+        let mut vast = good.clone();
+        vast[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Heights::from_bytes(&vast).is_err());
     }
 }

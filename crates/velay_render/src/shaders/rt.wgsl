@@ -1,11 +1,10 @@
-// Traced light in the scene shader (Environment::ray_tracing), on devices with ray queries;
-// rt_off.wgsl stands in elsewhere. (Follows rt_core.wgsl in the module.)
+// Traced light in the scene shader (Environment::ray_tracing), found by rays or by distance fields;
+// rt_off.wgsl stands in where there is neither. (Follows rt_core.wgsl in the module.)
 //
 // The frame traces its light once per screen texel in a pass of its own (trace.wgsl) and every
 // surface looks it up here, shadow catchers included. Only the mirrored view, which that pass
 // doesn't draw, casts rays from the pixel: rays cast from this multisampled pass cost far more.
 
-@group(0) @binding(9) var scene_tlas: acceleration_structure;
 // The trace pass's result: r the sun's visible share, g how open the surface is to ambient
 // light, ba the surface normal it was traced for; and the depth it was traced at.
 @group(0) @binding(10) var traced_tex: texture_2d<f32>;

@@ -229,13 +229,20 @@ impl CullPass {
                 module,
                 entry_point: Some(name),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let depth = include_str!("shaders/cull_depth.wgsl");
         let depth = if samples > 1 { depth.into() } else { depth.replace("depth_multisampled", "depth") };
         let depth = module(format!("const SAMPLES = {samples};\n{depth}"));
-        let look = module(format!("{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/cull.wgsl")));
+        let look = module(
+            [
+                include_str!("shaders/common.wgsl"),
+                include_str!("shaders/sight.wgsl"),
+                include_str!("shaders/cull.wgsl"),
+            ]
+            .join("\n"),
+        );
         use wgpu::BufferUsages as U;
         let list = |usage| Buffer::new(device, 0, usage | U::STORAGE | U::COPY_DST);
         CullPass {
@@ -279,6 +286,11 @@ impl CullPass {
     /// The indirect arguments of the camera's draws, [`ARGS`] bytes each.
     pub fn args(&self) -> &wgpu::Buffer {
         &self.args.buf
+    }
+
+    /// Every level of this frame's depth of the covers.
+    pub fn depths(&self) -> Option<&wgpu::TextureView> {
+        self.sized.as_ref().map(|s| &s.whole)
     }
 
     /// Draws the covers with `draw` and works out what of `look` is left to see past them. Its shaders

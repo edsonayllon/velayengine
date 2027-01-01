@@ -167,7 +167,7 @@ impl Dof {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         // The blurred image over the lit one by its alpha; the lit image's own alpha is kept.

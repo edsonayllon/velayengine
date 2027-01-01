@@ -175,7 +175,7 @@ impl Now {
     /// A light `c` from all of the sky once its clouds have closed it (`clouded` in scene.wgsl).
     pub fn grey(&self, c: Vec3, sun: Vec3, to_sun_up: f32) -> Vec3 {
         let luma = Vec3::new(0.2126, 0.7152, 0.0722);
-        let grey = c.dot(luma) * 0.85 + sun.dot(luma) * to_sun_up.max(0.0) * 0.08;
+        let grey = c.dot(luma) * 0.85 + sun.dot(luma) * to_sun_up.max(0.0) * 0.15;
         c.lerp(Vec3::new(0.96, 0.99, 1.04) * grey * (1.0 - 0.35 * self.w.now.rain), self.overcast)
             + Vec3::new(0.6, 0.7, 0.95) * self.w.flash
     }
@@ -343,7 +343,7 @@ impl WeatherPass {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         // Its light, over what is left of the picture's; the picture's alpha stays.

@@ -212,7 +212,7 @@ impl IdPass {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let static_pipeline = pipeline("vs_id", &[Some(vertex_layout.clone())]);
@@ -290,7 +290,7 @@ impl Renderer {
         let env = world.view::<velay_core::Environment>().values().first().cloned().unwrap_or_default();
         let scene_height = ((height as f32 * env.render_scale.clamp(0.25, 1.0)).round() as u32).max(1);
         let scene_width = ((width as f32 * env.render_scale.clamp(0.25, 1.0)).round() as u32).max(1);
-        self.gather(gpu, world, None, LodView::new(view, (scene_width, scene_height), env.lod_pixels));
+        self.gather(gpu, world, None, None, LodView::new(view, (scene_width, scene_height), env.lod_pixels));
         self.res.settle_textures(&gpu.device, &gpu.queue, true);
         let aspect = width as f32 / height as f32;
         let view_proj = view.proj_matrix(aspect) * view.view_matrix();
@@ -362,7 +362,7 @@ impl Renderer {
             }
             let count = pass.indices.len() as u32 - first;
             if count > 0 {
-                pass.draws.push(Draw { bucket: d.bucket, first, count, clipped: false });
+                pass.draws.push(Draw { bucket: d.bucket, first, count, clipped: false, laid: None });
             }
         }
         // Ordered after any frame already submitted, so it never changes what that frame drew.

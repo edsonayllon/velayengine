@@ -182,6 +182,26 @@ fn a_hand_reaches_what_it_is_sent_to_and_comes_back() {
 }
 
 #[test]
+fn the_whole_body_goes_after_what_lies_on_the_ground() {
+    let (mut s, e) = stage(None, json!({"Transform": {}, "Animator": {"clip": "idle"}, "Reach": {}}));
+    s.run(90);
+    let stood = ["foot_l", "foot_r", "hips"].map(|b| s.at(e, b));
+    let goal = Vec3::new(0.2, 0.12, -0.45);
+    let mut left = |crouch: f32| {
+        let r = json!({"lean": 1.0, "crouch": crouch, "limbs": {"hand_r": {"point": goal}, "hand_l": {"point": [-0.2, 0.12, -0.45]}}});
+        s.world.insert(e, serde_json::from_value::<Reach>(r).unwrap());
+        s.run(120);
+        assert_whole(&s, e);
+        let feet = ["foot_l", "foot_r"].map(|b| s.at(e, b));
+        assert!(feet[0].distance(stood[0]) < 0.02 && feet[1].distance(stood[1]) < 0.02, "{crouch}: {feet:?} {stood:?}");
+        (s.at(e, "hand_r").distance(goal), s.at(e, "hips").y)
+    };
+    let (stiff, low) = (left(0.0), left(1.0));
+    assert!(stiff.0 > 0.3 && low.0 < 0.05, "{stiff:?} {low:?}");
+    assert!((stiff.1 - stood[2].y).abs() < 0.03 && low.1 < stood[2].y - 0.15, "{stiff:?} {low:?} {stood:?}");
+}
+
+#[test]
 fn a_layer_moves_its_bones_and_no_others() {
     let walk = json!({"clip": "walk"});
     let (mut plain, p) = stage(None, json!({"Animator": walk}));

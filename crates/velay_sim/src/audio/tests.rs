@@ -311,6 +311,59 @@ fn headphones_hear_the_near_ear_first() {
 }
 
 #[test]
+fn a_recording_from_every_side_stays_where_it_is() {
+    // A hiss recorded straight to the left: as loud along y as it is at all.
+    let path = std::env::temp_dir().join(format!("velay_around_{}.wav", std::process::id()));
+    let mut wav = b"RIFF....WAVEfmt ".to_vec();
+    wav.extend(16u32.to_le_bytes());
+    for v in [3u16, 4] {
+        wav.extend(v.to_le_bytes());
+    }
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((RATE * 16).to_le_bytes());
+    for v in [16u16, 32] {
+        wav.extend(v.to_le_bytes());
+    }
+    wav.extend(b"data");
+    wav.extend((RATE * 16).to_le_bytes());
+    for i in 0..RATE as u64 {
+        let v = random(i, 3) - 0.5;
+        for c in [v, v, 0.0, 0.0] {
+            wav.extend(c.to_le_bytes());
+        }
+    }
+    std::fs::write(&path, wav).unwrap();
+    for headphones in [false, true] {
+        let mut s = Stage::new();
+        let ears = s.ears();
+        s.world.insert(ears, AudioListener { headphones });
+        let e = s.put([9.0, 0.0, 0.0]);
+        let asset = path.to_string_lossy().into_owned();
+        s.world.insert(e, AudioSource { asset, ambisonic: true, looping: true, ..Default::default() });
+        let sides = |h: Vec<[f32; 2]>| [0, 1].map(|i| loud(&h.iter().map(|f| [f[i]; 2]).collect::<Vec<_>>()));
+        let [l, r] = sides(s.hear(0.3));
+        assert!(l > 1.5 * r && l > 0.05, "{headphones}: {l} {r}");
+        // Facing away from it, it is at the other ear; so it is when it is the recording that turns.
+        let about = |s: &mut Stage, e, turn: f32| {
+            let t = s.world.get::<Transform>(e).unwrap();
+            s.world.insert(e, Transform { rotation: glam::Quat::from_rotation_y(turn), ..t });
+            s.run(0.4);
+        };
+        about(&mut s, ears, std::f32::consts::PI);
+        let [l2, r2] = sides(s.run(0.3));
+        assert!(r2 > 1.5 * l2 && (r2 / l - 1.0).abs() < 0.2, "{headphones}: {l2} {r2}");
+        about(&mut s, e, std::f32::consts::PI);
+        let [l3, r3] = sides(s.run(0.3));
+        assert!(l3 > 1.5 * r3, "{headphones}: {l3} {r3}");
+        s.world.remove::<AudioSource>(e);
+        s.run(0.2);
+        assert_eq!(loud(&s.run(0.1)), 0.0);
+    }
+    let _ = std::fs::remove_file(&path);
+    assert!(Bed::read(b"RIFF....WAVE").is_err() && Bed::read(b"no").is_err());
+}
+
+#[test]
 fn ambience_scatters_sounds_and_a_step_sounds_like_its_ground() {
     let mut s = Stage::new();
     let e = s.put([0.0; 3]);

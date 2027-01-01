@@ -47,6 +47,8 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiSettings>();
     w.register::<Reflection>();
     w.register::<LightProbes>();
+    w.register::<LightMap>();
+    w.register::<LightPortal>();
     w.register::<ReflectionProbe>();
     w.register::<crate::water::WaterBody>();
     w.register::<crate::weather::Weather>();
@@ -59,10 +61,13 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::Billboard>();
     w.register::<crate::Impostor>();
     w.register::<crate::Displace>();
+    w.register::<crate::Trim>();
     w.register::<crate::Terrain>();
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
     w.register::<crate::Scatter>();
+    w.register::<crate::Layout>();
+    w.register::<crate::FromLayout>();
     w.register::<Sway>();
     w.register::<Treads>();
     w.register::<CameraShake>();
@@ -361,7 +366,8 @@ pub struct Material {
     /// every part.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub painted: bool,
-    /// Optional base-color texture (project path or forge hash).
+    /// Optional base-color texture (project path or forge hash). One too large to hold whole goes through
+    /// `picture.cut` first, and its `.mosaic` file is named here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
     /// Multiplies the base color (linear RGBA). On a mesh asset, a material whose fields are all
@@ -1134,6 +1140,12 @@ pub struct Environment {
     /// the pixels and is hard to tell from 1 on a phone held at arm's length.
     #[serde(skip_serializing_if = "is_one")]
     pub render_scale: f32,
+    /// With `render_scale` below 1 (or `frame_ms`), scales the scene up along its edges instead of across them, so
+    /// that they stay thin and whole, then sharpens it by this much: 0.5 is a good start, 0 to 1. Nearer to
+    /// the full-size picture than plain scaling by about a tenth, for two more passes over it. With `temporal`, which builds
+    /// the picture up over frames instead, it does nothing. None (default): scaled up plainly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharp_scale: Option<f32>,
     /// The time a frame may take on the GPU, in milliseconds (13 leaves some to spare at 60 a second). When
     /// frames take longer the scene is drawn smaller, step by step down to half of `render_scale`, and larger
     /// again once there is time. 0 (default) leaves the size alone. Captures and headsets are always drawn at
@@ -1187,6 +1199,22 @@ pub struct Environment {
     /// were `hidden`). No effect on a GPU that can't draw from a list of its own making.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_covered: bool,
+    /// Draws finely made models (from files, with parts of more than about 6,000 triangles) cluster by cluster, each
+    /// patch only as finely as the screen can show by `lod_pixels`: a cliff or a statue of millions of triangles is
+    /// fine at one's feet and coarse at its far end, and what of it is out of view, turned away or (with
+    /// `hide_covered`) behind something isn't drawn. Each such model is worked out in the background when it first
+    /// shows, a few seconds for millions of triangles, and drawn as before until then. Figures, things that bend or
+    /// change shape and what the rays of `ray_tracing` meet keep their levels, as everything does on a web page.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fine_models: bool,
+    /// The sun's shadows as sharp as the picture, near and far: a leaf's by one's feet and a tower's on the horizon,
+    /// where the usual maps blur both. Only what the picture shows is drawn of them, and again only where something
+    /// that casts has moved, so it suits a large still world best; each thing that bends or sways is drawn into them
+    /// every frame. For a sun that holds still: while it moves (`TimeOfDay`) the usual maps serve alone, as they do
+    /// where `ray_tracing` finds the sun's shadow, in a headset, and on a GPU that can't read two more pictures. Takes
+    /// 64 MB there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sharp_shadows: bool,
     /// The most memory the pictures of materials may take on the GPU, in megabytes (0: no limit, every
     /// picture held whole). Each is then held only as fine as its nearest pixel shows, so the picture on
     /// screen is the same while there is room. Finer levels are read from the files again as the camera
@@ -1196,6 +1224,11 @@ pub struct Environment {
     /// picture is read within the frame, one at a time.)
     #[serde(skip_serializing_if = "is_zero")]
     pub texture_memory_mb: f32,
+    /// The most memory the models read from files may take on the GPU while nothing in the world names them, in
+    /// megabytes, all such models counted (0: no limit, one read stays). Past it those not seen the longest are let go, and read
+    /// again if they come back: for a wide world whose squares come and go (`LevelInstance`), 200 to 1000.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub model_memory_mb: f32,
     /// How far a distant model's surface may stray from its full shape, in pixels, before it is
     /// drawn with more triangles. Models from files get coarser levels when they load, and each
     /// is drawn at the coarsest one whose difference stays under this. 0 always draws every
@@ -1479,11 +1512,17 @@ pub struct Sway {
     /// The height (metres) over which the lean builds up to `amount`. 0 (default) takes the
     /// mesh's own, from its origin.
     pub height: f32,
+    /// Lets each branch and each leaf swing by itself about where it hangs, a leaf along with its branch, quicker
+    /// the shorter it is: 1 is natural, 2 a storm. They must be pieces of the mesh of their own that touch or poke
+    /// into what carries them, as leaf cards and most trees' branches do; a mesh in one piece only leans. 0
+    /// (default): the whole plant leans as one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub branches: f32,
 }
 
 impl Default for Sway {
     fn default() -> Self {
-        Sway { amount: 0.06, flutter: 0.3, height: 0.0 }
+        Sway { amount: 0.06, flutter: 0.3, height: 0.0, branches: 0.0 }
     }
 }
 component!(Sway, "Sway");
@@ -1615,6 +1654,52 @@ impl Default for LightProbes {
 }
 component!(LightProbes, "LightProbes");
 
+/// A picture of the bounce light on a thing that stands still, laid over it finer than [`LightProbes`] can
+/// tell: the dark under a shelf and in the corner of a room, the red a carpet throws on the foot of a wall.
+///
+/// Add it to an entity with a `MeshRenderer` (a shape or a `.glb`), then call `light.bake`, which works the
+/// light out from the scene as it stands, writes the file `asset` names and lays the mesh out flat by itself. It
+/// takes the place of `LightProbes` and of the sky's light on this entity; what moves is still lit by those.
+/// The sun and the lamps shine on it live, as on anything. Bake again after moving or reshaping it, or
+/// changing what is round it. Not for a mesh that bends, a `Scatter`, or one with colours at its vertices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct LightMap {
+    /// Texels to a metre. 8 shows the dark under a table; 2 or less does for the walls of a hall. Fewer are
+    /// used where the picture would grow past 2048 across.
+    pub texels: f32,
+    /// The baked light, a project path. `light.bake` writes it and fills this in.
+    pub asset: String,
+    /// Scales the light (1 = as baked). Each change lays the picture out anew: not one to animate.
+    pub intensity: f32,
+}
+
+impl Default for LightMap {
+    fn default() -> Self {
+        LightMap { texels: 8.0, asset: String::new(), intensity: 1.0 }
+    }
+}
+component!(LightMap, "LightMap");
+
+/// An opening that lets the sky's light into a room: a window or a doorway, lying in the entity's x and y.
+///
+/// Only the bakes look at it (`light.bake`, `reflection.bake`). Few of a room's rays find a small window, and the
+/// light they bring is blotched; with one of these in each, every place they come to asks the window itself
+/// how much sky it sees. It brings no light of its own, and one that is walled up brings none at all.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct LightPortal {
+    /// The opening's width and height in metres (scaled with the entity). No larger than the hole in the wall.
+    pub size: [f32; 2],
+}
+
+impl Default for LightPortal {
+    fn default() -> Self {
+        LightPortal { size: [1.0, 1.0] }
+    }
+}
+component!(LightPortal, "LightPortal");
+
 /// A room as its polished surfaces mirror it: a marble floor shows the walls and lamps around it,
 /// where without this it mirrors the open sky, indoors as out.
 ///
@@ -1670,11 +1755,54 @@ pub struct RayTracing {
     pub ao_radius: f32,
     /// Rays per pixel for ambient occlusion, 1..=16.
     pub ao_rays: u32,
+    /// Traced reflections, 0 (off) to 1: how much of what stands around them polished surfaces mirror, in the
+    /// picture or not. With `screen_reflections` too, a ray first looks for what the picture shows (figures that
+    /// move among it) and is traced only where that says nothing: past the picture's edges, behind things, on their
+    /// far sides; how strong they are is then that setting's to say. Where it meets nothing at all the baked room ([`ReflectionProbe`]) or the sky stays. What it meets
+    /// is lit by the sun, the lamps and the light around it, with pictures 64 pixels wide and no bumps. Figures,
+    /// cut-outs, glass and what sways are met by no ray. One ray a pixel, by the surface's roughness up to 0.9, whose
+    /// grain on rough surfaces `temporal` smooths away. `resolution` doesn't change it.
+    pub reflections: f32,
+    /// Light that things throw on each other as the game runs, 0 (off) to 1: a red wall reddens the floor by it, a
+    /// room is lit by the patch of sun on its floor, and what glows lights what is round it. Rays gather it, so it
+    /// needs no boxes, no baking and no lamps of its own, and dims corners and the foot of a wall by itself (`ao` is
+    /// left out with it). One bounce, and as many as there are with [`Environment::live_light`] or baked light,
+    /// which light what the rays meet. It is spread over the frames before: light that changes takes a few tenths of
+    /// a second to come through. Figures, cut-outs, glass and what sways throw none back.
+    pub bounce: f32,
+    /// Trace the shadows of lamps: every one of them that casts any (up to the 1024 a frame can hold, where shadow
+    /// maps serve 24), soft for a glowing rectangle, each pixel asking after one lamp a frame, the likelier the more
+    /// light it gives there. Figures go on casting by the maps.
+    pub lamps: bool,
     /// The share of the screen's resolution light is traced at, 0.25..=1. At the default 0.5
     /// it is traced for every second pixel each way and smoothed: a quarter of the rays, which
     /// is what keeps it fast on a phone, with soft edges that come out clean. At 1 every pixel
     /// is traced: the sharpest contact edges, at up to four times the cost.
     pub resolution: f32,
+    /// Finds `shadows` and `ao` by distance fields instead of rays: `never` (default), `without_rays` on devices whose
+    /// cards trace none, which otherwise have neither, or `always`, to look the same everywhere. For each mesh it is
+    /// worked out how far its surface is from every point of a grid over it, 40 cells along its longest side, in the
+    /// background; until that is done, and for what has no such grid (figures, cut-outs, glass, what sways, terrain,
+    /// generated geometry, meshes over some 20 metres that aren't boxes), the shadow maps serve. What is thinner than a
+    /// cell casts a little wide. Four `shadow_rays` give as smooth an edge as sixteen traced ones.
+    #[serde(skip_serializing_if = "FieldUse::is_never")]
+    pub fields: FieldUse,
+}
+
+/// When distance fields find what blocks the light ([`RayTracing::fields`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldUse {
+    #[default]
+    Never,
+    WithoutRays,
+    Always,
+}
+
+impl FieldUse {
+    fn is_never(&self) -> bool {
+        *self == FieldUse::Never
+    }
 }
 
 impl Default for RayTracing {
@@ -1686,7 +1814,11 @@ impl Default for RayTracing {
             ao: 0.0,
             ao_radius: 1.0,
             ao_rays: 4,
+            reflections: 0.0,
+            bounce: 0.0,
+            lamps: false,
             resolution: 0.5,
+            fields: FieldUse::Never,
         }
     }
 }
@@ -1698,7 +1830,7 @@ impl RayTracing {
 
     /// Whether anything is traced with these settings.
     pub fn active(&self) -> bool {
-        self.shadows || self.ao > 0.0
+        self.shadows || self.ao > 0.0 || self.reflections > 0.0 || self.bounce > 0.0 || self.lamps
     }
 }
 
@@ -1792,13 +1924,17 @@ impl Default for Environment {
             passthrough: false,
             ray_tracing: RayTracing::default(),
             render_scale: 1.0,
+            sharp_scale: None,
             frame_ms: 0.0,
             soft_shadows: true,
             lamp_shadows: 4,
             edge_samples: 4,
             still_frames: true,
             hide_covered: false,
+            fine_models: false,
+            sharp_shadows: false,
             texture_memory_mb: 0.0,
+            model_memory_mb: 0.0,
             lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
             fine_edges: false,

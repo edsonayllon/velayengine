@@ -588,6 +588,11 @@ pub fn info(a: &Asset) -> Value {
     if !a.morph_targets.is_empty() {
         v["morph_targets"] = json!(a.morph_targets);
     }
+    for k in ["strands", "chains"] {
+        if let Some(x) = a.extras.get(k) {
+            v[k] = x.clone();
+        }
+    }
     let mut warnings = warnings;
     if let Some(w) = a.extras.get("warnings").and_then(Value::as_array) {
         warnings.extend(w.iter().filter_map(Value::as_str).map(str::to_string));

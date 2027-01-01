@@ -11,7 +11,7 @@ struct Light {
     color_intensity: vec4f, // rgb color, w intensity
     dir_cos: vec4f,         // xyz direction the spot points, w cos(cone half-angle)
     // x: 1 point, 2 spot, 3 rectangle; y its first shadow map + 1 (0 = casts none; a point light has six, for
-    // +X -X +Y -Y +Z -Z); z the width of a shadow texel a metre from the light
+    // +X -X +Y -Y +Z -Z); z the width of a shadow texel a metre from the light; w 1 if rays may find it hidden
     kind: vec4f,
     right: vec4f, // xyz the light's own right, w half a rectangle's width
     // x half a rectangle's height, y what is added to the squared distance, z its profile's layer
@@ -65,7 +65,8 @@ struct Frame {
     counts: vec4u,         // x light count, y shadow map size, z shadow rays, w occlusion rays
     lens: vec4f,           // x view depth past which the lens blurs a point wide enough that it
                            // is shaded the cheap way (`soft_far`); 0 = shade everything fully;
-                           // y 1 / the side of a cell of `crowd_lamps`
+                           // y 1 / the side of a cell of `crowd_lamps`; z how much of the light all round
+                           // rays gathered, w 1 if they ask for the lamps' shadows too (cast.rs)
     lights: array<Light, MAX_LIGHTS>,
     figures: array<Figure, MAX_FIGURES>,
     probe_min: vec4f,  // xyz the first light probe's place, w how strong they are (0 = none)
@@ -97,6 +98,14 @@ struct Frame {
     // Water: where its middle is and how deep it goes (0 = to the bottom), its x axis on the ground and
     // half its size
     pools: array<vec4f, 8>,
+    // The sun's shadow in squares (pages.rs): from the world to metres on its plane and depth in the maps; x how
+    // many metres a pixel covers a metre off, y at any distance in a view without perspective, z levels coarser than
+    // that asks for, w how far from the eye it goes
+    pages_vp: mat4x4f,
+    pages: vec4f,
+    // Large pictures: one pixel of every x each way asks for what it reads (0: none), from yz on; w how many levels
+    // coarser than its size it reads
+    mosaic: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -167,6 +176,9 @@ struct VsOut {
     // <if tinted>
     @location(5) color: vec3f,
     // </if tinted>
+    // <if light_map>
+    @location(6) light_at: vec2f, // on the picture of the light baked onto it (lightmap.rs)
+    // </if light_map>
 }
 
 fn vs_out(idx: u32, wp: vec3f, n: vec3f, v: VsIn, t: vec4f) -> VsOut {
@@ -180,6 +192,9 @@ fn vs_out(idx: u32, wp: vec3f, n: vec3f, v: VsIn, t: vec4f) -> VsOut {
     // <if tinted>
     o.color = v.color.rgb * v.color.rgb;
     // </if tinted>
+    // <if light_map>
+    o.light_at = vec2f(dot(v.color.xy, vec2f(65280.0, 255.0)), dot(v.color.zw, vec2f(65280.0, 255.0))) / 65535.0;
+    // </if light_map>
     return o;
 }
 
@@ -188,7 +203,7 @@ fn vs_main(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid
     let idx = draw_indices[ii];
     let inst = instances[idx];
     if (inst.params.z < 0.0) {
-        let m = apply_morphs(u32(-inst.params.z), vid, v.pos, v.normal);
+        let m = apply_morphs(inst, u32(-inst.params.z), vid, v.pos, v.normal);
         return vs_out(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v, model_tangent(inst, v.tangent));
     }
     return vs_out(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v, model_tangent(inst, v.tangent));
@@ -204,7 +219,7 @@ fn vs_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(ver
     if (inst.params.z < 0.0) {
         let h = u32(-inst.params.z);
         base = u32(joints[h][0].x);
-        let m = apply_morphs(h, vid, pos, normal);
+        let m = apply_morphs(inst, h, vid, pos, normal);
         pos = m.pos;
         normal = m.normal;
     }
@@ -233,7 +248,7 @@ fn cloud_sun(p: vec3f) -> f32 {
 // The light of the sky `c` once clouds have closed it: grey, with the sun's in it, and lightning's.
 fn clouded(c: vec3f) -> vec3f {
     let luma = vec3f(0.2126, 0.7152, 0.0722);
-    let grey = dot(c, luma) * 0.85 + dot(frame.sun_color.rgb, luma) * max(-frame.sun_dir.y, 0.0) * frame.sun_dir.w * 0.08;
+    let grey = dot(c, luma) * 0.85 + dot(frame.sun_color.rgb, luma) * max(-frame.sun_dir.y, 0.0) * frame.sun_dir.w * 0.15;
     return mix(c, vec3f(0.96, 0.99, 1.04) * grey * (1.0 - 0.35 * frame.weather.z), frame.cloud_shade.z)
         + LIGHTNING * frame.cloud_shade.w;
 }
@@ -652,6 +667,70 @@ fn into_relief(uv: vec2f, way: vec2f, dx: vec2f, dy: vec2f, steep: f32) -> vec2f
     let past = depth - under;
     return way * (depth - step * past / max(past + before, 1e-4));
 }
+
+// <if mosaic>
+// Pictures too large to hold whole (mosaic.rs): a texel for every square of every level of them, which says where it is
+// held + 1 (0: it isn't); those held; and a bit for each that is asked for.
+@group(0) @binding(28) var mosaic_book: texture_2d<u32>;
+@group(0) @binding(29) var mosaic_tiles: texture_2d_array<f32>;
+@group(0) @binding(30) var<storage, read_write> mosaic_asked: array<atomic<u32>>;
+const MOSAIC_BOOK: u32 = 1024u;
+const MOSAIC_INNER: f32 = 128.0;
+const MOSAIC_EDGE: f32 = 4.0;
+const MOSAIC_WIDE: u32 = 136u;
+const MOSAIC_ACROSS: u32 = 15u;
+const MOSAIC_LAYER: f32 = 2048.0;
+
+// A level of the picture `large` (`Mosaics::place`) at `at`, the mean of so many `taps` along `long`, or the next
+// coarser that is held, down to its overview.
+fn mosaic_level(large: mat4x4f, first: i32, at: vec2f, long: vec2f, taps: i32, overview: vec4f, asks: bool) -> vec4f {
+    let levels = i32(large[0].z);
+    for (var level = first; level < levels; level++) {
+        let size = max(floor(large[0].xy * exp2(-f32(level))), vec2f(1.0));
+        let here = fract(at) * size;
+        let square = min(floor(here / MOSAIC_INNER), ceil(size / MOSAIC_INNER) - 1.0);
+        let base = large[1 + level / 4][level % 4];
+        let entry = u32(base + square.x + square.y * ceil(size.x / MOSAIC_INNER));
+        if (asks && level == first) {
+            atomicOr(&mosaic_asked[entry / 32u], 1u << (entry % 32u));
+        }
+        let held = textureLoad(mosaic_book, vec2u(entry % MOSAIC_BOOK, entry / MOSAIC_BOOK), 0).r;
+        if (held > 0u) {
+            let slot = held - 1u;
+            let corner = vec2f(vec2u(slot % MOSAIC_ACROSS, slot / MOSAIC_ACROSS % MOSAIC_ACROSS) * MOSAIC_WIDE);
+            let uv = (corner + MOSAIC_EDGE + here - square * MOSAIC_INNER) / MOSAIC_LAYER;
+            let layer = slot / (MOSAIC_ACROSS * MOSAIC_ACROSS);
+            // (Read along the way the pixel is long: these have no smaller levels for the sampler to do it by.)
+            let way = long * size / MOSAIC_LAYER;
+            var sum = vec4f(0.0);
+            for (var k = 0; k < taps; k++) {
+                sum += textureSampleLevel(mosaic_tiles, base_sampler, uv + way * ((f32(k) + 0.5) / f32(taps) - 0.5), layer, 0.0);
+            }
+            return sum / f32(taps);
+        }
+    }
+    return overview;
+}
+
+fn mosaic_read(large: mat4x4f, at: Laid, overview: vec4f, pixel: vec2i) -> vec4f {
+    let across = length(at.dx * large[0].xy);
+    let along = length(at.dy * large[0].xy);
+    // (A square has four texels of its neighbours', so no more than that on each side is read at once.)
+    let most = max(across, along);
+    let wide = max(min(across, along), most / 4.0);
+    let long = select(at.dy, at.dx, across > along);
+    let taps = clamp(i32(ceil(most / max(wide, 1.0) - 0.1)), 1, 4);
+    let fine = max(log2(max(wide, 1e-6)) + frame.mosaic.w, 0.0);
+    if (fine >= large[0].z) {
+        return overview;
+    }
+    let step = i32(frame.mosaic.x);
+    let asks = step > 0 && all(pixel % vec2i(max(step, 1)) == vec2i(frame.mosaic.yz));
+    let level = i32(fine);
+    let near = mosaic_level(large, level, at.uv, long, taps, overview, asks);
+    return mix(near, mosaic_level(large, level + 1, at.uv, long, taps, overview, asks), fract(fine));
+}
+// </if mosaic>
 // </if surface>
 
 fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
@@ -1102,10 +1181,119 @@ fn wide_shadow(uv: vec2f, z: f32, layer: u32, n: vec3f, world_pos: vec3f) -> f32
     return sum / 32.0;
 }
 
+// <if pages>
+// Where each square of the sun's shadow is among the maps (pages.rs writes it: 1 in the highest bit, what its
+// place is beyond the book's 64 each way, its number), and the maps.
+@group(0) @binding(26) var page_book: texture_2d<u32>;
+@group(0) @binding(27) var page_maps: texture_depth_2d_array;
+const PAGE_LEVELS: i32 = 12;
+const PAGE_SIDE: i32 = 64;
+const PAGE_WIDE: f32 = 128.0;
+const PAGE_EDGE: f32 = 4.0;
+const PAGE_INNER: f32 = 120.0;
+const PAGE_ACROSS: u32 = 4u;
+const PAGE_FINEST: f32 = 0.0025;
+
+// Where the point `g` (in texels of its level) lies in the maps: xy in texels, z the layer; less than 0 if its
+// square isn't drawn.
+fn page_at(g: vec2f, level: i32) -> vec3f {
+    let page = vec2i(floor(g / PAGE_INNER));
+    let here = page & vec2i(PAGE_SIDE - 1);
+    let word = textureLoad(page_book, vec2i(here.x, here.y + level * PAGE_SIDE), 0).r;
+    let far = vec2u((page >> vec2u(6u)) & vec2i(511));
+    if ((word & 0x8ffffc00u) != (0x80000000u | (far.x << 19u) | (far.y << 10u))) {
+        return vec3f(-1.0);
+    }
+    let slot = word & 1023u;
+    let corner = vec2f(vec2u(slot % PAGE_ACROSS, slot / PAGE_ACROSS % PAGE_ACROSS)) * PAGE_WIDE + PAGE_EDGE;
+    return vec3f(corner + g - vec2f(page) * PAGE_INNER, f32(slot / (PAGE_ACROSS * PAGE_ACROSS)));
+}
+
+fn page_tap(at: vec2f, layer: u32, z: f32) -> f32 {
+    return textureSampleCompareLevel(page_maps, shadow_sampler, at / (PAGE_WIDE * f32(PAGE_ACROSS)), layer, z);
+}
+
+// The sun's shadow from the squares, or -1 where none is drawn.
+fn page_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
+    let off = dot(world_pos - frame.camera_pos.xyz, frame.camera_fwd.xyz);
+    if (frame.sun_color.w < 0.5 || off > frame.pages.w) {
+        return -1.0;
+    }
+    // The level whose texels are as large as a pixel is here.
+    var fine = log2(max(off * frame.pages.x + frame.pages.y, 1e-6) / PAGE_FINEST) + 0.5 + frame.pages.z;
+    let wide = frame.mist.z > 0.0 && frame.viewport.w <= 0.5;
+    if (wide) {
+        fine = max(fine, ceil(log2(frame.mist.z * 25.0 / (60.0 * PAGE_FINEST))));
+    }
+    for (var level = clamp(i32(floor(fine)), 0, PAGE_LEVELS - 1); level < PAGE_LEVELS; level++) {
+        let texel = PAGE_FINEST * exp2(f32(level));
+        // (As in `sample_cascade`.)
+        let p = (frame.pages_vp * vec4f(world_pos + n * texel * (1.5 + 2.0 * (1.0 - nl)), 1.0)).xyz;
+        let at = page_at(p.xy / texel, level);
+        if (at.z < 0.0) {
+            continue;
+        }
+        if (wide) {
+            return page_soft(p, level, texel, n, world_pos);
+        }
+        // (A tent three texels wide, which are about as many pixels.)
+        let layer = u32(at.z);
+        return 0.25 * (page_tap(at.xy + vec2f(-0.5, -0.5), layer, p.z) + page_tap(at.xy + vec2f(0.5, -0.5), layer, p.z)
+            + page_tap(at.xy + vec2f(-0.5, 0.5), layer, p.z) + page_tap(at.xy + vec2f(0.5, 0.5), layer, p.z));
+    }
+    return -1.0;
+}
+
+// That of a sun with a width, as `wide_shadow` has it, each tap in whichever square it falls in.
+fn page_soft(p: vec3f, level: i32, texel: f32, n: vec3f, world_pos: vec3f) -> f32 {
+    let m = frame.pages_vp;
+    let into = vec3f(m[0].z, m[1].z, m[2].z);
+    let to_z = length(into);
+    let ln = vec3f(dot(n, vec3f(m[0].x, m[1].x, m[2].x)), dot(n, vec3f(m[0].y, m[1].y, m[2].y)), dot(n, into) / to_z);
+    let lean = -ln.xy / min(ln.z, -0.2) * to_z;
+    let reach = clamp(frame.mist.z * 25.0, texel * 2.0, texel * 60.0);
+    let turn = 6.2831853 * fract(52.9829189 * fract(dot(world_pos.xz + world_pos.yy, vec2f(67.11056, 5.83715))));
+    var gap = 0.0;
+    var count = 0.0;
+    for (var i = 0; i < 16; i++) {
+        let a = f32(i) * 2.3999632 + turn;
+        let o = f32(i) / 15.0 * reach * vec2f(cos(a), sin(a));
+        let at = page_at((p.xy + o) / texel, level);
+        if (at.z < 0.0) {
+            continue;
+        }
+        let past = p.z + dot(o, lean) - textureLoad(page_maps, vec2i(at.xy), u32(at.z), 0);
+        if (past > texel * to_z) {
+            gap += past;
+            count += 1.0;
+        }
+    }
+    let soft = clamp(frame.mist.z * gap / (max(count, 1.0) * to_z), texel, reach);
+    var sum = 0.0;
+    var taps = 0.0;
+    for (var i = 0; i < 24; i++) {
+        let a = f32(i) * 2.3999632 + turn;
+        let o = sqrt((f32(i) + 0.5) / 24.0) * soft * vec2f(cos(a), sin(a));
+        let at = page_at((p.xy + o) / texel, level);
+        if (at.z >= 0.0) {
+            sum += page_tap(at.xy, u32(at.z), p.z + dot(o, lean));
+            taps += 1.0;
+        }
+    }
+    return sum / max(taps, 1.0);
+}
+// </if pages>
+
 // The sun's shadow at a point: the shadow maps times the traced share (`traced`: `rt_light().x`,
 // 1 where the frame doesn't trace). When shadows are traced the maps hold only what rays can't
 // hit: skinned, morphing and cut-out casters.
 fn sun_shadow(world_pos: vec3f, n: vec3f, nl: f32, traced: f32) -> f32 {
+    // <if pages>
+    let paged = page_shadow(world_pos, n, nl);
+    if (paged >= 0.0) {
+        return paged * traced;
+    }
+    // </if pages>
     if (soft_far(world_pos)) {
         return far_shadow(world_pos, n, nl) * traced;
     }
@@ -1492,6 +1680,12 @@ fn fs_main(i: VsOut) -> Gathered {
         laid.uv += shift / tiles;
     }
     tex = laid_read(base_tex, laid);
+    // <if mosaic>
+    let mosaic_at = u32(s2[3].w);
+    if (mosaic_at > 0u && laid.how == 0u) {
+        tex = mosaic_read(joints[mosaic_at], laid, tex, vec2i(i.clip.xy));
+    }
+    // </if mosaic>
     // </if surface>
     // <if maps>
     // <if surface>
@@ -2019,6 +2213,10 @@ fn fs_main(i: VsOut) -> Gathered {
         amb *= own_share;
     }
     // </if figures>
+    // <if cast>
+    let cast_here = rt_cast(i.world_pos, n, i.clip.xy);
+    let before_lamps = color;
+    // </if cast>
     // <if lights>
     // The point and spot lights whose range reaches this instance (`Instance::veins_shape.z`).
     var reached = u32(inst.veins_shape.z);
@@ -2048,6 +2246,9 @@ fn fs_main(i: VsOut) -> Gathered {
         color += point_light(crowd_lamps[k], i.world_pos, n, v, base, metallic, rough);
     }
     // </if crowd>
+    // <if lamp_rays>
+    color = before_lamps + (color - before_lamps) * cast_here.lamps;
+    // </if lamp_rays>
 
     // Ambient: diffuse from the sky hemisphere, specular from the sky in the reflected direction.
     let nv = max(dot(n, v), 1e-4);
@@ -2096,8 +2297,15 @@ fn fs_main(i: VsOut) -> Gathered {
     // Traced occlusion does the same for what stands near the surface.
     var diffuse_amb = hemi * amb;
     var spec_amb = spec_env * amb;
-    // <if probes>
+    // <if baked>
+    // <if light_map>
+    var baked = vec4f(textureSampleLevel(height_tex, base_sampler, i.light_at, 0.0).rgb, 1.0);
+    let live = false;
+    // </if light_map>
+    // <unless light_map>
     var baked = probe_light(i.world_pos, n);
+    let live = frame.probe_size.w < 0.0;
+    // </unless light_map>
     // <if weather>
     // (Baked under a clear sky: as much less, or more, as the sky's own light has become.
     // Lightning comes in by as much as the sky does, and not where lamps outshine it. Live light knows of
@@ -2107,7 +2315,7 @@ fn fs_main(i: VsOut) -> Gathered {
     let flash = LIGHTNING * frame.cloud_shade.w;
     var let_in = dot(baked.rgb, bright) / was;
     let_in = min(let_in, 1.0) * smoothstep(3.0, 1.5, let_in);
-    if (frame.probe_size.w >= 0.0) {
+    if (!live) {
         baked = vec4f(baked.rgb * max(dot(hemi - flash, bright), 0.0) / was + flash * let_in, baked.w);
     }
     // </if weather>
@@ -2118,7 +2326,16 @@ fn fs_main(i: VsOut) -> Gathered {
         let seen = clamp(dot(baked.rgb, luma) / max(dot(hemi, luma) * frame.sky_zenith.w, 1e-4), 0.0, 1.0);
         spec_amb *= mix(1.0, seen, baked.w);
     }
-    // </if probes>
+    // </if baked>
+    // <if bounce>
+    if (cast_here.bounce.w > 0.0) {
+        diffuse_amb = mix(diffuse_amb, cast_here.bounce.rgb * own_share, cast_here.bounce.w);
+        // (What is mirrored goes by it as it does by baked light.)
+        let bright = vec3f(0.2126, 0.7152, 0.0722);
+        let open = clamp(dot(cast_here.bounce.rgb, bright) / max(dot(hemi, bright) * frame.sky_zenith.w, 1e-4), 0.0, 1.0);
+        spec_amb = mix(spec_amb, spec_env * amb * open, cast_here.bounce.w);
+    }
+    // </if bounce>
     // <if mirrors>
     let room = room_light(i.world_pos, r, rough);
     spec_amb = room.rgb * own_share + spec_amb * room.w;

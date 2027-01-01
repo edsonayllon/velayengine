@@ -43,7 +43,7 @@ fn vs_id(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid: 
     let inst = instances[idx];
     var pos = v.pos;
     if (inst.params.z < 0.0) {
-        pos = apply_morphs(u32(-inst.params.z), vid, v.pos, v.normal).pos;
+        pos = apply_morphs(inst, u32(-inst.params.z), vid, v.pos, v.normal).pos;
     }
     return id_out(idx, model_point(inst, pos), v.uv);
 }
@@ -57,7 +57,7 @@ fn vs_id_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(
     if (inst.params.z < 0.0) {
         let h = u32(-inst.params.z);
         base = u32(joints[h][0].x);
-        pos = apply_morphs(h, vid, pos, v.normal).pos;
+        pos = apply_morphs(inst, h, vid, pos, v.normal).pos;
     }
     let p = (skin_matrix(s, base) * vec4f(pos, 1.0)).xyz;
     return id_out(idx, model_point(inst, p), v.uv);

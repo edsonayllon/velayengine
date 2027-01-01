@@ -543,7 +543,7 @@ struct Sum {
 }
 
 /// Does `work` for each row of `rows`, several at a time.
-fn by_rows<T: Send>(rows: &mut [T], width: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn by_rows<T: Send>(rows: &mut [T], width: usize, work: impl Fn(usize, &mut [T]) + Sync) {
     #[cfg(target_arch = "wasm32")]
     for (y, row) in rows.chunks_mut(width).enumerate() {
         work(y, row);
@@ -924,7 +924,7 @@ mod tests {
         let shut =
             floor(night(), json!([{"op": "spawn", "components": {"Weather": {"now": {"clouds": 1.0}, "wet": 0.5}}}]));
         let t = quick(&shut, &down(), (9, 9));
-        assert!(at(&t, 4, 4).x < clear.x * 0.35, "{} {clear}", at(&t, 4, 4));
+        assert!(at(&t, 4, 4).x < clear.x * 0.5, "{} {clear}", at(&t, 4, 4));
         assert_eq!(t.simplified.len(), 1);
         let fog = json!([{"op": "spawn", "components": {"Weather": {"now": {"fog": 1.0}}}}]);
         let foggy = at(&quick(&floor(night(), fog), &down(), (9, 9)), 4, 4);

@@ -22,9 +22,11 @@ pub mod flow;
 pub mod fog;
 pub mod game;
 pub mod hand;
+pub mod heights;
 pub mod history;
 pub mod kept;
 pub mod land;
+pub mod layout;
 pub mod mesh;
 pub mod noise;
 pub mod oplog;
@@ -38,6 +40,7 @@ pub mod spline;
 pub mod storage;
 pub mod surface;
 pub mod time;
+pub mod trim;
 pub mod water;
 pub mod weather;
 pub mod world;
@@ -56,11 +59,12 @@ pub use film::{AutoExposure, Cine, Film, ToneCurve, UNIT_NITS, exposure_from_ev1
 pub use flow::{Liquid, LiquidState, Pour, Smoke, SmokeSource, SmokeState};
 pub use fog::{FogShape, FogVolume, LitFog};
 pub use game::{
-    AssetRoot, Game, HeadPose, HostRequest, HostState, Input, Pointer, PointerKind, PointerPhase, PointerQueue,
+    AssetRoot, Coming, Game, HeadPose, HostRequest, HostState, Input, Pointer, PointerKind, PointerPhase, PointerQueue,
     PointerRay, Scenario, XrHand, XrJoint, XrPose, input_runs, is_web_url,
 };
 pub use history::{CodeSnapshot, Step};
 pub use land::{Ground, Hills, Paint, Stroke, StrokeTool, Terrain, ground, terrain_named};
+pub use layout::{FromLayout, Layout, LayoutStep};
 pub use oplog::{Branch, MergeConflict, MergeReport, OpLog};
 pub use ops::{Op, OpError, OpOutcome};
 pub use raise::Displace;
@@ -71,6 +75,7 @@ pub use sky::{Air, Atmosphere, Daylight, Hdri, TimeOfDay};
 pub use spline::{Line, MiddleLine, Road, RoadLines, Spline, place_of, road};
 pub use surface::{Cover, Eye, Glass, Relief, Surface, Wear};
 pub use time::Time;
+pub use trim::Trim;
 pub use water::{WaterBody, Waves};
 pub use weather::{Conditions, Weather};
 pub use world::{World, WorldSnapshot, stderr_line};

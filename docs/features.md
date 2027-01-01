@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 181 |
-| Partly | Some of it works; the note says what doesn't | 26 |
+| **New** | Just added | 220 |
+| Partly | Some of it works; the note says what doesn't | 10 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 22 |
+| Not yet | Not built | 5 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -22,15 +22,15 @@ model files with colours at their vertices, which show them now, as the format s
 | Global Illumination (GI) | **New** | `Environment.live_light` as the game runs, `LightProbes` baked; close up `near_light` |
 | Real-time GI | **New** | `Environment.live_light {reach, spacing}`: sun, lamps, sky and glowing surfaces, whatever moves |
 | Baked GI | Yes | `LightProbes`, then `light.bake` |
-| Lightmaps | Not yet | Probes light still and moving things alike, more coarsely than a lightmap would |
+| Lightmaps | **New** | `LightMap` on a still shape or model, then `light.bake`, which lays the mesh out flat by itself; bounce and sky light, while the sun and lamps stay live |
 | Light Probes | Yes | `LightProbes` |
 | Irradiance Volumes | Yes | `LightProbes {size, spacing}` is one |
 | DDGI (Dynamic Diffuse Global Illumination) | **New** | `live_light` keeps such a grid of probes about the camera, a quarter of their rays traced each frame, through blocks and not with ray tracing hardware |
-| Radiance Cache | Not yet |  |
-| Surfel GI | Not yet |  |
+| Radiance Cache | Partly | `ray_tracing.bounce` reads what the last frame gathered where the picture saw the place, and `live_light`'s probes elsewhere; no cache of its own over the world |
+| Surfel GI | Not yet | `ray_tracing.bounce` does its job from the picture's own points |
 | Voxel GI (VXGI) | **New** | `live_light` draws the scene into blocks and lights them; rays walk them one by one, no cones |
 | Screen-Space GI (SSGI) | **New** | `Environment.near_light {bounce}`: one bounce, from what the picture shows |
-| Lumen-style Hybrid GI | Partly | `live_light` for the room, `near_light` for what is close up, `screen_reflections`; no light on rough reflections from off the screen |
+| Lumen-style Hybrid GI | **New** | `ray_tracing {bounce, reflections}` with `live_light` for what the rays meet and `screen_reflections`; on a GPU without ray queries the last two and `near_light` |
 | Multi-Bounce Indirect Light | Yes | `light.bake`; `live_light` adds a bounce each time round |
 | Color Bleeding | Yes | `light.bake` |
 | Sky Light | Yes | The sky lights everything on its own |
@@ -45,19 +45,19 @@ model files with colours at their vertices, which show them now, as the format s
 | LTC Area Lights | **New** | How `rect` lights are shaded, with soft shadows |
 | IES Light Profiles | **New** | `Light.profile` |
 | Light Functions / Gobos / Cookies | **New** | `Light.cookie` |
-| Emissive Lighting | **New** | Emissive surfaces glow, bloom, and with `near_light` light what is beside them on the screen |
+| Emissive Lighting | **New** | Emissive surfaces glow, bloom, and light what is round them: with `ray_tracing.bounce` wherever they stand, with `near_light` on the screen |
 | Practical Lights | By hand | A lamp model with a `Light` in it, in lumens and kelvin |
 | Motivated Lighting | By hand | Place lights where the scene has a source |
 | Three-Point Lighting | By hand | Three `rect` lights, or `FigureLight` on a character |
 | Rim Light | Yes | `FigureLight {rim}` |
 | Bounce Card / Fill Light | **New** | A large, dim `rect` light |
-| Light Portals | Not yet |  |
+| Light Portals | **New** | `LightPortal` in a window or a doorway, for `light.bake` |
 | Clustered Forward / Deferred Lighting | **New** | Up to 1024 lamps, found by cells of space; the 24 that matter most may cast shadows |
 | Tiled Lighting | **New** | The same cells, of the world rather than of the picture |
-| Many-Light Sampling | Partly | `view.trace` asks a few of many lamps, by how much each would give; a running game lights by all that reach a thing |
-| ReSTIR | Not yet |  |
-| MegaLights-style Stochastic Lighting | Not yet |  |
-| Light Leaking Prevention | Partly | Probes inside walls are left out, and `live_light` reads none it cannot see; walls far thinner than `spacing` / 8 may still let a trace by |
+| Many-Light Sampling | **New** | `ray_tracing.lamps`: each pixel asks after one lamp a frame, the likelier the more light it gives there; `view.trace` asks a few |
+| ReSTIR | Partly | `ray_tracing.lamps`: each pixel first tries the lamps its neighbours saw in the last frame, weighed so that the light comes out the same on average. No reservoirs are kept, and light that bounces is not reused this way |
+| MegaLights-style Stochastic Lighting | **New** | `ray_tracing.lamps`: shadows of every lamp, soft for a `rect` |
+| Light Leaking Prevention | **New** | `ray_tracing.bounce` goes through no wall; probes inside walls are left out, and `live_light` reads none it cannot see (walls far thinner than `spacing` / 8 may still let it by) |
 | Physically Based Light Units (Lux, Lumens, Candela) | **New** | `Light.unit` |
 | Kelvin Color Temperature | **New** | `Light.kelvin` |
 | Time-of-Day Lighting | **New** | `TimeOfDay` |
@@ -69,12 +69,12 @@ model files with colours at their vertices, which show them now, as the format s
 | Shadow Maps | Yes |  |
 | Cascaded Shadow Maps (CSM) | Yes |  |
 | Cascade Blending | Yes |  |
-| Virtual Shadow Maps | Not yet |  |
+| Virtual Shadow Maps | **New** | `Environment.sharp_shadows`: the sun's shadow in squares as fine as the picture, drawn only where it shows something and again only when something there moves. For a sun that holds still; lamps keep their own maps |
 | PCF Soft Shadows | Yes |  |
 | PCSS (Percentage-Closer Soft Shadows) | **New** | For the sun with `Light.width_deg`, and for `rect` lights |
 | Contact Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
 | Screen-Space Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
-| Distance Field Shadows | Not yet |  |
+| Distance Field Shadows | **New** | `ray_tracing {shadows, fields}`: soft sun shadows on a GPU without ray queries (`without_rays`), or everywhere (`always`); figures, cut-outs, what sways and terrain stay in the shadow maps |
 | Capsule Shadows | **New** | `Environment.figure_shade {strength, reach}`: of the light from all round, by each bone of a skinned mesh |
 | Ray-Traced Shadows | Yes | The sun's, on GPUs with ray queries |
 | Cloud Shadows | **New** | `Weather`, or a drifting `cookie` on the sun |
@@ -84,7 +84,7 @@ model files with colours at their vertices, which show them now, as the format s
 | HBAO+ | **New** | `near_light` does the same by horizons |
 | GTAO | **New** | `Environment.near_light {occlusion, radius}`, darkening only the light from all round |
 | Ray-Traced AO (RTAO) | Yes |  |
-| Distance Field AO | Not yet |  |
+| Distance Field AO | **New** | `ray_tracing {ao, fields}`, by the same distances |
 | Baked AO | Yes | The forge bakes it into a model's maps |
 | Specular Occlusion | **New** | `surface.micro_shadow`: by the occlusion map, the roughness and the angle; in a `ReflectionProbe` room the open sky no longer shows at all |
 | Micro-Shadowing | **New** | `surface.micro_shadow`, by the occlusion map |
@@ -100,8 +100,8 @@ model files with colours at their vertices, which show them now, as the format s
 | Reflection Captures | **New** | The same: `reflection.bake` looks around from the probe |
 | Box-Projected / Parallax-Corrected Cubemaps | **New** | Every `ReflectionProbe`, by its `size` |
 | Planar Reflections | Yes | `Reflection` |
-| Ray-Traced Reflections | Partly | In `view.trace` stills; a running game has `screen_reflections` and baked rooms |
-| Hybrid Reflections (SSR + RT Fallback) | Partly | Screen reflections fall back to the baked room, then the sky; no traced ones |
+| Ray-Traced Reflections | **New** | `ray_tracing.reflections`, and in `view.trace` stills |
+| Hybrid Reflections (SSR + RT Fallback) | **New** | `screen_reflections` and `ray_tracing.reflections` together: the screen, then a ray, then the baked room, then the sky |
 | Stochastic SSR | **New** | `Environment.scattered_reflections`, with `screen_reflections`; `temporal` takes the last grain out |
 | Glossy Reflections | **New** | Of the sky, `rect` lights, baked rooms and what is on the screen |
 | Fresnel | Yes |  |
@@ -116,17 +116,17 @@ model files with colours at their vertices, which show them now, as the format s
 | Ray Queries / Inline Ray Tracing | Yes |  |
 | BVH (Bounding Volume Hierarchy) | Yes | Built by the driver |
 | TLAS / BLAS | Yes |  |
-| RT Global Illumination (RTGI) | Partly | In `view.trace` stills; a running game has `live_light`, which goes through blocks |
-| RT Reflections | Partly | In `view.trace` stills; a running game has `screen_reflections` and baked rooms |
+| RT Global Illumination (RTGI) | **New** | `ray_tracing.bounce`, and in `view.trace` stills |
+| RT Reflections | **New** | `ray_tracing.reflections`. Figures, glass and cut-outs are met by no ray; the screen shows those it can |
 | RT Shadows | Yes |  |
 | RT Translucency | Partly | In `view.trace` stills: glass that bends and tints, frosted or clear |
 | RT Caustics | Partly | In `view.trace` stills, from things that glow and the sky; the sun and lamps go straight through glass |
 | Path Tracing | **New** | `view.trace`: a still worked out path by path, beside the game's own; not for a running game |
 | Denoising | Yes | A spatial filter over ray-traced shadow and occlusion |
-| SVGF / Temporal Denoiser | Partly | `view.trace` cleans its stills with SVGF's filter over neighbours; nothing is carried over between frames |
-| NRD-style Denoising | Not yet |  |
+| SVGF / Temporal Denoiser | **New** | For `bounce` and `lamps`: laid over the last frames, then blurred by how much each pixel strays. Reflections are cleaned over neighbours, and by `temporal` |
+| NRD-style Denoising | **New** | The same, with old light held to what the new rays allow; the engine's own, not NVIDIA's library |
 | Importance Sampling | Yes | In the sky's blurred reflections |
-| Blue Noise Sampling | Partly | Interleaved gradient noise, a close stand-in; `view.trace` uses Halton points shifted by the pixel |
+| Blue Noise Sampling | **New** | The rays of `bounce` and `lamps`; elsewhere interleaved gradient noise, a close stand-in |
 
 ## Materials & Surfaces
 
@@ -161,7 +161,7 @@ model files with colours at their vertices, which show them now, as the format s
 | GGX / Microfacet BRDF | Yes |  |
 | Detail Textures | **New** | `surface.relief`; it adds bumps, not colour |
 | Texture Atlases | Yes | The forge packs one |
-| Trim Sheets | Partly | Any mesh whose coordinates point into one |
+| Trim Sheets | **New** | `Trim {strips, size}`: every flat face of the mesh takes the strip of its width, along its long side at true length; a mesh whose own coordinates point into a sheet needs none |
 | Tileable Textures | Yes | `forge.texture` makes seamless ones |
 | Texture Bombing / Anti-Tiling | **New** | `surface.untile` |
 | Stochastic Texturing | **New** | `surface.untile` |
@@ -183,14 +183,14 @@ model files with colours at their vertices, which show them now, as the format s
 |---|---|---|
 | Level of Detail (LOD) | Yes | Made and chosen by the engine, by error on screen |
 | HLOD (Hierarchical LOD) | **New** | `impostor.bake` on the parent of a house's parts: one stand-in for all of them, from where the difference stops showing |
-| Virtual Geometry (Nanite-style) | Not yet |  |
-| Meshlets / Cluster Culling | Not yet |  |
+| Virtual Geometry (Nanite-style) | Partly | `Environment.fine_models`: models of millions of triangles, each patch as fine as the screen shows, in the camera's view and the sun's shadows. The whole model is held in memory (no streaming), and triangles smaller than a pixel go through the usual hardware |
+| Meshlets / Cluster Culling | **New** | With `fine_models`: clusters of 128 triangles, left out when out of view, turned away or, with `hide_covered`, behind something |
 | GPU-Driven Rendering | Partly | With `hide_covered` the GPU makes the camera's list of draws; the CPU still gathers what there is and drops what is outside the view |
 | Indirect Draw | **New** | With `hide_covered`, the camera's draws |
 | Instancing | Yes | Same mesh and maps, one draw |
-| Hierarchical Instanced Meshes | Partly | Instanced, and culled one by one |
+| Hierarchical Instanced Meshes | **New** | Instanced; a `Scatter` with a `reach` or `DrawDistance` is passed over by whole plots, the rest culled one by one |
 | Impostors | **New** | `impostor.bake {entity}` takes the pictures, makes the cards and spawns the stand-in; lit and shadowed as the thing is |
-| Octahedral Impostors | Partly | `impostor.bake {around, above}` spreads its pictures round in rows instead, and blends from one to the next |
+| Octahedral Impostors | **New** | `impostor.bake {grid}`, and `below` for a whole sphere; else in rows, for what is seen from the side |
 | Billboards | **New** | `Billboard` turns any mesh to the camera; particles always do |
 | Mesh Simplification | Yes |  |
 | Bevel / Chamfer Edges | Yes | Forge: `round_box` and smooth joins |
@@ -203,9 +203,9 @@ model files with colours at their vertices, which show them now, as the format s
 | Occlusion Culling | **New** | `Environment.hide_covered`: exact, from this frame's own depth, with no picking by hand |
 | Hi-Z Occlusion | **New** | How `hide_covered` looks things up |
 | Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
-| Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files load as they are needed |
-| Virtual Texturing | Not yet |  |
-| Runtime Virtual Texturing | Not yet |  |
+| Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files are read ahead |
+| Virtual Texturing | **New** | `picture.cut` cuts a picture of up to 65536 texels a side (or sheets side by side) into squares; `Material.texture` takes the `.mosaic` file, and only the squares in sight are read and held, as finely as they are seen, in about 70 MB for all of them. Colour pictures laid by the mesh's own coordinates; normal and height maps are held whole |
+| Runtime Virtual Texturing | Partly | Each piece of a `Terrain` has its covers laid into one picture as it is made, which is all the ground costs to draw; what lies on it (decals) is drawn over. What stands on it can take on its colour (`surface.into_ground`), from the corners of the ground, not from that picture |
 | Mipmapping | Yes |  |
 | Texture Streaming | **New** | `Environment.texture_memory_mb`: each picture of a material is held as fine as its nearest pixel shows, within the memory given; finer levels are read in the background. A picture's first appearance still reads it whole, and the pictures of terrain, UI and sprites are always whole |
 
@@ -257,7 +257,7 @@ model files with colours at their vertices, which show them now, as the format s
 |---|---|---|
 | Foliage Wind Animation | Yes | `Sway` |
 | Vertex Wind | Yes | `Sway` |
-| Pivot Painter | Not yet |  |
+| Pivot Painter | **New** | `Sway.branches`: branches and leaves that are pieces of their own are found by themselves, and each swings about where it hangs; two deep |
 | Grass Instancing | Yes | Same mesh, one draw |
 | Grass Interaction | **New** | `Treads` on whoever walks: tufts with a `Sway` bend away, lie down and rise again |
 | Tree Impostors | **New** | `impostor.bake` on a `Scatter`: every tree of the wood is a card from afar |
@@ -311,7 +311,7 @@ model files with colours at their vertices, which show them now, as the format s
 | TAA (Temporal Anti-Aliasing) | **New** | `Environment.temporal` |
 | TSR (Temporal Super Resolution) | **New** | Velay's own: `temporal` with a `render_scale` below 1 |
 | DLSS | Not from the cloud | NVIDIA's SDK and an RTX card to test on |
-| FSR | Not yet | `temporal` with `render_scale` does its job |
+| FSR | **New** | `Environment.sharp_scale` with `render_scale`: FSR 1's two steps, scaling up along edges and sharpening, in the engine's own shader; for later ones' frames laid over each other, `temporal` |
 | XeSS | Not from the cloud | Intel's SDK, on Windows |
 | MSAA | Yes |  |
 | FXAA | Yes | A filter of its kind |
@@ -329,7 +329,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Skeletal Animation | Yes | `Animator` |
 | Control Rig | **New** | `BoneControls`: bones turned, moved, aimed or linked, over any clip; no graph editor |
 | IK (Inverse Kinematics) | **New** | `Reach`: any limb of two bones |
-| Full-Body IK | Partly | `Reach {lean}`: the back bends to help an arm; the legs do not |
+| Full-Body IK | **New** | `Reach {lean, crouch}`: the back bends and the knees go down to bring a hand there, over feet that stay where they are |
 | Foot IK / Foot Placement | **New** | `FootPlant` |
 | Motion Matching | **New** | `MotionMatch`: ten times a second the best-fitting frame of a figure's clips |
 | Animation Blending | Yes | `Animator.blend_to`, `mix` |
@@ -343,7 +343,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Physical Animation | **New** | `Ragdoll {hold}`: muscles that hold a clip against pushes and what is solid |
 | Cloth Simulation | **New** | `Cloth`: flags, capes, curtains and table cloths, in the wind and over what they meet |
 | Hair / Groom | Yes | The forge grows hair as meshes |
-| Strand Hair | Not yet |  |
+| Strand Hair | **New** | `forge.strands` grows hair or fur strand by strand from any model; `Worn` and `BoneSprings` move it. Clumps swing, single strands follow theirs |
 | Facial Animation | Yes | `Expression` |
 | Blend Shapes / Morph Targets | Yes | `MorphWeights` |
 | Eye Shading | **New** | `surface.eye`: a bent-in iris under a bulging cornea, pupil, slit, reddened white |
@@ -362,7 +362,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Crowds | **New** | Agents step round one another |
 | Sight and Hearing | **New** | `Senses {notices}`; walls hide, and `Awareness` remembers where it last saw someone |
 | Behavior Trees | **New** | `Brain {tree}`, in JSON, with `like` to share one among a squad |
-| Swimming and Flying Paths | Not yet | Paths are over ground |
+| Swimming and Flying Paths | **New** | `NavAgent {through: "air"}` or `"water"` |
 
 ## VFX & Physics
 
@@ -408,11 +408,11 @@ model files with colours at their vertices, which show them now, as the format s
 | Technique | Support | How |
 |---|---|---|
 | Spatial Audio | Yes | `AudioSource {spatial}` |
-| HRTF | Partly | `AudioListener {headphones}`: a head modelled as a sphere (delay and shadow at each ear), not a measured set of ears |
+| HRTF | **New** | `AudioListener {headphones}`: a modelled head and ears (delay, shadow and the echoes of the ear's folds), the same for everybody, not measured ones |
 | Occlusion / Obstruction | **New** | `AudioSource {occlusion}`: colliders in the way muffle it; the room still hears it |
 | Reverb Zones | **New** | `AudioSpace` |
 | Convolution Reverb | **New** | `AudioSpace {impulse}` |
-| Ambisonics | Not yet |  |
+| Ambisonics | **New** | `AudioSource {ambisonic}` plays a first-order AmbiX WAV around the listener, who can turn in it |
 | Procedural Audio | **New** | `AudioSource {synth}`: tones, slides, notes, filtered noise, seamless loops |
 | Adaptive Music | **New** | `MusicScore`: layers in step, brought in and out by `intensity` |
 | Dynamic Mixing | **New** | `AudioMix`: buses that duck for one another; a looping source follows its volume and pitch |
@@ -425,9 +425,9 @@ model files with colours at their vertices, which show them now, as the format s
 | Technique | Support | How |
 |---|---|---|
 | World Partition / Streaming | **New** | `level.partition` cuts a world into squares that come as the camera nears |
-| Open World Streaming | Partly | `LevelInstance {near}`; a file comes in whole within a tick, and the ground itself doesn't stream |
-| Procedural Content Generation (PCG) | Partly | `Terrain`, `Road`, `Scatter` from a seed, with rules between scatters; no general rule graph |
-| Data Layers | Partly | `LevelInstance {loaded}`, `Tags`, and branches of the world |
+| Open World Streaming | **New** | `LevelInstance {near, a_tick}`: files and the meshes in them are read before they are wanted, and a level can come in a share of its entities a tick. `level.partition {ground}` cuts the ground into squares too, up to 8192 heights a side, with a coarse one behind them. A model is still sent to the GPU, and a square's collider built, within the frame or tick it comes in |
+| Procedural Content Generation (PCG) | **New** | `layout.make`: rules that build on each other (along a road, a grid, a ring, round a yard, from every place of an earlier rule) lay out levels, meshes or any components, and again from another seed; `Terrain`, `Road`, `Scatter` from a seed. It runs while you build, not while the game does |
+| Data Layers | **New** | `LevelInstance {layer}` is there while a `Layers {active}` has it; `level.partition {layers}` cuts a world so by tags |
 | Level Instances | **New** | `LevelInstance` and `level.save`; they nest |
 | Landscape Sculpting | **New** | `Terrain.strokes`: raise, flatten, smooth, roughen, paint; and erosion |
 | Spline Tools | **New** | `Spline`, `FollowSpline`, `Road` and `Scatter {along}` |
@@ -450,10 +450,10 @@ model files with colours at their vertices, which show them now, as the format s
 | GPU Profiling | Yes | Each stage of a frame is timed |
 | Draw Call Batching | Yes |  |
 | Async Compute | Not yet | wgpu has one queue |
-| Shader Caching | Partly | Variants are kept for the run, not on disk |
-| PSO Precaching | Partly | Compiled several at a time, when first needed |
+| Shader Caching | **New** | Games keep what the driver compiled beside their save, `velay play` under `.velay/hot/`: on Linux, Windows with Vulkan, and Android; Apple's and Direct3D's drivers do by themselves |
+| PSO Precaching | **New** | The scene's pipelines a game drew with are listed, and made on threads of their own at its next start; an export takes along the list from `velay play`, for a player's first start |
 | Variable Rate Shading | Not yet |  |
 | Overdraw Reduction | Yes |  |
-| Memory Streaming | Partly | Levels out of reach are taken out and texture files nothing names are freed; meshes read from files stay |
+| Memory Streaming | **New** | Levels out of reach are taken out; `Environment.texture_memory_mb` and `model_memory_mb` bound what pictures and models take, and what isn't seen goes first |
 | Bindless Rendering | Not yet |  |
 | Render Graph | Not yet |  |

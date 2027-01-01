@@ -118,7 +118,7 @@ impl Shafts {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let march = pipeline(&march_layout, "fs_march", AIR_FORMAT.into());

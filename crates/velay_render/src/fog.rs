@@ -156,7 +156,7 @@ fn compute(
         module,
         entry_point: Some(entry),
         compilation_options: Default::default(),
-        cache: None,
+        cache: crate::kept::store(device).as_ref(),
     })
 }
 
@@ -265,7 +265,7 @@ impl FogPass {
                 compilation_options: Default::default(),
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::kept::store(device).as_ref(),
         });
         FogPass {
             samples,

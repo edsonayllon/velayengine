@@ -13,7 +13,7 @@ struct Trace {
 
 @group(0) @binding(0) var<uniform> u: Trace;
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
-@group(0) @binding(2) var scene_tlas: acceleration_structure;
+// (Binding 2 is what is looked through: `scene_tlas` or `fields`.)
 // The blur's input: the traced texels.
 @group(0) @binding(3) var traced_in: texture_2d<f32>;
 

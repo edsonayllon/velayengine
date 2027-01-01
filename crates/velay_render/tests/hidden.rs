@@ -83,8 +83,12 @@ fn the_picture_is_the_same_and_most_of_a_town_is_not_drawn() {
             let [all, some] = worlds.each_ref().map(|w| (r.capture(&gpu, w, view, W, H).unwrap(), r.stats));
             assert_eq!(all.1.hidden, 0);
             assert_eq!(all.1.instances, some.1.instances);
-            let differ = all.0.pixels().zip(some.0.pixels()).filter(|(a, b)| a != b).count();
-            assert_eq!(differ, 0, "{name} in {e}");
+            let apart = |(a, b): (&image::Rgba<u8>, &image::Rgba<u8>)| (0..4).map(|k| a[k].abs_diff(b[k])).max();
+            let apart: Vec<u8> = all.0.pixels().zip(some.0.pixels()).filter_map(apart).filter(|d| *d > 0).collect();
+            // Frames laid over each other and blurred are sums, which a GPU may round another way when what it
+            // draws comes in another order: one step in 255, in a handful of pixels (an M1 does, in seven).
+            let may = if e == 1 { 20 } else { 0 };
+            assert!(apart.len() <= may && apart.iter().all(|d| *d == 1), "{name} in {e}: {apart:?}");
             let share = some.1.hidden as f32 / some.1.instances as f32;
             if name == "low" {
                 assert!(share > 0.6, "{} of {} hidden", some.1.hidden, some.1.instances);

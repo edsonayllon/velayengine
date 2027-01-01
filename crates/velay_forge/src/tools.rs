@@ -429,6 +429,56 @@ report the measured arm angles and the light removed. Example: {\"name\":\"hero\
                 "required": ["name", "source"]
             }),
         ),
+        ToolDef::new(
+            "forge.strands",
+            "Grow hair or fur strand by strand from the surface of a model -> assets/forge/<name>.glb: thousands of thin tapered \
+tubes in clumps, combed, hanging, curled, lying on what they grow from, skinned to the bones under them. For a person, make the \
+figure with hair style none and grow it with scalp:true; for an animal, limit it with bone, within or part. spawn.worn_by puts it on \
+a figure: it moves with the figure's bones (Worn) and its ends swing (BoneSprings). Numbers are metres. 5000 strands are \
+180,000 triangles: for a hero, not a crowd. Example: {\"name\":\"hero_hair\",\"source\":\"assets/forge/hero.glb\",\"scalp\":true,\
+\"length\":0.18,\"comb\":[0,0,0.4],\"spawn\":{\"name\":\"hero_hair\",\"worn_by\":\"hero\"}}",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Writes assets/forge/<name>.glb."},
+                    "source": {"type": "string", "description": "Project path of the .glb it grows from."},
+                    "scalp": {"type": "boolean", "default": false, "description": "Only where a person's hair grows, above the hairline of a figure with the forge's bones."},
+                    "part": {"type": "string", "description": "Only from parts with this in their name."},
+                    "bone": {"type": "string", "description": "Only where this bone carries the surface most."},
+                    "within": {"type": "object", "description": "Only in this box, in the model's own space.", "properties": {"min": vec3(), "max": vec3()}, "required": ["min", "max"]},
+                    "count": {"type": "integer", "default": 5000, "maximum": 60000},
+                    "length": {"type": "number", "default": 0.12},
+                    "uneven": {"type": "number", "default": 0.3, "description": "How much of its length a strand may lack, 0..1."},
+                    "thickness": {"type": "number", "default": 0.0009, "description": "Real hair is 0.00008; thicker strands need fewer to cover."},
+                    "segments": {"type": "integer", "default": 6, "description": "Joints along a strand; more for curls."},
+                    "comb": {"type": "array", "items": {"type": "number"}, "description": "Which way it is combed, in the model's own space (-Z is ahead); longer is firmer: [0,0,0.4] is swept back."},
+                    "lie": {"type": "number", "default": 0.6, "description": "How flat it leaves the surface: 0 straight up (a brush, a spiky head), 0.9 along it (sleek fur, long hair)."},
+                    "gravity": {"type": "number", "default": 0.5, "description": "How much it hangs: 0 stands up, 1 falls."},
+                    "clump": {"type": "number", "default": 0.6, "description": "How far strands draw together at their tips, 0..1."},
+                    "clump_size": {"type": "integer", "default": 20, "description": "Strands in a clump."},
+                    "curl": {"type": "number", "default": 0, "description": "Radius of its curls."},
+                    "curl_length": {"type": "number", "default": 0.05, "description": "Length of hair in one turn of a curl."},
+                    "frizz": {"type": "number", "default": 0.1, "description": "How unruly single strands are, 0..1."},
+                    "color": {"type": "array", "items": {"type": "number"}, "description": "Linear RGB at the roots."},
+                    "tip_color": {"type": "array", "items": {"type": "number"}, "description": "Linear RGB at the tips; default the same."},
+                    "guides": {"type": "integer", "default": 12, "description": "Clumps with bones of their own, that swing and take the others along; 0: nothing swings."},
+                    "stiffness": {"type": "number", "default": 2.5, "description": "How hard they spring back, in turns a second."},
+                    "seed": {"type": "integer", "default": 1},
+                    "spawn": {
+                        "type": "object",
+                        "description": "Optional: also place the result in the world.",
+                        "properties": {
+                            "name": {"type": "string", "description": "Entity name."},
+                            "worn_by": {"type": "string", "description": "The figure it is put on, by name."},
+                            "transform": {"type": "object", "description": "A Transform component. Leave it out for something worn."}
+                        },
+                        "required": ["name"]
+                    },
+                    "preview": preview_schema()
+                },
+                "required": ["name", "source"]
+            }),
+        ),
     ]
 }
 

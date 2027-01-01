@@ -430,6 +430,13 @@ pub struct Scenario(pub String);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetRoot(pub std::path::PathBuf);
 
+/// Resource: the files of the meshes the world may soon hold, the nearest first, for whoever draws it to have at
+/// hand. It changes nothing of the world itself.
+#[derive(Clone, Debug)]
+pub struct Coming {
+    pub meshes: std::sync::Arc<[String]>,
+}
+
 /// Device pointer events → per-tick [`Pointer`]s, delivering every `down` and `up` on exactly
 /// one tick. Hosts run zero or several fixed ticks per frame, so edges can't simply be copied
 /// into each frame's input: a quick tap whose press and release land in one frame becomes `down`

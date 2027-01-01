@@ -166,7 +166,7 @@ impl MistPass {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {

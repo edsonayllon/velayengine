@@ -130,13 +130,37 @@ fn builtin_json() -> Value {
             "name": "level.partition",
             "description": "Cut a wide world into square levels that come in as the camera or player nears and go again behind them, so only \
     what is near is simulated and drawn. What belongs to the whole world stays (cameras, sun, sky, terrain, roads, scatters, player, UI), and so does \
-    whatever another entity names; tell it what else must stay with keep. The level files are written to dir; undo with world.undo {n: the ops returned}.",
+    whatever another entity names; tell it what else must stay with keep. ground: true cuts the ground too: worked out at its full spacing however wide it is \
+    (up to 8192 heights a side, where a Terrain alone stops at 1024), in squares with the grass and trees scattered on them, with a coarse one behind them to be seen from afar. \
+    layers puts what is tagged with one of those names into squares that are only there while a Layers {active: [names]} says so. The level files are written to dir; undo with world.undo {n: the ops returned}.",
             "inputSchema": {"type": "object", "properties": with_target(json!({
                 "cell": {"type": "number", "description": "Metres to a side of a square (default 64)"},
                 "near": {"type": "number", "description": "Metres from its edge at which a square comes in (default 1.5 cells)"},
                 "dir": {"type": "string", "description": "Where the files go (default assets/levels/world)"},
                 "keep": {"type": "array", "items": {}, "description": "Entities that must always be there, by name or id"},
+                "layers": {"type": "array", "items": {"type": "string"}, "description": "Tags whose entities go into layers of their own, turned on and off while the game runs"},
+                "ground": {"description": "true, or the name of a Terrain: cut its ground up too. Roads on it keep their way and become part of it"},
+                "ground_cell": {"type": "number", "description": "Metres to a side of a square of ground (default 256)"},
+                "ground_near": {"type": "number", "description": "Metres from its edge at which a square of ground comes in (default its side, and no less than near)"},
                 "overwrite": {"type": "boolean", "description": "Write over files that are there already (undo doesn't bring them back)"},
+                "author": {"type": "string"},
+                "override": {"type": "object", "description": "As in world.apply_ops"}
+            }))}
+        },
+        {
+            "name": "layout.make",
+            "description": "Lay out a village, a camp, an orchard, a ruin by rules that build on each other, as entities you can then move and change one by one. \
+    steps run in order, each {id, from, places, offset, face, turn_deg, scale, only, put}. places finds them: {along: {line: a road or spline, every, beside, both_sides, stray}}, \
+    {grid: {area, cell, stray}}, {anywhere: {area, count, spacing}}, {ring: {radius, count}}, {around: {size, every}} (the sides of a yard) or same; from: an earlier step's id does it again at each of that one's places, turned as it is. \
+    only drops places: slope_deg, height, off_road, near: [{to: step or entity, metres: [from, to]}], inside: a closed spline, patches, chance, most. \
+    put is one of [{weight, level | mesh | components}] by chance; none only finds places for later steps. Example: houses {along road, every 18, beside 12, both_sides} put a house level; fence {from houses, around {size:[14,16], every 2}} put a fence mesh; \
+    trees {from houses, anywhere {area:[12,8], count 3}, offset [0,0,12], only near houses [5,0]}. The rules stay on the entity as Layout: call again with another seed or changed steps and what it made before is replaced \
+    (remove FromLayout from one you changed by hand to keep it). For thousands of one thing use Scatter.",
+            "inputSchema": {"type": "object", "required": ["entity"], "properties": with_target(json!({
+                "entity": {"description": "The entity whose place it starts from, by name or id; spawn one with a Transform first"},
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "The rules (default: those its Layout has); world.schema has LayoutStep under Layout"},
+                "seed": {"type": "integer", "description": "Another seed, another order (default: its Layout's)"},
+                "dry_run": {"type": "boolean", "description": "Only say where things would go (the first 200)"},
                 "author": {"type": "string"},
                 "override": {"type": "object", "description": "As in world.apply_ops"}
             }))}
@@ -144,13 +168,14 @@ fn builtin_json() -> Value {
         {
             "name": "light.bake",
             "description": "Work out the bounce light of a LightProbes volume from the scene as it stands (sun, lamps, sky, glowing \
-    surfaces, and the colours they pick up off walls and ground), write it to assets/probes/ and point the volume at it. Needs no GPU; \
+    surfaces, and the colours they pick up off walls and ground), write it to assets/probes/ and point the volume at it; and the light of every LightMap {texels: a metre}, \
+    a fine picture of it on one mesh that stands still (floors, walls, furniture; returned as maps). Needs no GPU; \
     seconds for most scenes. Spawn {Transform, LightProbes: {size, spacing}} first (size [0,0,0] = the whole scene). What moves is left out \
-    on its own (dynamic bodies, characters, animated things) and listed as left_out; tag anything else that will move no_bake. Bake again \
+    on its own (dynamic bodies, characters, animated things) and listed as left_out; tag anything else that will move no_bake. Put a LightPortal {size: [w, h]} in each window of a room the sky lights, or the light is blotched. Bake again \
     after changing the scene, the sun or the sky.",
             "inputSchema": {"type": "object", "properties": with_target(json!({
-                "entity": {"description": "The LightProbes entity, by name or id (not needed when there is one)"},
-                "rays": {"type": "integer", "description": "Rays from each probe (default 512; 2048 for a final bake)"},
+                "entity": {"description": "The LightProbes or LightMap entity, by name or id (not given: the one LightProbes and every LightMap)"},
+                "rays": {"type": "integer", "description": "Rays from each probe and texel (default 512; 2048 for a final bake)"},
                 "bounces": {"type": "integer", "description": "Surfaces light may bounce off on its way (default 3)"}
             }))}
         },
@@ -177,8 +202,22 @@ fn builtin_json() -> Value {
                 "from": {"type": "number", "description": "Metres from which the stand-in is shown (default: where a texel of it is a pixel of a 1080p screen, about 9 times the thing's size)"},
                 "size": {"type": "integer", "description": "Pixels a picture is wide and high (default 128; 256 to have it take over at half the distance)"},
                 "around": {"type": "integer", "description": "Pictures round it (default 12)"},
-                "above": {"type": "integer", "description": "Heights it is taken from, level upward (default 4: level, 11, 32 and 58 degrees; 1 for what is only seen from the ground)"}
+                "above": {"type": "integer", "description": "Heights it is taken from, level upward (default 4: level, 11, 32 and 58 degrees; 1 for what is only seen from the ground)"},
+                "grid": {"type": "integer", "description": "Instead of around and above: this many pictures each way in a square, spread evenly over every way it can be seen from, straight above too (8 makes 64; for what a high camera goes over). An octahedral impostor"},
+                "below": {"type": "boolean", "description": "With grid: from underneath as well, for what flies"}
             }))}
+        },
+        {
+            "name": "picture.cut",
+            "description": "For a picture too large to hold whole (past 8192 pixels a side, up to 65536; say an island seen from above laid once \
+    over its ground): cuts it into squares at every size, so that a game reads and holds only those it sees, as finely as it sees them, in about \
+    70 MB for all such pictures together. Put the .mosaic file it writes in Material.texture (the base colour) like any picture. Cut again after changing the \
+    picture. Needs free disk of about 5.4 bytes a pixel while it works. Exports need only the .mosaic file and the .parts folder beside \
+    it: keep the picture itself outside assets/.",
+            "inputSchema": {"type": "object", "required": ["from"], "properties": {
+                "from": {"type": "string", "description": "Project path of the picture (PNG or JPG), or of sheets of one size that lie side by side, with {x} and {y} where their column and row are: art/island_{x}_{y}.png, counted from 0 or 1, rightward and down. Sheets keep memory low: one row of them is open at a time"},
+                "to": {"type": "string", "description": "Project path of the file to write, ending in .mosaic (default assets/pictures/<name>.mosaic)"}
+            }}
         },
         {
             "name": "world.schema",

@@ -3,7 +3,7 @@
 //!
 //! | Component | Purpose |
 //! |---|---|
-//! | [`NavAgent`] | walks to a target or a place, around walls and each other |
+//! | [`NavAgent`] | walks, flies or swims to a target or a place, around walls and each other |
 //! | [`NavState`] | what the agent is doing, its path and how far is left; written by the sim |
 //! | [`NavArea`] | ground to avoid or that is shut (mud, fire, a closed door) |
 //! | [`NavLink`] | a leap where the ground doesn't join |
@@ -23,6 +23,7 @@ mod avoid;
 pub mod brain;
 pub mod nav;
 pub mod senses;
+mod space;
 mod tile;
 mod tool;
 
@@ -30,6 +31,7 @@ pub use agent::{NavAgent, NavOrder, NavState, NavStatus};
 pub use brain::{Brain, BrainState, Node};
 pub use nav::{NavArea, NavLink, NavMap, Path, PathPoint, Profile};
 pub use senses::{Awareness, Senses};
+pub use space::Through;
 pub use tool::Ai;
 
 use glam::{Quat, Vec3};

@@ -40,7 +40,7 @@ const CHANNELS: [DebugView; 8] = [
 ];
 
 impl Engine {
-    /// `impostor.bake {entity, around?, above?, size?, from?, branch?|session?}`: see the module.
+    /// `impostor.bake {entity, around?, above?, grid?, below?, size?, from?, branch?|session?}`: see the module.
     pub(crate) fn impostor_bake(&self, p: Value) -> Result<Value> {
         let t0 = Instant::now();
         let t: Target = serde_json::from_value(p.clone())?;
@@ -59,10 +59,22 @@ impl Engine {
             Some(v) => (v.as_u64().filter(|n| (lo as u64..=hi as u64).contains(n)).map(|n| n as u32))
                 .with_context(|| format!("{k} is a whole number from {lo} to {hi}, not {v}")),
         };
-        let views =
-            Impostor { around: whole("around", 12, 4, Impostor::MOST)?, above: whole("above", 4, 1, Impostor::MOST)? };
+        let views = Impostor {
+            around: whole("around", 12, 4, Impostor::MOST)?,
+            above: whole("above", 4, 1, Impostor::MOST)?,
+            grid: if p.get("grid").and_then(Value::as_u64) == Some(0) {
+                0
+            } else {
+                whole("grid", 0, 3, Impostor::MOST)?
+            },
+            below: p.get("below").and_then(Value::as_bool).unwrap_or(false),
+        };
+        ensure!(
+            views.grid > 0 || !views.below,
+            "pictures from below come with a grid of them: give `grid` too, such as 9"
+        );
         let size = whole("size", 128, 16, 1024)?;
-        let (wide, high) = (views.around * size, views.above * size);
+        let (wide, high) = (views.sheet().0 * size, views.sheet().1 * size);
         ensure!(
             wide.max(high) <= 8192,
             "the pictures side by side would be {wide} by {high} pixels and a texture holds 8192: give fewer views or a smaller size"
@@ -120,7 +132,9 @@ impl Engine {
         let asset = sheet.asset(&called, &shots)?;
         let bytes = write_glb(&asset)?;
         // (A file for each number of cards: what an `Impostor` says of its mesh stays so when a bake is undone.)
-        let which = format!("-{}x{}", views.around, views.above);
+        let (columns, rows) = views.sheet();
+        let even = if views.grid == 0 { "" } else { ["-even", "-all"][views.below as usize] };
+        let which = format!("-{columns}x{rows}{even}");
         let path = self.keep_file(&t, &world, e, ("impostors", "glb"), &which, &bytes)?;
 
         let shown = json!({"mesh": {"asset": path}, "cast_shadows": casts, "material": {"painted": painted}});
@@ -371,10 +385,10 @@ impl Shots {
         let half = (hi - lo) * 0.5;
         let reach = half.x.hypot(half.z);
         // Seen from the side it is as high as it is; from above its depth counts as height too.
-        let tall = (0..views.above)
-            .map(|k| {
-                let (s, c) = views.elevation(k).sin_cos();
-                half.y * c + reach * s
+        let tall = (0..views.count())
+            .map(|i| {
+                let to = views.direction(i);
+                half.y * to.x.hypot(to.z) + reach * to.y.abs()
             })
             .fold(0.0, f32::max);
         // A little air, so no edge of it is an edge of the picture.
@@ -452,7 +466,7 @@ struct Texel {
 
 impl Sheet {
     fn new(views: Impostor, size: u32) -> Sheet {
-        let (w, h) = (views.around * size, views.above * size);
+        let (w, h) = (views.sheet().0 * size, views.sheet().1 * size);
         Sheet {
             views,
             size,
@@ -466,7 +480,8 @@ impl Sheet {
 
     /// Where picture `i` begins.
     fn corner(&self, i: usize) -> (u32, u32) {
-        (i as u32 % self.views.around * self.size, i as u32 / self.views.around * self.size)
+        let columns = self.views.sheet().0;
+        (i as u32 % columns * self.size, i as u32 / columns * self.size)
     }
 
     /// Takes in what was drawn of view `i` (`CHANNELS`).

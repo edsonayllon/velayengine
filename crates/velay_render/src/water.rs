@@ -397,7 +397,7 @@ impl WaterPass {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let nearest = wgpu::DepthStencilState {
@@ -636,7 +636,7 @@ fn level_pipelines(
                 compilation_options: Default::default(),
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::kept::store(device).as_ref(),
         })
     });
     (layout, pipes)

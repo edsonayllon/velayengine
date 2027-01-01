@@ -68,7 +68,7 @@ impl Over {
             }),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             multiview_mask: None,
-            cache: None,
+            cache: crate::kept::store(device).as_ref(),
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
