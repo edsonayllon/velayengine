@@ -130,3 +130,17 @@ fn a_model_is_cut_while_the_frames_go_on() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+#[test]
+fn a_model_that_the_world_shapes_is_drawn_as_it_is_shaped() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = renderer(&gpu);
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])).save(out_dir().join("fine_project/white.png")).unwrap();
+    let mut w = world(json!({"fine_models": true}));
+    let raised = json!([{"op": "set", "entity": "cliff", "component": "Displace",
+        "value": {"map": "white.png", "height": 0.6, "level": 0.0, "detail": 100}}]);
+    apply_batch(&mut w, &serde_json::from_value::<Vec<Op>>(raised).unwrap()).unwrap();
+    let view = View::look_at(Vec3::new(0.6, 1.9, 0.5), Vec3::new(1.2, 0.0, -6.0), 55.0);
+    r.capture(&gpu, &w, &view, 320, 180).unwrap();
+    assert_eq!(r.stats.fine_instances, 1, "only the one beside it is as its file has it");
+}

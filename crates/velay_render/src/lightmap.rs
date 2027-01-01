@@ -186,7 +186,7 @@ impl Sheet {
     }
 
     fn room(&self, texels: f32) -> [u32; 2] {
-        ((self.hi - self.lo) * texels).to_array().map(|v| v.ceil() as u32 + 1 + 2 * PAD)
+        ((self.hi - self.lo) * texels).to_array().map(|v| v.ceil().min(1e6) as u32 + 1 + 2 * PAD)
     }
 }
 
@@ -609,6 +609,7 @@ mod tests {
             }
         }
         assert!(used.iter().all(|n| *n <= 1));
+        assert!(pack(&mut sheets, 1e12).is_none(), "more texels than can be counted is too many");
     }
 
     #[test]

@@ -414,7 +414,9 @@ impl Fields {
             }
             keep
         });
-        if *gone * 2 <= cells || *gone < 1 << 16 {
+        // (Moved together when half is gone, and whenever they would not fit in the buffer otherwise.)
+        let wasteful = *gone * 2 > cells && *gone >= 1 << 16;
+        if *gone == 0 || !(wasteful || cells > self.most_cells) {
             return;
         }
         let mut moved: FxHashMap<u32, u32> = FxHashMap::default();
@@ -555,7 +557,8 @@ fn grid_of(at: &[Vec3], triangles: &[[u32; 3]]) -> Option<Grid> {
     let (lo, hi) =
         (sound.iter().flatten()).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
     let long = (hi - lo).max_element();
-    if !(long > 1e-6 && long.is_finite()) {
+    // (Larger, and squares of distances in it are more than an `f32` holds.)
+    if !(long > 1e-6 && long < 1e9) {
         return None;
     }
     let cell = long / CELLS;
@@ -755,6 +758,14 @@ mod tests {
                 let p = q * (Vec3::new((i % 20) as f32, 0.0, (i / 20) as f32) / 10.5 - Vec3::new(0.9, 0.0, 0.9));
                 assert!(g.at(p) < 0.0, "turned {turn}, at {p}: {}", g.at(p));
             }
+        }
+    }
+
+    #[test]
+    fn a_mesh_out_of_all_measure_has_no_grid() {
+        for far in [1e12f32, 1e25, f32::MAX] {
+            let at = [Vec3::ZERO, Vec3::X * far, Vec3::Z * far];
+            assert!(grid_of(&at, &[[0, 1, 2]]).is_none(), "{far}");
         }
     }
 
