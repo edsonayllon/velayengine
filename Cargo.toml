@@ -37,6 +37,7 @@ velay_ui = { path = "crates/velay_ui" }
 velay_lang = { path = "crates/velay_lang" }
 velay_voice = { path = "crates/velay_voice" }
 velay_net = { path = "crates/velay_net" }
+velay_pad = { path = "crates/velay_pad" }
 velay_netplay = { path = "crates/velay_netplay" }
 
 anyhow = "1"
