@@ -88,6 +88,15 @@ pub fn look_requested() -> bool {
     js_sys::Reflect::get(&js_sys::global(), &"velayLook".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
+/// Whether the page is the one being used. A browser keeps giving a page its pads while another
+/// window is in front, as long as the page can be seen. A game embedded in another page can't
+/// tell (it has the focus only once clicked), so there the browser's word stands.
+pub fn in_front() -> bool {
+    let Some(window) = web_sys::window() else { return true };
+    let embedded = window.parent().ok().flatten().is_some_and(|p| p != window);
+    embedded || window.document().is_none_or(|d| d.has_focus().unwrap_or(true))
+}
+
 /// Shows the first problem that happens after the game has started (a panic, a GPU error) over
 /// the page. A phone has no console to read, and a frozen or half-drawn canvas says nothing.
 /// Later problems are only logged: they are usually consequences of the first.

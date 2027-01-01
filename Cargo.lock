@@ -6511,6 +6511,8 @@ dependencies = [
  "log",
  "velay_core",
  "velay_sim",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

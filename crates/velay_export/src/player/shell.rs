@@ -42,6 +42,7 @@ mod no_pads {
     pub fn state() -> PadState {
         PadState::None
     }
+    pub fn ignore() {}
     pub fn rumble(_: f32, _: f32) {}
 }
 
@@ -90,6 +91,10 @@ struct App {
     rest_hz: Option<f32>,
     clock: Instant,
     last_drawn: Option<Instant>,
+    /// Whether the window is in front, as its last focus event said; none before the first. A
+    /// Wayland desktop without a keyboard never sends one.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    focused: Option<bool>,
 }
 
 impl App {
@@ -112,6 +117,7 @@ impl App {
             rest_hz: None,
             clock: Instant::now(),
             last_drawn: None,
+            focused: None,
         }
     }
 
@@ -168,8 +174,22 @@ impl App {
         Ok(w)
     }
 
+    /// Whether a pad plays this game: pads are heard whichever window is in front, and only the
+    /// game in front plays by them.
+    fn in_front(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            super::web::in_front()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.focused.unwrap_or(true)
+        }
+    }
+
     fn frame(&mut self) {
         let Some(window) = self.window.clone() else { return };
+        let in_front = self.in_front();
         let mut running = self.running.borrow_mut();
         let Some(r) = running.as_mut() else { return };
         let size = window.inner_size();
@@ -195,9 +215,12 @@ impl App {
         let shows = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
         self.input.set_max_fps(shows.map_or(0.0, |mhz| mhz as f32 / 1000.0));
         let input = &mut self.input;
-        // A pad is heard whichever window is in front: only the game in front plays by it. (A
-        // browser sees to that itself.)
-        let in_front = cfg!(target_arch = "wasm32") || window.has_focus();
+        if !in_front {
+            pads::ignore();
+        } else if pads::state() == PadState::Busy {
+            // Playing on a pad keeps the game at its full rate, as keys do.
+            self.rest.input(self.clock.elapsed().as_secs_f64());
+        }
         r.session.advance_with(|| {
             let mut tick = input.next_tick();
             if in_front {
@@ -218,7 +241,7 @@ impl App {
                     Some(velay_core::HostRequest::Fullscreen(on)) if window.fullscreen().is_some() != on => {
                         window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
                     }
-                    Some(velay_core::HostRequest::Rumble { strength, seconds, .. }) => {
+                    Some(velay_core::HostRequest::Rumble { strength, seconds, .. }) if in_front => {
                         pads::rumble(strength, seconds);
                     }
                     _ => {}
@@ -355,6 +378,11 @@ impl ApplicationHandler for App {
             self.rest.input(self.clock.elapsed().as_secs_f64());
             self.rest_hz = None;
         }
+        if let WindowEvent::Focused(on) = event {
+            self.focused = Some(on);
+            // What was pressed for another window isn't this game's.
+            pads::ignore();
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.frame(),
@@ -470,6 +498,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 // Keys released while unfocused never arrive; drop them so nothing sticks.
                 self.input.release_keys();
+                pads::rumble(0.0, 0.0);
             }
             _ => {}
         }
@@ -483,8 +512,7 @@ impl ApplicationHandler for App {
             let next = last + std::time::Duration::from_secs_f32(1.0 / hz);
             let now = Instant::now();
             // No event says a pad's button went down, so with one connected the wait looks.
-            let in_front = cfg!(target_arch = "wasm32") || w.has_focus();
-            let pad = if in_front { pads::state() } else { PadState::None };
+            let pad = if self.in_front() { pads::state() } else { PadState::None };
             if pad == PadState::Busy {
                 self.rest.input(self.clock.elapsed().as_secs_f64());
                 self.rest_hz = None;

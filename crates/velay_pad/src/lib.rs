@@ -22,7 +22,7 @@
 //! without a pad, or on a pad without motors.
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
-use gilrs::{Axis, Button, GamepadId, Gilrs};
+use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use std::collections::BTreeMap;
 use velay_core::Input;
 
@@ -30,6 +30,9 @@ use velay_core::Input;
 const DEADZONE: f32 = 0.2;
 /// How far a stick is pushed before it counts as a direction for UI navigation.
 const NAV_THRESHOLD: f32 = 0.5;
+/// A trigger has to come this far before the player is doing something with it: a worn one never
+/// goes back to exactly 0.
+const TRIGGER_REST: f32 = 0.1;
 
 /// The pads plugged in. Opened once per window; `None` inside when the platform has no pad
 /// support (the game then simply never sees a pad).
@@ -37,6 +40,9 @@ pub struct Pads {
     gilrs: Option<Gilrs>,
     /// The pad last read: the one a rumble buzzes.
     in_use: Option<GamepadId>,
+    /// The buttons that went down since the last [`Pads::apply`]. A press let go again before the
+    /// next tick reads the pad is still played, for one tick, as a key's is.
+    tapped: Vec<(GamepadId, Button)>,
     /// The buzz under way. Dropping it stops the motors, so it is kept until the next one.
     buzz: Option<Effect>,
     /// Running on a Steam Deck (worked out once).
@@ -99,7 +105,7 @@ impl Pads {
                 None
             }
         };
-        Pads { gilrs, in_use: None, buzz: None, steam_deck: on_steam_deck() }
+        Pads { gilrs, in_use: None, tapped: Vec::new(), buzz: None, steam_deck: on_steam_deck() }
     }
 
     /// Buzzes the pad in use at `strength` (0...1) for `seconds`, replacing any buzz under way;
@@ -134,10 +140,23 @@ impl Pads {
     fn read(&mut self) -> Option<Reading> {
         let g = self.gilrs.as_mut()?;
         // Drain events so the cached state is this frame's.
-        while g.next_event().is_some() {}
+        while let Some(e) = g.next_event() {
+            match e.event {
+                EventType::ButtonPressed(b, _) if !self.tapped.contains(&(e.id, b)) => self.tapped.push((e.id, b)),
+                // A browser shows a pad from its first press on, and `gilrs` takes what is down
+                // by then for its resting state: that press would be lost.
+                #[cfg(target_arch = "wasm32")]
+                EventType::Connected => {
+                    let name = g.connected_gamepad(e.id).map(|p| p.os_name().to_string()).unwrap_or_default();
+                    self.tapped.extend(web::down(&name).into_iter().map(|b| (e.id, b)));
+                }
+                _ => {}
+            }
+        }
         let mut chosen = None;
         for (id, pad) in g.gamepads() {
-            let busy = pad.state().buttons().any(|(_, b)| b.is_pressed())
+            let busy = self.tapped.iter().any(|(on, _)| *on == id)
+                || pad.state().buttons().any(|(_, b)| b.is_pressed())
                 || [Axis::LeftStickX, Axis::LeftStickY, Axis::RightStickX, Axis::RightStickY]
                     .iter()
                     .any(|a| dead(pad.value(*a)) != 0.0);
@@ -148,8 +167,13 @@ impl Pads {
             chosen.get_or_insert(id);
         }
         self.in_use = chosen;
-        let pad = g.gamepad(chosen?);
-        let trigger = |b: Button| pad.button_data(b).map(|d| d.value()).unwrap_or(0.0).clamp(0.0, 1.0);
+        let id = chosen?;
+        let pad = g.gamepad(id);
+        let tapped = |b: Button| self.tapped.contains(&(id, b));
+        let trigger = |b: Button| {
+            let now = pad.button_data(b).map_or(0.0, |d| d.value()).clamp(0.0, 1.0);
+            if tapped(b) { 1.0 } else { now }
+        };
         let axes = [
             ("pad_left_x", dead(pad.value(Axis::LeftStickX))),
             // Sticks: +y down in the raw axes, as controllers (and most engines) report them.
@@ -161,7 +185,7 @@ impl Pads {
         ];
         Some(Reading {
             family: family(pad.name(), self.steam_deck),
-            buttons: BUTTONS.iter().filter(|(b, _)| pad.is_pressed(*b)).map(|(_, n)| *n).collect(),
+            buttons: BUTTONS.iter().filter(|(b, _)| pad.is_pressed(*b) || tapped(*b)).map(|(_, n)| *n).collect(),
             axes: axes.into_iter().filter(|(_, v)| *v != 0.0).collect(),
         })
     }
@@ -171,6 +195,14 @@ impl Pads {
         if let Some(r) = self.read() {
             r.add_to(input);
         }
+        self.tapped.clear();
+    }
+
+    /// Forgets what was pressed since the last [`Pads::apply`]: a host whose game isn't the one
+    /// being played calls this, or the presses would all reach the game when it is again.
+    pub fn ignore(&mut self) {
+        self.read();
+        self.tapped.clear();
     }
 
     /// Whether a pad is connected, and whether the player is doing anything with it: a host that
@@ -178,8 +210,8 @@ impl Pads {
     pub fn state(&mut self) -> PadState {
         match self.read() {
             None => PadState::None,
-            Some(r) if r.buttons.is_empty() && r.axes.is_empty() => PadState::Idle,
-            Some(_) => PadState::Busy,
+            Some(r) if r.busy() => PadState::Busy,
+            Some(_) => PadState::Idle,
         }
     }
 }
@@ -227,6 +259,12 @@ struct Reading {
 }
 
 impl Reading {
+    /// Whether the player is doing anything with the pad.
+    fn busy(&self) -> bool {
+        let trigger = |n: &str| matches!(n, "pad_lt" | "pad_rt");
+        !self.buttons.is_empty() || self.axes.iter().any(|(n, v)| !trigger(n) || *v > TRIGGER_REST)
+    }
+
     /// The raw state, then the engine's own actions read from it. `velay_sim`'s `Controls` holds
     /// the same bindings in its table; the two must agree.
     fn add_to(&self, input: &mut Input) {
@@ -266,6 +304,53 @@ impl Reading {
     }
 }
 
+/// What the browser itself says of its pads, where `gilrs` doesn't pass it on.
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use gilrs::Button;
+    use wasm_bindgen::JsCast;
+
+    /// The W3C standard gamepad's buttons, by index.
+    const STANDARD: [Button; 17] = [
+        Button::South,
+        Button::East,
+        Button::West,
+        Button::North,
+        Button::LeftTrigger,
+        Button::RightTrigger,
+        Button::LeftTrigger2,
+        Button::RightTrigger2,
+        Button::Select,
+        Button::Start,
+        Button::LeftThumb,
+        Button::RightThumb,
+        Button::DPadUp,
+        Button::DPadDown,
+        Button::DPadLeft,
+        Button::DPadRight,
+        Button::Mode,
+    ];
+
+    /// The buttons held on the pads of this name.
+    pub fn down(name: &str) -> Vec<Button> {
+        let Some(Ok(pads)) = web_sys::window().map(|w| w.navigator().get_gamepads()) else { return Vec::new() };
+        let mut out = Vec::new();
+        for pad in pads.iter().filter_map(|p| p.dyn_into::<web_sys::Gamepad>().ok()) {
+            if pad.id() != name || pad.mapping() != web_sys::GamepadMappingType::Standard {
+                continue;
+            }
+            let buttons = pad.buttons();
+            for (i, b) in STANDARD.iter().enumerate() {
+                let pressed = buttons.get(i as u32).dyn_into::<web_sys::GamepadButton>().is_ok_and(|b| b.pressed());
+                if pressed {
+                    out.push(*b);
+                }
+            }
+        }
+        out
+    }
+}
+
 thread_local! {
     /// The window thread's pads, opened on first use.
     static PADS: std::cell::RefCell<Option<Pads>> = const { std::cell::RefCell::new(None) };
@@ -279,6 +364,11 @@ pub fn apply(input: &mut Input) {
 /// What the pads are doing (see [`Pads::state`]); call it on the window's thread.
 pub fn state() -> PadState {
     PADS.with(|p| p.borrow_mut().get_or_insert_with(Pads::new).state())
+}
+
+/// Forgets what was pressed so far (see [`Pads::ignore`]); call it on the window's thread.
+pub fn ignore() {
+    PADS.with(|p| p.borrow_mut().get_or_insert_with(Pads::new).ignore());
 }
 
 /// Buzzes the pad in use (see [`Pads::rumble`]); call it on the window's thread.
@@ -368,6 +458,18 @@ mod tests {
     }
 
     #[test]
+    fn a_trigger_that_never_quite_lets_go_is_at_rest() {
+        let busy = |buttons: &[&'static str], axes: &[(&'static str, f32)]| {
+            Reading { family: None, buttons: buttons.to_vec(), axes: axes.iter().copied().collect() }.busy()
+        };
+        assert!(!busy(&[], &[]));
+        assert!(!busy(&[], &[("pad_lt", 0.01), ("pad_rt", 0.02)]));
+        assert!(busy(&[], &[("pad_rt", 0.3)]));
+        assert!(busy(&[], &[("pad_left_x", -0.25)]));
+        assert!(busy(&["pad_a"], &[]));
+    }
+
+    #[test]
     fn a_rumble_is_capped_and_an_empty_one_is_no_buzz() {
         assert_eq!(rumble_effect(1.0, 0.25), Some((u16::MAX, 250)));
         assert_eq!(rumble_effect(0.5, 0.1), Some((32768, 100)));
@@ -381,7 +483,7 @@ mod tests {
     #[test]
     fn a_rumble_with_no_pad_in_use_does_nothing() {
         // No pad was ever read, so there is nothing to buzz: it must return quietly.
-        let mut pads = Pads { gilrs: None, in_use: None, buzz: None, steam_deck: false };
+        let mut pads = Pads { gilrs: None, in_use: None, tapped: Vec::new(), buzz: None, steam_deck: false };
         pads.rumble(1.0, 0.2);
         assert!(pads.buzz.is_none());
     }
