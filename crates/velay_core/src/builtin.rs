@@ -1143,6 +1143,13 @@ pub struct Environment {
     /// scene: for tools that measure what a frame costs while the view moves.
     #[serde(skip_serializing_if = "is_true")]
     pub still_frames: bool,
+    /// Leaves out what stands wholly behind something else: the largest things in view are drawn first in
+    /// depth alone, and the GPU then makes its own list of what can be seen past them. The picture is the
+    /// same. For towns, interiors and anywhere walls or hills hide many detailed things; where little is
+    /// hidden it costs a little more than it saves (the stats of `view.capture` say how many things
+    /// were `hidden`). No effect on a GPU that can't draw from a list of its own making.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_covered: bool,
     /// How far a distant model's surface may stray from its full shape, in pixels, before it is
     /// drawn with more triangles. Models from files get coarser levels when they load, and each
     /// is drawn at the coarsest one whose difference stays under this. 0 always draws every
@@ -1652,6 +1659,7 @@ impl Default for Environment {
             lamp_shadows: 4,
             edge_samples: 4,
             still_frames: true,
+            hide_covered: false,
             lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
             room_blur: None,

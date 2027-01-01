@@ -193,6 +193,9 @@ pub struct FrameStats {
     pub missing_meshes: u32,
     /// Instances skipped by frustum culling in the camera pass.
     pub culled: u32,
+    /// Of `instances`, those the GPU then found to stand behind others and didn't draw
+    /// (`Environment::hide_covered`): in a window the last count to come back, a frame or two old.
+    pub hidden: u32,
     /// Point, spot and rectangle lights left out because the world has more than a frame can hold
     /// (1024). The ones that matter most to the view are kept: strong, near, and reaching into the
     /// picture. Only the first 24 of them may cast shadows.
@@ -942,52 +945,55 @@ struct DepthPipelines {
 
 impl DepthPipelines {
     fn get(&self, device: &wgpu::Device, which: DepthOnly) -> &wgpu::RenderPipeline {
+        self.built[which as usize].get_or_init(|| self.build(device, which, 1))
+    }
+
+    /// One of them, for a target of `samples` a pixel.
+    fn build(&self, device: &wgpu::Device, which: DepthOnly, samples: u32) -> wgpu::RenderPipeline {
         use DepthOnly::*;
-        self.built[which as usize].get_or_init(|| {
-            let vertex = wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
-            };
-            let skin = wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<SkinVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
-            };
-            let skinned = matches!(which, CastSkinned | SeenSkinned);
-            let caster = matches!(which, Cast | CastSkinned);
-            let entry = if skinned { "vs_shadow_skinned" } else { "vs_shadow" };
-            let buffers = [Some(vertex), Some(skin)];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&self.layout),
-                vertex: wgpu::VertexState {
-                    module: &self.shader,
-                    entry_point: Some(entry),
-                    buffers: if skinned { &buffers } else { &buffers[..1] },
-                    compilation_options: Default::default(),
+        let vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        };
+        let skin = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
+        };
+        let skinned = matches!(which, CastSkinned | SeenSkinned);
+        let caster = matches!(which, Cast | CastSkinned);
+        let entry = if skinned { "vs_shadow_skinned" } else { "vs_shadow" };
+        let buffers = [Some(vertex), Some(skin)];
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some(entry),
+                buffers: if skinned { &buffers } else { &buffers[..1] },
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                // Shadow maps and shadow catchers keep both faces.
+                cull_mode: matches!(which, Seen | SeenSkinned).then_some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: if caster {
+                    wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
+                } else {
+                    Default::default()
                 },
-                primitive: wgpu::PrimitiveState {
-                    // Shadow maps and shadow catchers keep both faces.
-                    cull_mode: matches!(which, Seen | SeenSkinned).then_some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: if caster {
-                        wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 }
-                    } else {
-                        Default::default()
-                    },
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: None,
-            })
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
         })
     }
 }
@@ -1109,6 +1115,11 @@ pub struct Renderer {
     /// Fog that light shines in, and what it reads of the frame: a part of `frame_bg`, for compute.
     fog: Option<crate::fog::FogPass>,
     glass: Option<crate::glass::GlassPass>,
+    /// Made when a world first asks for it (`Environment::hide_covered`), where the GPU can do it.
+    covered: Option<crate::cull::CullPass>,
+    cull_works: bool,
+    /// The last frame used it.
+    hid: bool,
     glass_layout: wgpu::BindGroupLayout,
     air_layout: wgpu::BindGroupLayout,
     air_bg: Option<wgpu::BindGroup>,
@@ -1576,6 +1587,9 @@ impl Renderer {
             vein_sampler,
             frame_layout,
             glass: None,
+            covered: None,
+            cull_works: crate::cull::CullPass::works(gpu),
+            hid: false,
             glass_layout,
             fog: None,
             air_layout,
@@ -2995,6 +3009,11 @@ impl Renderer {
         if !foggy && let Some(fog) = &mut self.fog {
             fog.forget_targets();
         }
+        if !env.hide_covered
+            && let Some(covered) = &mut self.covered
+        {
+            covered.rest();
+        }
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
         let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {
@@ -3823,7 +3842,10 @@ impl Renderer {
         }
 
         // ----- uploads -----
-        let index_total: usize = self.scratch.pass_indices.iter().map(Vec::len).sum();
+        let mut hides = env.hide_covered && self.cull_works && !self.scratch.pass_indices[0].is_empty();
+        // (What of the camera's list the GPU finds can be seen goes after all the lists.)
+        let listed: usize = self.scratch.pass_indices.iter().map(Vec::len).sum();
+        let index_total = listed + if hides { self.scratch.pass_indices[0].len() } else { 0 };
         // The ray-traced scene: this frame's casters (none when nothing traces), built once per
         // frame; a stereo frame's second eye reuses the first's.
         let mut build_tlas = false;
@@ -3893,7 +3915,7 @@ impl Renderer {
                 bytemuck::bytes_of(&f.view_proj.to_cols_array_2d()),
             );
         }
-        if trace_size.is_some() {
+        if trace_size.is_some() || hides {
             gpu.queue.write_buffer(
                 &self.cascade_buf,
                 CASCADES as u64 * CASCADE_STRIDE,
@@ -4174,6 +4196,65 @@ impl Renderer {
             }
         }
 
+        // ----- what stands behind something else -----
+        // (A frame that draws only what lies over a kept scene has no use for it.)
+        hides &= !reuse && !water_only;
+        if hides {
+            let samples = self.samples;
+            let covered = match self.covered.take().filter(|c| c.samples() == samples) {
+                Some(c) => c,
+                None => {
+                    let cover = self.depth_pipes.build(device, DepthOnly::Seen, samples);
+                    crate::cull::CullPass::new(device, samples, cover)
+                }
+            };
+            let covered = self.covered.insert(covered);
+            let mut covers = Vec::new();
+            let (mut draws, mut args) = (Vec::new(), Vec::new());
+            for (k, d) in s.pass_draws[0].iter().enumerate() {
+                let b = &s.buckets[d.bucket as usize];
+                let model = res.model(b.model);
+                let part = &model.parts[b.part as usize];
+                let (lo, hi) = if b.skinned { (Vec3::ONE, Vec3::ZERO) } else { model.bounds };
+                draws.push(crate::cull::Drawn { lo: lo.into(), first: d.first, hi: hi.into(), count: d.count });
+                let first = (listed as u32) + d.first;
+                args.push([part.index_count, 0, part.first_index, part.base_vertex as u32, first]);
+                // What hides others is solid, and stays in one shape.
+                if b.cut || b.skinned || b.glass || b.panel || b.laid > 0 {
+                    continue;
+                }
+                let ortho = view.is_ortho().then_some(view.ortho_height);
+                covers.extend((d.first..d.first + d.count).map(|at| crate::cull::Cover {
+                    looks: crate::cull::looks(view.eye, ortho, s.spheres[s.pass_indices[0][at as usize] as usize]),
+                    at,
+                    draw: k as u32,
+                    triangles: part.index_count / 3,
+                }));
+            }
+            let covers = crate::cull::covers(covers);
+            let look = crate::cull::Look {
+                view_proj: frame.view_proj,
+                instances: &self.instance_buf.buf,
+                indices: &self.index_buf.buf,
+                from: pass_base[0],
+                to: listed as u32,
+                count: s.pass_indices[0].len() as u32,
+                spheres: &s.spheres,
+                draws: &draws,
+                args: &args,
+            };
+            let size = (width, height);
+            covered.run(device, &gpu.queue, &mut enc, size, &look, &self.timer, |pass| {
+                pass.set_bind_group(0, shadow_bg, &[(CASCADES as u64 * CASCADE_STRIDE) as u32]);
+                for run in covers.chunk_by(|a, b| a.draw == b.draw && a.at + 1 == b.at) {
+                    let b = &s.buckets[s.pass_draws[0][run[0].draw as usize].bucket as usize];
+                    draw_bucket(pass, res.model(b.model), b, pass_base[0] + run[0].at, run.len() as u32);
+                }
+            });
+        }
+        // Where the camera's draws find how many of each there are, if the GPU counted them.
+        let counted = self.covered.as_ref().filter(|_| hides).map(|c| c.args());
+
         // ----- traced light -----
         // The camera's view in depth only at the trace's size, then the trace reads it.
         if trace_size.is_some()
@@ -4198,7 +4279,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, shadow_bg, &[(CASCADES as u64 * CASCADE_STRIDE) as u32]);
                 let mut skinned_bound: Option<bool> = None;
-                for d in &s.pass_draws[0] {
+                for (k, d) in s.pass_draws[0].iter().enumerate() {
                     let b = &s.buckets[d.bucket as usize];
                     if b.panel || b.laid > 0 || b.glass {
                         continue;
@@ -4211,7 +4292,7 @@ impl Renderer {
                         });
                         skinned_bound = Some(b.skinned);
                     }
-                    draw_bucket(&mut pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
+                    draw_seen(&mut pass, res.model(b.model), b, (k, d), pass_base[0], counted);
                 }
                 // Shadow catchers too, so the trace finds their surface and they read its light
                 // like any other: rays cast from their own pixels in the multisampled scene pass
@@ -4439,7 +4520,7 @@ impl Renderer {
             pass.set_bind_group(0, frame_bg, &[]);
             let mut pipeline_bound: Option<LeanKey> = None;
             let mut tex_bound = u32::MAX;
-            for d in &s.pass_draws[0] {
+            for (k, d) in s.pass_draws[0].iter().enumerate() {
                 let b = &s.buckets[d.bucket as usize];
                 if b.glass {
                     continue;
@@ -4461,7 +4542,7 @@ impl Renderer {
                     tex_bound = b.set;
                 }
                 let model = res.model(b.model);
-                draw_bucket(&mut pass, model, b, pass_base[0] + d.first, d.count);
+                draw_seen(&mut pass, model, b, (k, d), pass_base[0], counted);
                 stats.draw_calls += 1;
                 stats.cut_draw_calls += b.cut as u32;
                 stats.instances += d.count;
@@ -4598,7 +4679,7 @@ impl Renderer {
             glance.run(&gpu.queue, &mut enc, hdr, &at, &self.timer, |pass| {
                 pass.set_bind_group(0, self.frame_bg.as_ref().unwrap(), &[]);
                 let (mut bound, mut maps) = (None, u32::MAX);
-                for d in &s.pass_draws[0] {
+                for (k, d) in s.pass_draws[0].iter().enumerate() {
                     let b = &s.buckets[d.bucket as usize];
                     // (Glass is drawn later, over the mirrored picture.)
                     if b.glass {
@@ -4615,7 +4696,7 @@ impl Renderer {
                         pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
                         maps = b.set;
                     }
-                    draw_bucket(pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
+                    draw_seen(pass, res.model(b.model), b, (k, d), pass_base[0], counted);
                 }
                 // What the main pass lays over them hides their reflections by as much.
                 let laid = [(&covers.0, &s.catcher_parts), (&covers.1, &s.silhouette_parts)];
@@ -4778,7 +4859,7 @@ impl Renderer {
                 if let Some(fog) = fog {
                     pass.set_bind_group(3, fog, &[]);
                 }
-                for d in &s.pass_draws[0] {
+                for (k, d) in s.pass_draws[0].iter().enumerate() {
                     let b = &s.buckets[d.bucket as usize];
                     if !b.glass {
                         continue;
@@ -4794,7 +4875,7 @@ impl Renderer {
                     pass.set_pipeline(&kit[&key]);
                     pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
                     let model = res.model(b.model);
-                    draw_bucket(pass, model, b, pass_base[0] + d.first, d.count);
+                    draw_seen(pass, model, b, (k, d), pass_base[0], counted);
                     stats.draw_calls += 1;
                     stats.instances += d.count;
                     stats.triangles += (model.parts[b.part as usize].index_count / 3) as u64 * d.count as u64;
@@ -4946,7 +5027,7 @@ impl Renderer {
                 };
                 motion.run(device, &gpu.queue, &mut enc, asked, &frame, nudge, &self.timer, |pass, pipes| {
                     let (mut bound, mut maps) = (usize::MAX, u32::MAX);
-                    for d in &s.pass_draws[0] {
+                    for (k, d) in s.pass_draws[0].iter().enumerate() {
                         let b = &s.buckets[d.bucket as usize];
                         if b.laid > 0 {
                             continue;
@@ -4960,7 +5041,7 @@ impl Renderer {
                             pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
                             maps = b.set;
                         }
-                        draw_bucket(pass, res.model(b.model), b, pass_base[0] + d.first, d.count);
+                        draw_seen(pass, res.model(b.model), b, (k, d), pass_base[0], counted);
                     }
                 });
             }
@@ -5092,6 +5173,11 @@ impl Renderer {
         gpu.queue.submit([enc.finish()]);
         if ends_frame {
             self.timer.submitted();
+        }
+        self.hid = hides;
+        if let Some(covered) = self.covered.as_mut().filter(|_| hides) {
+            covered.submitted();
+            stats.hidden = covered.hidden(device, false);
         }
         self.belt.recall();
         let front = self.ui.screen_counts();
@@ -5474,6 +5560,9 @@ impl Renderer {
     fn finish_timing(&mut self, device: &wgpu::Device) {
         self.timer.wait(device);
         self.stats.gpu_ms = self.timer.latest().map(|g| g.frame_ms);
+        if let Some(covered) = self.covered.as_mut().filter(|_| self.hid) {
+            self.stats.hidden = covered.hidden(device, true);
+        }
     }
 
     /// [`Renderer::render`] for one eye of a headset whose compositor asks for them apart: without
@@ -6157,8 +6246,22 @@ fn debug_code(d: DebugView) -> f32 {
     }
 }
 
-fn draw_bucket(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket, first: u32, count: u32) {
-    let part = &model.parts[b.part as usize];
+/// Draws the `k`th draw of the camera's list, which begins at `base`: all of it, or as many as the GPU
+/// `counted` (`CullPass::args`).
+fn draw_seen(
+    pass: &mut wgpu::RenderPass<'_>,
+    model: &GpuModel,
+    b: &Bucket,
+    (k, d): (usize, &Draw),
+    base: u32,
+    counted: Option<&wgpu::Buffer>,
+) {
+    let Some(args) = counted else { return draw_bucket(pass, model, b, base + d.first, d.count) };
+    bind_model(pass, model, b);
+    pass.draw_indexed_indirect(args, k as u64 * crate::cull::ARGS);
+}
+
+fn bind_model(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket) {
     pass.set_vertex_buffer(0, model.vertices.slice(..));
     if b.skinned
         && let Some(skin) = &model.skin_vertices
@@ -6166,6 +6269,11 @@ fn draw_bucket(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket, fi
         pass.set_vertex_buffer(1, skin.slice(..));
     }
     pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+}
+
+fn draw_bucket(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket, first: u32, count: u32) {
+    let part = &model.parts[b.part as usize];
+    bind_model(pass, model, b);
     pass.draw_indexed(part.first_index..part.first_index + part.index_count, part.base_vertex, first..first + count);
 }
 
