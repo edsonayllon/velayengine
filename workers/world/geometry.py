@@ -124,13 +124,17 @@ def open_ways(dist, count, floor, apart=100, most=100.0):
     d = directions(h, w, dist.device)
     lat = torch.rad2deg(torch.asin(d[..., 1].clamp(-1, 1)))
     lon = torch.rad2deg(torch.atan2(d[..., 0], d[..., 2]))
-    band = (lat > -10) & (lat < 30)
+    band = (lat > -10) & (lat < 65)
     flat = dist * (1 - d[..., 1] ** 2).sqrt()
-    flat = torch.where(dist * d[..., 1] > 0.8 * floor, torch.full_like(flat, most), flat).clamp(max=most)
+    # Distance blurs the depth, so the ground gets more leeway the further it is.
+    ground = floor - dist * d[..., 1] < 0.3 + 0.05 * flat
+    flat = torch.where(ground | ~band, torch.full_like(flat, most), flat).clamp(max=most)
+    # The nearest thing in each column of the picture: a low hedge stops a walk as a wall does.
+    nearest = flat.kthvalue(3, dim=0).values
     rooms = []
     for az in range(-180, 180, 10):
-        near = ((lon - az + 180) % 360 - 180).abs() < 12
-        rooms.append((az, float(flat[band & near].quantile(0.1))))
+        ahead = ((lon[0] - az + 180) % 360 - 180).abs() < 8
+        rooms.append((az, float(nearest[ahead].quantile(0.2))))
     chosen = []
     for az, room in sorted(rooms, key=lambda r: -r[1]):
         if all(abs((az - c + 180) % 360 - 180) >= apart for c, _ in chosen):
@@ -161,35 +165,43 @@ def warp(pano, dist, position, height, width, detail=2):
     What was hidden from the first eye comes back empty: that is what the video model paints."""
     device = dist.device
     h, w = dist.shape
+    eye = torch.as_tensor(position, device=device, dtype=torch.float32)
     solid = ~edges(dist)
-    d = directions(h * detail, w * detail, device)
-    near = dict(mode="nearest")
-    p = d * sample(dist[..., None], d)
-    keep = sample(solid[..., None].float(), d, **near)[..., 0] > 0.5
-    p = p[keep] - torch.as_tensor(position, device=device, dtype=torch.float32)
-    color = sample(pano, d)[keep]
-    far = p.norm(dim=-1)
-    u, v = to_uv(p)
-    i = (v * height).long().clamp(0, height - 1) * width + (u * width).long() % width
-    z = torch.full((height * width,), math.inf, device=device).scatter_reduce(0, i, far, "amin")
-    front = far <= z[i] * 1.03
-    n = torch.zeros(height * width, device=device).index_add(0, i[front], torch.ones_like(far[front]))
-    c = torch.zeros(height * width, pano.shape[2], device=device).index_add(0, i[front], color[front])
-    c = (c / n.clamp(min=1)[:, None]).reshape(height, width, -1)
+    far = (directions(h, w, device) * dist[..., None] - eye).norm(dim=-1)
+    # Points spread apart as the eye nears them, twice over on a floor seen first at a slant.
+    spread = (dist / far.clamp(min=1e-3)).clamp(min=1) ** 2 * max(height / h, 1)
+    z = torch.full((height * width,), math.inf, device=device)
+    for extra, over, most in ((1, 0, 1), (2, 1, 2), (4, 2, 4), (8, 4, math.inf)):
+        n = detail * extra
+        rows, cols = torch.nonzero(solid & (spread > over) & (spread <= most), as_tuple=True)
+        for part in range(0, len(rows), 1 << 18):
+            r, c = rows[part:part + (1 << 18)], cols[part:part + (1 << 18)]
+            step = (torch.arange(n, device=device) + 0.5) / n
+            lat = ((r[:, None, None] + step[:, None]) / h - 0.5) * math.pi
+            lon = ((c[:, None, None] + step) / w - 0.5) * 2 * math.pi
+            lat, lon = torch.broadcast_tensors(lat, lon)
+            d = torch.stack([lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()], -1).reshape(-1, 3)
+            p = d * sample(dist[..., None], d) - eye
+            u, v = to_uv(p)
+            i = (v * height).long().clamp(0, height - 1) * width + (u * width).long() % width
+            z.scatter_reduce_(0, i, p.norm(dim=-1), "amin")
     z = z.reshape(height, width)
-    hit = n.reshape(height, width) > 0
+    hit = z.isfinite()
     # Pinholes between points that spread apart as the eye nears them, not real gaps.
     k = torch.ones(1, 1, 3, 3, device=device)
-    for _ in range(2):
+    # A panorama's rows shrink to a point at its top and bottom, so gaps there are wider and mean less.
+    polar = ((torch.arange(height, device=device) + 0.5) / height - 0.5).abs()[:, None] > 0.37
+    for again in range(12):
         m = hit.float()[None, None]
         count = F.conv2d(F.pad(m, (1, 1, 0, 0), mode="circular"), k, padding=(1, 0))[0, 0]
-        stack = torch.cat([c, z.nan_to_num(posinf=0)[..., None]], -1) * m[0, 0, ..., None]
-        s = F.conv2d(F.pad(stack.permute(2, 0, 1)[:, None], (1, 1, 0, 0), mode="circular"), k, padding=(1, 0))
-        fill = ~hit & (count >= 5)
-        s = s[:, 0].permute(1, 2, 0)[fill] / count[fill][:, None]
-        c[fill], z[fill] = s[:, :-1], s[:, -1]
+        near = F.conv2d(F.pad(z.where(hit, z.new_zeros(()))[None, None], (1, 1, 0, 0), mode="circular"), k,
+                        padding=(1, 0))[0, 0]
+        fill = ~hit & (((count >= 5) & (again < 2)) | ((count >= 3) & polar))
+        z = torch.where(fill, near / count.clamp(min=1), z)
         hit = hit | fill
-    return c * hit[..., None], hit, z
+    # Colours are looked up from the surface found, not carried by the points, so they stay sharp.
+    surface = directions(height, width, device) * z.where(hit, z.new_ones(()))[..., None] + eye
+    return sample(pano, surface) * hit[..., None], hit, z
 
 
 def match_color(frame, reference, mask):
