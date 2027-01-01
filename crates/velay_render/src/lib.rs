@@ -11,6 +11,7 @@ mod decals;
 mod dof;
 mod fields;
 mod film;
+mod fine;
 mod fine_edges;
 mod flight;
 mod fog;
