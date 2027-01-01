@@ -223,15 +223,17 @@ impl Impostor {
     /// How high the `k`th row looks from, in radians.
     pub fn elevation(&self, k: u32) -> f32 {
         // (What is far away is mostly seen from not much above it.)
-        std::f32::consts::FRAC_PI_2 * (k as f32 / self.above.clamp(1, Self::MOST) as f32).powf(1.5)
+        std::f32::consts::FRAC_PI_2 * exact::powf(k as f32 / self.above.clamp(1, Self::MOST) as f32, 1.5)
     }
 
     /// The way from the thing to where picture `i` was taken from, in the thing's own space.
     pub fn direction(&self, i: usize) -> Vec3 {
         let around = self.around.clamp(1, Self::MOST) as usize;
-        let (up, level) = self.elevation((i / around) as u32).sin_cos();
-        let (x, z) = (std::f32::consts::TAU * (i % around) as f32 / around as f32).sin_cos();
-        Vec3::new(x * level, up, z * level)
+        // (Rays are cast at the card too, which must come out the same on every machine.)
+        let (high, turn) =
+            (self.elevation((i / around) as u32), std::f32::consts::TAU * (i % around) as f32 / around as f32);
+        let level = exact::cos(high);
+        Vec3::new(exact::sin(turn) * level, exact::sin(high), exact::cos(turn) * level)
     }
 
     /// The picture taken from nearest to `to`, a way from the thing in its own space.
@@ -269,9 +271,11 @@ impl Impostor {
     fn round(&self, to: Vec3) -> impl Iterator<Item = (usize, f32)> + '_ {
         let to = to.normalize_or(Vec3::Z);
         let (around, above) = (self.around.clamp(1, Self::MOST), self.above.clamp(1, Self::MOST));
-        let up = (to.y.clamp(0.0, 1.0).asin() / std::f32::consts::FRAC_PI_2).powf(1.0 / 1.5);
+        let high = to.y.clamp(0.0, 1.0);
+        let high = exact::atan2(high, (1.0 - high * high).sqrt());
+        let up = exact::powf(high / std::f32::consts::FRAC_PI_2, 1.0 / 1.5);
         let row = ((up * above as f32 + 1e-4) as u32).min(above - 1);
-        let column = (to.x.atan2(to.z) / std::f32::consts::TAU).rem_euclid(1.0) * around as f32;
+        let column = (exact::atan2(to.x, to.z) / std::f32::consts::TAU).rem_euclid(1.0) * around as f32;
         let column = (column as u32).min(around - 1);
         [(row, column), (row, column + 1), (row + 1, column), (row + 1, column + 1)]
             .into_iter()

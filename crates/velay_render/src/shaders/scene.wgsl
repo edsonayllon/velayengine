@@ -1247,7 +1247,6 @@ fn tone_neutral(c_in: vec3f) -> vec3f {
 }
 // </if direct>
 
-// How an instance is shaded: 0 lit, 1 unlit, 2 painted, 3 a panel.
 // How far toward the sun a point of an impostor's card must be looked up to be clear of the card that casts
 // the thing's shadow (`gather`), in metres; 0 for anything else. (No plant's `wind` has a 1 there.)
 fn card_of(inst: u32) -> f32 {
@@ -1255,6 +1254,7 @@ fn card_of(inst: u32) -> f32 {
     return select(0.0, w.z, w.w == 1.0 && w.x == 0.0 && w.y == 0.0);
 }
 
+// How an instance is shaded: 0 lit, 1 unlit, 2 painted, 3 a panel.
 fn mode_of(inst: u32) -> f32 {
     let y = instances[inst].params.y;
     // <if surface>
