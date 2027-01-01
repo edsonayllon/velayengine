@@ -106,3 +106,34 @@ fn what_cannot_grow_is_said() {
     assert!(why(json!({"within": {"min": [9, 9, 9], "max": [10, 10, 10]}})).contains("within"));
     assert!(why(json!({"length": 0})).contains("metres"));
 }
+
+/// `glb` with the first number that the accessor `which` picks out of its JSON set to `to`.
+fn spoilt(glb: &[u8], which: impl Fn(&serde_json::Value) -> u64, to: u32) -> Vec<u8> {
+    let mut out = glb.to_vec();
+    let long = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let said: serde_json::Value = serde_json::from_slice(&glb[20..20 + long]).unwrap();
+    let list = &said["accessors"][which(&said) as usize];
+    let view = &said["bufferViews"][list["bufferView"].as_u64().unwrap() as usize];
+    let off = |v: &serde_json::Value| v["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let wide = match list["componentType"].as_u64() {
+        Some(5121) => 1,
+        Some(5123) => 2,
+        _ => 4,
+    };
+    let at = 28 + long + off(view) + off(list);
+    out[at..at + wide].copy_from_slice(&to.to_le_bytes()[..wide]);
+    out
+}
+
+#[test]
+fn a_damaged_source_is_said_and_not_followed() {
+    let body = figure();
+    let part = |v: &serde_json::Value| v["meshes"][0]["primitives"][0].clone();
+    for bad in [
+        spoilt(&body, |v| part(v)["indices"].as_u64().unwrap(), u32::MAX),
+        spoilt(&body, |v| part(v)["attributes"]["JOINTS_0"].as_u64().unwrap(), u32::MAX),
+    ] {
+        let why = format!("{:#}", grown(json!({}), &bad).unwrap_err());
+        assert!(why.contains("is damaged"), "{why}");
+    }
+}
