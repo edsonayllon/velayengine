@@ -6,6 +6,7 @@
 
 import base64
 import json
+import pathlib
 import threading
 import time
 import unittest
@@ -164,6 +165,31 @@ class ComfyBackend(unittest.TestCase):
         job, status = self.generate(key="secret")
         self.assertEqual(status["status"], "done", status)
         self.assertEqual(call(f"{self.url}/v1/jobs/{job}/model.glb")[0], 401)
+
+    def test_the_shipped_graph_takes_the_request_settings(self):
+        shipped = json.loads((pathlib.Path(__file__).parent / "trellis2_api.json").read_text())
+        graph = worker.build_graph(shipped, "a.png", {"seed": 7, "decimation_target": 40000, "texture_size": 1024})
+
+        def node(kind):
+            return [n["inputs"] for n in graph.values() if n["class_type"] == kind]
+
+        self.assertEqual([n["target_face_count"] for n in node("DecimateMesh")], [40000])
+        self.assertEqual({n["seed"] for n in node("KSampler")}, {7})
+        # One primitive gives both the bake and the unwrap their texture size.
+        self.assertEqual([n["texture_size"] for n in node("BakeTextureFromVoxel")], [1024])
+        self.assertEqual([n["resolution"] for n in node("UnwrapMesh")], [1024])
+
+    def test_a_shared_number_changes_only_where_it_means_the_setting(self):
+        graph = {
+            "1": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+            "2": {"class_type": "PrimitiveInt", "inputs": {"value": 1024}},
+            "3": {"class_type": "BakeTextureFromVoxel", "inputs": {"texture_size": ["2", 0]}},
+            "4": {"class_type": "RemeshMesh", "inputs": {"resolution": ["2", 0]}},
+        }
+        built = worker.build_graph(graph, "a.png", {"texture_size": 4096})
+        self.assertEqual(built["3"]["inputs"]["texture_size"], 4096)
+        self.assertEqual(built["4"]["inputs"]["resolution"], ["2", 0])
+        self.assertEqual(built["2"]["inputs"]["value"], 1024, "the remesh grid keeps its own number")
 
     def test_a_workflow_needs_one_image_loader(self):
         with self.assertRaisesRegex(RuntimeError, "exactly one LoadImage"):

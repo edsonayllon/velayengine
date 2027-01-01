@@ -18,8 +18,10 @@ To make or change it, `modal serve workers/trellis/modal_app.py::ui_app` opens C
 a temporary address for as long as the command runs. Nothing guards that address, so stop the
 command when the graph is saved.
 
-Every model file is MIT (Comfy-Org's TRELLIS.2, Pixal3D, BiRefNet and MoGe repositories on
-Hugging Face), so nothing here is non-commercial.
+The model files are MIT (Comfy-Org's TRELLIS.2, Pixal3D, BiRefNet and MoGe repositories on
+Hugging Face), except `dino_v3_L_naf_fp32`: its DINOv3 half is under Meta's DINOv3 License and
+its NAF half under Apache-2.0. Read the DINOv3 License before shipping with it:
+https://ai.meta.com/resources/models-and-libraries/dinov3-license/
 """
 
 import os
