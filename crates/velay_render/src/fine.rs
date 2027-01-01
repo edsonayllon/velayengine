@@ -26,6 +26,8 @@ pub(crate) const TRIANGLES: usize = 128;
 pub(crate) const WORTH: u32 = 6_000;
 /// The most triangles all the lists of a frame may have: past it everything is chosen coarser.
 const MOST_TRIANGLES: usize = 10_000_000;
+/// Pixels that they may stray before it is given up to fit them all in.
+const COARSEST: f32 = 1e4;
 /// Frames a model that nothing shows is kept for.
 const KEPT: u64 = 600;
 /// Groups of a dispatch along x, which devices take no more than 65,535 of.
@@ -431,6 +433,8 @@ impl Fine {
         let mut lod = *lod;
         loop {
             self.clear();
+            // (When even the coarsest are too many, those that there is no room for are left out.)
+            let last = lod.allowed > COARSEST;
             let mut picked = Vec::new();
             for (things, within) in lists {
                 for (one, world) in things {
@@ -450,6 +454,9 @@ impl Fine {
                     let mut print = rustc_hash::FxHasher::default();
                     for &k in &picked {
                         let c = &mesh.clusters[k as usize];
+                        if last && self.triangles + c.triangles as usize > self.most {
+                            break;
+                        }
                         std::hash::Hasher::write_u32(&mut print, k);
                         self.rows.push(Row {
                             sphere: world.transform_point3(c.center).extend(c.radius * scale).into(),
@@ -469,7 +476,7 @@ impl Fine {
                     }
                 }
             }
-            if self.triangles <= self.most || lod.allowed > 1e4 {
+            if self.triangles <= self.most || last {
                 break;
             }
             lod.allowed = lod.allowed.max(0.5) * 1.6;

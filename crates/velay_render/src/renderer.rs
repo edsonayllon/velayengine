@@ -3208,7 +3208,9 @@ impl Renderer {
                         && !is_mirror
                         && !swaying
                         && pictured.is_none()
-                        && own_geometry.is_none();
+                        && own_geometry.is_none()
+                        // (The clusters are cut from the file, which doesn't know how the world has shaped it.)
+                        && land.is_none();
 
                     // Of an impostor's cards only the one or two seen from here, and the one that the sun sees.
                     let cards = pictured.filter(|p| p.count() * 2 == model.full_parts).map(|p| {
