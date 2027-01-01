@@ -193,36 +193,56 @@ impl Keys {
         if !self.system {
             return None;
         }
-        if let Ok(k) = std::env::var(env)
-            && !k.is_empty()
-        {
-            return Some(k);
-        }
-        Self::from_file(provider, env).or_else(|| {
-            // Without a worker key, the TRELLIS worker in front of the Hugging Face demo takes that token.
-            (provider == "trellis").then(|| std::env::var("HF_TOKEN").ok().filter(|k| !k.is_empty())).flatten()
-        })
+        let file = Self::file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        Self::find(provider, env, |name| std::env::var(name).ok(), &file, is_loopback(&trellis_base()))
     }
 
-    fn from_file(provider: &str, env: &str) -> Option<String> {
-        let text = std::fs::read_to_string(Self::file()?).ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
+    /// The key for `provider` from the environment, then from the parsed keys file.
+    /// `local_worker` is whether the TRELLIS worker runs on this machine.
+    fn find(
+        provider: &str,
+        env: &str,
+        vars: impl Fn(&str) -> Option<String>,
+        file: &Value,
+        local_worker: bool,
+    ) -> Option<String> {
         // The platform writes `{"version": 1, "keys": {"meshy": "..."}}`; a flat map also works.
-        let keys = v.get("keys").filter(|k| k.is_object()).unwrap_or(&v);
-        // The platform calls World Labs "worldlabs"; the forge's adapter is "marble". The TRELLIS
-        // worker's own key is "trellis"; without one, it is sent the Hugging Face token.
-        let alias = match provider {
-            "marble" => "worldlabs",
-            "trellis" => "huggingface",
-            other => other,
-        };
-        keys.get(provider)
-            .or_else(|| keys.get(alias))
-            .or_else(|| keys.get(env))
-            .and_then(Value::as_str)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string)
+        let keys = file.get("keys").filter(|k| k.is_object()).unwrap_or(file);
+        let var = |name: &str| vars(name).filter(|k| !k.is_empty());
+        let stored = |name: &str| keys.get(name).and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_string);
+        let own = || stored(provider).or_else(|| stored(env));
+        var(env).or_else(|| match provider {
+            // The platform calls World Labs "worldlabs"; the forge's adapter is "marble".
+            "marble" => stored("marble").or_else(|| stored("worldlabs")).or_else(|| stored(env)),
+            // A worker on this machine is usually the Hugging Face demo's, which passes the key on
+            // as the token: so the token goes first, and a rented worker's stored key isn't sent
+            // to Hugging Face. A worker elsewhere is never sent the person's token.
+            "trellis" if local_worker => {
+                var("HF_TOKEN").or_else(|| stored("huggingface")).or_else(|| stored("HF_TOKEN")).or_else(own)
+            }
+            _ => own(),
+        })
     }
+}
+
+/// The TRELLIS worker's address: `VELAY_TRELLIS_URL`, or the local demo worker.
+fn trellis_base() -> String {
+    std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into())
+}
+
+/// Whether a URL's host is this machine.
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// One generation request.
@@ -855,15 +875,14 @@ impl Provider for Google {
 /// `GET /v1/jobs/{id}/model.glb`. `workers/trellis/worker.py` implements it today by calling
 /// Microsoft's TRELLIS.2 demo with your Hugging Face token, or by running the model on a GPU we
 /// rent (`workers/trellis/modal_app.py`). The key is the worker's own (`VELAY_TRELLIS_KEY`, or
-/// `trellis` in `keys.json`), falling back to the Hugging Face token.
+/// `trellis` in `keys.json`); a worker on this machine is sent the Hugging Face token first.
 pub struct Trellis {
     pub base: String,
 }
 
 impl Default for Trellis {
     fn default() -> Self {
-        let base = std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into());
-        Trellis { base: base.trim_end_matches('/').to_string() }
+        Trellis { base: trellis_base().trim_end_matches('/').to_string() }
     }
 }
 
@@ -1083,6 +1102,39 @@ pub mod mock {
         assert_eq!(files[0].url.as_deref(), Some("https://f/a_full.spz"), "the fullest splats are the main file");
         let meta: Value = serde_json::from_slice(files[3].bytes.as_ref().unwrap()).unwrap();
         assert_eq!(meta["semantics"]["metric_scale_factor"], 2.5);
+    }
+
+    #[test]
+    fn the_trellis_key_depends_on_where_the_worker_runs() {
+        let find = |vars: &[(&str, &str)], file: Value, local| {
+            let var = |n: &str| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+            Keys::find("trellis", "VELAY_TRELLIS_KEY", var, &file, local)
+        };
+        let hf = [("HF_TOKEN", "hf_env")];
+        let both = json!({"version": 1, "keys": {"trellis": "worker", "huggingface": "hf_file"}});
+        // On this machine: the Hugging Face token, the environment's first.
+        assert_eq!(find(&hf, both.clone(), true).as_deref(), Some("hf_env"));
+        assert_eq!(find(&[], both.clone(), true).as_deref(), Some("hf_file"));
+        assert_eq!(find(&[], json!({"HF_TOKEN": "hf_flat"}), true).as_deref(), Some("hf_flat"));
+        assert_eq!(find(&[], json!({"trellis": "worker"}), true).as_deref(), Some("worker"));
+        // Elsewhere: only the worker's own key.
+        assert_eq!(find(&hf, both.clone(), false).as_deref(), Some("worker"));
+        assert_eq!(find(&hf, json!({"huggingface": "hf_file", "HF_TOKEN": "x"}), false), None);
+        // Its own variable wins everywhere.
+        let own = [("HF_TOKEN", "hf_env"), ("VELAY_TRELLIS_KEY", "mine")];
+        assert_eq!(find(&own, both.clone(), true).as_deref(), Some("mine"));
+        assert_eq!(find(&own, both, false).as_deref(), Some("mine"));
+
+        let marble = Keys::find("marble", "WORLDLABS_API_KEY", |_| None, &json!({"keys": {"worldlabs": "w"}}), true);
+        assert_eq!(marble.as_deref(), Some("w"));
+
+        for url in ["http://127.0.0.1:8765", "http://localhost/", "http://[::1]:8765", "HTTP://LOCALHOST:1"] {
+            assert!(is_loopback(url), "{url}");
+        }
+        for url in ["https://w.modal.run", "http://127.0.0.1.evil.com", "http://localhost@evil.com", "http://10.0.0.2"]
+        {
+            assert!(!is_loopback(url), "{url}");
+        }
     }
 
     #[test]
