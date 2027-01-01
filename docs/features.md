@@ -6,8 +6,8 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 219 |
-| Partly | Some of it works; the note says what doesn't | 11 |
+| **New** | Just added | 220 |
+| Partly | Some of it works; the note says what doesn't | 10 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
 | Not yet | Not built | 5 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
@@ -161,7 +161,7 @@ model files with colours at their vertices, which show them now, as the format s
 | GGX / Microfacet BRDF | Yes |  |
 | Detail Textures | **New** | `surface.relief`; it adds bumps, not colour |
 | Texture Atlases | Yes | The forge packs one |
-| Trim Sheets | Partly | Any mesh whose coordinates point into one |
+| Trim Sheets | **New** | `Trim {strips, size}`: every flat face of the mesh takes the strip of its width, along its long side at true length; a mesh whose own coordinates point into a sheet needs none |
 | Tileable Textures | Yes | `forge.texture` makes seamless ones |
 | Texture Bombing / Anti-Tiling | **New** | `surface.untile` |
 | Stochastic Texturing | **New** | `surface.untile` |
@@ -205,7 +205,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
 | Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files are read ahead |
 | Virtual Texturing | **New** | `picture.cut` cuts a picture of up to 65536 texels a side (or sheets side by side) into squares; `Material.texture` takes the `.mosaic` file, and only the squares in sight are read and held, as finely as they are seen, in about 70 MB for all of them. Colour pictures laid by the mesh's own coordinates; normal and height maps are held whole |
-| Runtime Virtual Texturing | Partly | Each piece of a `Terrain` has its covers laid into one picture as it is made, which is all the ground costs to draw; what lies on it (decals) is drawn over, and nothing else reads it |
+| Runtime Virtual Texturing | Partly | Each piece of a `Terrain` has its covers laid into one picture as it is made, which is all the ground costs to draw; what lies on it (decals) is drawn over. What stands on it can take on its colour (`surface.into_ground`), from the corners of the ground, not from that picture |
 | Mipmapping | Yes |  |
 | Texture Streaming | **New** | `Environment.texture_memory_mb`: each picture of a material is held as fine as its nearest pixel shows, within the memory given; finer levels are read in the background. A picture's first appearance still reads it whole, and the pictures of terrain, UI and sprites are always whole |
 

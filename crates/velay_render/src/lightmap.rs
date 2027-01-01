@@ -345,6 +345,7 @@ pub fn bake_maps(
         for (has, what) in [
             (world.has::<velay_core::MeshGeometry>(e), "MeshGeometry"),
             (world.has::<velay_core::Displace>(e), "Displace"),
+            (world.has::<velay_core::Trim>(e), "Trim"),
             (world.has::<velay_core::Scatter>(e), "Scatter"),
             (world.has::<velay_core::Terrain>(e), "Terrain"),
             (world.has::<velay_core::Road>(e), "Road"),

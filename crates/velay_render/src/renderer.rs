@@ -2677,6 +2677,7 @@ impl Renderer {
             || sways.iter().any(|(_, s)| s.branches > 0.0)
             || !world.view::<velay_core::Terrain>().is_empty()
             || !world.view::<velay_core::Road>().is_empty()
+            || !world.view::<velay_core::Trim>().is_empty()
             || !world.view::<velay_core::Displace>().is_empty();
 
         let ranges = world.view::<velay_core::DrawDistance>();
@@ -3242,7 +3243,8 @@ impl Renderer {
                         && morph_header == 0
                         && own_geometry.is_none()
                         && hanging.is_none()
-                        && (land.is_none() || !on_land && !world.has::<velay_core::Displace>(e))
+                        && (land.is_none()
+                            || !on_land && !world.has::<velay_core::Displace>(e) && !world.has::<velay_core::Trim>(e))
                         && r.material.alpha_cutoff <= 0.0
                         && r.material.opacity >= 1.0
                         && clear <= 0.0

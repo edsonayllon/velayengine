@@ -61,6 +61,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::Billboard>();
     w.register::<crate::Impostor>();
     w.register::<crate::Displace>();
+    w.register::<crate::Trim>();
     w.register::<crate::Terrain>();
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
