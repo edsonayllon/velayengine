@@ -63,7 +63,7 @@ pub use schedule::{Schedule, Span, System, span};
 pub use seen::{Billboard, DrawDistance, Shown, Viewer, draw_range};
 pub use sky::{Air, Atmosphere, Daylight, Hdri, TimeOfDay};
 pub use spline::{Line, MiddleLine, Road, RoadLines, Spline, place_of, road};
-pub use surface::{Cover, Glass, Relief, Surface, Wear};
+pub use surface::{Cover, Eye, Glass, Relief, Surface, Wear};
 pub use time::Time;
 pub use water::{WaterBody, Waves};
 pub use weather::{Conditions, Weather};

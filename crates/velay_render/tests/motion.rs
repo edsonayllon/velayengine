@@ -461,3 +461,29 @@ fn light_too_bright_to_store_leaves_nothing_behind() {
     let best = ideal(&mut Renderer::new(&gpu), &gpu, &w, &v);
     assert!(off(&after, &best) < 60.0, "{}", off(&after, &best));
 }
+
+/// Drawn a little smaller from one frame to the next, the picture goes on from what it had.
+#[test]
+fn a_change_of_size_starts_nothing_over() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    r.set_still_frames(false);
+    let (screen, v) = (Screen::new(&gpu, W, H), camera());
+    let mut w = fence(json!({"temporal": {}}));
+    at(&mut w, 0.0);
+    let scaled = |w: &mut World, scale: f32| {
+        let e = w.view::<velay_core::Environment>().iter().next().map(|(e, _)| e).unwrap();
+        let mut env = w.get::<velay_core::Environment>(e).unwrap();
+        env.render_scale = scale;
+        w.insert(e, env);
+    };
+    (0..40).for_each(|_| screen.draw(&mut r, &gpu, &w, &v));
+    let settled = screen.read(&gpu);
+    scaled(&mut w, 0.9);
+    screen.draw(&mut r, &gpu, &w, &v);
+    let after = screen.read(&gpu);
+    let mut anew = Renderer::new(&gpu);
+    screen.draw(&mut anew, &gpu, &w, &v);
+    let first = screen.read(&gpu);
+    assert!(off(&after, &settled) < off(&first, &settled) * 0.5, "{} {}", off(&after, &settled), off(&first, &settled));
+}

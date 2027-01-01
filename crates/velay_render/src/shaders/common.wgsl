@@ -55,7 +55,8 @@ struct Instance {
     veins_shape: vec4f,
     // The wind on it (`Sway`): xy the furthest lean along x and z in metres (0 = none), z the
     // wind's clock in seconds, w two half floats: 1 / the height the lean builds over, and how
-    // much leaves tremble
+    // much leaves tremble (below 0: something treads on it, and x and y are each two half floats, the lean
+    // and how far it is pushed)
     wind: vec4f,
 }
 
@@ -90,16 +91,24 @@ fn model_point(inst: Instance, p: vec3f) -> vec3f {
 // Where the wind has moved a point that stands at `at`. Every pass comes through here, so a
 // plant, its shadow and what a tap on it finds agree.
 fn blown(inst: Instance, at: vec3f) -> vec3f {
-    let lean = inst.wind.xy;
+    var lean = inst.wind.xy;
+    var push = vec2f(0.0);
     let t = inst.wind.z;
-    let shape = unpack2x16float(bitcast<u32>(inst.wind.w));
+    let shape = abs(unpack2x16float(bitcast<u32>(inst.wind.w)));
+    if (inst.wind.w < 0.0) {
+        // Something treads on it: each of the two is a pair of half floats, the lean and how far it is pushed.
+        let x = unpack2x16float(bitcast<u32>(inst.wind.x));
+        let y = unpack2x16float(bitcast<u32>(inst.wind.y));
+        lean = vec2f(x.x, y.x);
+        push = vec2f(x.y, y.y);
+    }
     let up = at.y - inst.row1.w;
     // Bending like a rod held at one end: hardly at all near it, most at the tip.
     let k = min(abs(up) * shape.x, 1.5);
     let bend = k * k;
     // Gusts are waves that travel with the wind; three that never line up keep it from repeating.
     let far = length(lean);
-    let dir = lean / far;
+    let dir = select(vec2f(1.0, 0.0), lean / max(far, 1e-9), far > 0.0);
     let along = dot(at.xz, dir);
     let side = dot(at.xz, vec2f(-dir.y, dir.x));
     let gust = 0.45 + 0.3 * sin(along * 0.35 + side * 0.11 - t * 1.1)
@@ -112,6 +121,8 @@ fn blown(inst: Instance, at: vec3f) -> vec3f {
         sin(dot(at, vec3f(4.9, 7.1, 9.7)) - t * 6.1),
     ) * shape.y * far * 0.25 * min(k, 1.0);
     move_by += leaf.xz;
+    // (Trodden on it gives sooner, from low down.)
+    move_by += push * min(k, 1.0) * (2.0 - min(k, 1.0));
     // The tip comes down as it goes over, so nothing grows longer.
     let drop = dot(move_by, move_by) / max(2.0 * abs(up), 1e-3);
     return at + vec3f(move_by.x, leaf.y - sign(up) * min(drop, abs(up) * 0.5), move_by.y);

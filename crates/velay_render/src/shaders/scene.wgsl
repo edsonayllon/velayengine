@@ -485,6 +485,7 @@ struct Finer {
     grain: vec3f,      // along the brushing
     translucent: vec3f,
     keep: vec3f,       // what rough metal would lose of light that bounces about in it
+    micro: f32,        // how much of the sun the hollows of its occlusion map keep out
     dielectric: f32,   // how much a surface that isn't metal reflects, seen square on
 }
 var<private> made: Finer;
@@ -1577,6 +1578,7 @@ fn fs_main(i: VsOut) -> Gathered {
         smooth_n = -geo_n;
     }
     made.dielectric = 0.04;
+    made.micro = s2[1].w;
     var under_cover = 0.0;
     {
         // The point as it lies on the model, so wear and dirt go with it when it moves.
@@ -1585,6 +1587,52 @@ fn fs_main(i: VsOut) -> Gathered {
         let ay = vec3f(inst.row0.y, inst.row1.y, inst.row2.y);
         let az = vec3f(inst.row0.z, inst.row1.z, inst.row2.z);
         let own = vec3f(dot(away, ax) / length(ax), dot(away, ay) / length(ay), dot(away, az) / length(az));
+        if (s2[3].x > 0.5) {
+            // An eye (`Eye`), in its own space: a ball of radius 1 that looks along +z.
+            let eye = joints[s_at + 3u];
+            let ex = ax / length(ax);
+            let ey = ay / length(ay);
+            let ez = az / length(az);
+            let p = normalize(own);
+            let to_v = vec3f(dot(v, ex), dot(v, ey), dot(v, ez));
+            let size = eye[0].w;
+            let rim = length(p.xy);
+            // (A pixel's breadth on it.)
+            let pixel = length(abs(p_dx) + abs(p_dy)) / max(length(away), 1e-6);
+            let soft = max(size * 0.07, pixel);
+            let within = select(0.0, 1.0 - smoothstep(size - soft, size + soft * 0.5, rim), p.z > 0.0);
+            let red = textureSampleLevel(vein_noise, vein_sampler, p * 1.3, 0.0);
+            let ridge = max(smoothstep(0.035, 0.0, abs(red.r - 0.5)), 0.7 * smoothstep(0.03, 0.0, abs(red.g - 0.5)));
+            let outer = smoothstep(size * 1.15, 1.0, select(1.0, rim, p.z > 0.0));
+            base *= mix(vec3f(1.0), vec3f(0.95, 0.38, 0.32), clamp(eye[1].z * (outer * 0.4 + ridge * (0.15 + outer * 0.6)), 0.0, 1.0));
+            // The iris lies flat behind the cornea, which bends the way to it.
+            let into = refract(-to_v, normalize(p + vec3f(p.xy, 0.0) * 0.5), 1.0 / 1.336);
+            let floor_z = sqrt(1.0 - size * size) - size * 0.05;
+            let h = (p + into * ((floor_z - p.z) / min(into.z, -0.15))).xy / size;
+            let out = length(h);
+            let way = h / max(out, 1e-4);
+            let fibre = textureSampleLevel(vein_noise, vein_sampler, vec3f(way * 1.4, out * 0.16), 0.0);
+            let fleck = textureSampleLevel(vein_noise, vein_sampler, vec3f(h * 0.45, 0.7), 0.0).b;
+            var iris = eye[0].rgb * (0.35 + 1.1 * smoothstep(0.3, 0.7, fibre.r * 0.5 + fibre.g * 0.5) + 0.4 * (fleck - 0.5));
+            // Lighter about the pupil, dark where it meets the white.
+            iris *= mix(1.5, 1.0, smoothstep(eye[1].x, eye[1].x + 0.35, out)) * mix(1.0, 0.22, smoothstep(0.72, 1.0, out));
+            let narrow = mix(1.0, 0.22, eye[1].y);
+            let tall = mix(1.0, min(0.9 / eye[1].x, 2.4), eye[1].y);
+            let hole = length(h / vec2f(narrow, tall)) / eye[1].x;
+            let edge = max(0.08, pixel / (size * eye[1].x * narrow));
+            iris *= mix(0.012, 1.0, smoothstep(1.0 - edge, 1.0 + edge, hole));
+            base = mix(base, iris, within);
+            metallic *= 1.0 - within;
+            rough = mix(rough, 0.7, within);
+            // It is lit as the hollow it is: brightest across from the light.
+            let cup = normalize(vec3f(-h * 0.45, 1.0));
+            n = normalize(mix(n, ex * cup.x + ey * cup.y + ez * cup.z, within));
+            // The cornea stands out from the ball.
+            let bulge = normalize(p + vec3f(p.xy, 0.0) * 0.5 * (1.0 - smoothstep(size * 0.8, size * 1.1, rim)));
+            if (p.z > 0.0) {
+                smooth_n = normalize(ex * bulge.x + ey * bulge.y + ez * bulge.z);
+            }
+        }
         let wear = s1[2].w;
         let grime = s1[1].w;
         if (wear > 0.0 || grime > 0.0) {
@@ -1636,7 +1684,20 @@ fn fs_main(i: VsOut) -> Gathered {
             let lies = smoothstep(-0.18, 0.18, n.y * 0.4 + smooth_n.y * 0.6 - (1.0 - s1[1].y));
             let field = textureSampleLevel(vein_noise, vein_sampler, i.world_pos / s1[1].z * 0.35, 0.0);
             let patches = clamp((field.r * 0.6 + field.g * 0.4 - 0.25) * 2.0, 0.0, 1.0);
-            under_cover = smoothstep(0.0, 0.18, lies * (amount * 1.25 - patches * (1.0 - amount * 0.35)) - 0.02);
+            var thick = amount * 1.25 - patches * (1.0 - amount * 0.35);
+            if (s2[1].z != 0.0 && tiles > 0.0) {
+                // By the height map: none more at 0 and all of it at 1, whatever its hollows.
+                var here = laid;
+                here.uv *= tiles;
+                here.dx *= tiles;
+                here.dy *= tiles;
+                here.p *= tiles;
+                here.pdx *= tiles;
+                here.pdy *= tiles;
+                let high = pow(laid_read(height_tex, here).r, 1.0 / 2.2);
+                thick += (0.5 - high) * 2.0 * s2[1].z * min(1.0, 4.0 * amount * (1.0 - amount));
+            }
+            under_cover = smoothstep(0.0, 0.18, lies * thick - 0.02);
             base = mix(base, s1[0].rgb * (0.94 + 0.12 * field.b), under_cover);
             rough = mix(rough, max(s1[1].x, 0.05), under_cover);
             metallic *= 1.0 - under_cover;
@@ -1792,7 +1853,11 @@ fn fs_main(i: VsOut) -> Gathered {
         let l = -frame.sun_dir.xyz;
         let ndl = dot(n, l);
         if (ndl > 0.0 || (sss > 0.0 && ndl > -0.6)) {
-            let lit = brdf(n, v, l, base, metallic, rough) + scatter(n, l, base, sss);
+            var lit = brdf(n, v, l, base, metallic, rough) + scatter(n, l, base, sss);
+            // <if surface>
+            // Hollows too fine for the shadow map, as wide open as the occlusion map has them.
+            lit *= mix(1.0, clamp(ndl + 2.0 * occlusion * occlusion - 1.0, 0.0, 1.0), made.micro);
+            // </if surface>
             color += lit * sunlight * sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x);
         }
         // <if surface>

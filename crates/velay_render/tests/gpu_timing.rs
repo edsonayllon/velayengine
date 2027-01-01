@@ -1,8 +1,11 @@
 //! GPU timing: every pass is timed by stage, and a capture reports its own frame.
 
+mod common;
+
+use common::*;
 use serde_json::json;
 use velay_core::{Op, World, ops::apply_batch};
-use velay_render::{Gpu, Renderer, View};
+use velay_render::{Renderer, View};
 
 fn world(painterly: f32, ssao: f32) -> World {
     let mut w = World::new();
@@ -17,16 +20,6 @@ fn world(painterly: f32, ssao: f32) -> World {
     .unwrap();
     apply_batch(&mut w, &ops).unwrap();
     w
-}
-
-fn gpu() -> Option<Gpu> {
-    match Gpu::headless() {
-        Ok(g) => Some(g),
-        Err(e) => {
-            eprintln!("skipping: {e}");
-            None
-        }
-    }
 }
 
 #[test]
@@ -108,4 +101,43 @@ fn windowed_frames_report_a_frame_or_two_late_without_waiting() {
     // A capture is a picture by itself: it draws them whatever is kept.
     r.capture(&gpu, &moved, &turned, 320, 180).unwrap();
     assert_eq!(r.stats.shadow_passes, 4, "{:?}", r.stats);
+}
+
+/// A window's frames are drawn smaller while they take longer than they may, a capture never.
+#[test]
+fn a_scene_too_slow_for_its_time_is_drawn_smaller() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    if !r.gpu_timing() {
+        return;
+    }
+    let mut w = velay_core::World::new();
+    let ops = serde_json::from_value::<Vec<velay_core::Op>>(serde_json::json!([
+        {"op": "spawn", "name": "env", "components": {"Environment": {"bloom": 0}}},
+        {"op": "spawn", "components": {"Light": {"intensity": 3}, "Transform": {"rotation": [-50, 30, 0]}}},
+        {"op": "spawn", "components": {"Transform": {"rotation": [0, 30, 10]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [2, 2, 2]}}}},
+    ]))
+    .unwrap();
+    velay_core::ops::apply_batch(&mut w, &ops).unwrap();
+    let v = velay_render::View::look_at(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::ZERO, 45.0);
+    let screen = Screen::new(&gpu, 320, 200);
+    r.set_still_frames(false);
+    let mut last = |w: &velay_core::World| {
+        for _ in 0..40 {
+            screen.draw(&mut r, &gpu, w, &v);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        (screen.read(&gpu), r.capture(&gpu, w, &v, 320, 200).unwrap())
+    };
+    let e = w.find("env").unwrap();
+    let mut env = w.get::<velay_core::Environment>(e).unwrap();
+    let (free, whole) = last(&w);
+    env.frame_ms = 1e5;
+    w.insert(e, env.clone());
+    assert_eq!(last(&w).0.as_raw(), free.as_raw(), "there is time enough");
+    env.frame_ms = 1e-3;
+    w.insert(e, env);
+    let (hurried, shot) = last(&w);
+    assert_ne!(hurried.as_raw(), free.as_raw(), "it is drawn smaller");
+    assert_eq!(shot.as_raw(), whole.as_raw());
 }

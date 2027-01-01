@@ -73,6 +73,14 @@ pub struct Surface {
     /// Bumps from a height map.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relief: Option<Relief>,
+    /// How far the sun's light is kept out of the hollows too fine for its shadow map, 0 to 1: pores,
+    /// pebbles, the weave of a cloth. They come from the material's occlusion map, and the lower the sun the
+    /// more they hold.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub micro_shadow: f32,
+    /// Makes a ball an eye that looks along its own +z ([`Eye`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eye: Option<Eye>,
     /// Above 0, the maps are laid on from the three sides of the world instead of by the mesh's
     /// own texture coordinates, repeating every this many metres: rocks, cliffs, terrain and
     /// anything without good coordinates. The pattern stays put in the world, so leave it off
@@ -118,6 +126,8 @@ impl Default for Surface {
             grime: 0.0,
             grime_color: DIRT,
             relief: None,
+            micro_shadow: 0.0,
+            eye: None,
             triplanar: 0.0,
             untile: false,
         }
@@ -174,11 +184,41 @@ pub struct Cover {
     pub slope: f32,
     /// The size of its patches, in metres.
     pub breadth: f32,
+    /// With a `relief` map: 1 settles in its hollows first and on its tops last (snow between cobbles,
+    /// sand in a wall's joints), -1 on its tops first. 0 (default) takes no notice of it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub hollows: f32,
+}
+
+/// The eye of a person or a beast ([`Surface::eye`]), painted on a ball: a white (the material's own
+/// colour and texture) round an iris that lies under a clear, bulging cornea, so that it shifts and gleams as
+/// the eye turns. Turn the ball and it looks another way; patch `pupil` and it opens in the dark.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Eye {
+    /// The iris, linear RGB.
+    pub color: [f32; 3],
+    /// How broad the iris is, as a share of the ball: 0.5 a person's, 0.9 a dog's or a bird's.
+    pub iris: f32,
+    /// How broad the pupil is, as a share of the iris: 0.2 in the sun, 0.4 (default), 0.8 in the dark.
+    pub pupil: f32,
+    /// A cat's slit instead of a round pupil, 0 to 1.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub slit: f32,
+    /// How red the white is towards its edges, 0 to 1: tired, crying.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub red: f32,
+}
+
+impl Default for Eye {
+    fn default() -> Self {
+        Eye { color: [0.11, 0.2, 0.3], iris: 0.5, pupil: 0.4, slit: 0.0, red: 0.0 }
+    }
 }
 
 impl Default for Cover {
     fn default() -> Self {
-        Cover { amount: 0.7, color: [0.86, 0.89, 0.94], roughness: 0.75, slope: 0.4, breadth: 0.6 }
+        Cover { amount: 0.7, color: [0.86, 0.89, 0.94], roughness: 0.75, slope: 0.4, breadth: 0.6, hollows: 0.0 }
     }
 }
 

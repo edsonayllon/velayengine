@@ -5,7 +5,7 @@ use crate::util::{sorted, world_pose};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use velay_core::{Component, EntityId, Parent, Transform, World};
+use velay_core::{Component, EntityId, Parent, Time, Transform, Treads, World, place_of};
 
 /// What the ground is made of, for [`Footsteps`]. Put it on the entity with the collider, or on
 /// any entity above it (one on a building covers its floors).
@@ -175,5 +175,45 @@ pub fn footsteps(world: &mut World) {
     }
     for (e, data) in events {
         crate::events::emit(world, "footstep", Some(e), data);
+    }
+}
+
+/// Most places a [`Treads`] remembers.
+const TRACK: usize = 96;
+
+/// System: keeps the track of what presses plants down ([`Treads`]), which the renderer bends them by.
+pub fn treads(world: &mut World) {
+    let mut all: Vec<EntityId> = world.view::<Treads>().entities().to_vec();
+    if all.is_empty() {
+        return;
+    }
+    all.sort_unstable();
+    let dt = world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt);
+    for e in all {
+        let Some(mut t) = world.get::<Treads>(e) else { continue };
+        let at = place_of(world, e).w_axis.truncate();
+        let before = t.trail.clone();
+        t.trail.iter_mut().for_each(|p| p[3] += dt);
+        t.trail.retain(|p| p[3] < t.recover);
+        // A place every so often as it goes.
+        let far = t.trail.last().map_or(f32::MAX, |p| at.distance(Vec3::new(p[0], p[1], p[2])));
+        // (Places further apart than this would leave grass standing between them.)
+        let apart = t.radius.max(0.05) * if t.trail.len() > TRACK / 2 { 1.5 } else { 1.0 };
+        if far > apart && t.recover > 0.0 {
+            t.trail.push([at.x, at.y, at.z, 0.0]);
+        } else if let Some(p) = t.trail.last_mut() {
+            // It hasn't left there yet.
+            p[3] = 0.0;
+        }
+        // A track too long to keep rises sooner at its far end, and never all at once.
+        let over = t.trail.len().saturating_sub(TRACK - 8);
+        t.trail.drain(..t.trail.len().saturating_sub(TRACK * 2));
+        let over = over.min(t.trail.len());
+        for (k, p) in t.trail.iter_mut().take(over).enumerate() {
+            p[3] += (t.recover - p[3]) * (0.03 * (over - k) as f32).min(0.3) + dt;
+        }
+        if t.trail != before {
+            world.insert(e, t);
+        }
     }
 }
