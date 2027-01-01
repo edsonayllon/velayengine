@@ -124,20 +124,29 @@ def open_ways(dist, count, floor, apart=100, most=100.0):
     d = directions(h, w, dist.device)
     lat = torch.rad2deg(torch.asin(d[..., 1].clamp(-1, 1)))
     lon = torch.rad2deg(torch.atan2(d[..., 0], d[..., 2]))
-    band = (lat > -10) & (lat < 65)
     flat = dist * (1 - d[..., 1] ** 2).sqrt()
-    # Distance blurs the depth, so the ground gets more leeway the further it is.
-    ground = floor - dist * d[..., 1] < 0.3 + 0.05 * flat
-    flat = torch.where(ground | ~band, torch.full_like(flat, most), flat).clamp(max=most)
-    # The nearest thing in each column of the picture: a low hedge stops a walk as a wall does.
-    nearest = flat.kthvalue(3, dim=0).values
+    # Where flat ground would be seen at this angle. Anything else there, higher or lower, ends the
+    # walk: a hedge, a rail, or the drop behind it. The further it is, the vaguer the depth.
+    reach = torch.where(lat > 1, floor / torch.deg2rad(lat.clamp(min=1)).tan(), torch.full_like(lat, most))
+    reach = torch.minimum(flat, reach)
+    ground = (lat > 1) & ((floor - dist * d[..., 1]).abs() < 0.2 + 0.05 * reach)
+    reach = torch.where(ground | (lat < -10) | (lat > 65), torch.full_like(flat, most), reach).clamp(max=most)
+    nearest = reach.kthvalue(3, dim=0).values
     rooms = []
-    for az in range(-180, 180, 10):
-        ahead = ((lon[0] - az + 180) % 360 - 180).abs() < 8
-        rooms.append((az, float(nearest[ahead].quantile(0.2))))
+    for az in range(-180, 180, 5):
+        off = torch.deg2rad(lon[0] - az)
+        ahead, aside = nearest * off.cos(), (nearest * off.sin()).abs()
+
+        def until(wide):
+            """What a walker this wide either side would meet, however narrow it looks from here."""
+            met = ahead[(off.cos() > 0) & (aside < wide)]
+            return min(float(met.kthvalue(min(3, len(met))).values), most) if len(met) else most
+
+        rooms.append((az, until(0.6), until(2.0)))  # the wider one keeps walks off the walls
     chosen = []
-    for az, room in sorted(rooms, key=lambda r: -r[1]):
-        if all(abs((az - c + 180) % 360 - 180) >= apart for c, _ in chosen):
+    for az, room, _ in sorted(rooms, key=lambda r: -r[1] - r[2]):
+        # A step or two isn't worth a walk, but every world gets one.
+        if (room > 1.5 or not chosen) and all(abs((az - c + 180) % 360 - 180) >= apart for c, _ in chosen):
             chosen.append((az, room))
         if len(chosen) == count:
             break

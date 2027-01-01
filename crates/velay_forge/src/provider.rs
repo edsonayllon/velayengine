@@ -1,5 +1,5 @@
 //! Generation providers behind one trait: text/image → mesh (Meshy, Tripo), text → splat world
-//! (World Labs Marble), text → texture (Meshy), text → image (Google Gemini), text → sound
+//! (World Labs Marble, or our own GPU with `workers/world`), text → texture (Meshy), text → image (Google Gemini), text → sound
 //! effects, music and voice (ElevenLabs).
 //!
 //! Every provider call goes through [`Http`] (blocking `ureq` in production, a mock in tests)
@@ -995,7 +995,9 @@ impl Provider for World {
     ) -> Result<Result<String, Vec<OutFile>>> {
         use base64::Engine as _;
         if self.base.is_empty() {
-            bail!("no world worker: deploy workers/world/modal_app.py and set VELAY_WORLD_URL to the address it prints");
+            bail!(
+                "no world worker: deploy workers/world/modal_app.py and set VELAY_WORLD_URL to the address it prints"
+            );
         }
         if req.images.len() > 1 {
             bail!("the world worker takes one image per world, got {}", req.images.len());

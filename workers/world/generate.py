@@ -264,12 +264,15 @@ class Splats:
         rates = {"move": 2e-4, "logs": 5e-3, "quats": 1e-3, "opacity": 3e-2, "color": 2.5e-3}
         opt = torch.optim.Adam([{"params": [getattr(self, k)], "lr": r} for k, r in rates.items()], eps=1e-15)
         fade = torch.optim.lr_scheduler.ExponentialLR(opt, 0.1 ** (1 / steps))
-        size, fov = 512, 75
-        rays, focal = geo.rays(size, fov, "cuda")
-        length = rays.norm(dim=-1)
+        # The renderer smooths splats to its pixels, so gaps smaller than one never show here but do on
+        # a sharper screen. The closer lens finds them.
+        size = 512
+        lenses = [geo.rays(size, fov, "cuda") for fov in (75, 35)]
         rng = np.random.default_rng(0)
         for step in range(steps):
             shot = shots[0] if rng.random() < 0.35 else shots[rng.integers(len(shots))]
+            rays, focal = lenses[int(rng.random() < 0.4)]
+            length = rays.norm(dim=-1)
             pitch = math.degrees(math.asin(rng.uniform(-1, 1)))
             turn = geo.look(rng.uniform(0, 360), pitch, "cuda")
             c2w = torch.eye(4, device="cuda")
@@ -380,6 +383,7 @@ def run(p, models, out, say):
     floor = measured * scale if measured else wanted
     lap("depth")
 
+    np.save(out / "depth.npy", dist[::2, ::2].cpu().numpy().astype(np.float16))  # for finding out why a walk went wrong
     ways = geo.open_ways(dist, p.get("paths", 2), floor)
     painter = Painter(models)
     lap("video_load")

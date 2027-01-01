@@ -71,6 +71,26 @@ class Geometry(unittest.TestCase):
         self.assertEqual(sorted(abs(a) for a, _ in ways), [0, 180])  # along the room, not across it
         self.assertAlmostEqual(ways[0][1], 12.0, delta=0.5)
 
+    def test_a_walk_goes_round_a_low_thing_beside_its_middle(self):
+        dist, _ = room(128, 256, half=(3.0, 1.6, 12.0))
+        d = geo.directions(128, 256)
+        # Something knee-high, 4 m ahead and half a metre to the right.
+        p = d * (4 / d[..., 2].clamp(min=1e-3))[..., None]
+        post = (d[..., 2] > 0) & ((p[..., 0] - 0.5).abs() < 0.3) & (p[..., 1] > 0.9) & (p[..., 1] < 1.6)
+        ways = geo.open_ways(torch.where(post, p.norm(dim=-1), dist), 2, 1.6)
+        self.assertEqual(abs(ways[0][0]), 180)
+        self.assertLess(abs(ways[1][0]), 90)
+        self.assertGreater(abs(4 * math.sin(math.radians(ways[1][0])) - 0.5), 0.7)
+
+    def test_a_walk_stops_where_the_ground_does(self):
+        dist, _ = room(128, 256, half=(3.0, 1.6, 12.0))
+        d = geo.directions(128, 256)
+        # Past 2.5 m ahead there is no ground, only something far below.
+        gone = (d[..., 2] > 0) & (d[..., 1] > 0) & (d[..., 2] / d[..., 1].clamp(min=1e-4) * 1.6 > 2.5)
+        ways = geo.open_ways(torch.where(gone, torch.full_like(dist, 60.0), dist), 2, 1.6)
+        self.assertEqual(abs(ways[0][0]), 180)
+        self.assertLess(max(room for az, room in ways if abs(az) < 60) if len(ways) > 1 else 0, 4.0)
+
     def test_warp_shows_the_room_from_where_the_eye_now_is(self):
         dist, pano = room(512, 1024)
         seen, hit, z = geo.warp(pano, dist, [0, 0, 2.0], 128, 256)
