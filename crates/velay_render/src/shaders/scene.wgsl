@@ -1295,6 +1295,11 @@ fn fog_before(p: vec3f, pixel: vec2f) -> vec4f {
 @group(2) @binding(0) var behind_tex: texture_2d<f32>;
 @group(2) @binding(1) var behind_sampler: sampler;
 
+// (Brightness past what a half float holds is infinity, which would turn into black squares.)
+fn behind_at(uv: vec2f, level: f32) -> vec3f {
+    return clamp(textureSampleLevel(behind_tex, behind_sampler, uv, level).rgb, vec3f(0.0), vec3f(6e4));
+}
+
 // What of it a ray through clear stuff comes out in front of. `glass` holds y how it bends, z how far
 // through it goes and w how far it spreads colours.
 fn behind_glass(p: vec3f, n: vec3f, v: vec3f, rough: f32, glass: vec4f) -> vec3f {
@@ -1310,13 +1315,13 @@ fn behind_glass(p: vec3f, n: vec3f, v: vec3f, rough: f32, glass: vec4f) -> vec3f
         let uv = vec2f(c.x, -c.y) / max(c.w, 1e-4) * 0.5 + 0.5;
         var got = vec3f(0.0);
         if (level < 0.05) {
-            got = textureSampleLevel(behind_tex, behind_sampler, uv, 0.0).rgb;
+            got = behind_at(uv, 0.0);
         } else {
             // Four looks half a texel apart, or the coarse levels' squares would show.
             let half_texel = 0.5 * exp2(level) / size;
             for (var j = 0; j < 4; j++) {
                 let off = vec2f(f32(j & 1), f32(j >> 1u)) * 2.0 - 1.0;
-                got += textureSampleLevel(behind_tex, behind_sampler, uv + off * half_texel, level).rgb * 0.25;
+                got += behind_at(uv + off * half_texel, level) * 0.25;
             }
         }
         if (apart == 1) {
@@ -1987,7 +1992,7 @@ fn fs_main(i: VsOut) -> Gathered {
 
     color = hazed(color, i.world_pos);
     // <if glass>
-    let lacquer = (0.04 + 0.96 * pow(1.0 - max(dot(made.coat_n, v), 1e-4), 5.0)) * made.coat;
+    let lacquer = (0.04 + 0.96 * pow(1.0 - clamp(dot(made.coat_n, v), 1e-4, 1.0), 5.0)) * made.coat;
     let through = tint * clear * (1.0 - fr) * (1.0 - lacquer);
     // <if glass_fog>
     let air = fog_before(i.world_pos, i.clip.xy);
@@ -2000,7 +2005,7 @@ fn fs_main(i: VsOut) -> Gathered {
     // as far as the glass hides it.
     color -= hazed(vec3f(0.0), i.world_pos) * air.w * through;
     color += behind_glass(i.world_pos, n, v, rough, glass) * through;
-    return vec4f(max(color, vec3f(0.0)), 1.0);
+    return vec4f(clamp(color, vec3f(0.0), vec3f(6e4)), 1.0);
     // </if glass>
     // <unless glass>
     return finish(vec4f(color, cover));

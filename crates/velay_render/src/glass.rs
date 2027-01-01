@@ -9,6 +9,14 @@ use crate::timing::GpuTimer;
 /// Most levels of the picture behind, each half the last: what frosted glass is looked up in.
 const LEVELS: u32 = 8;
 
+/// As mip.wgsl's own, but one glint past what a half float holds doesn't whiten all around it.
+const HALVE: &str = "
+@fragment
+fn fs_halve(i: Out) -> @location(0) vec4f {
+    return clamp(textureSampleLevel(tex, samp, i.uv, 0.0), vec4f(0.0), vec4f(6e4));
+}
+";
+
 struct Sized {
     size: (u32, u32),
     behind: wgpu::Texture,
@@ -53,7 +61,7 @@ impl GlassPass {
     pub fn new(device: &wgpu::Device, hdr: wgpu::TextureFormat, layout: &wgpu::BindGroupLayout) -> GlassPass {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("behind glass"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mip.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}{HALVE}", include_str!("shaders/mip.wgsl")).into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("behind glass"),
@@ -62,7 +70,7 @@ impl GlassPass {
         });
         let over =
             |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
-        let pipeline = |blend| {
+        let pipeline = |entry, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("behind glass"),
                 layout: Some(&pl),
@@ -77,7 +85,7 @@ impl GlassPass {
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(entry),
                     targets: &[Some(wgpu::ColorTargetState { format: hdr, blend, write_mask: wgpu::ColorWrites::ALL })],
                     compilation_options: Default::default(),
                 }),
@@ -94,18 +102,21 @@ impl GlassPass {
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }),
-            halve: pipeline(None),
+            halve: pipeline("fs_halve", None),
             // (Where glass covers part of a pixel its colour has been taken that much of. The picture's
             // alpha stays as it is.)
-            lay: pipeline(Some(wgpu::BlendState {
-                color: over(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha),
-                alpha: over(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
-            })),
+            lay: pipeline(
+                "fs_main",
+                Some(wgpu::BlendState {
+                    color: over(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha),
+                    alpha: over(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+                }),
+            ),
             sized: None,
         }
     }
 
-    /// The scene's picture and depth are other images now.
+    /// The scene's picture and depth are other images now, or nothing is clear any more.
     pub fn forget_targets(&mut self) {
         self.sized = None;
     }

@@ -242,3 +242,23 @@ fn glass_goes_with_screen_reflections() {
     let with = shoot(&gpu, &world(json!({"screen_reflections": 1.0}), &all));
     assert!((at(&with, 130)[0] - at(&bare, 130)[0]).abs() < 14, "{:?} {:?}", at(&with, 130), at(&bare, 130));
 }
+
+/// Something too bright for a half float behind it is white through glass, clear or frosted, not black squares.
+#[test]
+fn glass_bears_any_brightness() {
+    let Some(gpu) = gpu() else { return };
+    let pane = json!({"shape": "cube", "size": [6, 6, 0.02]});
+    for frost in [0.0, 0.4] {
+        let mut all = wall();
+        let blaze = json!({"base_color": [0, 0, 0, 1], "emissive": [1e9, 1e9, 1e9]});
+        all.push(thing("blaze", [0.0, 0.0, -4.0], json!({"shape": "sphere", "radius": 0.3}), blaze));
+        let mut clear = glass([1.0; 3], frost, json!({}));
+        clear["roughness"] = json!(frost.max(0.02));
+        all.push(thing("pane", [0.0, 0.0, -2.0], pane.clone(), clear));
+        let shot = shoot(&gpu, &world(json!({}), &all));
+        let middle = shot.get_pixel(W / 2, H / 2).0;
+        assert!(middle[..3].iter().all(|c| *c > 240), "{middle:?} at {frost}");
+        let darkest = shot.pixels().map(|p| p.0[0].max(p.0[1])).min().unwrap();
+        assert!(darkest > 60, "{darkest} at {frost}");
+    }
+}

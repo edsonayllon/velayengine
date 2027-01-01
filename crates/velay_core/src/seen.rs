@@ -2,7 +2,7 @@
 //! turned toward it ([`Billboard`]).
 
 use crate::storage::SparseSet;
-use crate::{Component, EntityId, Parent};
+use crate::{Component, EntityId, Parent, exact};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -130,8 +130,12 @@ impl Viewer {
     /// The turn that brings a thing at `at` round to face it with its +Z.
     pub fn facing(&self, at: Vec3, board: &Billboard) -> Quat {
         let to = if self.ortho { -self.forward } else { self.eye - at };
-        let turn = Quat::from_rotation_y(to.x.atan2(to.z));
-        if board.upright { turn } else { turn * Quat::from_rotation_x(-to.y.atan2(to.x.hypot(to.z))) }
+        let turn = Quat::from_rotation_y(exact::atan2(to.x, to.z));
+        if board.upright {
+            turn
+        } else {
+            turn * Quat::from_rotation_x(-exact::atan2(to.y, (to.x * to.x + to.z * to.z).sqrt()))
+        }
     }
 
     /// Where a `Billboard` is drawn: `place` is where it would stand, `own` its `Transform`'s rotation.

@@ -3051,6 +3051,11 @@ impl Renderer {
         self.scratch.stippled = passthrough;
         self.scratch.glassy = self.debug == DebugView::Lit && !passthrough;
         let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows), lod);
+        if !self.scratch.glass
+            && let Some(glass) = &mut self.glass
+        {
+            glass.forget_targets();
+        }
 
         // ----- camera, sun and cascades -----
         let aspect = width as f32 / height as f32;
@@ -6183,8 +6188,6 @@ fn pattern_space(e: EntityId, spaces: &[(EntityId, u32)], parents: &SparseSet<Pa
     0
 }
 
-/// An entity's world matrix. Unparented entities (the common case) cost one lookup; parent
-/// chains are memoized per frame.
 /// How a surface leaves pixels out (`Instance::veins_shape.y`), which `left_out` in common.wgsl reads: by
 /// its opacity, `share` of them, and by its distance.
 fn leaves_out(share: f32, shown: Shown) -> f32 {
@@ -6197,6 +6200,8 @@ fn leaves_out(share: f32, shown: Shown) -> f32 {
     by_distance + 8.0 * (share * 1024.0).ceil()
 }
 
+/// An entity's world matrix. Unparented entities (the common case) cost one lookup; parent
+/// chains are memoized per frame.
 fn global_matrix(
     e: EntityId,
     transforms: &SparseSet<Transform>,
