@@ -1,4 +1,5 @@
 use crate::cast::{CastPass, CastView};
+use crate::fields::{Fields, Sun};
 use crate::hits::{HitBook, HitPart, Traced};
 use crate::ibl::{EnvCube, SkyColors, SkyKey};
 use crate::lod::LodView;
@@ -7,7 +8,7 @@ use crate::mirrors::{GpuMirror, MAX_MIRRORS};
 use crate::motion::{Asked, Motion};
 use crate::post::{PostFx, PostParams};
 use crate::resources::{FLAT_NORMAL, GpuModel, Maps, Resources, SkinVertex, Vertex, WHITE};
-use crate::rt::{SceneTlas, TraceParams, TracePass};
+use crate::rt::{Blockers, SceneTlas, TraceParams, TracePass};
 use crate::shadow::{self, CASCADES, Cascades, LAMP_FACES, LAMP_LAYERS, LAMP_SIZE, LampCaster, LampFace, SHADOW_SIZE};
 use crate::sky_image::{Sky, SkyMap};
 use crate::splat::Splats;
@@ -243,6 +244,8 @@ pub struct FrameStats {
     /// Meshes in the ray-traced scene this frame (0 when nothing is traced: the world doesn't
     /// ask for it, or the device has no ray queries).
     pub traced_instances: u32,
+    /// Things whose shadows or dimness distance fields found this frame (`RayTracing::fields`).
+    pub field_instances: u32,
     /// Gaussian splats drawn (in front of the camera, across all clouds).
     pub splats: u32,
     /// Particle cards drawn (every slot of every visible `ParticleEmitter`), and one for each `Trail`'s ribbon.
@@ -783,7 +786,30 @@ impl Still {
 }
 
 /// The bindings of the frame that the air's light is worked out from.
-const AIR_BINDINGS: [u32; 14] = [0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 21, 22];
+const AIR_BINDINGS: [u32; 15] = [0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 21, 22, 25];
+
+/// What goes after the scene shader on a card that traces rays, and where distance fields do the same.
+const RAYS_TAIL: &str = concat!(
+    "@group(0) @binding(9) var scene_tlas: acceleration_structure;\n",
+    include_str!("shaders/rt_core.wgsl"),
+    include_str!("shaders/rt_rays.wgsl"),
+    include_str!("shaders/rt.wgsl"),
+    include_str!("shaders/rt_cast.wgsl")
+);
+const FIELDS_TAIL: &str = concat!(
+    "@group(0) @binding(25) var<storage, read> fields: array<vec4u>;\n",
+    include_str!("shaders/rt_core.wgsl"),
+    include_str!("shaders/rt_field.wgsl"),
+    include_str!("shaders/rt.wgsl")
+);
+/// The same, where rays gather light besides.
+const FIELDS_TAIL_BY_RAYS: &str = concat!(
+    "@group(0) @binding(25) var<storage, read> fields: array<vec4u>;\n",
+    include_str!("shaders/rt_core.wgsl"),
+    include_str!("shaders/rt_field.wgsl"),
+    include_str!("shaders/rt.wgsl"),
+    include_str!("shaders/rt_cast.wgsl")
+);
 
 /// How often a material's bumps repeat for each repeat of its own texture.
 fn tiles_of(surface: Option<&velay_core::Surface>) -> f32 {
@@ -1061,6 +1087,8 @@ impl LeanKey {
     const LAMP_RAYS: u32 = 4194304;
     /// The bucket has light baked onto it (`Bucket::mapped`).
     const LIGHT_MAP: u32 = 8388608;
+    /// What blocks the light is found by distance fields (`tail`).
+    const FIELDS: u32 = 16777216;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -1230,6 +1258,14 @@ struct PipelineKit {
     head: String,
     scene_source: &'static str,
     rt_source: &'static str,
+    /// What goes after it where distance fields say what blocks the light; `None` on a device that can't read them.
+    field_source: Option<&'static str>,
+    /// The whole shader with that, for shadow catchers: made when first asked for.
+    field_shader: OnceLock<wgpu::ShaderModule>,
+    /// The parts of the whole shader.
+    whole_parts: u32,
+    /// This frame's shadow is found by distance fields.
+    fielded: std::sync::atomic::AtomicBool,
     scene_pl: wgpu::PipelineLayout,
     /// The same with what a clear thing reads after it.
     glass_pl: wgpu::PipelineLayout,
@@ -1237,6 +1273,30 @@ struct PipelineKit {
     glass_fog_pl: Option<wgpu::PipelineLayout>,
     water_pl: wgpu::PipelineLayout,
     frame_pl: wgpu::PipelineLayout,
+}
+
+impl PipelineKit {
+    /// The module shadow catchers are drawn with.
+    fn catching(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+        self.whole(device, self.fielded.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// What goes after the scene shader's text in a variant with the parts `frame`.
+    fn tail(&self, frame: u32) -> &'static str {
+        self.field_source.filter(|_| frame & LeanKey::FIELDS != 0).unwrap_or(self.rt_source)
+    }
+
+    /// The whole shader, by what finds the blockers of light.
+    fn whole(&self, device: &wgpu::Device, fields: bool) -> &wgpu::ShaderModule {
+        let Some(tail) = self.field_source.filter(|_| fields) else { return &self.scene_shader };
+        self.field_shader.get_or_init(|| {
+            let scene = scene_variant(self.scene_source, LeanKey { frame: self.whole_parts, ..LeanKey::ALL });
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("scene, by distance fields"),
+                source: wgpu::ShaderSource::Wgsl(format!("{}{scene}\n{tail}", self.head).into()),
+            })
+        })
+    }
 }
 
 /// Velay's renderer: forward PBR with cascaded sun shadows, skinning, textures and post.
@@ -1400,6 +1460,8 @@ pub struct Renderer {
     no_cast: [wgpu::TextureView; 2],
     /// Traces a frame's light (with `rt`).
     trace: Option<TracePass>,
+    /// What distance fields know of the scene, where the device can read them.
+    fields: Option<Fields>,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
     ids: Option<ids::IdPass>,
     /// Timestamps around every pass (off on devices without timestamp queries).
@@ -1583,10 +1645,16 @@ impl Renderer {
             all.frame &= !LeanKey::MIRRORS;
         }
         let (enable, rt_source) = if ray_tracing {
-            ("enable wgpu_ray_query;\n", concat!(include_str!("shaders/rt_core.wgsl"), include_str!("shaders/rt.wgsl")))
+            ("enable wgpu_ray_query;\n", RAYS_TAIL)
         } else {
             ("", include_str!("shaders/rt_off.wgsl"))
         };
+        // Distance fields need a list of things and two more pictures in the shader that draws everything.
+        let most = device.limits();
+        let fielding = gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+            && most.max_sampled_textures_per_shader_stage >= 17 + if ray_tracing { 4 } else { 2 }
+            && most.max_storage_buffers_per_shader_stage >= 8;
+        let field_source = fielding.then_some(if ray_tracing { FIELDS_TAIL_BY_RAYS } else { FIELDS_TAIL });
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
             source: wgpu::ShaderSource::Wgsl(
@@ -1650,16 +1718,6 @@ impl Renderer {
                 ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
                 count: None,
             });
-            frame_entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 10,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            });
             for binding in [23, 24] {
                 frame_entries.push(wgpu::BindGroupLayoutEntry {
                     binding,
@@ -1672,6 +1730,18 @@ impl Renderer {
                     count: None,
                 });
             }
+        }
+        if ray_tracing || fielding {
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
             frame_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: 11,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1682,6 +1752,9 @@ impl Renderer {
                 },
                 count: None,
             });
+        }
+        if fielding {
+            frame_entries.push(storage_entry(25, wgpu::ShaderStages::FRAGMENT));
         }
         // The slow fields veined stone is drawn from (see `vein_noise`).
         frame_entries.push(wgpu::BindGroupLayoutEntry {
@@ -1789,7 +1862,7 @@ impl Renderer {
         let glass_pl =
             pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout), Some(&glass_layout)], "glass");
         // The frame's 10 textures, a material's 5, the picture behind and the fog; and what is traced.
-        let reads = 17 + ray_tracing as u32 * 4;
+        let reads = 17 + if ray_tracing { 4 } else { fielding as u32 * 2 };
         let glass_fog_pl = (device.limits().max_sampled_textures_per_shader_stage >= reads).then(|| {
             let fog = crate::fog::layout_before(device);
             pipeline_layout(
@@ -1808,6 +1881,10 @@ impl Renderer {
             head: format!("{enable}{common}\n"),
             scene_source,
             rt_source,
+            field_source,
+            field_shader: OnceLock::new(),
+            whole_parts: all.frame,
+            fielded: false.into(),
             scene_pl,
             glass_pl,
             glass_fog_pl,
@@ -1964,7 +2041,8 @@ impl Renderer {
             hits: None,
             cast: None,
             no_cast: no_cast_light(device),
-            trace: ray_tracing.then(|| TracePass::new(device)),
+            trace: (ray_tracing || fielding).then(|| TracePass::new(device)),
+            fields: fielding.then(|| Fields::new(device)),
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
             pace: Pace::default(),
@@ -2305,12 +2383,7 @@ impl Renderer {
                 self.glance.get_or_insert_with(|| crate::glance::Glance::new(device, HDR_FORMAT, DEPTH_FORMAT));
             glance.resize(device, (w, h));
             let kit = &self.kit;
-            self.glance_covers.get_or_insert_with(|| {
-                (
-                    cover_pipeline(device, kit, "fs_catcher_over", None),
-                    cover_pipeline(device, kit, "fs_silhouette_over", Some(wgpu::Face::Back)),
-                )
-            });
+            self.glance_covers.get_or_insert_with(|| covers(device, kit));
         }
         if wants.shafts {
             let shafts = self.shafts.get_or_insert_with(|| crate::shafts::Shafts::new(device, HDR_FORMAT, samples > 1));
@@ -2354,7 +2427,14 @@ impl Renderer {
     /// `traced`: `None` when this frame traces nothing; otherwise static casters go into the
     /// ray-traced scene, and, if `shadows`, stay out of the shadow maps. With `looks` what
     /// casts none goes in too.
-    fn gather(&mut self, gpu: &Gpu, world: &World, traced: Option<Rays>, lod: LodView) -> (Vec3, Vec3, u32) {
+    fn gather(
+        &mut self,
+        gpu: &Gpu,
+        world: &World,
+        traced: Option<Rays>,
+        fielded: Option<bool>,
+        lod: LodView,
+    ) -> (Vec3, Vec3, u32) {
         let Renderer { res, scratch: s, .. } = self;
         let given = world.view::<Environment>().values().first().map_or(0.0, |e| e.texture_memory_mb);
         res.streaming.begin((given > 0.0).then_some((given as f64 * (1 << 20) as f64) as u64));
@@ -3018,7 +3098,30 @@ impl Renderer {
                             parts: 0,
                         });
                     }
-                    let rays_shadow = in_rays && r.cast_shadows && traced.is_some_and(|t| t.shadows);
+                    // The same by distance fields, which know no mesh that is made or shaped as the game runs.
+                    let in_field = fielded.is_some()
+                        && r.cast_shadows
+                        && !swaying
+                        && pictured.is_none()
+                        && !catcher
+                        && !model.cut_out
+                        && morph_header == 0
+                        && own_geometry.is_none()
+                        && hanging.is_none()
+                        && (land.is_none() || !on_land && !world.has::<velay_core::Displace>(e))
+                        && r.material.alpha_cutoff <= 0.0
+                        && r.material.opacity >= 1.0
+                        && clear <= 0.0
+                        && shown.mostly()
+                        && self.fields.as_mut().is_some_and(|f| {
+                            let own = || match &r.mesh {
+                                MeshSource::Asset { asset } => res.registered(asset).cloned(),
+                                _ => None,
+                            };
+                            f.add(model.made, &r.mesh, own, || res.resolve(""), &world_m, self.capturing)
+                        });
+                    let rays_shadow = in_rays && r.cast_shadows && traced.is_some_and(|t| t.shadows)
+                        || in_field && fielded == Some(true);
                     // How far a coarser level may stray here before it shows. Full detail for what the
                     // rays hit (they are cast against the full surface, and a level a hair inside it would
                     // shadow itself), for the mirror (drawn again as water, to the same depth) and for a
@@ -3746,6 +3849,12 @@ impl Renderer {
         let flat = self.debug == DebugView::Lit && self.over.is_none() && self.splats.is_empty();
         rt.reflections = if flat { rt.reflections.clamp(0.0, 1.0) } else { 0.0 };
         let any_rays = self.rt.is_some() && rt.active() && self.debug == DebugView::Lit;
+        let by_fields = match rt.fields {
+            velay_core::FieldUse::Never => false,
+            velay_core::FieldUse::WithoutRays => self.rt.is_none(),
+            velay_core::FieldUse::Always => true,
+        } && self.fields.is_some()
+            && self.debug == DebugView::Lit;
         // (Two eyes would each undo what the other's frames gathered; without perspective it has no eye.)
         rt.bounce = if flat && !view.is_ortho() { rt.bounce.clamp(0.0, 1.0) } else { 0.0 };
         rt.lamps &= flat && !view.is_ortho();
@@ -3754,7 +3863,8 @@ impl Renderer {
             // (It knows what stands in the way of the light from all round by itself.)
             rt.ao = 0.0;
         }
-        let tracing = any_rays && (rt.shadows || rt.ao > 0.0 || casting);
+        let by_fields = by_fields && (rt.shadows || rt.ao > 0.0);
+        let tracing = (any_rays || by_fields) && (rt.shadows || rt.ao > 0.0) || casting;
         let mirroring = any_rays && rt.reflections > 0.0;
         // The light is traced in its own pass, at this size, and the scene pass looks it up:
         // rays cast from inside the multisampled scene pass cost several times as much.
@@ -3795,9 +3905,24 @@ impl Renderer {
             || !world.view::<velay_core::WaterBody>().is_empty()
             || world.view::<Reflection>().iter().any(|(_, m)| m.visible);
         let looking = mirroring || casting && rt.bounce > 0.0;
-        let rays =
-            any_rays.then_some(Rays { shadows: rt.shadows, looks: looking, lamps: casting && rt.lamps && !maps_read });
-        let (scene_lo, scene_hi, missing) = self.gather(gpu, world, rays, lod);
+        if self.kit.fielded.swap(by_fields, std::sync::atomic::Ordering::Relaxed) != by_fields {
+            // (What catches shadows was made to find them the other way.)
+            self.pipes = ScenePipelines::new(self.pipes.samples);
+            self.direct_catchers.clear();
+            if self.glance_covers.is_some() {
+                self.glance_covers = Some(covers(device, &self.kit));
+            }
+        }
+        if let Some(fields) = &mut self.fields {
+            fields.begin();
+        }
+        let gone = if by_fields { Some(rt.shadows) } else { None };
+        let rays = (any_rays && (!by_fields || looking || casting)).then_some(Rays {
+            shadows: rt.shadows && !by_fields,
+            looks: looking,
+            lamps: casting && rt.lamps && !maps_read,
+        });
+        let (scene_lo, scene_hi, missing) = self.gather(gpu, world, rays, gone, lod);
         if !self.scratch.glass
             && let Some(glass) = &mut self.glass
         {
@@ -4147,6 +4272,17 @@ impl Renderer {
             frame.rt[2] = rt.ao.min(1.0);
             frame.rt[3] = rt.ao_radius.max(1e-3);
             frame.counts[3] = rt.ao_rays.clamp(1, 16);
+        }
+        if by_fields && let Some(fields) = &mut self.fields {
+            let sun = cascades.as_ref().filter(|_| frame.rt[0] > 0.5).map(|c| Sun {
+                to: -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]),
+                reach: c.list[c.count - 1].split,
+                wide: frame.rt[1],
+            });
+            let dims = (frame.rt[2] > 0.0).then_some(frame.rt[3]);
+            if fields.lay(device, &gpu.queue, view.eye, sun, dims) {
+                self.frame_bg = None;
+            }
         }
         let sun = (frame.sun_dir[3] > 0.5).then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]));
         // ----- the sky, and its light from every side -----
@@ -4636,6 +4772,7 @@ impl Renderer {
             | (if lamp_shadows { LeanKey::LAMP_SHADOWS } else { 0 })
             | (if casting && rt.bounce > 0.0 { LeanKey::BOUNCE } else { 0 })
             | (if casting && rt.lamps { LeanKey::LAMP_RAYS } else { 0 })
+            | (if by_fields { LeanKey::FIELDS } else { 0 })
             | (if weather.is_some() { LeanKey::WEATHER } else { 0 })
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
             | (if self.scratch.painted { LeanKey::PAINTED } else { 0 })
@@ -4648,7 +4785,7 @@ impl Renderer {
                 0
             });
         // What water with a depth takes from the scene's shader.
-        let wet_parts = features & (LeanKey::MIRRORS | LeanKey::SKY | LeanKey::WEATHER);
+        let wet_parts = features & (LeanKey::MIRRORS | LeanKey::SKY | LeanKey::WEATHER | LeanKey::FIELDS);
         if wet {
             let samples = self.samples;
             let pass = match self.water.take().filter(|p| p.samples() == samples) {
@@ -4682,6 +4819,7 @@ impl Renderer {
                 | LeanKey::WEATHER);
         // What light falls on a thing that only a reflection shows.
         let met_parts = near_parts | features & (LeanKey::MIRRORS | LeanKey::LAMP_RAYS | LeanKey::BOUNCE);
+        let near_parts = near_parts | features & LeanKey::FIELDS;
         let kit = &self.kit;
         if looking || casting {
             self.hits.get_or_insert_with(|| HitBook::new(device));
@@ -4950,6 +5088,7 @@ impl Renderer {
                 put(k, a);
             }
             put(k, &self.probes.epoch);
+            put(k, &self.fields.as_ref().map_or(0, |f| f.epoch));
             put(k, &self.live.as_ref().filter(|_| self.lively).map_or(0, |l| l.epoch));
             put(k, &self.mirrors.epoch);
             put(k, &trace_size.unwrap_or((0, 0)).0);
@@ -5099,6 +5238,7 @@ impl Renderer {
             splats: splat_count,
             particles: particle_count,
             traced_instances: if any_rays { s.traced.len() as u32 } else { 0 },
+            field_instances: if by_fields { self.fields.as_ref().map_or(0, |f| f.live() as u32) } else { 0 },
             ..Default::default()
         };
         let res = &self.res;
@@ -5278,7 +5418,7 @@ impl Renderer {
         // The camera's view in depth only at the trace's size, then the trace reads it.
         if trace_size.is_some()
             && !reuse
-            && let (Some(trace), Some(scene)) = (&self.trace, &self.rt)
+            && let Some(trace) = &mut self.trace
         {
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5355,6 +5495,11 @@ impl Renderer {
             let asks = frame.rt[0] > 0.5 || frame.rt[2] > 0.0;
             let trace = asks.then_some(trace);
             if let Some(trace) = trace {
+                let scene = match (&self.fields, &self.rt) {
+                    (Some(f), _) if by_fields => Blockers::Fields(f.buffer()),
+                    (_, Some(rt)) => Blockers::Rays(rt),
+                    _ => unreachable!("nothing is traced without either"),
+                };
                 trace.run(
                     device,
                     &gpu.queue,
@@ -6507,6 +6652,11 @@ impl Renderer {
                     binding: 11,
                     resource: wgpu::BindingResource::TextureView(trace.depth()),
                 });
+            }
+            if let Some(fields) = &self.fields {
+                entries.push(wgpu::BindGroupEntry { binding: 25, resource: fields.buffer().as_entire_binding() });
+            }
+            if self.rt.is_some() {
                 let light = self.cast.as_ref().and_then(|c| c.light()).unwrap_or(self.no_cast.each_ref());
                 for (binding, view) in [(23, light[0]), (24, light[1])] {
                     entries.push(wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) });
@@ -7064,7 +7214,7 @@ fn catcher_pipeline(
         label: Some("shadow catcher"),
         layout: Some(&kit.frame_pl),
         vertex: wgpu::VertexState {
-            module: &kit.scene_shader,
+            module: kit.catching(device),
             entry_point: Some("vs_main"),
             buffers: &[Some(vertex_layout.clone())],
             compilation_options: Default::default(),
@@ -7074,7 +7224,7 @@ fn catcher_pipeline(
         depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
         multisample: msaa,
         fragment: Some(wgpu::FragmentState {
-            module: &kit.scene_shader,
+            module: kit.catching(device),
             entry_point: Some("fs_catcher"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
@@ -7108,7 +7258,7 @@ fn lean_shader(device: &wgpu::Device, kit: &PipelineKit, key: LeanKey) -> wgpu::
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("scene (variant)"),
         source: wgpu::ShaderSource::Wgsl(
-            format!("{}{}\n{}", kit.head, scene_variant(kit.scene_source, key), kit.rt_source).into(),
+            format!("{}{}\n{}", kit.head, scene_variant(kit.scene_source, key), kit.tail(key.frame)).into(),
         ),
     })
 }
@@ -7183,6 +7333,14 @@ fn lean_pipeline(
     })
 }
 
+/// Both of those: shadow catchers' and silhouettes'.
+fn covers(device: &wgpu::Device, kit: &PipelineKit) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    (
+        cover_pipeline(device, kit, "fs_catcher_over", None),
+        cover_pipeline(device, kit, "fs_silhouette_over", Some(wgpu::Face::Back)),
+    )
+}
+
 /// Draws what lies over a polished surface (a shadow catcher, a silhouette) into the gathered
 /// reflections, whose weights it lowers by as much as it covers.
 fn cover_pipeline(
@@ -7211,7 +7369,7 @@ fn cover_pipeline(
         label: Some(entry),
         layout: Some(&kit.frame_pl),
         vertex: wgpu::VertexState {
-            module: &kit.scene_shader,
+            module: kit.catching(device),
             entry_point: Some("vs_main"),
             buffers: &[Some(vertex_layout)],
             compilation_options: Default::default(),
@@ -7226,7 +7384,7 @@ fn cover_pipeline(
         }),
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
-            module: &kit.scene_shader,
+            module: kit.catching(device),
             entry_point: Some(entry),
             targets: &targets,
             compilation_options: Default::default(),
@@ -7255,7 +7413,7 @@ fn scene_variant(source: &str, key: LeanKey) -> String {
 /// The scene's shader with the parts in `frame`, and `own` (water.wgsl, near.wgsl) after it.
 fn water_shader(kit: &PipelineKit, frame: u32, own: &str) -> String {
     let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
-    format!("{}{}\n{}", kit.head, scene_variant(&format!("{}\n{own}", kit.scene_source), key), kit.rt_source)
+    format!("{}{}\n{}", kit.head, scene_variant(&format!("{}\n{own}", kit.scene_source), key), kit.tail(frame))
 }
 
 /// A fingerprint of everything the shadow map of draw list `list` would be drawn from this frame
@@ -7692,7 +7850,7 @@ mod variant_tests {
     }
 
     /// Every variant of the scene shader is a whole shader: whatever the marks leave out, what
-    /// is left parses and validates, with and without ray tracing.
+    /// is left parses and validates, with ray tracing, with distance fields and with neither.
     #[test]
     fn every_scene_shader_variant_is_valid() {
         use wgpu::naga;
@@ -7700,10 +7858,8 @@ mod variant_tests {
         let scene = include_str!("shaders/scene.wgsl");
         let tails = [
             ("", include_str!("shaders/rt_off.wgsl").to_string()),
-            (
-                "enable wgpu_ray_query;\n",
-                format!("{}{}", include_str!("shaders/rt_core.wgsl"), include_str!("shaders/rt.wgsl")),
-            ),
+            ("enable wgpu_ray_query;\n", RAYS_TAIL.to_string()),
+            ("", FIELDS_TAIL.to_string()),
         ];
         let valid = |text: &str, key: LeanKey| {
             let module =
@@ -7748,7 +7904,7 @@ mod variant_tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 2048);
+        assert_eq!(seen, 3072);
         // Baked reflections, the pass that gathers for the screen's, and the weather: with what they meet.
         for (enable, tail) in &tails {
             for bits in 0..512u32 {

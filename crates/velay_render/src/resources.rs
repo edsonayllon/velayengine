@@ -152,6 +152,8 @@ pub(crate) struct GpuModel {
     pub from_asset: bool,
     /// Embedded textures this model owns (freed with it).
     pub textures: Vec<u32>,
+    /// A part of it has holes cut by its picture.
+    pub cut_out: bool,
     /// The picture of the light baked onto it, one of those, which its vertices say their places on.
     pub light: Option<u32>,
     /// The model's static parts as ray-tracing geometry, on devices that trace rays. `None` for
@@ -1149,6 +1151,7 @@ impl Resources {
             morph,
             from_asset,
             textures,
+            cut_out,
             light,
             blas,
         };

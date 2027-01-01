@@ -1761,6 +1761,30 @@ pub struct RayTracing {
     /// is what keeps it fast on a phone, with soft edges that come out clean. At 1 every pixel
     /// is traced: the sharpest contact edges, at up to four times the cost.
     pub resolution: f32,
+    /// Finds `shadows` and `ao` by distance fields instead of rays: `never` (default), `without_rays` on devices whose
+    /// cards trace none, which otherwise have neither, or `always`, to look the same everywhere. For each mesh it is
+    /// worked out how far its surface is from every point of a grid over it, 40 cells along its longest side, in the
+    /// background; until that is done, and for what has no such grid (figures, cut-outs, glass, what sways, terrain,
+    /// generated geometry, meshes over some 20 metres that aren't boxes), the shadow maps serve. What is thinner than a
+    /// cell casts a little wide. Four `shadow_rays` give as smooth an edge as sixteen traced ones.
+    #[serde(skip_serializing_if = "FieldUse::is_never")]
+    pub fields: FieldUse,
+}
+
+/// When distance fields find what blocks the light ([`RayTracing::fields`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldUse {
+    #[default]
+    Never,
+    WithoutRays,
+    Always,
+}
+
+impl FieldUse {
+    fn is_never(&self) -> bool {
+        *self == FieldUse::Never
+    }
 }
 
 impl Default for RayTracing {
@@ -1776,6 +1800,7 @@ impl Default for RayTracing {
             bounce: 0.0,
             lamps: false,
             resolution: 0.5,
+            fields: FieldUse::Never,
         }
     }
 }

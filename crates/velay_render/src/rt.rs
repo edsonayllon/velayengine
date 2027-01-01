@@ -1,4 +1,4 @@
-//! Ray-traced light (`Environment::ray_tracing`), on devices with ray queries.
+//! Traced light (`Environment::ray_tracing`): by the card's rays where it has them, or by distance fields (fields.rs).
 //!
 //! [`SceneTlas`] is the scene rays are cast against. [`TracePass`] traces a frame's light once
 //! per texel of a screen-sized target, or a smaller one (`RayTracing::resolution`), from a
@@ -38,6 +38,15 @@ impl SceneTlas {
     }
 }
 
+/// What says whether light is blocked.
+#[derive(Clone, Copy)]
+pub(crate) enum Blockers<'a> {
+    /// The card's rays.
+    Rays(&'a SceneTlas),
+    /// The distance fields' buffer.
+    Fields(&'a wgpu::Buffer),
+}
+
 /// What one trace needs from the frame.
 pub(crate) struct TraceParams {
     pub inv_view_proj: Mat4,
@@ -72,78 +81,81 @@ struct Sized {
     blur_bg: wgpu::BindGroup,
 }
 
+/// The pipelines that trace one way.
+struct Way {
+    layout: wgpu::BindGroupLayout,
+    trace: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+}
+
 pub(crate) struct TracePass {
-    trace_layout: wgpu::BindGroupLayout,
+    /// By rays and by distance fields, each made when first used.
+    ways: [Option<Way>; 2],
     blur_layout: wgpu::BindGroupLayout,
-    trace_pipeline: wgpu::RenderPipeline,
-    blur_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     sized: Sized,
 }
 
-impl TracePass {
-    pub fn new(device: &wgpu::Device) -> TracePass {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("trace"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "enable wgpu_ray_query;\n{}\n{}",
-                    include_str!("shaders/rt_core.wgsl"),
-                    include_str!("shaders/trace.wgsl")
-                )
-                .into(),
-            ),
-        });
-        let fragment = wgpu::ShaderStages::FRAGMENT;
-        let uniform_entry = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: fragment,
-            ty: wgpu::BindingType::Buffer {
+fn entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None }
+}
+
+/// The entries both steps have: the numbers and the depth.
+fn shared() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [
+        entry(
+            0,
+            wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
-            count: None,
-        };
-        let depth_entry = wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: fragment,
-            ty: wgpu::BindingType::Texture {
+        ),
+        entry(
+            1,
+            wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Depth,
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
-            count: None,
+        ),
+    ]
+}
+
+impl Way {
+    fn new(device: &wgpu::Device, blur_layout: &wgpu::BindGroupLayout, fields: bool) -> Way {
+        let text = if fields {
+            concat!(
+                "@group(0) @binding(2) var<storage, read> fields: array<vec4u>;\n",
+                include_str!("shaders/rt_core.wgsl"),
+                include_str!("shaders/rt_field.wgsl"),
+                include_str!("shaders/trace.wgsl")
+            )
+        } else {
+            concat!(
+                "enable wgpu_ray_query;\n@group(0) @binding(2) var scene_tlas: acceleration_structure;\n",
+                include_str!("shaders/rt_core.wgsl"),
+                include_str!("shaders/rt_rays.wgsl"),
+                include_str!("shaders/trace.wgsl")
+            )
         };
-        let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace"),
-            entries: &[
-                uniform_entry,
-                depth_entry,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: fragment,
-                    ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
-                    count: None,
-                },
-            ],
+            source: wgpu::ShaderSource::Wgsl(text.into()),
         });
-        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("trace blur"),
-            entries: &[
-                uniform_entry,
-                depth_entry,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: fragment,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+        let looked_through = if fields {
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            }
+        } else {
+            wgpu::BindingType::AccelerationStructure { vertex_return: false }
+        };
+        let [numbers, depth] = shared();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("trace"),
+            entries: &[numbers, depth, entry(2, looked_through)],
         });
         let pipeline = |label, layout: &wgpu::BindGroupLayout, entry| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -173,8 +185,24 @@ impl TracePass {
                 cache: crate::kept::store(device).as_ref(),
             })
         };
-        let trace_pipeline = pipeline("trace", &trace_layout, "fs_trace");
-        let blur_pipeline = pipeline("trace blur", &blur_layout, "fs_blur");
+        let trace = pipeline("trace", &layout, "fs_trace");
+        let blur = pipeline("trace blur", blur_layout, "fs_blur");
+        Way { layout, trace, blur }
+    }
+}
+
+impl TracePass {
+    pub fn new(device: &wgpu::Device) -> TracePass {
+        let [numbers, depth] = shared();
+        let traced = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("trace blur"),
+            entries: &[numbers, depth, entry(3, traced)],
+        });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("trace"),
             size: std::mem::size_of::<TraceUniform>() as u64,
@@ -183,7 +211,7 @@ impl TracePass {
         });
         // A texel to bind until a frame traces this way.
         let sized = Self::targets(device, &blur_layout, &uniform, 1, 1);
-        TracePass { trace_layout, blur_layout, trace_pipeline, blur_pipeline, uniform, sized }
+        TracePass { ways: [None, None], blur_layout, uniform, sized }
     }
 
     fn targets(
@@ -244,14 +272,16 @@ impl TracePass {
 
     /// Traces the frame's light from the depth drawn into [`TracePass::depth`], and smooths it.
     pub fn run(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
-        scene: &SceneTlas,
+        scene: Blockers,
         p: &TraceParams,
         timer: &GpuTimer,
     ) {
+        let way = self.ways[matches!(scene, Blockers::Fields(_)) as usize]
+            .get_or_insert_with(|| Way::new(device, &self.blur_layout, matches!(scene, Blockers::Fields(_))));
         let s = &self.sized;
         let u = TraceUniform {
             inv_view_proj: p.inv_view_proj.to_cols_array_2d(),
@@ -261,19 +291,21 @@ impl TracePass {
             counts: [p.shadow_rays, p.ao_rays, 0, 0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        let blockers = match scene {
+            Blockers::Rays(s) => s.tlas.as_binding(),
+            Blockers::Fields(b) => b.as_entire_binding(),
+        };
         // Made per frame: the scene is replaced whenever it outgrows its capacity.
         let trace_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("trace"),
-            layout: &self.trace_layout,
+            layout: &way.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&s.depth) },
-                wgpu::BindGroupEntry { binding: 2, resource: scene.tlas.as_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: blockers },
             ],
         });
-        for (target, pipeline, bg) in
-            [(&s.raw, &self.trace_pipeline, &trace_bg), (&s.out, &self.blur_pipeline, &s.blur_bg)]
-        {
+        for (target, pipeline, bg) in [(&s.raw, &way.trace, &trace_bg), (&s.out, &way.blur, &s.blur_bg)] {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("trace"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
