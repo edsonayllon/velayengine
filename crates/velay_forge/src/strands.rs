@@ -232,6 +232,13 @@ pub fn grow(p: &StrandParams, bytes: &[u8]) -> Result<Asset> {
             inverse_bind: Mat4::IDENTITY.to_cols_array(),
         }],
     });
+    // (The file says which points make a triangle and which bones move them, and may say it wrong.)
+    ensure!(
+        mesh.indices.iter().all(|i| (*i as usize) < mesh.positions.len())
+            && mesh.joints.iter().flatten().all(|j| (*j as usize) < skel.bones.len()),
+        "{:?} is damaged: it names points or bones that it doesn't have",
+        p.source
+    );
     let bone = match p.bone.is_empty() {
         true => None,
         false => Some(skel.bones.iter().position(|b| b.name == p.bone).with_context(|| {
