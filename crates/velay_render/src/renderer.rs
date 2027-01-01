@@ -1217,6 +1217,8 @@ pub struct Renderer {
     /// How long a texture nothing names is kept, and when that was last looked at.
     texture_keep: Option<std::time::Duration>,
     textures_swept: Option<web_time::Instant>,
+    /// How often `free_unnamed_models` was called.
+    models_swept: u64,
     /// The panels a frame's budget left for later: the next frame looks at them first, so one
     /// redrawn every frame (a digit written stroke by stroke) can't keep the others waiting.
     panels_waiting: Vec<EntityId>,
@@ -1490,6 +1492,7 @@ fn make_vein_texels() -> Vec<u8> {
 
 impl Renderer {
     pub fn new(gpu: &Gpu) -> Renderer {
+        velay_assets::read_heights_for_terrains();
         Self::with_scene_shader(gpu, include_str!("shaders/scene.wgsl"))
     }
 
@@ -1810,6 +1813,7 @@ impl Renderer {
             panel_budget_ms: None,
             texture_keep: None,
             textures_swept: None,
+            models_swept: 0,
             panels_waiting: Vec::new(),
             panel_mips_ms: 0.0,
             slowest_panel: None,
@@ -2056,6 +2060,42 @@ impl Renderer {
         self.res.streaming.in_background = on;
     }
 
+    /// Bytes on the GPU of the models read from files, and how many models that is
+    /// (`Environment::model_memory_mb`).
+    pub fn file_models(&self) -> (u64, usize) {
+        self.res.file_models()
+    }
+
+    /// How many models were read ahead for levels that are coming (`velay_core::Coming`) and wait to be seen.
+    pub fn models_ready(&mut self) -> usize {
+        self.res.models_ready()
+    }
+
+    /// See `Environment::model_memory_mb`.
+    fn free_unnamed_models(&mut self, world: &World) {
+        let given = world.view::<Environment>().values().first().map_or(0.0, |e| e.model_memory_mb);
+        // (Now and then: what is let go a moment late does no harm.)
+        self.models_swept += 1;
+        if given.is_nan() || given <= 0.0 || !self.models_swept.is_multiple_of(32) {
+            return;
+        }
+        let budget = (given as f64 * (1 << 20) as f64) as u64;
+        if self.res.file_models().0 <= budget {
+            return;
+        }
+        let renderers = world.view::<MeshRenderer>();
+        let named: rustc_hash::FxHashSet<&str> = renderers
+            .values()
+            .iter()
+            .filter_map(|r| match &r.mesh {
+                MeshSource::Asset { asset } => Some(asset.as_str()),
+                MeshSource::Primitive(_) => None,
+            })
+            .collect();
+        self.res.free_models_over(budget, |key| named.contains(key));
+        velay_assets::forget_meshes_over(budget as usize);
+    }
+
     /// How many textures read from files are held.
     pub fn file_textures(&self) -> usize {
         self.res.file_textures()
@@ -2237,6 +2277,11 @@ impl Renderer {
         let given = world.view::<Environment>().values().first().map_or(0.0, |e| e.texture_memory_mb);
         res.streaming.begin((given > 0.0).then_some((given as f64 * (1 << 20) as f64) as u64));
         let streams = res.streaming.on();
+        res.frame += 1;
+        if res.streaming.in_background {
+            let coming = world.resource::<velay_core::Coming>().map(|c| c.meshes.clone());
+            res.read_ahead(coming.as_deref().unwrap_or_default());
+        }
         let figure_shade = world.view::<Environment>().values().first().and_then(|e| e.figure_shade);
         s.traced.clear();
         for b in &mut s.buckets {
@@ -3449,6 +3494,7 @@ impl Renderer {
         let height = ((out_height as f32 * scale).round() as u32).max(1);
         let exposure = env.exposure * view.exposure;
         self.free_unnamed_textures(world);
+        self.free_unnamed_models(world);
         self.set_samples(env.edge_samples);
         // A UI backdrop shows wherever the world draws nothing, as the room does in passthrough.
         let backdrop = self.debug == DebugView::Lit && !self.scene_only && crate::ui::has_backdrop(world);
@@ -3539,6 +3585,7 @@ impl Renderer {
         self.scratch.stippled = passthrough;
         self.scratch.glassy = self.debug == DebugView::Lit && !passthrough;
         self.scratch.to_sun = self.way_to_sun(world, &env);
+        self.scratch.lands.at_once = self.capturing;
         let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows), lod);
         if !self.scratch.glass
             && let Some(glass) = &mut self.glass
@@ -3549,7 +3596,7 @@ impl Renderer {
         if self.stereo.as_ref().is_none_or(|st| !st.drawn) {
             self.res.settle_textures(&gpu.device, &gpu.queue, self.capturing);
         }
-        let pictures_wait = self.res.streaming.waiting;
+        let pictures_wait = self.res.streaming.waiting + self.scratch.lands.waiting();
 
         // ----- camera, sun and cascades -----
         let aspect = width as f32 / height as f32;

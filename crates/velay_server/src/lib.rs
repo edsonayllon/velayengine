@@ -15,6 +15,7 @@ mod hot;
 mod impostors;
 pub use hot::load_project_game;
 mod inspect;
+mod layout;
 mod levels;
 mod lookdev;
 pub mod net;

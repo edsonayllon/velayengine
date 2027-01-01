@@ -37,7 +37,18 @@ struct Drawn {
     /// The key of one that couldn't be made, which is told of under it.
     failed: Option<String>,
     seen: bool,
+    /// Its pieces with finer pictures, as they are made.
+    finer: Option<Finer>,
 }
+
+/// A piece made away from the frame: which, its key and the model.
+type Made = (usize, String, ModelData);
+type Finer = std::sync::mpsc::Receiver<Made>;
+
+/// Texels along the picture of a piece that stands in for a finer one.
+const FIRST: usize = 64;
+/// How many finer pieces a frame takes in.
+const A_FRAME: usize = 2;
 
 impl Drawn {
     /// Its models: none for a mesh that couldn't be shaped, which is then drawn as it is.
@@ -59,6 +70,8 @@ pub(crate) struct Lands {
     drawn: FxHashMap<EntityId, Drawn>,
     /// How many of them use each model.
     users: FxHashMap<String, u32>,
+    /// The frame is a picture to keep: everything in it is as fine as it gets, however long that takes.
+    pub at_once: bool,
 }
 
 /// The entities that are drawn though they have no `MeshRenderer`, each with one to draw it by.
@@ -240,6 +253,7 @@ impl Lands {
         let stamps = || -> Vec<Option<SystemTime>> {
             textures.iter().map(|t| velay_assets::file_stamp(&velay_assets::resolve(Some(&root), t))).collect()
         };
+        self.refine(res, gpu, e);
         if let Some(d) = self.drawn.get_mut(&e) {
             d.seen = true;
             if d.of.same(&of) {
@@ -270,6 +284,15 @@ impl Lands {
             }),
         }
         let pictures = stamps();
+        // A square of a land comes in while the game runs: with small pictures first, made in a moment, and fine ones
+        // as they are ready. (What is there from the start is worth waiting for.)
+        let later = match &of {
+            Of::Ground(g) if res.streaming.in_background && !self.at_once && g.is_from_file() => {
+                finer(g, &root, &pictures, &|key| res.has_asset(key))
+            }
+            _ => None,
+        };
+        let first = later.is_some().then_some(FIRST);
         let (made, failed) = match &of {
             Of::Raised(d, mesh, own) => {
                 let key = raised_key(d, mesh, own.as_deref(), &pictures);
@@ -284,7 +307,7 @@ impl Lands {
                     }
                 }
             }
-            _ => (of.make(&|key| res.has_asset(key), Some(&root), &pictures), None),
+            _ => (of.make(&|key| res.has_asset(key), Some(&root), &pictures, first), None),
         };
         // A file's materials count as they do in the file; what has none is as its renderer says.
         let (file, own) = match &of {
@@ -302,11 +325,53 @@ impl Lands {
         if let Some(k) = &failed {
             *self.users.entry(k.clone()).or_insert(0) += 1;
         }
-        let new = Drawn { of, pictures, looked: Instant::now(), keys: keys.clone(), failed, seen: true };
+        let new = Drawn { of, pictures, looked: Instant::now(), keys: keys.clone(), failed, seen: true, finer: later };
         if let Some(old) = self.drawn.insert(e, new) {
             self.release(res, &old);
         }
         self.drawn[&e].models()
+    }
+
+    /// How many grounds are still waiting for finer pieces.
+    pub fn waiting(&self) -> u32 {
+        self.drawn.values().filter(|d| d.finer.is_some()).count() as u32
+    }
+
+    /// Takes in the finer pieces of `e` that are ready, a few at a time.
+    fn refine(&mut self, res: &mut Resources, gpu: (&wgpu::Device, &wgpu::Queue), e: EntityId) {
+        let Some(d) = self.drawn.get_mut(&e) else { return };
+        let Some(finer) = &d.finer else { return };
+        let mut ready: Vec<Made> = Vec::new();
+        while self.at_once || ready.len() < A_FRAME {
+            let next = match self.at_once {
+                true => finer.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected),
+                false => finer.try_recv(),
+            };
+            match next {
+                Ok(m) => ready.push(m),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    d.finer = None;
+                    break;
+                }
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let mut keys = d.keys.to_vec();
+        let mut old = Vec::new();
+        for (i, key, data) in ready {
+            *self.users.entry(key.clone()).or_insert(0) += 1;
+            if !res.has_asset(&key) {
+                res.register_model(gpu.0, gpu.1, &key, &data, None, true);
+            }
+            old.push(std::mem::replace(&mut keys[i], key));
+        }
+        d.keys = keys.into();
+        for k in &old {
+            self.let_go(res, k);
+        }
     }
 
     /// Lets go of what no entity drew this frame.
@@ -321,12 +386,16 @@ impl Lands {
 
     fn release(&mut self, res: &mut Resources, was: &Drawn) {
         for k in was.keys.iter().chain(&was.failed) {
-            if let Some(n) = self.users.get_mut(k) {
-                *n -= 1;
-                if *n == 0 {
-                    self.users.remove(k);
-                    res.unregister(k);
-                }
+            self.let_go(res, k);
+        }
+    }
+
+    fn let_go(&mut self, res: &mut Resources, k: &str) {
+        if let Some(n) = self.users.get_mut(k) {
+            *n -= 1;
+            if *n == 0 {
+                self.users.remove(k);
+                res.unregister(k);
             }
         }
     }
@@ -349,12 +418,14 @@ impl Of {
         }
     }
 
-    /// The keys of its models, with those there is no model for yet (`has`).
+    /// The keys of its models, with those there is no model for yet (`has`). `texels` is how large the pictures of a
+    /// ground's pieces are; by itself, as fine as there is room for.
     fn make(
         &self,
         has: &dyn Fn(&str) -> bool,
         root: Option<&std::path::Path>,
         stamps: &[Option<SystemTime>],
+        texels: Option<usize>,
     ) -> Vec<(String, Option<ModelData>)> {
         match self {
             Of::Raised(..) => Vec::new(),
@@ -368,12 +439,7 @@ impl Of {
             }
             Of::Ground(g) => {
                 let pieces = g.pieces();
-                // Finer where there is less of it: all its pictures together stay under 64 MB.
-                let texels = match pieces.len() {
-                    0..=36 => 512,
-                    37..=144 => 256,
-                    _ => 128,
-                };
+                let texels = texels.unwrap_or(fine_texels(pieces.len()));
                 let covers = format!("{:?}{stamps:?}", g.covers);
                 let keys: Vec<String> = pieces.iter().map(|p| piece_key(g, p, texels, &covers)).collect();
                 let pictures = Pictures::of(&g.covers, root);
@@ -389,6 +455,52 @@ impl Of {
     }
 }
 
+/// How many texels along the picture of each of so many pieces is. Finer where there is less of it: all the
+/// pictures of a ground together stay under 64 MB.
+fn fine_texels(pieces: usize) -> usize {
+    match pieces {
+        0..=36 => 512,
+        37..=144 => 256,
+        _ => 128,
+    }
+}
+
+/// Starts making the pieces of `g` with their fine pictures, one after the other, away from the frame. `None` where
+/// there is a model for each already (`has`), or no thread to do it on.
+#[cfg(not(target_arch = "wasm32"))]
+fn finer(
+    g: &Arc<Ground>,
+    root: &std::path::Path,
+    stamps: &[Option<SystemTime>],
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Finer> {
+    let pieces = g.pieces();
+    let texels = fine_texels(pieces.len());
+    let covers = format!("{:?}{stamps:?}", g.covers);
+    let keys: Vec<String> = pieces.iter().map(|p| piece_key(g, p, texels, &covers)).collect();
+    if keys.iter().all(|k| has(k)) {
+        return None;
+    }
+    let (tell, made) = std::sync::mpsc::channel();
+    let (g, root) = (g.clone(), root.to_path_buf());
+    let run = move || {
+        let pictures = Pictures::of(&g.covers, Some(&root));
+        for (i, (p, key)) in pieces.iter().zip(keys).enumerate() {
+            // (It has gone again, or changed.)
+            if tell.send((i, key, piece(&g, p, texels, &pictures))).is_err() {
+                break;
+            }
+        }
+    };
+    std::thread::Builder::new().name("velay ground".into()).spawn(run).ok()?;
+    Some(made)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn finer(_: &Arc<Ground>, _: &std::path::Path, _: &[Option<SystemTime>], _: &dyn Fn(&str) -> bool) -> Option<Finer> {
+    None
+}
+
 /// The ground under things that are blended into it (`Surface::into_ground`): for each place one stands at, its
 /// heights and colours at the points of a square, as `ground_node` in scene.wgsl reads them.
 ///
@@ -397,10 +509,10 @@ impl Of {
 #[derive(Default)]
 pub(crate) struct Settled {
     /// This frame's ground, looked up when first asked for.
-    now: Option<Option<Lies>>,
-    /// The last one asked for, which `under` was made for.
-    was: Option<Lies>,
-    colors: Colors,
+    now: Option<Vec<Lies>>,
+    /// The last asked for, which `under` was made for.
+    was: Vec<Lies>,
+    colors: Vec<Colors>,
     /// What each entity's things stood at, in the order they are drawn, and what is under them there.
     under: FxHashMap<EntityId, (bool, Vec<Under>)>,
     /// This frame's squares, and the instances that stand on each, by its place in `blocks` + 1.
@@ -455,8 +567,16 @@ struct Lies {
 }
 
 impl Lies {
-    fn find(world: &World, root: &std::path::Path, colors: &mut Colors) -> Option<Lies> {
-        let t = velay_core::terrain_named(world, "")?;
+    /// Every ground things may stand on, in the order of their entities.
+    fn all(world: &World, root: &std::path::Path, colors: &mut Vec<Colors>) -> Vec<Lies> {
+        let terrains = world.view::<Terrain>();
+        let mut all: Vec<EntityId> = terrains.iter().filter(|(_, t)| !t.backdrop).map(|(e, _)| e).collect();
+        all.sort_unstable();
+        colors.resize_with(all.len().max(colors.len()), Colors::default);
+        all.into_iter().zip(colors).filter_map(|(t, c)| Lies::of(world, t, root, c)).collect()
+    }
+
+    fn of(world: &World, t: EntityId, root: &std::path::Path, colors: &mut Colors) -> Option<Lies> {
         let ground = velay_core::ground(world, t)?;
         let tint = world.get::<MeshRenderer>(t).map_or(Vec3::ONE, |r| {
             let own = !r.material.keeps_asset_materials();
@@ -506,7 +626,7 @@ impl Lies {
             g.covered(x, z, &mut shares);
             let seed = |k: usize| (k as u32 * 7).wrapping_add(g.seed());
             let c: Vec3 = (shares.iter().zip(self.colors.iter()).enumerate())
-                .map(|(k, (s, c))| *c * *s * broad(seed(k), Vec2::new(x, z)))
+                .map(|(k, (s, c))| *c * *s * broad(seed(k), g.in_the_land(Vec2::new(x, z))))
                 .sum();
             // (Its square root, which goes round in steps too small to see, in one whole number.)
             let c = ((c * self.tint).clamp(Vec3::ZERO, Vec3::ONE).powf(0.5) * 255.0).round();
@@ -541,20 +661,20 @@ impl Settled {
         share: f32,
     ) -> u32 {
         if self.now.is_none() {
-            let now = Lies::find(world, &root(), &mut self.colors);
-            if !matches!((&now, &self.was), (Some(a), Some(b)) if a.same(b)) {
+            let now = Lies::all(world, &root(), &mut self.colors);
+            if now.len() != self.was.len() || now.iter().zip(&self.was).any(|(a, b)| !a.same(b)) {
                 self.under.clear();
             }
             self.now = Some(now);
         }
-        let Some(lies) = self.now.as_ref().unwrap() else { return 0 };
+        let Some(lies) = self.now.as_ref().filter(|l| !l.is_empty()) else { return 0 };
         let (seen, all) = self.under.entry(e).or_default();
         *seen = true;
         if all.len() <= nth {
             all.resize(nth + 1, (Vec4::NAN, None));
         }
         if all[nth].0 != at {
-            all[nth] = (at, lies.under(at));
+            all[nth] = (at, lies.iter().find_map(|l| l.under(at)));
         }
         let Some(square) = all[nth].1.as_ref().filter(|s| self.blocks.len() + s.len() <= Self::MOST) else { return 0 };
         let first = self.blocks.len();
@@ -617,6 +737,10 @@ fn piece_key(g: &Ground, [cols, rows]: &[Range<usize>; 2], texels: usize, covers
         h.write_usize(v);
     }
     h.write(bytemuck::cast_slice(&g.size));
+    let land = g.in_the_land(Vec2::ZERO);
+    if land != Vec2::ZERO {
+        h.write(bytemuck::bytes_of(&land.to_array()));
+    }
     h.write(covers.as_bytes());
     let wide = |r: &Range<usize>, n: usize| r.start.saturating_sub(6)..(r.end + 6).min(n);
     for row in wide(rows, g.rows) {
@@ -634,7 +758,7 @@ fn piece_key(g: &Ground, [cols, rows]: &[Range<usize>; 2], texels: usize, covers
 }
 
 /// The covers of a ground, each with its picture in linear light.
-struct Pictures<'a>(Vec<(&'a Paint, Option<Picture>)>);
+struct Pictures<'a>(Vec<(&'a Paint, Option<Arc<Picture>>)>);
 
 struct Picture {
     size: [usize; 2],
@@ -665,6 +789,29 @@ impl Picture {
         })
     }
 
+    /// As [`Picture::read`], or the one read before: the squares of a land are covered alike. The last few are kept.
+    fn kept(path: &str, root: Option<&std::path::Path>) -> Option<Arc<Picture>> {
+        type Kept = (std::path::PathBuf, Option<SystemTime>, Arc<Picture>);
+        static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+        if path.is_empty() {
+            return None;
+        }
+        let lock = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let file = velay_assets::resolve(root, path);
+        let stamp = velay_assets::file_stamp(&file);
+        if let Some((.., p)) = lock().iter().find(|(f, s, _)| *f == file && *s == stamp) {
+            return Some(p.clone());
+        }
+        let read = Arc::new(Picture::read(path, root)?);
+        let mut kept = lock();
+        kept.retain(|(f, ..)| *f != file);
+        if kept.len() >= 6 {
+            kept.remove(0);
+        }
+        kept.push((file, stamp, read.clone()));
+        Some(read)
+    }
+
     /// Its colour over a square `span` of it across round `at`, both in repeats.
     fn at(&self, at: Vec2, span: f32) -> [f32; 3] {
         let [w, h] = self.size;
@@ -684,7 +831,7 @@ impl Picture {
 
 impl<'a> Pictures<'a> {
     fn of(covers: &'a [Paint], root: Option<&std::path::Path>) -> Pictures<'a> {
-        Pictures(covers.iter().map(|c| (c, Picture::read(&c.texture, root))).collect())
+        Pictures(covers.iter().map(|c| (c, Picture::kept(&c.texture, root))).collect())
     }
 }
 
@@ -730,6 +877,7 @@ fn piece(g: &Ground, at: &[Range<usize>; 2], texels: usize, pictures: &Pictures)
             let at = |i: usize, j: usize| shares[((cy + j) * wide + cx + i) * n + k];
             (at(0, 0) * (1.0 - fx) + at(1, 0) * fx) * (1.0 - fy) + (at(0, 1) * (1.0 - fx) + at(1, 1) * fx) * fy
         };
+        let p = g.in_the_land(p);
         let mut c = [0.0f32; 3];
         for (k, (paint, picture)) in pictures.0.iter().enumerate() {
             let s = share(k);
@@ -838,6 +986,6 @@ mod tests {
         // Nothing near it for a frame, and it is still known what the covers look like.
         s.begin();
         assert_eq!(s.finish(&mut Vec::new(), 20), 0);
-        assert!(s.was.is_some() && !s.colors.colors.is_empty());
+        assert!(!s.was.is_empty() && !s.colors[0].colors.is_empty());
     }
 }

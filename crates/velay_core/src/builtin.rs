@@ -63,6 +63,8 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
     w.register::<crate::Scatter>();
+    w.register::<crate::Layout>();
+    w.register::<crate::FromLayout>();
     w.register::<Sway>();
     w.register::<Treads>();
     w.register::<CameraShake>();
@@ -1196,6 +1198,11 @@ pub struct Environment {
     /// picture is read within the frame, one at a time.)
     #[serde(skip_serializing_if = "is_zero")]
     pub texture_memory_mb: f32,
+    /// The most memory the models read from files may take on the GPU while nothing in the world names them, in
+    /// megabytes, all such models counted (0: no limit, one read stays). Past it those not seen the longest are let go, and read
+    /// again if they come back: for a wide world whose squares come and go (`LevelInstance`), 200 to 1000.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub model_memory_mb: f32,
     /// How far a distant model's surface may stray from its full shape, in pixels, before it is
     /// drawn with more triangles. Models from files get coarser levels when they load, and each
     /// is drawn at the coarsest one whose difference stays under this. 0 always draws every
@@ -1799,6 +1806,7 @@ impl Default for Environment {
             still_frames: true,
             hide_covered: false,
             texture_memory_mb: 0.0,
+            model_memory_mb: 0.0,
             lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
             fine_edges: false,

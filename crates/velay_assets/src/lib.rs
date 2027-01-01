@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+use velay_core::heights::Heights;
 use velay_core::mesh::MeshData;
 
 // The asset file layer. Every loader reads through [`read`] and [`file_stamp`]: files put in
@@ -233,7 +234,12 @@ pub fn resolve(root: Option<&Path>, key: &str) -> PathBuf {
 struct Entry {
     stamp: Option<SystemTime>,
     mesh: Result<Arc<MeshData>, String>,
+    /// The count of [`ASKED`] when it was last asked for.
+    asked: u64,
 }
+
+/// How often a mesh was asked for.
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static WATCH: AtomicBool = AtomicBool::new(true);
 
@@ -261,18 +267,21 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, Entry>> {
 /// changed since it was last read. Errors (missing file, bad glTF) are cached the same way, so a
 /// broken asset costs one `stat` per call, not a parse.
 pub fn load_mesh(path: &Path) -> Result<Arc<MeshData>> {
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if !watching_files()
-        && let Some(e) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(path)
+        && let Some(e) = cache().lock().unwrap_or_else(|e| e.into_inner()).get_mut(path)
     {
+        e.asked = asked;
         return e.mesh.clone().map_err(|s| anyhow!(s));
     }
     let stamp = file_stamp(path);
-    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = c.get(path)
+    if let Some(e) = cache().lock().unwrap_or_else(|e| e.into_inner()).get_mut(path)
         && e.stamp == stamp
     {
+        e.asked = asked;
         return e.mesh.clone().map_err(|s| anyhow!(s));
     }
+    // (Read with the cache open to others: a level being read ahead mustn't hold up a tick that wants what is here.)
     let mesh = if stamp.is_none() {
         Err(format!("asset file not found: {}", path.display()))
     } else {
@@ -281,8 +290,85 @@ pub fn load_mesh(path: &Path) -> Result<Arc<MeshData>> {
     if let Err(e) = &mesh {
         log::warn!("{e}");
     }
-    c.insert(path.to_path_buf(), Entry { stamp, mesh: mesh.clone() });
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), Entry { stamp, mesh: mesh.clone(), asked });
     mesh.map_err(|s| anyhow!(s))
+}
+
+/// Forgets meshes [`load_mesh`] keeps that nobody holds, the one not asked for the longest first, until those kept
+/// take at most `most` bytes. One asked for again is read again.
+pub fn forget_meshes_over(most: usize) {
+    let bytes = |m: &MeshData| {
+        std::mem::size_of_val(&m.positions[..])
+            + std::mem::size_of_val(&m.normals[..])
+            + std::mem::size_of_val(&m.uvs[..])
+            + std::mem::size_of_val(&m.indices[..])
+    };
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut held: usize = cache.values().filter_map(|e| e.mesh.as_ref().ok()).map(|m| bytes(m)).sum();
+    if held <= most {
+        return;
+    }
+    let mut idle: Vec<(u64, PathBuf, usize)> = (cache.iter())
+        .filter_map(|(p, e)| Some((e.asked, p.clone(), e.mesh.as_ref().ok().filter(|m| Arc::strong_count(m) == 1)?)))
+        .map(|(asked, p, m)| (asked, p, bytes(m)))
+        .collect();
+    idle.sort_unstable();
+    for (_, path, size) in idle {
+        if held <= most {
+            break;
+        }
+        cache.remove(&path);
+        held -= size;
+    }
+}
+
+/// The heights in a `Terrain.heights` file, from the process-wide cache when it hasn't changed since. At most
+/// [`MOST_HEIGHTS`] are kept: past that, those not asked for the longest go.
+pub fn heights(path: &Path) -> Result<Arc<Heights>> {
+    struct Kept {
+        stamp: Option<SystemTime>,
+        /// `None` for a file that is no height file, which is told of once.
+        heights: Option<Arc<Heights>>,
+        asked: u64,
+    }
+    static KEPT: Mutex<(u64, std::collections::BTreeMap<PathBuf, Kept>)> =
+        Mutex::new((0, std::collections::BTreeMap::new()));
+    let lock = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let bad = || anyhow!("{} can't be read as heights", path.display());
+    let stamp = file_stamp(path);
+    {
+        let mut kept = lock();
+        kept.0 += 1;
+        let now = kept.0;
+        if let Some(k) = kept.1.get_mut(path).filter(|k| k.stamp == stamp) {
+            k.asked = now;
+            return k.heights.clone().ok_or_else(bad);
+        }
+    }
+    let read = read(path).map_err(|e| e.to_string()).and_then(|b| Heights::from_bytes(&b)).map(Arc::new);
+    if let Err(e) = &read {
+        log::warn!("{}: {e}", path.display());
+    }
+    let mut kept = lock();
+    let asked = kept.0;
+    kept.1.insert(path.to_path_buf(), Kept { stamp, heights: read.clone().ok(), asked });
+    while kept.1.len() > MOST_HEIGHTS {
+        let Some(oldest) = kept.1.iter().min_by_key(|(_, k)| k.asked).map(|(p, _)| p.clone()) else { break };
+        kept.1.remove(&oldest);
+    }
+    drop(kept);
+    read.map_err(|e| anyhow!("{}: {e}", path.display()))
+}
+
+/// How many height files are kept read.
+const MOST_HEIGHTS: usize = 128;
+
+/// Lets terrains read the height files they name. Whoever runs or draws a world calls it once; again does nothing.
+pub fn read_heights_for_terrains() {
+    velay_core::heights::set_reader(|root, key| heights(&resolve(root, key)).ok());
 }
 
 /// Reads and parses a glTF file without the cache. Buffers with relative URIs resolve next to it.

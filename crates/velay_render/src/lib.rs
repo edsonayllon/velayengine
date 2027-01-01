@@ -24,6 +24,7 @@ mod lod;
 mod masks;
 mod mirrors;
 mod mist;
+mod models;
 mod motion;
 mod near;
 mod over;

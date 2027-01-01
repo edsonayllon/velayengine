@@ -786,6 +786,7 @@ impl Engine {
             "light.bake" => self.light_bake(p),
             "level.save" => self.level_save(p),
             "level.partition" => self.level_partition(p),
+            "layout.make" => self.layout_make(p),
             "reflection.bake" => self.reflection_bake(p),
             "impostor.bake" => self.impostor_bake(p),
             "sim.input" => self.sim_input(p),

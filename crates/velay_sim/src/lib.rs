@@ -74,7 +74,7 @@ pub use controls::{ControlAction, ControlDevice, ControlLabel, Controls, Control
 pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use feel::Squash;
-pub use levels::{FromLevel, LevelInstance, bring_in_levels};
+pub use levels::{Arriving, FromLevel, Layers, LevelInstance, bring_in_levels};
 pub use path::FollowSpline;
 pub use physics::{
     BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity, touch_push,
@@ -94,6 +94,7 @@ use velay_core::{Schedule, World};
 
 /// Registers every sim component and inserts the sim's resources. Safe to call more than once.
 pub fn setup(world: &mut World) {
+    velay_assets::read_heights_for_terrains();
     players::setup(world);
     world.register::<RigidBody>();
     world.register::<Collider>();
@@ -124,6 +125,8 @@ pub fn setup(world: &mut World) {
     world.register::<Waypoints>();
     world.register::<FollowSpline>();
     world.register::<LevelInstance>();
+    world.register::<levels::Layers>();
+    world.register::<levels::Arriving>();
     world.register::<FromLevel>();
     world.register::<AudioSource>();
     world.register::<AudioListener>();

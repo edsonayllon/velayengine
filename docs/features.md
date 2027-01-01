@@ -6,8 +6,8 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 186 |
-| Partly | Some of it works; the note says what doesn't | 24 |
+| **New** | Just added | 190 |
+| Partly | Some of it works; the note says what doesn't | 20 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
 | Not yet | Not built | 19 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
@@ -203,7 +203,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Occlusion Culling | **New** | `Environment.hide_covered`: exact, from this frame's own depth, with no picking by hand |
 | Hi-Z Occlusion | **New** | How `hide_covered` looks things up |
 | Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
-| Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files load as they are needed |
+| Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files are read ahead |
 | Virtual Texturing | Not yet |  |
 | Runtime Virtual Texturing | Not yet |  |
 | Mipmapping | Yes |  |
@@ -425,9 +425,9 @@ model files with colours at their vertices, which show them now, as the format s
 | Technique | Support | How |
 |---|---|---|
 | World Partition / Streaming | **New** | `level.partition` cuts a world into squares that come as the camera nears |
-| Open World Streaming | Partly | `LevelInstance {near}`; a file comes in whole within a tick, and the ground itself doesn't stream |
-| Procedural Content Generation (PCG) | Partly | `Terrain`, `Road`, `Scatter` from a seed, with rules between scatters; no general rule graph |
-| Data Layers | Partly | `LevelInstance {loaded}`, `Tags`, and branches of the world |
+| Open World Streaming | **New** | `LevelInstance {near, a_tick}`: files and the meshes in them are read before they are wanted, and a level can come in a share of its entities a tick. `level.partition {ground}` cuts the ground into squares too, up to 8192 heights a side, with a coarse one behind them. A model is still sent to the GPU, and a square's collider built, within the frame or tick it comes in |
+| Procedural Content Generation (PCG) | **New** | `layout.make`: rules that build on each other (along a road, a grid, a ring, round a yard, from every place of an earlier rule) lay out levels, meshes or any components, and again from another seed; `Terrain`, `Road`, `Scatter` from a seed. It runs while you build, not while the game does |
+| Data Layers | **New** | `LevelInstance {layer}` is there while a `Layers {active}` has it; `level.partition {layers}` cuts a world so by tags |
 | Level Instances | **New** | `LevelInstance` and `level.save`; they nest |
 | Landscape Sculpting | **New** | `Terrain.strokes`: raise, flatten, smooth, roughen, paint; and erosion |
 | Spline Tools | **New** | `Spline`, `FollowSpline`, `Road` and `Scatter {along}` |
@@ -454,6 +454,6 @@ model files with colours at their vertices, which show them now, as the format s
 | PSO Precaching | Partly | Compiled several at a time, when first needed |
 | Variable Rate Shading | Not yet |  |
 | Overdraw Reduction | Yes |  |
-| Memory Streaming | Partly | Levels out of reach are taken out and texture files nothing names are freed; meshes read from files stay |
+| Memory Streaming | **New** | Levels out of reach are taken out; `Environment.texture_memory_mb` and `model_memory_mb` bound what pictures and models take, and what isn't seen goes first |
 | Bindless Rendering | Not yet |  |
 | Render Graph | Not yet |  |

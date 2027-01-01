@@ -258,3 +258,102 @@ fn a_car_in_a_level_has_its_own_wheels_and_a_broken_crate_goes_with_it() {
     s.step(&mut w);
     assert_eq!(w.entity_count(), 1, "which are part of the level too");
 }
+
+#[test]
+fn a_layers_levels_are_there_only_while_it_is_on() {
+    let root = scratch("layers");
+    write(&root, "market.json", house());
+    let (mut w, mut s) = new_world(&root);
+    let market = spawn(
+        &mut w,
+        "market",
+        json!({"Transform": {}, "LevelInstance": {"level": "assets/market.json", "layer": "day"}}),
+    );
+    s.step(&mut w);
+    assert!(w.find("market/wall").is_none() && own(&w, market).error.is_none());
+    let layers = spawn(&mut w, "layers", json!({"Layers": {"active": ["night", "day"]}}));
+    s.step(&mut w);
+    assert!(w.find("market/wall").is_some());
+    w.set_json(layers, "Layers", json!({"active": ["night"]})).unwrap();
+    s.step(&mut w);
+    assert!(w.find("market/wall").is_none());
+}
+
+#[test]
+fn a_large_level_comes_in_a_share_at_a_time_and_what_moves_last() {
+    let root = scratch("share");
+    let mut things: Vec<Value> = vec![
+        json!({"name": "crate", "components": {"RigidBody": {}, "Collider": {}, "Transform": {"translation": [0, 1, 0]}}}),
+    ];
+    for i in 0..25 {
+        things.push(json!({"name": format!("slab{i}"), "components": {"Collider": {}, "LookAt": {"target": "crate"}}}));
+    }
+    write(&root, "yard.json", json!({"entities": things}));
+    let play = || {
+        let (mut w, mut s) = new_world(&root);
+        let place = json!({"Transform": {}, "LevelInstance": {"level": "assets/yard.json", "a_tick": 10}});
+        let yard = spawn(&mut w, "yard", place);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            s.step(&mut w);
+            let filled = w.view::<velay_sim::LookAt>().entities().len();
+            seen.push((
+                filled,
+                w.has::<velay_sim::RigidBody>(w.find("yard/crate").unwrap()),
+                own(&w, yard).shown.clone(),
+            ));
+        }
+        (seen, w.hash(), yard, w, s)
+    };
+    let (seen, hash, yard, mut w, mut s) = play();
+    let there = "assets/yard.json".to_string();
+    assert_eq!(
+        seen,
+        [(10, false, String::new()), (20, false, String::new()), (25, false, String::new()), (25, true, there)]
+    );
+    assert!(!w.has::<velay_sim::Arriving>(yard));
+    assert_eq!(play().1, hash);
+    // Taken out half way, nothing of it stays.
+    let second =
+        spawn(&mut w, "second", json!({"Transform": {}, "LevelInstance": {"level": "assets/yard.json", "a_tick": 5}}));
+    s.step(&mut w);
+    assert!(w.find("second/slab3").is_some() && w.has::<velay_sim::Arriving>(second));
+    let was = own(&w, second);
+    w.insert(second, LevelInstance { loaded: false, ..was });
+    s.step(&mut w);
+    assert!(w.find("second/slab3").is_none() && !w.has::<velay_sim::Arriving>(second));
+}
+
+#[test]
+fn a_level_is_read_before_it_is_near_enough_and_its_meshes_are_told_of() {
+    let root = scratch("ahead");
+    write(
+        &root,
+        "far.json",
+        json!({"entities": [
+            {"name": "rock", "components": {"MeshRenderer": {"mesh": {"asset": "assets/rock.glb"}}}}
+        ]}),
+    );
+    let (mut w, mut s) = new_world(&root);
+    spawn(&mut w, "camera", json!({"Transform": {}, "Camera": {}}));
+    spawn(
+        &mut w,
+        "far",
+        json!({"Transform": {"translation": [15, 0, 0]}, "LevelInstance": {"level": "assets/far.json", "near": 10}}),
+    );
+    spawn(
+        &mut w,
+        "farther",
+        json!({"Transform": {"translation": [95, 0, 0]}, "LevelInstance": {"level": "assets/none.json", "near": 10}}),
+    );
+    let coming = |w: &World| w.resource::<velay_core::Coming>().map(|c| c.meshes.to_vec()).unwrap_or_default();
+    for _ in 0..200 {
+        s.step(&mut w);
+        if !coming(&w).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(coming(&w), ["assets/rock.glb"]);
+    assert!(w.find("far/rock").is_none());
+}

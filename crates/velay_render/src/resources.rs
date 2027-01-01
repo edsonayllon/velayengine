@@ -224,6 +224,8 @@ struct Slot {
     checked: Option<Instant>,
     id: Option<u32>,
     error: Option<String>,
+    /// The frame it was last wanted in.
+    asked: u64,
 }
 
 pub(crate) struct Resources {
@@ -277,6 +279,10 @@ pub(crate) struct Resources {
     pub streaming: Streaming,
     /// Pictures made so far, which tells them apart.
     made: u64,
+    /// Models read before they are wanted.
+    pub ahead: crate::models::Ahead,
+    /// Frames gathered so far.
+    pub frame: u64,
 }
 
 impl Resources {
@@ -399,6 +405,8 @@ impl Resources {
             model_epoch: 0,
             streaming: Streaming::default(),
             made: 0,
+            ahead: Default::default(),
+            frame: 1,
             content_epoch: 0,
             textures: Vec::new(),
             free_textures: Vec::new(),
@@ -544,7 +552,9 @@ impl Resources {
 
     fn asset_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str) -> Option<u32> {
         let now = Instant::now();
-        if let Some(slot) = self.assets.get(key) {
+        let frame = self.frame;
+        if let Some(slot) = self.assets.get_mut(key) {
+            slot.asked = frame;
             // A shipped game's files don't change: once read, a file isn't looked at again.
             let due = slot.path.is_some()
                 && velay_assets::watching_files()
@@ -568,7 +578,7 @@ impl Resources {
         let result = if stamp.is_none() {
             Err(anyhow::anyhow!("asset file not found: {}", path.display()))
         } else {
-            load_model_file(&path)
+            self.ahead.take(key, stamp).unwrap_or_else(|| load_model_file(&path))
         };
         let old = self.assets.get(key).and_then(|s| s.id);
         let (id, error) = match result {
@@ -587,7 +597,10 @@ impl Resources {
             Err(e) => (old, Some(format!("{key}: {e:#}"))),
         };
         self.set_error(false, key, error.is_some());
-        self.assets.insert(key.to_string(), Slot { path: Some(path), stamp, checked: Some(now), id, error });
+        self.assets.insert(
+            key.to_string(),
+            Slot { path: Some(path), stamp, checked: Some(now), id, error, asked: self.frame },
+        );
         id
     }
 
@@ -603,7 +616,10 @@ impl Resources {
             None => self.insert_model(device, queue, &data, false, None),
         };
         self.set_error(false, key, false);
-        self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
+        self.assets.insert(
+            key.to_string(),
+            Slot { path: None, stamp: None, checked: None, id: Some(id), error: None, asked: self.frame },
+        );
     }
 
     /// Registers a model with materials and pictures of its own under `key`, as one from a file is.
@@ -621,13 +637,18 @@ impl Resources {
         if let Some(m) = &mut self.models[id as usize] {
             m.from_asset = own;
         }
-        self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
+        self.assets.insert(
+            key.to_string(),
+            Slot { path: None, stamp: None, checked: None, id: Some(id), error: None, asked: self.frame },
+        );
     }
 
     /// Tells of `key`, which couldn't be made, among the asset errors until it is unregistered.
     pub fn tell(&mut self, key: &str, error: String) {
-        self.assets
-            .insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: None, error: Some(error) });
+        self.assets.insert(
+            key.to_string(),
+            Slot { path: None, stamp: None, checked: None, id: None, error: Some(error), asked: self.frame },
+        );
         self.set_error(false, key, true);
     }
 
@@ -753,6 +774,20 @@ impl Resources {
         }
     }
 
+    /// The models read from files: the key of each, its id and the frame it was last wanted in.
+    pub fn file_slots(&self) -> impl Iterator<Item = (&str, u32, u64)> {
+        self.assets.iter().filter(|(_, s)| s.path.is_some()).filter_map(|(k, s)| Some((k.as_str(), s.id?, s.asked)))
+    }
+
+    /// Bytes a texture takes on the GPU, about: four a texel, and its smaller levels.
+    pub fn texture_bytes(&self, id: u32) -> u64 {
+        let Some(Some(t)) = self.textures.get(id as usize) else { return 0 };
+        let size = t.texture.size();
+        (0..t.texture.mip_level_count())
+            .map(|l| (size.width >> l).max(1) as u64 * (size.height >> l).max(1) as u64 * 4)
+            .sum()
+    }
+
     /// How many textures read from files are held.
     pub fn file_textures(&self) -> usize {
         self.texture_files.values().filter(|s| s.id.is_some()).count()
@@ -808,7 +843,10 @@ impl Resources {
             Err(e) => (old, Some(format!("{path_key}: {e:#}"))),
         };
         self.set_error(true, key, error.is_some());
-        self.texture_files.insert(key.to_string(), Slot { path: Some(path), stamp, checked: Some(now), id, error });
+        self.texture_files.insert(
+            key.to_string(),
+            Slot { path: Some(path), stamp, checked: Some(now), id, error, asked: self.frame },
+        );
         id.unwrap_or(WHITE)
     }
 
