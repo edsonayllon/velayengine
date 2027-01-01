@@ -365,7 +365,8 @@ pub struct Material {
     /// every part.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub painted: bool,
-    /// Optional base-color texture (project path or forge hash).
+    /// Optional base-color texture (project path or forge hash). One too large to hold whole goes through
+    /// `picture.cut` first, and its `.mosaic` file is named here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
     /// Multiplies the base color (linear RGBA). On a mesh asset, a material whose fields are all

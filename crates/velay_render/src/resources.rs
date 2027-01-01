@@ -163,6 +163,8 @@ pub(crate) struct GpuModel {
 }
 
 pub(crate) struct GpuTexture {
+    /// This is the overview of a picture that is held in squares.
+    mosaic: Option<Box<crate::mosaic::Whole>>,
     /// The texture alone with the material sampler (UI images, the mirrored view's layout).
     pub bind_group: wgpu::BindGroup,
     /// The texture with the pixel sampler: enlarged texels stay square and nothing wraps
@@ -549,6 +551,11 @@ impl Resources {
             .unwrap_or_else(|| self.textures[WHITE as usize].as_ref().unwrap())
     }
 
+    /// The large picture that a texture is the overview of.
+    pub fn mosaic(&self, id: u32) -> Option<&crate::mosaic::Whole> {
+        self.textures.get(id as usize)?.as_ref()?.mosaic.as_deref()
+    }
+
     pub fn resolve(&self, key: &str) -> PathBuf {
         velay_assets::resolve(self.asset_root.as_deref(), key)
     }
@@ -858,7 +865,14 @@ impl Resources {
                     bleed_into_clear(&mut img);
                 }
                 let source = (!bleed).then(|| Source::File(path.clone()));
-                (Some(self.upload_texture(device, queue, &img, false, source)), None)
+                let id = self.upload_texture(device, queue, &img, false, source);
+                if crate::mosaic_file::is_mosaic(&path)
+                    && let Ok(mosaic) = crate::mosaic_file::Mosaic::open(&path)
+                    && let Some(t) = &mut self.textures[id as usize]
+                {
+                    t.mosaic = Some(Box::new(crate::mosaic::Whole { path: path.clone(), mosaic, made: self.made }));
+                }
+                (Some(id), None)
             }
             Err(e) => (old, Some(format!("{path_key}: {e:#}"))),
         };
@@ -1251,6 +1265,7 @@ impl Resources {
             size: (w, h),
             texture: tex.clone(),
             streamed: None,
+            mosaic: None,
         }));
         let id = (self.textures.len() - 1) as u32;
         self.targets.insert(key, PanelTarget { id, size: (w, h), levels: level_views, sources, texture: tex });
@@ -1349,7 +1364,7 @@ impl Resources {
         streamed: Option<Streamed>,
     ) -> u32 {
         let (view, bind_group, pixel_bind_group) = self.shown(device, &texture);
-        let t = GpuTexture { bind_group, pixel_bind_group, view, size, texture, streamed };
+        let t = GpuTexture { bind_group, pixel_bind_group, view, size, texture, streamed, mosaic: None };
         match self.free_textures.pop() {
             Some(id) => {
                 self.textures[id as usize] = Some(t);

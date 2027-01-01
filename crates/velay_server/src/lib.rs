@@ -20,6 +20,7 @@ mod levels;
 mod lookdev;
 pub mod net;
 mod persist;
+mod pictures;
 mod play;
 pub mod project;
 pub mod stats;

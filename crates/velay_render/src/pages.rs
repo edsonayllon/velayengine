@@ -10,13 +10,12 @@
 //! Where a square isn't drawn yet the shaders take the next coarser one (`page_shadow` in scene.wgsl), and past those
 //! the shadow maps, which are drawn as ever. A sun that moves leaves no square as it was: then the maps serve alone.
 
+use crate::asked::{Asked, KEPT, Measure};
 use crate::resources::GpuModel;
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec2, Mat3, Mat4, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashSet;
 use std::hash::Hasher;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Sizes of squares. (As `PAGE_LEVELS` in scene.wgsl has it, and so on down to `FINEST`.)
@@ -35,11 +34,6 @@ const LAYERS: u32 = 64;
 const SLOTS: usize = (ACROSS * ACROSS * LAYERS) as usize;
 /// The most squares a frame of a running game draws.
 const A_FRAME: usize = 64;
-/// Frames that a square is wanted for after it was last seen. (Each look is at another of every 16 pixels, and one
-/// frame's answer is often awaited while the next goes by.)
-const KEPT: u64 = 48;
-/// How often a still picture is looked at: every pixel once, and on until `bias` has settled.
-const LOOKS: u32 = 30;
 const STRIDE: u64 = 256;
 const WORDS: usize = LEVELS * (SIDE * SIDE) as usize / 32;
 
@@ -103,10 +97,6 @@ struct Mark {
     more: [f32; 4],
 }
 
-const IDLE: u8 = 0;
-const COMING: u8 = 1;
-const HERE: u8 = 2;
-
 pub(crate) struct Pages {
     frame: u64,
     slots: Vec<Option<Page>>,
@@ -115,8 +105,7 @@ pub(crate) struct Pages {
     /// How the light looks at the world: its turn, and the depths that are in the maps.
     turn: Mat3,
     depths: (f32, f32),
-    /// How much coarser than the pixels the squares are, in levels, when there are too many of them.
-    bias: f32,
+    measure: Measure,
     wanted: Vec<Key>,
     waiting: u32,
     drawn: u32,
@@ -134,13 +123,10 @@ pub(crate) struct Pages {
     mark_layout: [wgpu::BindGroupLayout; 2],
     mark: [Option<wgpu::ComputePipeline>; 2],
     mark_uniform: wgpu::Buffer,
-    bits: wgpu::Buffer,
-    back: wgpu::Buffer,
-    state: Arc<AtomicU8>,
-    copied: bool,
-    /// The light's turn when what is in `back` was asked for.
+    asks: Asked,
+    /// The light's turn when the last answer was asked for.
     asked: Mat3,
-    /// The square under the eye at each level, when what is in `back` was asked for.
+    /// The square under the eye at each level, when the last answer was asked for.
     about: [IVec2; LEVELS],
     /// This frame's.
     work: Vec<(u16, Vec<Draw>)>,
@@ -149,13 +135,8 @@ pub(crate) struct Pages {
     cast: u64,
     /// Every square holds what it should, if nothing casts otherwise than in the last frame.
     calm: bool,
-    /// Frames whose depth was looked at since anything changed.
-    looked: u32,
-    marks: u64,
     /// An answer has come that hasn't been acted on.
     answered: bool,
-    /// From which frame `bias` may change again: what it did before is known then.
-    eased: u64,
 }
 
 const NONE: u16 = u16::MAX;
@@ -286,7 +267,7 @@ impl Pages {
             by: vec![NONE; LEVELS * (SIDE * SIDE) as usize],
             turn: Mat3::IDENTITY,
             depths: (0.0, 0.0),
-            bias: 0.0,
+            measure: Measure::default(),
             wanted: Vec::new(),
             waiting: 0,
             drawn: 0,
@@ -305,17 +286,11 @@ impl Pages {
             mark_layout,
             mark: [None, None],
             mark_uniform: buffer(std::mem::size_of::<Mark>() as u64, U::UNIFORM | U::COPY_DST),
-            bits: buffer(WORDS as u64 * 4, U::STORAGE | U::COPY_SRC | U::COPY_DST),
-            back: buffer(WORDS as u64 * 4, U::MAP_READ | U::COPY_DST),
-            state: Arc::new(AtomicU8::new(IDLE)),
-            copied: false,
+            asks: Asked::new(device, "shadow squares", WORDS),
             asked: Mat3::IDENTITY,
             cast: 0,
             calm: false,
-            looked: 0,
-            marks: 0,
             answered: false,
-            eased: 0,
             about: [IVec2::ZERO; LEVELS],
             work: Vec::new(),
             instances: Vec::new(),
@@ -341,7 +316,7 @@ impl Pages {
     }
 
     pub fn bias(&self) -> f32 {
-        self.bias
+        self.measure.bias
     }
 
     /// Squares that are wanted and not drawn yet, or not as things are now.
@@ -356,7 +331,7 @@ impl Pages {
 
     /// A capture's squares are as coarse as its own view asks, whatever was seen before it.
     pub fn restart(&mut self) {
-        self.bias = 0.0;
+        self.measure = Measure::default();
         self.wanted.clear();
     }
 
@@ -398,10 +373,7 @@ impl Pages {
     /// Whether a picture that stays the same has been looked at everywhere; else it has to be drawn again for it.
     /// Called once a frame, with whether it is the last one's again.
     pub fn settle(&mut self, same: bool) -> bool {
-        if !same {
-            self.looked = 0;
-        }
-        self.looked > LOOKS && self.frame >= self.eased
+        self.asks.settle(same) && self.measure.rests(self.frame)
     }
 
     /// Between the two pictures that a capture draws: whether the first asked for more than there is room for, and
@@ -409,10 +381,10 @@ impl Pages {
     pub fn short(&mut self, device: &wgpu::Device) -> bool {
         self.collect(device, true);
         let over = self.wanted.len() as f32 / SLOTS as f32;
-        if over <= 1.0 || self.bias >= 4.0 {
+        if over <= 1.0 || self.measure.bias >= 4.0 {
             return false;
         }
-        self.bias += over.log2() * 0.5 + 0.1;
+        self.measure.bias += over.log2() * 0.5 + 0.1;
         true
     }
 
@@ -429,34 +401,20 @@ impl Pages {
 
     /// Takes in what the last frames asked for; `wait` for it, if it is on its way.
     fn collect(&mut self, device: &wgpu::Device, wait: bool) {
-        if wait && self.state.load(Ordering::Acquire) == COMING {
-            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        }
-        if self.state.load(Ordering::Acquire) != HERE {
+        let mut bits = Vec::new();
+        if !self.asks.collect(device, wait, |k| bits.push(k as i32)) || self.asked != self.turn {
             return;
         }
-        if self.asked == self.turn
-            && let Ok(bytes) = self.back.slice(..).get_mapped_range()
-        {
-            self.wanted.clear();
-            self.answered = true;
-            let words: &[u32] = bytemuck::cast_slice(&bytes);
-            for (k, word) in words.iter().enumerate() {
-                let mut left = *word;
-                while left != 0 {
-                    let i = k as i32 * 32 + left.trailing_zeros() as i32;
-                    left &= left - 1;
-                    let level = (i / (SIDE * SIDE)) as usize;
-                    let at = IVec2::new(i % SIDE, i / SIDE % SIDE);
-                    // (The one of those that share the place in the book that is nearest to the eye.)
-                    let about = self.about[level];
-                    let off = (at - about + SIDE / 2).rem_euclid(IVec2::splat(SIDE)) - SIDE / 2;
-                    self.wanted.push((level as u8, about + off));
-                }
-            }
-        }
-        self.back.unmap();
-        self.state.store(IDLE, Ordering::Release);
+        self.answered = true;
+        self.wanted.clear();
+        self.wanted.extend(bits.into_iter().map(|i| {
+            let level = (i / (SIDE * SIDE)) as usize;
+            let at = IVec2::new(i % SIDE, i / SIDE % SIDE);
+            // (The one of those that share the place in the book that is nearest to the eye.)
+            let about = self.about[level];
+            let off = (at - about + SIDE / 2).rem_euclid(IVec2::splat(SIDE)) - SIDE / 2;
+            (level as u8, about + off)
+        }));
     }
 
     /// Chooses the squares this frame draws, and of what: `casters`, whose coarser parts are in `models`.
@@ -484,17 +442,15 @@ impl Pages {
         let lately = if capturing { now } else { now.saturating_sub(KEPT) };
         let in_use = |p: &Option<Page>| p.as_ref().is_some_and(|p| p.seen >= lately);
         let used = self.slots.iter().filter(|p| in_use(p)).count();
-        let rested = std::mem::take(&mut self.answered) && !capturing && now >= self.eased;
+        let answered = std::mem::take(&mut self.answered) && !capturing;
         if !missing.is_empty() {
             let mut free: Vec<(u64, u16)> = (self.slots.iter().zip(0..))
                 .filter(|(p, _)| !in_use(p))
                 .map(|(p, k)| (p.as_ref().map_or(0, |p| p.seen), k))
                 .collect();
             free.sort_unstable_by(|a, b| b.cmp(a));
-            if missing.len() > free.len() && rested && self.bias < 4.0 {
-                // (Those as fine as before are wanted no more, but for what this frame asks for again.)
-                self.bias += 0.5;
-                self.eased = now + KEPT;
+            if missing.len() > free.len() && answered && self.measure.short(now) {
+                // (But for what this frame asks for again.)
                 self.slots.iter_mut().flatten().filter(|p| p.seen < now).for_each(|p| p.seen = 0);
             }
             for key in missing {
@@ -510,10 +466,8 @@ impl Pages {
                 self.by[place(key)] = slot;
                 self.calm = false;
             }
-        } else if rested && used * 4 < SLOTS && self.bias > 0.0 {
-            // (Half a level finer takes twice the squares, which leaves room: this never goes back and forth.)
-            self.bias = (self.bias - 0.5).max(0.0);
-            self.eased = now + KEPT;
+        } else if answered {
+            self.measure.roomy(now, used, SLOTS);
         }
         // (Until the next answer comes, these are still wanted.)
         self.wanted = wanted;
@@ -727,25 +681,20 @@ impl Pages {
         capturing: bool,
     ) {
         self.collect(device, capturing);
-        if self.state.load(Ordering::Acquire) != IDLE {
-            return;
-        }
+        // (A capture looks at every pixel; a game at one of sixteen, another each frame.)
+        let step = if capturing { 1 } else { 4 };
+        let Some(first) = self.asks.begin(enc, step) else { return };
         self.asked = self.turn;
         let eye = self.turn * v.eye;
         let eye = Vec2::new(eye.x, -eye.y);
         self.about = std::array::from_fn(|l| (eye / (texel(l) * INNER as f32)).floor().as_ivec2());
-        // (A capture looks at every pixel; a game at one of sixteen, another each frame.)
-        let step = if capturing { 1 } else { 4 };
-        let nth = (self.marks * 7 % 16) as i32;
-        self.marks += 1;
-        self.looked += 1;
         let u = Mark {
             inv_view_proj: v.inv_view_proj.to_cols_array_2d(),
             from_world: self.from_world().to_cols_array_2d(),
             eye: v.eye.extend(v.pixel[0]).into(),
             forward: v.forward.extend(v.pixel[1]).into(),
-            steps: [step, nth % step, nth / 4 % step, 0],
-            more: [self.bias, v.wide, v.reach, 0.0],
+            steps: [step, first[0], first[1], 0],
+            more: [self.measure.bias, v.wide, v.reach, 0.0],
         };
         queue.write_buffer(&self.mark_uniform, 0, bytemuck::bytes_of(&u));
         let multisampled = v.samples > 1;
@@ -781,10 +730,9 @@ impl Pages {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.mark_uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.bits.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.asks.bits.as_entire_binding() },
             ],
         });
-        enc.clear_buffer(&self.bits, 0, None);
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("shadow squares, asked for"),
@@ -795,19 +743,12 @@ impl Pages {
             let each = 8 * step as u32;
             pass.dispatch_workgroups(v.size.0.div_ceil(each), v.size.1.div_ceil(each), 1);
         }
-        enc.copy_buffer_to_buffer(&self.bits, 0, &self.back, 0, WORDS as u64 * 4);
-        self.copied = true;
+        self.asks.end(enc);
     }
 
     /// After the frame's submit: has the answer sent back.
     pub fn submitted(&mut self) {
-        if std::mem::take(&mut self.copied) {
-            let state = self.state.clone();
-            state.store(COMING, Ordering::Release);
-            self.back.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                state.store(if r.is_ok() { HERE } else { IDLE }, Ordering::Release);
-            });
-        }
+        self.asks.submitted();
     }
 }
 

@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 218 |
+| **New** | Just added | 219 |
 | Partly | Some of it works; the note says what doesn't | 11 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 6 |
+| Not yet | Not built | 5 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -204,7 +204,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Hi-Z Occlusion | **New** | How `hide_covered` looks things up |
 | Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
 | Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files are read ahead |
-| Virtual Texturing | Not yet |  |
+| Virtual Texturing | **New** | `picture.cut` cuts a picture of up to 65536 texels a side (or sheets side by side) into squares; `Material.texture` takes the `.mosaic` file, and only the squares in sight are read and held, as finely as they are seen, in about 70 MB for all of them. Colour pictures laid by the mesh's own coordinates; normal and height maps are held whole |
 | Runtime Virtual Texturing | Partly | Each piece of a `Terrain` has its covers laid into one picture as it is made, which is all the ground costs to draw; what lies on it (decals) is drawn over, and nothing else reads it |
 | Mipmapping | Yes |  |
 | Texture Streaming | **New** | `Environment.texture_memory_mb`: each picture of a material is held as fine as its nearest pixel shows, within the memory given; finer levels are read in the background. A picture's first appearance still reads it whole, and the pictures of terrain, UI and sprites are always whole |

@@ -103,6 +103,9 @@ struct Frame {
     // that asks for, w how far from the eye it goes
     pages_vp: mat4x4f,
     pages: vec4f,
+    // Large pictures: one pixel of every x each way asks for what it reads (0: none), from yz on; w how many levels
+    // coarser than its size it reads
+    mosaic: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -639,6 +642,70 @@ fn laid_read(t: texture_2d<f32>, at: Laid) -> vec4f {
     }
     return textureSampleGrad(t, base_sampler, at.uv, at.dx, at.dy);
 }
+
+// <if mosaic>
+// Pictures too large to hold whole (mosaic.rs): a texel for every square of every level of them, which says where it is
+// held + 1 (0: it isn't); those held; and a bit for each that is asked for.
+@group(0) @binding(28) var mosaic_book: texture_2d<u32>;
+@group(0) @binding(29) var mosaic_tiles: texture_2d_array<f32>;
+@group(0) @binding(30) var<storage, read_write> mosaic_asked: array<atomic<u32>>;
+const MOSAIC_BOOK: u32 = 1024u;
+const MOSAIC_INNER: f32 = 128.0;
+const MOSAIC_EDGE: f32 = 4.0;
+const MOSAIC_WIDE: u32 = 136u;
+const MOSAIC_ACROSS: u32 = 15u;
+const MOSAIC_LAYER: f32 = 2048.0;
+
+// A level of the picture `large` (`Mosaics::place`) at `at`, the mean of so many `taps` along `long`, or the next
+// coarser that is held, down to its overview.
+fn mosaic_level(large: mat4x4f, first: i32, at: vec2f, long: vec2f, taps: i32, overview: vec4f, asks: bool) -> vec4f {
+    let levels = i32(large[0].z);
+    for (var level = first; level < levels; level++) {
+        let size = max(floor(large[0].xy * exp2(-f32(level))), vec2f(1.0));
+        let here = fract(at) * size;
+        let square = min(floor(here / MOSAIC_INNER), ceil(size / MOSAIC_INNER) - 1.0);
+        let base = large[1 + level / 4][level % 4];
+        let entry = u32(base + square.x + square.y * ceil(size.x / MOSAIC_INNER));
+        if (asks && level == first) {
+            atomicOr(&mosaic_asked[entry / 32u], 1u << (entry % 32u));
+        }
+        let held = textureLoad(mosaic_book, vec2u(entry % MOSAIC_BOOK, entry / MOSAIC_BOOK), 0).r;
+        if (held > 0u) {
+            let slot = held - 1u;
+            let corner = vec2f(vec2u(slot % MOSAIC_ACROSS, slot / MOSAIC_ACROSS % MOSAIC_ACROSS) * MOSAIC_WIDE);
+            let uv = (corner + MOSAIC_EDGE + here - square * MOSAIC_INNER) / MOSAIC_LAYER;
+            let layer = slot / (MOSAIC_ACROSS * MOSAIC_ACROSS);
+            // (Read along the way the pixel is long: these have no smaller levels for the sampler to do it by.)
+            let way = long * size / MOSAIC_LAYER;
+            var sum = vec4f(0.0);
+            for (var k = 0; k < taps; k++) {
+                sum += textureSampleLevel(mosaic_tiles, base_sampler, uv + way * ((f32(k) + 0.5) / f32(taps) - 0.5), layer, 0.0);
+            }
+            return sum / f32(taps);
+        }
+    }
+    return overview;
+}
+
+fn mosaic_read(large: mat4x4f, at: Laid, overview: vec4f, pixel: vec2i) -> vec4f {
+    let across = length(at.dx * large[0].xy);
+    let along = length(at.dy * large[0].xy);
+    // (A square has four texels of its neighbours', so no more than that on each side is read at once.)
+    let most = max(across, along);
+    let wide = max(min(across, along), most / 4.0);
+    let long = select(at.dy, at.dx, across > along);
+    let taps = clamp(i32(ceil(most / max(wide, 1.0) - 0.1)), 1, 4);
+    let fine = max(log2(max(wide, 1e-6)) + frame.mosaic.w, 0.0);
+    if (fine >= large[0].z) {
+        return overview;
+    }
+    let step = i32(frame.mosaic.x);
+    let asks = step > 0 && all(pixel % vec2i(max(step, 1)) == vec2i(frame.mosaic.yz));
+    let level = i32(fine);
+    let near = mosaic_level(large, level, at.uv, long, taps, overview, asks);
+    return mix(near, mosaic_level(large, level + 1, at.uv, long, taps, overview, asks), fract(fine));
+}
+// </if mosaic>
 
 // The relief's height at `uv` (in its own repeats).
 fn relief_at(uv: vec2f, dx: vec2f, dy: vec2f) -> f32 {
@@ -1613,6 +1680,12 @@ fn fs_main(i: VsOut) -> Gathered {
         laid.uv += shift / tiles;
     }
     tex = laid_read(base_tex, laid);
+    // <if mosaic>
+    let mosaic_at = u32(s2[3].w);
+    if (mosaic_at > 0u && laid.how == 0u) {
+        tex = mosaic_read(joints[mosaic_at], laid, tex, vec2i(i.clip.xy));
+    }
+    // </if mosaic>
     // </if surface>
     // <if maps>
     // <if surface>

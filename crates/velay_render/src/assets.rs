@@ -124,8 +124,12 @@ impl ModelData {
     }
 }
 
-/// Decodes a PNG or JPG file to RGBA8.
+/// Decodes a PNG or JPG file to RGBA8; of a picture cut by `picture.cut`, the small one of all of it.
 pub(crate) fn load_image(path: &Path) -> Result<image::RgbaImage> {
+    if crate::mosaic_file::is_mosaic(path) {
+        crate::mosaic_file::Mosaic::open(path)?;
+        return crate::mosaic_file::Mosaic::overview(path);
+    }
     let bytes = velay_assets::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let img = image::load_from_memory(&bytes).with_context(|| format!("cannot decode image {}", path.display()))?;
     Ok(img.to_rgba8())
