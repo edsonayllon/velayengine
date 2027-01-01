@@ -33,11 +33,13 @@ pub enum Provider {
     Fal,
     /// Stability AI: image and texture generation.
     Stability,
+    /// TRELLIS.2 on our own worker (`workers/trellis`): image to 3D.
+    Trellis,
 }
 
 impl Provider {
     /// Every provider, in a stable order.
-    pub const ALL: [Provider; 8] = [
+    pub const ALL: [Provider; 9] = [
         Provider::Worldlabs,
         Provider::Meshy,
         Provider::Tripo,
@@ -46,6 +48,7 @@ impl Provider {
         Provider::Openai,
         Provider::Fal,
         Provider::Stability,
+        Provider::Trellis,
     ];
 
     /// The lowercase id used in `keys.json`, prices and method params.
@@ -59,6 +62,7 @@ impl Provider {
             Provider::Openai => "openai",
             Provider::Fal => "fal",
             Provider::Stability => "stability",
+            Provider::Trellis => "trellis",
         }
     }
 
@@ -73,6 +77,7 @@ impl Provider {
             Provider::Openai => "OPENAI_API_KEY",
             Provider::Fal => "FAL_KEY",
             Provider::Stability => "STABILITY_API_KEY",
+            Provider::Trellis => "VELAY_TRELLIS_KEY",
         }
     }
 
@@ -87,6 +92,7 @@ impl Provider {
             Provider::Openai => "https://platform.openai.com/api-keys",
             Provider::Fal => "https://fal.ai/dashboard/keys",
             Provider::Stability => "https://platform.stability.ai/account/keys",
+            Provider::Trellis => "https://github.com/edsonayllon/velayengine/blob/main/workers/trellis/modal_app.py",
         }
     }
 
@@ -387,6 +393,7 @@ mod tests {
     #[test]
     fn parse_errors_list_providers() {
         assert_eq!(Provider::parse("Meshy").unwrap(), Provider::Meshy);
+        assert_eq!(Provider::parse("trellis").unwrap().env_var(), "VELAY_TRELLIS_KEY");
         let e = Provider::parse("nope").unwrap_err().to_string();
         assert!(e.contains("worldlabs") && e.contains("elevenlabs"), "{e}");
     }
