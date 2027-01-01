@@ -1,0 +1,8 @@
+torch==2.9.1
+diffusers==0.44.0
+transformers==5.27.1
+accelerate==1.16.0
+safetensors==0.8.0
+sentencepiece==0.2.3
+pillow==13.0.0
+huggingface_hub[hf_xet]==2.9.0

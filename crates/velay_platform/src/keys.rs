@@ -35,11 +35,13 @@ pub enum Provider {
     Stability,
     /// TRELLIS.2 on our own worker (`workers/trellis`): image to 3D.
     Trellis,
+    /// Our own image generator (`workers/image`): words to a picture.
+    Image,
 }
 
 impl Provider {
     /// Every provider, in a stable order.
-    pub const ALL: [Provider; 9] = [
+    pub const ALL: [Provider; 10] = [
         Provider::Worldlabs,
         Provider::Meshy,
         Provider::Tripo,
@@ -49,6 +51,7 @@ impl Provider {
         Provider::Fal,
         Provider::Stability,
         Provider::Trellis,
+        Provider::Image,
     ];
 
     /// The lowercase id used in `keys.json`, prices and method params.
@@ -63,6 +66,7 @@ impl Provider {
             Provider::Fal => "fal",
             Provider::Stability => "stability",
             Provider::Trellis => "trellis",
+            Provider::Image => "image",
         }
     }
 
@@ -78,6 +82,7 @@ impl Provider {
             Provider::Fal => "FAL_KEY",
             Provider::Stability => "STABILITY_API_KEY",
             Provider::Trellis => "VELAY_TRELLIS_KEY",
+            Provider::Image => "VELAY_IMAGE_KEY",
         }
     }
 
@@ -93,6 +98,7 @@ impl Provider {
             Provider::Fal => "https://fal.ai/dashboard/keys",
             Provider::Stability => "https://platform.stability.ai/account/keys",
             Provider::Trellis => "https://github.com/edsonayllon/velayengine/blob/main/workers/trellis/modal_app.py",
+            Provider::Image => "https://github.com/edsonayllon/velayengine/blob/main/workers/image/modal_app.py",
         }
     }
 
