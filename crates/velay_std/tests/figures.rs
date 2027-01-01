@@ -75,7 +75,29 @@ fn a_ragdoll_lies_on_the_real_floor_and_not_on_itself() {
         assert!(p.y > -0.02 && p.y < 1.0 && p.z > -1.05, "{name} is at {p}");
     }
     assert!(at(&w, hero, "hips").y < 0.5);
-    assert!(w.get::<Ragdoll>(hero).unwrap().hips[2] < -0.2);
+    let hips = w.get::<Ragdoll>(hero).unwrap().hips;
+    assert!(hips[2] < -0.2, "the push carries it: {hips:?}");
+}
+
+/// Wedged between a wall and the floor, its knees are pulled one way and pushed the other.
+#[test]
+fn a_fallen_figure_lies_still() {
+    for (x, z) in [(0, -6), (0, -3), (3, -6), (-5, -8), (2, -2), (0, 5), (7, 0)] {
+        let (mut w, mut s) = new_world();
+        block(&mut w, "floor", [0.0, -0.5, 0.0], [20.0, 0.5, 20.0]);
+        block(&mut w, "wall", [0.0, 1.0, -1.2], [5.0, 1.0, 0.2]);
+        let doll = json!({"limp": true, "push": [x, 0, z]});
+        let parts = json!({"Transform": {}, "CharacterController": {}, "Animator": {"clip": "idle"}, "Ragdoll": doll});
+        let hero = spawn(&mut w, "hero", parts);
+        s.run_ticks(&mut w, 150);
+        let hips = |w: &World| Vec3::from_array(w.get::<Ragdoll>(hero).unwrap().hips);
+        let lies = hips(&w);
+        assert!(lies.y < 0.3, "pushed by {x}, {z} it is still up at {lies}");
+        for _ in 0..90 {
+            s.step(&mut w);
+            assert!(hips(&w).distance(lies) < 0.15, "pushed by {x}, {z} it lay at {lies} and then was at {}", hips(&w));
+        }
+    }
 }
 
 #[test]

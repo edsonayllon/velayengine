@@ -321,6 +321,7 @@ impl Ragdoll {
             // Where each joint is known to be on the right side of what is solid: where it was, or,
             // as it begins to fall, at the hips, for a foot may stand in the ground.
             let clear: Vec<Vec3> = if first && part == 0 { vec![now[0]; now.len()] } else { now.clone() };
+            let had = energy(&now, &was, step);
             for (n, w) in now.iter_mut().zip(&mut was) {
                 let v = (*n - *w) * (1.0 - 0.4 * step);
                 *w = *n;
@@ -339,6 +340,17 @@ impl Ragdoll {
                     *w = clear - (slide * 0.7 + faces * (v.dot(faces) - into));
                 }
             }
+            // What holds a figure together hands movement on and makes none. A knee wedged between a wall
+            // and a floor would otherwise be pulled straight and pushed back tick by tick, until what
+            // lay still leaps up.
+            let (moves, height) = energy(&now, &was, step);
+            let left = (had.0 + had.1 - height).max(0.0);
+            if moves > left {
+                let slower = (left / moves).sqrt();
+                for (n, w) in now.iter().zip(&mut was) {
+                    *w = *n - (*n - *w) * slower;
+                }
+            }
         }
         for ((j, n), w) in self.joints.iter_mut().zip(&now).zip(&was) {
             // Back to a whole tick's movement.
@@ -353,6 +365,13 @@ impl Ragdoll {
             self.joints.clear();
         }
     }
+}
+
+/// What the joints' movement and their height are worth, in one measure: what falls loses of the one
+/// what it gains of the other.
+fn energy(now: &[Vec3], was: &[Vec3], step: f32) -> (f32, f32) {
+    let moves = now.iter().zip(was).map(|(n, w)| n.distance_squared(*w) * 0.5).sum();
+    (moves, now.iter().map(|n| n.y * PULL * step * step).sum())
 }
 
 /// Pulls the joints once toward the lengths and angles that hold them together.
