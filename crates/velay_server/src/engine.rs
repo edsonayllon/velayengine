@@ -789,6 +789,7 @@ impl Engine {
             "layout.make" => self.layout_make(p),
             "reflection.bake" => self.reflection_bake(p),
             "impostor.bake" => self.impostor_bake(p),
+            "picture.cut" => self.picture_cut(p),
             "sim.input" => self.sim_input(p),
             "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
                 Some(me) => me.sim_run(p),
@@ -1321,6 +1322,10 @@ impl Engine {
                 r["scale_for_height"] = json!(round3(h / size[1]));
             }
             return Ok(r);
+        }
+        if ext == velay_render::MOSAIC {
+            let [w, h] = velay_render::Mosaic::open(&full)?.size;
+            return Ok(json!({"path": path, "kind": "cut picture", "width": w, "height": h}));
         }
         let (w, h) = image::image_dimensions(&full)
             .with_context(|| format!("{path} isn't a mesh (.glb/.gltf) or an image I can read"))?;

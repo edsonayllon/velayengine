@@ -242,3 +242,60 @@ fn traced_glass_has_the_colours_of_its_vertices() {
     let (white, red) = (take(&[1.0; 12]), take(&COLORS));
     assert!(white[2] > 0.5 && red[2] < white[2] * 0.5 && red[0] > white[0] * 0.6, "{white:?} {red:?}");
 }
+
+/// A sheet of three strips, 2 m long and 1 m high: red for what is half a metre wide, green for a quarter, blue for
+/// less, each dark at its top edge.
+fn sheet_png(path: &std::path::Path) {
+    let img = image::RgbaImage::from_fn(256, 128, |x, y| {
+        let (c, top) = match y {
+            0..64 => ([220, 40, 40], y < 8),
+            64..96 => ([40, 200, 40], y < 68),
+            _ => ([40, 60, 220], y < 98),
+        };
+        let dim = if top { 4 } else { 1 + (x < 8) as u8 };
+        image::Rgba([c[0] / dim, c[1] / dim, c[2] / dim, 255])
+    });
+    img.save(path).unwrap();
+}
+
+#[test]
+fn a_trim_sheet_lies_along_every_face() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_trim_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    sheet_png(&dir.join("sheet.png"));
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir.clone());
+    let material = json!({"texture": "sheet.png", "unlit": true});
+    let mesh = json!({"shape": "cube", "size": [2.4, 0.5, 0.25]});
+    let trim = json!({"strips": [[0, 0.5], [0.5, 0.75], [0.75, 1]], "size": [2, 1]});
+    let thing = |trims: bool| {
+        let mut more = json!({"MeshRenderer": {"mesh": mesh, "material": material}});
+        if trims {
+            more["Trim"] = trim.clone();
+        }
+        world(json!({}), more)
+    };
+    let front = front();
+    let above = View::look_at(glam::Vec3::new(0.0, 4.0, 0.01), glam::Vec3::ZERO, 40.0);
+    let (w, plain) = (thing(true), thing(false));
+    let middle = SIZE / 2;
+    let of = |img: &image::RgbaImage, y: u32| mean(img, [middle + 20, y, middle + 30, y + 2]);
+    // Its front is half a metre high and red, darker along the top; its upper side a quarter wide and green.
+    let seen = shot(&mut r, &gpu, &w, &front, "trim_front");
+    let [red, green, _] = of(&seen, middle + 5);
+    assert!(red > 3.0 * green && of(&seen, middle - 13)[0] < red * 0.6, "{red} {green} {:?}", of(&seen, middle - 13));
+    let [red, green, _] = of(&shot(&mut r, &gpu, &w, &above, "trim_above"), middle + 2);
+    assert!(green > 3.0 * red, "{red} {green}");
+    // Without it the whole sheet is on every face.
+    let [_, _, blue] = of(&shot(&mut r, &gpu, &plain, &front, "trim_none"), middle + 9);
+    assert!(blue > 100.0, "{blue}");
+    // Rays meet the same.
+    let s = TraceSettings { samples: 8, bounces: 1, clean: false, seconds: 0.0 };
+    let t = trace(&w, Some(&dir), &front, (SIZE, SIZE), s).unwrap();
+    let traced = r.capture_over(&gpu, &w, &front, SIZE, SIZE, &t).unwrap();
+    traced.save(out_dir().join("shape_trim_traced.png")).unwrap();
+    let [red, green, _] = of(&traced, middle + 5);
+    assert!(red > 3.0 * green, "{red} {green}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

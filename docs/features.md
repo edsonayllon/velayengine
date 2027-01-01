@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 217 |
+| **New** | Just added | 220 |
 | Partly | Some of it works; the note says what doesn't | 10 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 8 |
+| Not yet | Not built | 5 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -55,7 +55,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Clustered Forward / Deferred Lighting | **New** | Up to 1024 lamps, found by cells of space; the 24 that matter most may cast shadows |
 | Tiled Lighting | **New** | The same cells, of the world rather than of the picture |
 | Many-Light Sampling | **New** | `ray_tracing.lamps`: each pixel asks after one lamp a frame, the likelier the more light it gives there; `view.trace` asks a few |
-| ReSTIR | Not yet | `ray_tracing.lamps` weighs every lamp that reaches a place, which up to 1024 needs no reservoirs |
+| ReSTIR | Partly | `ray_tracing.lamps`: each pixel first tries the lamps its neighbours saw in the last frame, weighed so that the light comes out the same on average. No reservoirs are kept, and light that bounces is not reused this way |
 | MegaLights-style Stochastic Lighting | **New** | `ray_tracing.lamps`: shadows of every lamp, soft for a `rect` |
 | Light Leaking Prevention | **New** | `ray_tracing.bounce` goes through no wall; probes inside walls are left out, and `live_light` reads none it cannot see (walls far thinner than `spacing` / 8 may still let it by) |
 | Physically Based Light Units (Lux, Lumens, Candela) | **New** | `Light.unit` |
@@ -69,7 +69,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Shadow Maps | Yes |  |
 | Cascaded Shadow Maps (CSM) | Yes |  |
 | Cascade Blending | Yes |  |
-| Virtual Shadow Maps | Not yet |  |
+| Virtual Shadow Maps | **New** | `Environment.sharp_shadows`: the sun's shadow in squares as fine as the picture, drawn only where it shows something and again only when something there moves. For a sun that holds still; lamps keep their own maps |
 | PCF Soft Shadows | Yes |  |
 | PCSS (Percentage-Closer Soft Shadows) | **New** | For the sun with `Light.width_deg`, and for `rect` lights |
 | Contact Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
@@ -161,7 +161,7 @@ model files with colours at their vertices, which show them now, as the format s
 | GGX / Microfacet BRDF | Yes |  |
 | Detail Textures | **New** | `surface.relief`; it adds bumps, not colour |
 | Texture Atlases | Yes | The forge packs one |
-| Trim Sheets | Partly | Any mesh whose coordinates point into one |
+| Trim Sheets | **New** | `Trim {strips, size}`: every flat face of the mesh takes the strip of its width, along its long side at true length; a mesh whose own coordinates point into a sheet needs none |
 | Tileable Textures | Yes | `forge.texture` makes seamless ones |
 | Texture Bombing / Anti-Tiling | **New** | `surface.untile` |
 | Stochastic Texturing | **New** | `surface.untile` |
@@ -204,8 +204,8 @@ model files with colours at their vertices, which show them now, as the format s
 | Hi-Z Occlusion | **New** | How `hide_covered` looks things up |
 | Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
 | Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files are read ahead |
-| Virtual Texturing | Not yet |  |
-| Runtime Virtual Texturing | Partly | Each piece of a `Terrain` has its covers laid into one picture as it is made, which is all the ground costs to draw; what lies on it (decals) is drawn over, and nothing else reads it |
+| Virtual Texturing | **New** | `picture.cut` cuts a picture of up to 65536 texels a side (or sheets side by side) into squares; `Material.texture` takes the `.mosaic` file, and only the squares in sight are read and held, as finely as they are seen, in about 70 MB for all of them. Colour pictures laid by the mesh's own coordinates; normal and height maps are held whole |
+| Runtime Virtual Texturing | Partly | Each piece of a `Terrain` has its covers laid into one picture as it is made, which is all the ground costs to draw; what lies on it (decals) is drawn over. What stands on it can take on its colour (`surface.into_ground`), from the corners of the ground, not from that picture |
 | Mipmapping | Yes |  |
 | Texture Streaming | **New** | `Environment.texture_memory_mb`: each picture of a material is held as fine as its nearest pixel shows, within the memory given; finer levels are read in the background. A picture's first appearance still reads it whole, and the pictures of terrain, UI and sprites are always whole |
 

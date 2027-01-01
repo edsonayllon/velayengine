@@ -61,6 +61,7 @@ struct Drawn {
     gives: vec3f, // what the one drawn gives
     all: vec3f,   // what all of them do
     bright: f32,  // how bright that is, one by one
+    which: u32,   // its number: 1 and up, those of the crowd after the others; 0 none
 }
 
 const LAMP_BRIGHT = vec3f(0.2126, 0.7152, 0.0722);
@@ -72,6 +73,7 @@ fn draw_lamp(p: vec3f, n: vec3f, dice_in: f32) -> Drawn {
     d.gives = vec3f(0.0);
     d.all = vec3f(0.0);
     d.bright = 0.0;
+    d.which = 0u;
     var dice = dice_in;
     // <if lights>
     for (var k = 0u; k < min(frame.counts.x, MAX_LIGHTS); k++) {
@@ -84,6 +86,7 @@ fn draw_lamp(p: vec3f, n: vec3f, dice_in: f32) -> Drawn {
             if (dice < share) {
                 dice = dice / share;
                 d.lamp = frame.lights[k];
+                d.which = k + 1u;
                 d.gives = gives;
             } else {
                 dice = (dice - share) / max(1.0 - share, 1e-6);
@@ -105,6 +108,7 @@ fn draw_lamp(p: vec3f, n: vec3f, dice_in: f32) -> Drawn {
             if (dice < share) {
                 dice = dice / share;
                 d.lamp = crowd_lamps[k];
+                d.which = MAX_LIGHTS + k + 1u;
                 d.gives = gives;
             } else {
                 dice = (dice - share) / max(1.0 - share, 1e-6);

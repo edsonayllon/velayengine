@@ -208,6 +208,18 @@ fn builtin_json() -> Value {
             }))}
         },
         {
+            "name": "picture.cut",
+            "description": "For a picture too large to hold whole (past 8192 pixels a side, up to 65536; say an island seen from above laid once \
+    over its ground): cuts it into squares at every size, so that a game reads and holds only those it sees, as finely as it sees them, in about \
+    70 MB for all such pictures together. Put the .mosaic file it writes in Material.texture (the base colour) like any picture. Cut again after changing the \
+    picture. Needs free disk of about 5.4 bytes a pixel while it works. Exports need only the .mosaic file and the .parts folder beside \
+    it: keep the picture itself outside assets/.",
+            "inputSchema": {"type": "object", "required": ["from"], "properties": {
+                "from": {"type": "string", "description": "Project path of the picture (PNG or JPG), or of sheets of one size that lie side by side, with {x} and {y} where their column and row are: art/island_{x}_{y}.png, counted from 0 or 1, rightward and down. Sheets keep memory low: one row of them is open at a time"},
+                "to": {"type": "string", "description": "Project path of the file to write, ending in .mosaic (default assets/pictures/<name>.mosaic)"}
+            }}
+        },
+        {
             "name": "world.schema",
             "description": "List component types (built-in and game-defined); pass component to get one component's JSON schema, op_schema:true for the op schema.",
             "inputSchema": {"type": "object", "properties": {"component": {"type": "string"}, "op_schema": {"type": "boolean"}}}

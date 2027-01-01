@@ -162,6 +162,12 @@ struct FrameUniform {
     mirror_count: [u32; 4],
     mirrors: [GpuMirror; MAX_MIRRORS],
     weather: WeatherUniform,
+    /// The sun's shadow in squares (pages.rs): from the world to their plane; x metres a pixel covers a metre off, y at
+    /// any distance, z levels coarser than that asks for, w how far from the eye it goes
+    pages_vp: [[f32; 4]; 4],
+    pages: [f32; 4],
+    /// Large pictures (`Mosaics::look`)
+    mosaic: [f32; 4],
 }
 
 /// One drawn instance of one model part. 160 bytes: the normal matrix is derived in the shader.
@@ -248,6 +254,13 @@ pub struct FrameStats {
     pub field_instances: u32,
     /// Of `instances`, those drawn by clusters (`Environment::fine_models`).
     pub fine_instances: u32,
+    /// Squares of the sun's shadow drawn this frame, and those wanted that wait for another
+    /// (`Environment::sharp_shadows`).
+    pub shadow_squares: u32,
+    pub shadow_squares_waiting: u32,
+    /// Squares held of pictures cut by `picture.cut`, and those wanted that aren't in yet.
+    pub mosaic_squares: u32,
+    pub mosaic_squares_waiting: u32,
     /// Gaussian splats drawn (in front of the camera, across all clouds).
     pub splats: u32,
     /// Particle cards drawn (every slot of every visible `ParticleEmitter`), and one for each `Trail`'s ribbon.
@@ -339,6 +352,8 @@ struct Bucket {
     mapped: bool,
     /// Its surfaces are clear (`Surface::glass`), and drawn after the scene (glass.rs).
     glass: bool,
+    /// It shows a picture that is held in squares (mosaic.rs).
+    mosaic: bool,
     /// Indices into the frame's instance list.
     items: Vec<u32>,
 }
@@ -351,6 +366,7 @@ impl Bucket {
             | (if self.laid > 0 { LeanKey::LAID } else { 0 })
             | (if self.tinted { LeanKey::TINTED } else { 0 })
             | (if self.mapped { LeanKey::LIGHT_MAP } else { 0 })
+            | (if self.mosaic { LeanKey::MOSAIC } else { 0 })
     }
 }
 
@@ -358,7 +374,7 @@ impl Bucket {
 /// matrices of `joints`.
 #[derive(Default)]
 struct Finer {
-    met: Vec<(velay_core::Surface, u32)>,
+    met: Vec<(velay_core::Surface, u32, u32)>,
 }
 
 impl Finer {
@@ -367,9 +383,9 @@ impl Finer {
     }
 
     /// Where `f` lies, packed now if it is new. Never 0.
-    fn place(&mut self, joints: &mut Vec<[f32; 16]>, f: &velay_core::Surface) -> u32 {
+    fn place(&mut self, joints: &mut Vec<[f32; 16]>, f: &velay_core::Surface, mosaic: u32) -> u32 {
         // The last few: things made alike are mostly drawn one after another.
-        if let Some((_, at)) = self.met.iter().rev().take(32).find(|(m, _)| m == f) {
+        if let Some((_, _, at)) = self.met.iter().rev().take(32).find(|(m, large, _)| *large == mosaic && m == f) {
             return *at;
         }
         if joints.is_empty() {
@@ -434,6 +450,7 @@ impl Finer {
         ]);
         last[13] = if f.into_ground.is_finite() { f.into_ground.max(0.0) } else { 0.0 };
         last[14] = f.corners_place as u32 as f32;
+        last[15] = mosaic as f32;
         last[12] = f.eye.is_some() as u32 as f32;
         if let Some(g) = &f.glass {
             last[8..12].copy_from_slice(&[
@@ -450,7 +467,7 @@ impl Finer {
             eye[..7].copy_from_slice(&[e.color[0], e.color[1], e.color[2], iris, pupil, unit(e.slit), unit(e.red)]);
             joints.push(eye);
         }
-        self.met.push((f.clone(), at));
+        self.met.push((f.clone(), mosaic, at));
         at
     }
 }
@@ -638,6 +655,7 @@ impl Wants {
             // One sample a pixel: a calm frame lays the scene's depth back (`Still`).
             depth: ssao
                 || env.near_light.is_some()
+                || env.sharp_shadows
                 || env.skin_scatter > 0.0
                 || env.lit_fog.is_some()
                 || glass
@@ -820,6 +838,28 @@ const FIELDS_TAIL_BY_RAYS: &str = concat!(
 /// How often a material's bumps repeat for each repeat of its own texture.
 fn tiles_of(surface: Option<&velay_core::Surface>) -> f32 {
     surface.and_then(|f| f.relief.as_ref()).map_or(1.0, |r| r.tiles.max(1e-3))
+}
+
+/// What stands in for the sun's shadow in squares while no world asks for it.
+fn no_pages(device: &wgpu::Device) -> [wgpu::TextureView; 2] {
+    [
+        (wgpu::TextureFormat::R32Uint, wgpu::TextureViewDimension::D2),
+        (wgpu::TextureFormat::Depth32Float, wgpu::TextureViewDimension::D2Array),
+    ]
+    .map(|(format, dimension)| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("no shadow squares"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), ..Default::default() })
+    })
 }
 
 /// What stands in for the light that rays gather where none do.
@@ -1095,6 +1135,10 @@ impl LeanKey {
     const LIGHT_MAP: u32 = 8388608;
     /// What blocks the light is found by distance fields (`tail`).
     const FIELDS: u32 = 16777216;
+    /// The sun's shadow comes in squares as fine as the picture (pages.rs).
+    const PAGES: u32 = 33554432;
+    /// The bucket shows a picture too large to hold whole (mosaic.rs).
+    const MOSAIC: u32 = 67108864;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -1115,9 +1159,11 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 28] {
+    fn parts(self) -> [(&'static str, bool); 30] {
         [
             ("cut", self.cut),
+            ("mosaic", self.frame & Self::MOSAIC != 0 && self.frame & (Self::GATHER | Self::SKIN) == 0),
+            ("pages", self.frame & Self::PAGES != 0),
             ("maps", self.maps),
             ("debug", self.frame & Self::DEBUG != 0),
             ("lights", self.frame & Self::LIGHTS != 0),
@@ -1471,6 +1517,15 @@ pub struct Renderer {
     /// Finely made models, and whether the frame draws them by clusters (`Environment::fine_models`).
     fine: Option<crate::fine::Fine>,
     fine_models: bool,
+    /// The sun's shadow in squares, made when a world first asks for it (`Environment::sharp_shadows`), and what stands
+    /// in for it until then: `None` where the GPU can't do it.
+    pages: Option<crate::pages::Pages>,
+    no_pages: Option<[wgpu::TextureView; 2]>,
+    /// Pictures too large to hold whole, made when one first shows, what stands in for them until then (`None` where the
+    /// GPU can't do it), and which of the two `frame_bg` holds.
+    mosaics: Option<crate::mosaic::Mosaics>,
+    no_mosaics: Option<crate::mosaic::NoMosaics>,
+    mosaics_bound: bool,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
     ids: Option<ids::IdPass>,
     /// Timestamps around every pass (off on devices without timestamp queries).
@@ -1765,6 +1820,51 @@ impl Renderer {
         if fielding {
             frame_entries.push(storage_entry(25, wgpu::ShaderStages::FRAGMENT));
         }
+        // And the sun's shadow in squares needs two more pictures.
+        let paging = gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+            && most.max_sampled_textures_per_shader_stage >= 19 + if ray_tracing { 4 } else { fielding as u32 * 2 };
+        if paging {
+            for (binding, sample_type, view_dimension) in [
+                (26, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
+                (27, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2Array),
+            ] {
+                frame_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type, view_dimension, multisampled: false },
+                    count: None,
+                });
+            }
+        }
+        // Large pictures need two pictures more, and a list that the shader of every pixel may write to.
+        let tiling =
+            gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
+                && most.max_sampled_textures_per_shader_stage
+                    >= 19 + paging as u32 * 2 + if ray_tracing { 4 } else { fielding as u32 * 2 }
+                && most.max_storage_buffers_per_shader_stage >= 9;
+        if tiling {
+            for (binding, sample_type, view_dimension) in [
+                (28, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
+                (29, wgpu::TextureSampleType::Float { filterable: true }, wgpu::TextureViewDimension::D2Array),
+            ] {
+                frame_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type, view_dimension, multisampled: false },
+                    count: None,
+                });
+            }
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 30,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
         // The slow fields veined stone is drawn from (see `vein_noise`).
         frame_entries.push(wgpu::BindGroupLayoutEntry {
             binding: 12,
@@ -2054,6 +2154,11 @@ impl Renderer {
             fields: fielding.then(|| Fields::new(device)),
             fine: crate::fine::Fine::works(gpu).then(|| crate::fine::Fine::new(device)),
             fine_models: false,
+            pages: None,
+            no_pages: paging.then(|| no_pages(device)),
+            mosaics: None,
+            no_mosaics: tiling.then(|| crate::mosaic::NoMosaics::new(device)),
+            mosaics_bound: false,
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
             pace: Pace::default(),
@@ -2446,7 +2551,7 @@ impl Renderer {
         fielded: Option<bool>,
         lod: LodView,
     ) -> (Vec3, Vec3, u32) {
-        let Renderer { res, scratch: s, .. } = self;
+        let Renderer { res, scratch: s, mosaics, no_mosaics, .. } = self;
         let given = world.view::<Environment>().values().first().map_or(0.0, |e| e.texture_memory_mb);
         res.streaming.begin((given > 0.0).then_some((given as f64 * (1 << 20) as f64) as u64));
         let streams = res.streaming.on();
@@ -2454,6 +2559,10 @@ impl Renderer {
         if res.streaming.in_background {
             let coming = world.resource::<velay_core::Coming>().map(|c| c.meshes.clone());
             res.read_ahead(coming.as_deref().unwrap_or_default());
+        }
+        let plain_surface = velay_core::Surface::default();
+        if let Some(m) = mosaics {
+            m.begin(&gpu.queue);
         }
         let figure_shade = world.view::<Environment>().values().first().and_then(|e| e.figure_shade);
         s.traced.clear();
@@ -2568,6 +2677,7 @@ impl Renderer {
             || sways.iter().any(|(_, s)| s.branches > 0.0)
             || !world.view::<velay_core::Terrain>().is_empty()
             || !world.view::<velay_core::Road>().is_empty()
+            || !world.view::<velay_core::Trim>().is_empty()
             || !world.view::<velay_core::Displace>().is_empty();
 
         let ranges = world.view::<velay_core::DrawDistance>();
@@ -2714,7 +2824,20 @@ impl Renderer {
                 let from_asset = res.model(model_id).from_asset;
                 // What it is made of beyond the usual: its place in `joints` (0 = nothing).
                 let finer = r.material.surface.as_deref().filter(|_| r.material.silhouette.is_none());
-                let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
+                // A picture too large to hold whole: its own matrix there, read by the same shader.
+                let mosaic = match tex_override.and_then(|id| res.mosaic(id)) {
+                    Some(whole) if no_mosaics.is_some() && r.material.silhouette.is_none() => {
+                        let mosaics = mosaics.get_or_insert_with(|| {
+                            let mut made = crate::mosaic::Mosaics::new(&gpu.device);
+                            made.begin(&gpu.queue);
+                            made
+                        });
+                        mosaics.place(whole, &mut s.joints)
+                    }
+                    _ => 0,
+                };
+                let plain = if mosaic > 0 { Some(&plain_surface) } else { None };
+                let surface = finer.or(plain).map_or(0, |f| s.finer.place(&mut s.joints, f, mosaic));
                 let height = match finer.and_then(|f| f.relief.as_ref()) {
                     Some(relief) if !relief.map.is_empty() => {
                         res.material_texture_for(&gpu.device, &gpu.queue, &relief.map)
@@ -3120,7 +3243,8 @@ impl Renderer {
                         && morph_header == 0
                         && own_geometry.is_none()
                         && hanging.is_none()
-                        && (land.is_none() || !on_land && !world.has::<velay_core::Displace>(e))
+                        && (land.is_none()
+                            || !on_land && !world.has::<velay_core::Displace>(e) && !world.has::<velay_core::Trim>(e))
                         && r.material.alpha_cutoff <= 0.0
                         && r.material.opacity >= 1.0
                         && clear <= 0.0
@@ -3274,7 +3398,8 @@ impl Renderer {
                             | (glass as u8) << 3
                             | (tinted as u8) << 4
                             | (placed as u8) << 5
-                            | (mapped as u8) << 6;
+                            | (mapped as u8) << 6
+                            | ((mosaic > 0) as u8) << 7;
                         let key = (model_id, drawn, set, made);
                         let b = if last_bucket.0 == key {
                             last_bucket.1
@@ -3295,6 +3420,7 @@ impl Renderer {
                                 tinted,
                                 placed,
                                 mapped,
+                                mosaic: mosaic > 0,
                                 items: Vec::new(),
                             });
                             let b = (s.buckets.len() - 1) as u32;
@@ -3488,6 +3614,7 @@ impl Renderer {
                         glass: false,
                         tinted: false,
                         mapped: false,
+                        mosaic: false,
                         placed: false,
                         items: Vec::new(),
                     });
@@ -3543,7 +3670,7 @@ impl Renderer {
             let (e, m) = (l.entity, &l.decal.material);
             let picture = m.texture.as_deref().map_or(WHITE, |t| res.material_texture_for(&gpu.device, &gpu.queue, t));
             let finer = m.surface.as_deref();
-            let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
+            let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f, 0));
             let height = match finer.and_then(|f| f.relief.as_ref()) {
                 Some(relief) if !relief.map.is_empty() => {
                     res.material_texture_for(&gpu.device, &gpu.queue, &relief.map)
@@ -3606,6 +3733,7 @@ impl Renderer {
                     glass: false,
                     tinted: false,
                     mapped: false,
+                    mosaic: false,
                     placed: false,
                     items: Vec::new(),
                 });
@@ -4089,6 +4217,9 @@ impl Renderer {
             mirror_count: [0; 4],
             mirrors: [GpuMirror::default(); MAX_MIRRORS],
             weather: WeatherUniform::default(),
+            pages_vp: Mat4::IDENTITY.to_cols_array_2d(),
+            pages: [0.0; 4],
+            mosaic: [0.0; 4],
         };
         // Baked light: the volume the camera is in, or else the first.
         {
@@ -4127,6 +4258,8 @@ impl Renderer {
         let (mut crowd_area, mut crowd_masks) = (false, false);
         let mut shelter: Option<usize> = None;
         let mut cascades: Option<Cascades> = None;
+        // Whether the sun's shadow comes in squares as well (pages.rs).
+        let mut paged = false;
         // Toward the sun of a `TimeOfDay`, which isn't the world's light once it has set, and how
         // strong its moon is.
         let mut sky_sun: Option<(Vec3, f32)> = None;
@@ -4213,6 +4346,26 @@ impl Renderer {
                                 frame.cascade_texel[i] = cc.texel;
                             }
                             frame.camera_fwd[3] = c.count as f32;
+                            paged = env.sharp_shadows
+                                && scene_lo.is_finite()
+                                && scene_hi.is_finite()
+                                && self.no_pages.is_some()
+                                && frame.rt[0] == 0.0
+                                && self.stereo.is_none()
+                                && self.debug == DebugView::Lit;
+                            if paged {
+                                if self.pages.is_none() {
+                                    self.pages = Some(crate::pages::Pages::new(device));
+                                    self.frame_bg = None;
+                                }
+                                let pages = self.pages.as_mut().expect("made above");
+                                pages.begin(c.light_rot, scene_lo, scene_hi);
+                                frame.pages_vp = pages.light_from_world().to_cols_array_2d();
+                                let tall = if asked.keep.is_some() { out_height } else { height } as f32;
+                                let pixel = 2.0 / (view.proj_matrix(aspect).y_axis.y * tall);
+                                let [far, same] = if view.is_ortho() { [0.0, pixel] } else { [pixel, 0.0] };
+                                frame.pages = [far, same, 0.0, view.far];
+                            }
                             cascades = Some(c);
                         }
                     }
@@ -4661,6 +4814,22 @@ impl Renderer {
         self.cull(&planes, cascades.as_ref(), mirror_planes.as_ref(), mirror_clip);
         // (The sun's maps are the first eye's.)
         self.choose_fine(&lod, &planes, cascades.as_ref().filter(|_| !second_eye));
+        // Whether a picture that is held in squares is on anything.
+        let mosaic = self.mosaics.as_ref().is_some_and(|m| m.drawn());
+        if let Some(m) = self.mosaics.as_mut().filter(|_| mosaic) {
+            m.bring(device, &gpu.queue, self.capturing);
+            if !std::mem::replace(&mut self.mosaics_bound, true) {
+                self.frame_bg = None;
+            }
+        }
+        if let Some(pages) = self.pages.as_mut().filter(|_| paged) {
+            let casters = casters_of(&self.scratch, &self.res);
+            pages.gather(device, &gpu.queue, &casters, |m| self.res.model(m), self.capturing);
+            frame.pages[2] = pages.bias();
+            if let Some((mf, _)) = &mut mirror_frame {
+                mf.pages = frame.pages;
+            }
+        }
         {
             let s = &mut self.scratch;
             s.pass_indices[WATER_PASS].clear();
@@ -4864,6 +5033,7 @@ impl Renderer {
             | (if casting && rt.bounce > 0.0 { LeanKey::BOUNCE } else { 0 })
             | (if casting && rt.lamps { LeanKey::LAMP_RAYS } else { 0 })
             | (if by_fields { LeanKey::FIELDS } else { 0 })
+            | (if paged { LeanKey::PAGES } else { 0 })
             | (if weather.is_some() { LeanKey::WEATHER } else { 0 })
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
             | (if self.scratch.painted { LeanKey::PAINTED } else { 0 })
@@ -5069,6 +5239,12 @@ impl Renderer {
             self.frame_bg = None;
         }
         self.reserve_buffers(device, index_total);
+        if let Some(m) = self.mosaics.as_mut().filter(|_| mosaic) {
+            frame.mosaic = m.look(&mut enc, self.capturing);
+            if let Some((mf, _)) = &mut mirror_frame {
+                mf.mosaic = frame.mosaic;
+            }
+        }
         // Bulk per-frame data goes through reused staging chunks: `Queue::write_buffer` would
         // allocate a fresh staging buffer per call, which at 100k instances is most of the cost.
         if build_tlas && let Some(rt) = &self.rt {
@@ -5180,6 +5356,8 @@ impl Renderer {
             }
             put(k, &self.probes.epoch);
             put(k, &self.fields.as_ref().map_or(0, |f| f.epoch));
+            put(k, &self.mosaics.as_ref().filter(|_| mosaic).map_or(0, |m| m.epoch));
+            put(k, &self.pages.as_ref().filter(|_| paged).map_or(0, |p| p.epoch));
             put(k, &self.live.as_ref().filter(|_| self.lively).map_or(0, |l| l.epoch));
             put(k, &self.mirrors.epoch);
             put(k, &trace_size.unwrap_or((0, 0)).0);
@@ -5192,6 +5370,8 @@ impl Renderer {
             // rippling water is never still but can be settled.
             let mut f = frame;
             f.water[2] = 0.0;
+            // (Nor do the pixels that ask, others each frame.)
+            f.mosaic = [0.0, 0.0, 0.0, f.mosaic[3]];
             // (Nor does the nudge within a pixel, which every frame has another of.)
             f.view_proj = plain_view_proj.to_cols_array_2d();
             f.inv_view_proj = plain_view_proj.inverse().to_cols_array_2d();
@@ -5199,6 +5379,7 @@ impl Renderer {
             if let Some((mf, size)) = &mirror_frame {
                 let mut mf = *mf;
                 mf.water[2] = 0.0;
+                mf.mosaic = f.mosaic;
                 if asked.keep.is_some() {
                     // (It follows from the frame's own, and the mirror's place among the instances.)
                     mf.view_proj = Mat4::IDENTITY.to_cols_array_2d();
@@ -5263,7 +5444,11 @@ impl Renderer {
         };
         // So does light that rays gather a little more of each frame.
         let gathering_light = self.cast.as_mut().is_some_and(|c| !c.settle(same_scene));
-        let still = if gathering_light {
+        // And the squares of the sun's shadow that it shows something in are found a part at a time.
+        let looking_on = paged && self.pages.as_mut().is_some_and(|p| !p.settle(same_scene));
+        // (So are the squares of a large picture.)
+        let looking_on = looking_on | (mosaic && self.mosaics.as_mut().is_some_and(|m| !m.settle(same_scene)));
+        let still = if gathering_light || looking_on {
             self.still.kept = false;
             StillStep::Draw
         } else {
@@ -5281,6 +5466,8 @@ impl Renderer {
         // which are drawn over the water or read the frame's own depth before it.
         let calm_possible = keepable
             && asked.keep.is_none()
+            && !paged
+            && !mosaic
             && settled
             && self.samples == 1
             && !tracing
@@ -5383,6 +5570,40 @@ impl Renderer {
                 draw_seen(&mut pass, res.model(b.model), b, (0, d), pass_base[c + 1], unhidden);
                 stats.shadow_draw_calls += 1;
             }
+        }
+
+        // ----- the sun's shadow in squares -----
+        if let Some(pages) = self.pages.as_mut().filter(|_| paged) {
+            let bind = |places: &wgpu::Buffer, list: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shadow squares"),
+                    layout: &self.shadow_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: places,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 1, resource: self.instance_buf.buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: list.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: self.joint_buf.buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: res.morph_buf.as_entire_binding() },
+                    ],
+                })
+            };
+            let pipes = [DepthOnly::Cast, DepthOnly::CastSkinned].map(|k| self.depth_pipes.get(device, k).clone());
+            pages.draw(device, &gpu.queue, &mut enc, &self.timer, bind, |pass, skinned, model, part, list| {
+                pass.set_pipeline(&pipes[skinned as usize]);
+                let model = res.model(model);
+                let part = &model.parts[part as usize];
+                bind_model(pass, model, skinned);
+                pass.draw_indexed(part.first_index..part.first_index + part.index_count, part.base_vertex, list);
+                stats.shadow_draw_calls += 1;
+            });
+            (stats.shadow_squares, stats.shadow_squares_waiting) = (pages.drawn(), pages.waiting());
         }
 
         // ----- lamp shadow maps -----
@@ -5593,6 +5814,7 @@ impl Renderer {
                     pixel,
                     bounce: rt.bounce > 0.0,
                     lamps: rt.lamps,
+                    crowd: if crowded { self.crowd.lamps().len() as u32 } else { 0 },
                     times,
                     rays,
                     goes_on: !first,
@@ -5789,6 +6011,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: if ssao_on
                             || skinny
+                            || paged
                             || near_light.is_some()
                             || air.is_some()
                             || s.glass
@@ -6063,6 +6286,21 @@ impl Renderer {
                     }
                 }
             });
+        }
+
+        // ----- which squares of the sun's shadow the picture shows something in -----
+        if let Some(pages) = self.pages.as_mut().filter(|_| paged && !reuse) {
+            let looks = crate::pages::Looks {
+                inv_view_proj: Mat4::from_cols_array_2d(&frame.inv_view_proj),
+                eye: view.eye,
+                forward: fwd,
+                pixel: [frame.pages[0], frame.pages[1]],
+                size: targets.size,
+                samples: targets.samples,
+                wide: frame.mist[2],
+                reach: frame.pages[3],
+            };
+            pages.mark(device, &gpu.queue, &mut enc, &targets.depth, &looks, self.capturing);
         }
 
         // ----- contact shadows between assets -----
@@ -6527,12 +6765,21 @@ impl Renderer {
             lensed,
         );
         ui_same &= self.ui.screen_unchanged();
+        if let Some(m) = self.mosaics.as_ref().filter(|_| mosaic) {
+            m.end(&mut enc);
+        }
         if ends_frame {
             self.timer.resolve(&mut enc);
         }
         gpu.queue.submit([enc.finish()]);
         if ends_frame {
             self.timer.submitted();
+        }
+        if let Some(pages) = &mut self.pages {
+            pages.submitted();
+        }
+        if let Some(m) = &mut self.mosaics {
+            m.submitted();
         }
         self.hid = hides;
         if let Some(covered) = self.covered.as_mut().filter(|_| hides) {
@@ -6550,10 +6797,22 @@ impl Renderer {
         stats.slowest_panel = self.slowest_panel.take();
         stats.textures_mb = self.res.streaming.held as f32 / (1 << 20) as f32;
         stats.textures_waiting = pictures_wait;
+        if let Some(m) = self.mosaics.as_ref().filter(|_| mosaic) {
+            (stats.mosaic_squares, stats.mosaic_squares_waiting) = (m.held(), m.waiting());
+        }
+        let pictures_wait = pictures_wait
+            + stats.shadow_squares_waiting
+            + self.mosaics.as_ref().filter(|_| mosaic).map_or(0, |m| m.waiting());
         // (A host that rests on a still picture would never see its finer levels in.)
         stats.settled &= pictures_wait == 0;
-        stats.scene_unchanged =
-            same_scene && pictures_wait == 0 && !finishing && !mist_moves && !film_moves && clouds == 0 && sprites == 0;
+        stats.scene_unchanged = same_scene
+            && pictures_wait == 0
+            && !finishing
+            && !mist_moves
+            && !film_moves
+            && clouds == 0
+            && sprites == 0
+            && !looking_on;
         stats.unchanged = stats.scene_unchanged && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
@@ -6764,6 +7023,19 @@ impl Renderer {
             if let Some(fields) = &self.fields {
                 entries.push(wgpu::BindGroupEntry { binding: 25, resource: fields.buffer().as_entire_binding() });
             }
+            if let Some(none) = &self.no_pages {
+                let views = self.pages.as_ref().map_or(none.each_ref(), |p| p.views());
+                for (binding, view) in [(26, views[0]), (27, views[1])] {
+                    entries.push(wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) });
+                }
+            }
+            if let Some(none) = &self.no_mosaics {
+                let ([book, tiles], bits) = self.mosaics.as_ref().map_or(none.bound(), |m| m.bound());
+                for (binding, view) in [(28, book), (29, tiles)] {
+                    entries.push(wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) });
+                }
+                entries.push(wgpu::BindGroupEntry { binding: 30, resource: bits.as_entire_binding() });
+            }
             if self.rt.is_some() {
                 let light = self.cast.as_ref().and_then(|c| c.light()).unwrap_or(self.no_cast.each_ref());
                 for (binding, view) in [(23, light[0]), (24, light[1])] {
@@ -6873,6 +7145,29 @@ impl Renderer {
         } else {
             1
         };
+        // The sun's squares and a large picture's are those that a picture shows something in, so one is drawn to find
+        // them.
+        let cut = |m: &MeshRenderer| {
+            m.material.texture.as_ref().is_some_and(|t| crate::mosaic_file::is_mosaic(std::path::Path::new(t)))
+        };
+        let sharp = env.sharp_shadows && self.no_pages.is_some();
+        let large = self.no_mosaics.is_some() && world.view::<MeshRenderer>().values().iter().any(cut);
+        if (sharp || large) && self.debug == DebugView::Lit {
+            if let Some(pages) = &mut self.pages {
+                pages.restart();
+            }
+            if let Some(mosaics) = &mut self.mosaics {
+                mosaics.restart();
+            }
+            for _ in 0..4 {
+                self.render(gpu, world, view, &view_tex, format, width, height);
+                let again = sharp && self.pages.as_mut().is_some_and(|p| p.short(device));
+                if !(again | (large && self.mosaics.as_mut().is_some_and(|m| m.short(device)))) {
+                    break;
+                }
+            }
+            self.still.forget();
+        }
         let mut first = None;
         for i in 0..parts {
             if let Some(m) = &mut self.motion {
@@ -7660,6 +7955,7 @@ fn empty_bucket() -> Bucket {
         glass: false,
         tinted: false,
         mapped: false,
+        mosaic: false,
         placed: false,
         items: Vec::new(),
     }
@@ -7693,11 +7989,11 @@ fn draw_seen(
 ) {
     let Some(laid) = d.laid else {
         let Some(args) = counted.args else { return draw_bucket(pass, model, b, base + d.first, d.count) };
-        bind_model(pass, model, b);
+        bind_model(pass, model, b.skinned);
         return pass.draw_indexed_indirect(args, k as u64 * crate::cull::ARGS);
     };
     let Some(corners) = counted.corners.filter(|_| laid.count > 0) else { return };
-    bind_model(pass, model, b);
+    bind_model(pass, model, b.skinned);
     pass.set_index_buffer(corners.slice(..), wgpu::IndexFormat::Uint32);
     match counted.args {
         Some(args) => pass.draw_indexed_indirect(args, k as u64 * crate::cull::ARGS),
@@ -7723,11 +8019,9 @@ fn triangles_of(model: &GpuModel, b: &Bucket, d: &Draw) -> u64 {
     (corners / 3) as u64 * d.count as u64
 }
 
-fn bind_model(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket) {
+fn bind_model(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, skinned: bool) {
     pass.set_vertex_buffer(0, model.vertices.slice(..));
-    if b.skinned
-        && let Some(skin) = &model.skin_vertices
-    {
+    if skinned && let Some(skin) = &model.skin_vertices {
         pass.set_vertex_buffer(1, skin.slice(..));
     }
     pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -7735,8 +8029,50 @@ fn bind_model(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket) {
 
 fn draw_bucket(pass: &mut wgpu::RenderPass<'_>, model: &GpuModel, b: &Bucket, first: u32, count: u32) {
     let part = &model.parts[b.part as usize];
-    bind_model(pass, model, b);
+    bind_model(pass, model, b.skinned);
     pass.draw_indexed(part.first_index..part.first_index + part.index_count, part.base_vertex, first..first + count);
+}
+
+/// Everything that casts the sun's shadow, for its squares (pages.rs).
+fn casters_of(s: &Scratch, res: &Resources) -> Vec<crate::pages::Caster> {
+    use std::hash::Hasher;
+    // (What bends or changes shape is moved by matrices: it is taken to have moved when any of them has.)
+    let mut moves = None;
+    let mut all = Vec::with_capacity(s.instances.len());
+    for &k in &s.order {
+        let b = &s.buckets[k as usize];
+        let model = res.model(b.model);
+        for &i in b.items.iter().filter(|i| s.casts[**i as usize] != Casts::No) {
+            let inst = &s.instances[i as usize];
+            let mut h = rustc_hash::FxHasher::default();
+            h.write_u64(model.made);
+            h.write(bytemuck::cast_slice(&inst.rows));
+            h.write_u32(inst.veins_shape[1].to_bits());
+            h.write(bytemuck::cast_slice(&inst.wind));
+            let shaped = b.skinned || inst.params[2] < 0.0;
+            if shaped {
+                h.write_u32(inst.params[2].to_bits());
+                h.write_u64(*moves.get_or_insert_with(|| {
+                    let mut h = rustc_hash::FxHasher::default();
+                    h.write(bytemuck::cast_slice(&s.joints));
+                    h.write_u64(res.morph_generation);
+                    h.finish()
+                }));
+            }
+            let [x, y, z] = inst.rows.map(|r| Vec4::from_array(r).truncate());
+            let column = |k: usize| Vec3::new(x[k], y[k], z[k]).length();
+            all.push(crate::pages::Caster {
+                instance: i,
+                sphere: s.spheres[i as usize],
+                model: b.model,
+                part: b.part,
+                skinned: b.skinned,
+                scale: if shaped { 0.0 } else { column(0).max(column(1)).max(column(2)) },
+                print: h.finish(),
+            });
+        }
+    }
+    all
 }
 
 /// The matrix (its place in `joints`) of the space `e`'s solid patterns are laid in: the nearest
@@ -8041,6 +8377,21 @@ mod variant_tests {
             }
         }
         assert_eq!(seen, 3072);
+        // The sun's shadow in squares, with what else the picture is drawn by.
+        for (enable, tail) in &tails {
+            for bits in 0..64u32 {
+                let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
+                let frame = LeanKey::PAGES
+                    | on(1, LeanKey::LIGHTS | LeanKey::LAMP_SHADOWS)
+                    | on(2, LeanKey::SURFACE | LeanKey::GLASS)
+                    | on(4, LeanKey::SURFACE | LeanKey::MOSAIC)
+                    | on(4, LeanKey::DIRECT)
+                    | on(8, LeanKey::WEATHER | LeanKey::SKY)
+                    | on(16, LeanKey::PROBES | LeanKey::FIGURES);
+                let key = LeanKey { cut: bits & 32 != 0, maps: bits & 1 != 0, frame, ..LeanKey::ALL };
+                valid(&format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key)), key);
+            }
+        }
         // Baked reflections, the pass that gathers for the screen's, and the weather: with what they meet.
         for (enable, tail) in &tails {
             for bits in 0..512u32 {

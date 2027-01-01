@@ -16,7 +16,7 @@ use velay_core::mesh::MeshData;
 use velay_core::noise::noise;
 use velay_core::spline::Laid;
 use velay_core::{
-    Displace, EntityId, Ground, LightMap, MeshRenderer, MeshSource, MiddleLine, Paint, Road, Terrain, World,
+    Displace, EntityId, Ground, LightMap, MeshRenderer, MeshSource, MiddleLine, Paint, Road, Terrain, Trim, World,
 };
 use web_time::Instant;
 
@@ -61,11 +61,30 @@ impl Drawn {
     }
 }
 
+/// What changes a renderer's mesh before it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Shape {
+    trim: Option<Trim>,
+    displace: Option<Displace>,
+}
+
+impl Shape {
+    /// The height map, if there is one.
+    fn map(&self) -> &str {
+        self.displace.as_ref().map_or("", |d| &d.map)
+    }
+
+    /// What of it is told of when it can't be done.
+    fn what(&self) -> &'static str {
+        if self.displace.is_some() { "Displace" } else { "Trim" }
+    }
+}
+
 enum Of {
     Ground(Arc<Ground>),
     Road(Arc<Laid>, Road),
     /// (The last is the mesh itself, where a game registered it.)
-    Raised(Displace, MeshSource, Option<Arc<MeshData>>),
+    Raised(Shape, MeshSource, Option<Arc<MeshData>>),
     /// (The same.)
     Lit(LightMap, MeshSource, Option<Arc<MeshData>>),
     /// A plant whose branches swing (`Sway::branches`).
@@ -119,9 +138,13 @@ pub(crate) fn models(world: &World, e: EntityId, root: Option<&std::path::Path>)
     velay_core::road(world, e).map(|laid| vec![road(&laid, &own, root)])
 }
 
-/// What a `Displace` on entity `e` is there for: the mesh its renderer draws, unless something else shapes it.
-pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource)> {
-    let d = world.get::<Displace>(e)?;
+/// What a `Trim` or a `Displace` on entity `e` is there for: the mesh its renderer draws, unless something else shapes
+/// it.
+pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Shape, MeshSource)> {
+    let d = Shape { trim: world.get::<Trim>(e), displace: world.get::<Displace>(e) };
+    if d.trim.is_none() && d.displace.is_none() {
+        return None;
+    }
     let own = world.has::<velay_core::MeshGeometry>(e)
         || world.has::<velay_core::Cloth>(e)
         || world.has::<velay_core::Liquid>(e);
@@ -190,22 +213,27 @@ fn lighted(
 
 /// `mesh` as `d` shapes it. `own` is the mesh itself where a game registered it.
 fn raised(
-    d: &Displace,
+    d: &Shape,
     mesh: &MeshSource,
     own: Option<&MeshData>,
     root: Option<&std::path::Path>,
 ) -> anyhow::Result<ModelData> {
     let mut model = plain(mesh, own, root)?;
-    let map = match d.map.as_str() {
+    let map = match d.map() {
         "" => None,
         map => Some(load_image(&velay_assets::resolve(root, map))?),
     };
-    let high = |uv: Vec2| map.as_ref().map_or(d.level, |m| crate::path::read(m, uv)[0]);
+    let high = |uv: Vec2| map.as_ref().map_or(0.0, |m| crate::path::read(m, uv)[0]);
     let mut stiff: Vec<&mut ModelPart> =
         model.parts.iter_mut().filter(|p| !p.mesh.is_skinned() && p.morph_positions.is_empty()).collect();
     let bumps: Vec<bool> = stiff.iter().map(|p| !p.mesh.tangents.is_empty()).collect();
     let mut meshes: Vec<&mut MeshData> = stiff.iter_mut().map(|p| &mut p.mesh).collect();
-    d.shape(&mut meshes, map.is_some().then_some(&high as &dyn Fn(Vec2) -> f32));
+    if let Some(t) = &d.trim {
+        meshes.iter_mut().for_each(|m| t.lay(m));
+    }
+    if let Some(d) = &d.displace {
+        d.shape(&mut meshes, map.is_some().then_some(&high as &dyn Fn(Vec2) -> f32));
+    }
     for (part, bumps) in stiff.into_iter().zip(bumps) {
         if bumps {
             part.mesh.tangents = velay_assets::generate_tangents(&part.mesh);
@@ -217,9 +245,9 @@ fn raised(
 }
 
 /// When the files a shaped mesh is made of were last written.
-fn written(d: &Displace, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<Option<SystemTime>> {
+fn written(d: &Shape, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<Option<SystemTime>> {
     let stamp = |key: &str| velay_assets::file_stamp(&res.resolve(key));
-    let map = (!d.map.is_empty()).then(|| stamp(&d.map));
+    let map = (!d.map().is_empty()).then(|| stamp(d.map()));
     let file = match mesh {
         MeshSource::Asset { asset } if !own => Some(stamp(asset)),
         _ => None,
@@ -227,7 +255,7 @@ fn written(d: &Displace, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<O
     map.into_iter().chain(file).collect()
 }
 
-fn raised_key(d: &Displace, mesh: &MeshSource, own: Option<&MeshData>, stamps: &[Option<SystemTime>]) -> String {
+fn raised_key(d: &Shape, mesh: &MeshSource, own: Option<&MeshData>, stamps: &[Option<SystemTime>]) -> String {
     made_key("raised", d, mesh, own, stamps)
 }
 
@@ -251,7 +279,7 @@ fn made_key(
     format!("land:{how}:{:016x}", h.finish())
 }
 
-/// The triangles entity `e` is drawn with, where a height map shapes it, for what lies on them.
+/// The triangles entity `e` is drawn with, where a `Trim` or a `Displace` shapes it, for what lies on them.
 pub(crate) fn raised_triangles(world: &World, e: EntityId, res: &Resources) -> Option<Arc<MeshData>> {
     let (d, mesh) = shaped(world, e)?;
     let own = registered(&mesh, res);
@@ -324,8 +352,8 @@ impl Lands {
         let textures: Vec<&str> = match &of {
             Of::Ground(g) => g.covers.iter().map(|c| c.texture.as_str()).collect(),
             Of::Road(_, r) => vec![&r.texture],
-            Of::Raised(d, MeshSource::Asset { asset }, None) => vec![&d.map, asset],
-            Of::Raised(d, ..) => vec![&d.map],
+            Of::Raised(d, MeshSource::Asset { asset }, None) => vec![d.map(), asset],
+            Of::Raised(d, ..) => vec![d.map()],
             Of::Lit(l, MeshSource::Asset { asset }, None) => vec![&l.asset, asset],
             Of::Lit(l, ..) => vec![&l.asset],
             Of::Swings(MeshSource::Asset { asset }, None) => vec![asset],
@@ -353,8 +381,8 @@ impl Lands {
         // Pictures are read as any other is, so that one that isn't there is told of.
         match &of {
             Of::Raised(d, mesh, _) => {
-                if !d.map.is_empty() {
-                    res.material_texture_for(gpu.0, gpu.1, &d.map);
+                if !d.map().is_empty() {
+                    res.material_texture_for(gpu.0, gpu.1, d.map());
                 }
                 // One that isn't there (yet) is drawn as it would be without this: not at all, or plain.
                 if textures.iter().any(|t| !res.is_there(t)) || res.model_for(gpu.0, gpu.1, mesh).is_none() {
@@ -401,7 +429,7 @@ impl Lands {
                     Of::Raised(d, mesh, own) => {
                         let key = raised_key(d, mesh, own.as_deref(), &pictures);
                         let data = (!res.has_asset(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
-                        (key, data, "Displace")
+                        (key, data, d.what())
                     }
                     _ => unreachable!(),
                 };

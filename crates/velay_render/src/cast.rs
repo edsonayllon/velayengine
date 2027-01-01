@@ -4,7 +4,8 @@
 //! From each texel of a target the size of the trace pass's, and from the same depth-only drawing of the view, a ray
 //! goes some way of the half sphere over the surface, and what it meets is lit as the scene's own surfaces are
 //! (hits.rs). Of all the lamps that reach the place one is drawn, each as likely as it is bright there, and asked
-//! for its shadow: so a thousand of them cost little more than one. What so few rays say is mostly noise; it is laid
+//! for its shadow: so a thousand of them cost little more than one. Where many stand behind something, some of the
+//! draws are from the lamps that the places about it saw in the frame before. What so few rays say is mostly noise; it is laid
 //! over what the frames before found at the same place, and blurred along the surface by as much as is still needed.
 //! The scene shader then reads it (`rt_bounce` and `rt_lamps` in rt.wgsl).
 
@@ -13,6 +14,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const WHICH: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// The most frames that are laid over each other.
 const KEPT: u32 = 32;
 /// Frames of a world where nothing moves until the last of them is shown as it is.
@@ -31,6 +33,8 @@ pub(crate) struct CastView {
     pub pixel: f32,
     pub bounce: bool,
     pub lamps: bool,
+    /// How many lamps are past the first few (crowd.rs).
+    pub crowd: u32,
     /// How often over it gathers in this frame, by how many rays a texel each time, and whether what the frames
     /// before gathered may be gone on with.
     pub times: u32,
@@ -59,6 +63,8 @@ struct Sized {
     found: Both,
     /// This frame's and the last one's, laid over each other, in turn.
     kept: [Both; 2],
+    /// Which lamp each texel saw, in turn.
+    seen: [wgpu::TextureView; 2],
     /// Between the blur's passes, and what it ends in.
     blurred: [Both; 2],
     /// For a frame that goes on from the second of the kept ones, and from the first.
@@ -108,7 +114,17 @@ impl CastPass {
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
-        let rays_layout = layout("cast rays", &[uniform, depth, entry(2, float), entry(3, float), entry(4, float)]);
+        let rays_layout = layout(
+            "cast rays",
+            &[
+                uniform,
+                depth,
+                entry(2, float),
+                entry(3, float),
+                entry(4, float),
+                entry(5, image(wgpu::TextureSampleType::Uint)),
+            ],
+        );
         let depth_layout = layout("cast rays, smoothing", &[uniform, depth]);
         let both_layout = layout("cast light", &[0, 1, 2, 3, 4, 5].map(|k| entry(k, float)));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -135,8 +151,9 @@ impl CastPass {
             size,
         );
         CastPass {
-            keep: pipeline(device, &shader, &groups, ("vs_main", "fs_keep"), &[]),
-            smooth: STEPS.map(|s| pipeline(device, &shader, &groups, ("vs_main", "fs_smooth"), &[("APART", s as f64)])),
+            keep: pipeline(device, &shader, &groups, ("vs_main", "fs_keep"), &[], 3),
+            smooth: STEPS
+                .map(|s| pipeline(device, &shader, &groups, ("vs_main", "fs_smooth"), &[("APART", s as f64)], 3)),
             cast: Vec::new(),
             uniform: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cast rays"),
@@ -173,7 +190,7 @@ impl CastPass {
             source: wgpu::ShaderSource::Wgsl(scene(own).into()),
         });
         let groups = [Some(frame), Some(&self.rays_layout), None, Some(met)];
-        self.cast.push((parts, pipeline(device, &module, &groups, ("vs_cast", "fs_cast"), &[])));
+        self.cast.push((parts, pipeline(device, &module, &groups, ("vs_cast", "fs_cast"), &[], 4)));
     }
 
     /// Makes the images for a target of `size` whose view is drawn into `depth`. True if they are new: bind groups
@@ -182,7 +199,7 @@ impl CastPass {
         if self.sized.as_ref().is_some_and(|s| s.size == size) {
             return false;
         }
-        let image = || {
+        let image = |format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("cast light"),
@@ -190,13 +207,14 @@ impl CastPass {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: FORMAT,
+                    format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
         };
-        let both = || [image(), image(), image()];
+        let both = || [FORMAT; 3].map(image);
+        let seen = [WHICH; 2].map(image);
         let (found, kept, blurred) = (both(), [both(), both()], [both(), both()]);
         fn view(binding: u32, v: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) }
@@ -220,8 +238,14 @@ impl CastPass {
             size,
             rays_groups: [1, 0].map(|k| {
                 let was: &Both = &kept[k];
-                let entries =
-                    [uniform.clone(), view(1, depth), view(2, &self.noise), view(3, &was[0]), view(4, &was[1])];
+                let entries = [
+                    uniform.clone(),
+                    view(1, depth),
+                    view(2, &self.noise),
+                    view(3, &was[0]),
+                    view(4, &was[1]),
+                    view(5, &seen[k]),
+                ];
                 group(&self.rays_layout, &entries)
             }),
             depth_group: group(&self.depth_layout, &[uniform, view(1, depth)]),
@@ -231,6 +255,7 @@ impl CastPass {
             blur: [reads(&blurred[0], &found), reads(&blurred[1], &found)],
             found,
             kept,
+            seen,
             blurred,
         });
         self.was = None;
@@ -277,11 +302,11 @@ impl CastPass {
                 eye: v.eye.extend(v.pixel).into(),
                 was_eye: was_eye.extend(flag(was.is_some())).into(),
                 counts: [((self.count + k) % 1024) as f32, v.rays as f32, KEPT as f32, 0.0],
-                does: [flag(v.bounce), flag(v.lamps), 0.0, 0.0],
+                does: [flag(v.bounce), flag(v.lamps), v.crowd as f32, 0.0],
             };
             queue.write_buffer(&self.uniform, k as u64 * STRIDE, bytemuck::bytes_of(&u));
         }
-        let mut flat = |onto: &Both, pipeline, groups: &[(u32, &wgpu::BindGroup, &[u32])]| {
+        let mut flat = |onto: &[&wgpu::TextureView], pipeline, groups: &[(u32, &wgpu::BindGroup, &[u32])]| {
             let attach = |view| {
                 Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -295,7 +320,7 @@ impl CastPass {
             };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cast light"),
-                color_attachments: &onto.each_ref().map(attach),
+                color_attachments: &onto.iter().map(|v| attach(v)).collect::<Vec<_>>(),
                 depth_stencil_attachment: None,
                 timestamp_writes: timer.pass("cast light"),
                 occlusion_query_set: None,
@@ -309,13 +334,18 @@ impl CastPass {
         };
         for k in 0..times {
             let (turn, at) = (((self.count + k) % 2) as usize, [k * STRIDE as u32]);
-            flat(&s.found, cast, &[(0, frame, &[]), (1, &s.rays_groups[turn], &at), (3, met, &[])]);
-            flat(&s.kept[turn], &self.keep, &[(0, &s.depth_group, &at), (1, &s.keep[turn], &[])]);
+            let [bounce, lamps, strays] = &s.found;
+            flat(
+                &[bounce, lamps, strays, &s.seen[turn]],
+                cast,
+                &[(0, frame, &[]), (1, &s.rays_groups[turn], &at), (3, met, &[])],
+            );
+            flat(&s.kept[turn].each_ref(), &self.keep, &[(0, &s.depth_group, &at), (1, &s.keep[turn], &[])]);
         }
         let (turn, at) = (((self.count + times - 1) % 2) as usize, [(times - 1) * STRIDE as u32]);
         for (k, pipeline) in self.smooth.iter().enumerate() {
             let from = if k == 0 { &s.first_blur[turn] } else { &s.blur[(k + 1) % 2] };
-            flat(&s.blurred[k % 2], pipeline, &[(0, &s.depth_group, &at), (1, from, &[])]);
+            flat(&s.blurred[k % 2].each_ref(), pipeline, &[(0, &s.depth_group, &at), (1, from, &[])]);
         }
         self.was = Some((v.view_proj, v.eye));
         self.count += times;
@@ -328,6 +358,7 @@ fn pipeline(
     groups: &[Option<&wgpu::BindGroupLayout>],
     (vs, fs): (&str, &str),
     constants: &[(&str, f64)],
+    targets: usize,
 ) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(fs),
@@ -349,7 +380,7 @@ fn pipeline(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fs),
-            targets: &[FORMAT; 3].map(|f| Some(f.into())),
+            targets: &[FORMAT, FORMAT, FORMAT, WHICH].map(|f| Some(f.into()))[..targets],
             compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
         }),
         multiview_mask: None,

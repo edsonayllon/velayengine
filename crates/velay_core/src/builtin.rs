@@ -61,6 +61,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::Billboard>();
     w.register::<crate::Impostor>();
     w.register::<crate::Displace>();
+    w.register::<crate::Trim>();
     w.register::<crate::Terrain>();
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
@@ -365,7 +366,8 @@ pub struct Material {
     /// every part.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub painted: bool,
-    /// Optional base-color texture (project path or forge hash).
+    /// Optional base-color texture (project path or forge hash). One too large to hold whole goes through
+    /// `picture.cut` first, and its `.mosaic` file is named here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
     /// Multiplies the base color (linear RGBA). On a mesh asset, a material whose fields are all
@@ -1205,6 +1207,14 @@ pub struct Environment {
     /// change shape and what the rays of `ray_tracing` meet keep their levels, as everything does on a web page.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fine_models: bool,
+    /// The sun's shadows as sharp as the picture, near and far: a leaf's by one's feet and a tower's on the horizon,
+    /// where the usual maps blur both. Only what the picture shows is drawn of them, and again only where something
+    /// that casts has moved, so it suits a large still world best; each thing that bends or sways is drawn into them
+    /// every frame. For a sun that holds still: while it moves (`TimeOfDay`) the usual maps serve alone, as they do
+    /// where `ray_tracing` finds the sun's shadow, in a headset, and on a GPU that can't read two more pictures. Takes
+    /// 64 MB there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sharp_shadows: bool,
     /// The most memory the pictures of materials may take on the GPU, in megabytes (0: no limit, every
     /// picture held whole). Each is then held only as fine as its nearest pixel shows, so the picture on
     /// screen is the same while there is room. Finer levels are read from the files again as the camera
@@ -1922,6 +1932,7 @@ impl Default for Environment {
             still_frames: true,
             hide_covered: false,
             fine_models: false,
+            sharp_shadows: false,
             texture_memory_mb: 0.0,
             model_memory_mb: 0.0,
             lod_pixels: DEFAULT_LOD_PIXELS,

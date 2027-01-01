@@ -45,6 +45,10 @@ impl Gpu {
         // The traced light and its depth, and the fog before clear things, come on top of the 16 textures
         // every GPU can read at once.
         limits.max_sampled_textures_per_shader_stage = adapter.limits().max_sampled_textures_per_shader_stage.min(32);
+        // And large pictures one list more than the usual 8.
+        let lists = limits.max_storage_buffers_per_shader_stage;
+        limits.max_storage_buffers_per_shader_stage =
+            adapter.limits().max_storage_buffers_per_shader_stage.min(10).max(lists);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("velay"),
             // Optional, and free to enable. PRIMITIVE_INDEX lets the ID buffer report which

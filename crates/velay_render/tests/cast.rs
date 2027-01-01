@@ -209,3 +209,50 @@ fn frames_gather_what_one_picture_takes_many_rays_for() {
     assert!(off_by(&last, &taken) < 0.4);
     assert!(r.stats.still, "nothing moves, so nothing is drawn again");
 }
+
+/// A room with one lamp in the middle of two hundred stronger ones that its walls keep out.
+fn walled(lamps: usize) -> Vec<Value> {
+    let mut all = vec![
+        cube("floor", [0.0, -0.1, 0.0], [40.0, 0.2, 40.0], [0.6, 0.6, 0.6]),
+        cube("left", [-2.0, 1.5, 0.0], [0.1, 3.0, 4.0], [0.6, 0.6, 0.6]),
+        cube("right", [2.0, 1.5, 0.0], [0.1, 3.0, 4.0], [0.6, 0.6, 0.6]),
+        cube("back", [0.0, 1.5, -2.0], [4.0, 3.0, 0.1], [0.6, 0.6, 0.6]),
+        cube("front", [0.0, 1.5, 2.0], [4.0, 3.0, 0.1], [0.6, 0.6, 0.6]),
+        cube("post", [0.5, 0.4, 0.3], [0.3, 0.8, 0.3], [0.6, 0.6, 0.6]),
+        json!({"op": "spawn", "name": "own", "components": {"Transform": {"translation": [-0.6, 1.6, 0.0]},
+            "Light": {"kind": "point", "intensity": 1.5, "range": 6.0}}}),
+    ];
+    for k in 0..lamps {
+        let turn = k as f32 * 0.7;
+        let (x, z) = ((3.4 + (k % 5) as f32 * 0.5) * turn.cos(), (3.4 + (k % 5) as f32 * 0.5) * turn.sin());
+        all.push(
+            json!({"op": "spawn", "name": format!("l{k}"), "components": {"Transform": {"translation": [x, 0.5, z]},
+            "Light": {"kind": "point", "intensity": 3.0, "range": 8.0}}}),
+        );
+    }
+    all
+}
+
+/// The one lamp that is seen is found again from frame to frame, though hundreds behind the walls would be brighter.
+#[test]
+fn a_lamp_among_many_hidden_ones_is_found() {
+    let Some(gpu) = gpu().filter(|g| g.ray_tracing()) else { return };
+    let v = View::look_at(Vec3::new(0.0, 2.9, 1.2), Vec3::new(0.0, 0.0, -0.3), 75.0);
+    let rays = json!({"lamps": true});
+    let alone = shoot(&mut Renderer::new(&gpu), &gpu, &world(rays.clone(), walled(0)), &v, "walled_alone");
+    let w = world(rays, walled(200));
+    let mut r = Renderer::new(&gpu);
+    let screen = Screen::new(&gpu, W, H);
+    let mut off = Vec::new();
+    for k in 1..=24 {
+        screen.draw(&mut r, &gpu, &w, &v);
+        if [2, 8, 24].contains(&k) {
+            let img = screen.read(&gpu);
+            img.save(out_dir().join(format!("cast_walled_{k}.png"))).unwrap();
+            let sum: u64 = img.as_raw().iter().zip(alone.as_raw()).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+            off.push(sum as f64 / img.as_raw().len() as f64);
+        }
+    }
+    println!("{off:?} {:?} {:?}", mean(&alone, [0, 0, W, H]), mean(&screen.read(&gpu), [0, 0, W, H]));
+    assert!(off[1] < 1.9 && off[2] < 1.1, "{off:?}");
+}
