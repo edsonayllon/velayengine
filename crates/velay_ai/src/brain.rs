@@ -4,6 +4,7 @@
 use crate::agent::{NavAgent, NavOrder, NavState, NavStatus};
 use crate::nav::{NavMap, heading};
 use crate::senses::{Awareness, Senses, hear};
+use crate::space::{Space, Through, Traveller};
 use crate::{dt, find, place, sorted};
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -682,8 +683,21 @@ impl Run<'_> {
         }
     }
 
-    /// Ground near a place that this agent can stand on.
+    /// Asks about the space this agent flies or swims in. `None`: it walks.
+    fn through<T>(&self, ask: impl FnOnce(&crate::space::Seen) -> T) -> Option<T> {
+        let agent = self.world.get::<NavAgent>(self.e).filter(|a| a.through != Through::Ground)?;
+        let (layers, collides_with) =
+            self.world.view::<velay_sim::Collider>().get(self.e).map_or((1, u32::MAX), |c| (c.layers, c.collides_with));
+        let who = Traveller { through: agent.through, radius: agent.radius, layers, collides_with };
+        let space = Space::new(self.world);
+        space.seen_by(self.world, who).map(|s| ask(&s))
+    }
+
+    /// Ground near a place that this agent can stand on; or room there, if it flies or swims.
     fn ground(&mut self, at: Vec3, reach: f32) -> Option<Vec3> {
+        if let Some(room) = self.through(|s| s.nearest(at, reach)) {
+            return room;
+        }
         let profile = self.world.view::<NavAgent>().get(self.e)?.profile();
         let mut map = self.world.take_resource::<NavMap>().unwrap_or_default();
         if !self.surveyed {
@@ -699,6 +713,9 @@ impl Run<'_> {
     fn way(&mut self, to: Vec3, most: f32) -> bool {
         let Some(profile) = self.world.view::<NavAgent>().get(self.e).map(|a| a.profile()) else { return false };
         let from = self.here();
+        if let Some(way) = self.through(|s| s.way(from, to)) {
+            return way.is_some_and(|w| w.complete && w.length <= most);
+        }
         let mut map = self.world.take_resource::<NavMap>().unwrap_or_default();
         let ok = map.path(profile, from, to).is_some_and(|p| p.complete && p.length <= most);
         self.world.insert_resource(map);

@@ -62,13 +62,14 @@ pub(crate) struct Way {
     muffle: f32,
     dir: Vec3,
     low: [Frame; 2],
+    shell: Shell,
     ears: [Ear; 2],
 }
 
 /// The spherical head model of Brown and Duda, "A structural model for binaural sound synthesis"
 /// (1998): each ear hears a sound later the further round the head it is, and duller in the
 /// head's shadow.
-struct Ear {
+pub(crate) struct Ear {
     past: [f32; Self::PAST],
     at: usize,
     x: f32,
@@ -85,13 +86,13 @@ impl Ear {
     /// Enough for the longest way round the head at 384 000 samples a second.
     const PAST: usize = 512;
 
-    fn new() -> Ear {
+    pub fn new() -> Ear {
         Ear { past: [0.0; Self::PAST], at: 0, x: 0.0, y: 0.0, soft: 0.0 }
     }
 
     /// One sample, `delay` samples late, in the shadow `alpha` (0.1 deep in it, 2 facing it), with
     /// the brightness a sound from behind loses to the ear's own shell (`behind`, 0 to 1).
-    fn hear(&mut self, v: f32, delay: f32, alpha: f32, behind: f32, rate: f32) -> f32 {
+    pub fn hear(&mut self, v: f32, delay: f32, alpha: f32, behind: f32, rate: f32) -> f32 {
         self.at = (self.at + 1) % Self::PAST;
         self.past[self.at] = v;
         let delay = delay.clamp(0.0, (Self::PAST - 2) as f32);
@@ -106,9 +107,60 @@ impl Ear {
     }
 }
 
+/// The folds of the outer ear: what comes off them, a few hundred-thousandths of a second late, takes some
+/// pitches away, and which ones says how high a sound is and whether it is in front or behind. The five
+/// echoes are those Brown and Duda measured, in the same paper.
+pub(crate) struct Shell {
+    past: [f32; Self::PAST],
+    at: usize,
+}
+
+impl Shell {
+    /// Enough for the latest echo (18 samples at 44 100 a second) at 384 000.
+    const PAST: usize = 192;
+    /// For each echo: how strong it is, how far it moves with the height of the sound, how quickly, and how
+    /// late it is anyway (in samples at 44 100 a second).
+    const ECHOES: [[f32; 4]; 5] = [
+        [0.5, 1.0, 1.0, 2.0],
+        [-1.0, 5.0, 0.5, 4.0],
+        [0.5, 5.0, 0.5, 7.0],
+        [-0.25, 5.0, 0.5, 11.0],
+        [0.25, 5.0, 0.5, 13.0],
+    ];
+
+    pub fn new() -> Shell {
+        Shell { past: [0.0; Self::PAST], at: 0 }
+    }
+
+    /// One sample of a sound from `dir` (right, up, back).
+    pub fn hear(&mut self, v: f32, dir: Vec3, rate: f32) -> f32 {
+        self.at = (self.at + 1) % Self::PAST;
+        self.past[self.at] = v;
+        // From straight ahead (0) up over the head (a quarter turn) to behind; under it, below 0.
+        let height = if dir.y.abs() + dir.z.abs() < 1e-4 { 0.0 } else { dir.y.atan2(-dir.z) };
+        // Straight down is as far from ahead as from behind: past it a sound is behind and low.
+        let height = if height < -PI / 2.0 { height + TAU } else { height };
+        // They measured what is in front. Carried on as it is, an echo from behind would meet the sound itself
+        // and silence it, so there it moves less.
+        let height = height.min(PI / 2.0 + (height - PI / 2.0) * 0.3);
+        // Half the angle from the middle plane of the head.
+        let side = ((1.0 + (1.0 - dir.x * dir.x).max(0.0).sqrt()) * 0.5).sqrt();
+        let mut out = v;
+        for [strong, moves, quick, late] in Self::ECHOES {
+            let delay = moves * side * (quick * (PI / 2.0 - height)).sin() + late;
+            let delay = (delay * rate / 44_100.0).clamp(0.0, (Self::PAST - 2) as f32);
+            let (whole, part) = (delay as usize, delay.fract());
+            let back = |n: usize| self.past[(self.at + Self::PAST - n) % Self::PAST];
+            out += strong * (back(whole) * (1.0 - part) + back(whole + 1) * part);
+        }
+        // As loud, over all pitches, as it came.
+        out * 0.62
+    }
+}
+
 /// How late, in seconds, and in how deep a shadow an ear on side `side` (-1 left, 1 right) hears
 /// a sound from `dir` (right, up, back).
-fn round_the_head(dir: Vec3, side: f32) -> (f32, f32) {
+pub(crate) fn round_the_head(dir: Vec3, side: f32) -> (f32, f32) {
     // Ears sit a little behind the middle of the head, which is part of how front differs from back.
     let ear = Vec3::new(side * 0.985, 0.0, 0.174);
     let angle = dir.dot(ear).clamp(-1.0, 1.0).acos();
@@ -127,6 +179,7 @@ impl Way {
             muffle: 0.0,
             dir: Vec3::NEG_Z,
             low: [Frame::ZERO; 2],
+            shell: Shell::new(),
             ears: [Ear::new(), Ear::new()],
         }
     }
@@ -160,6 +213,7 @@ impl Way {
                 let v = (f.left + f.right) * 0.5;
                 let dir = self.dir.normalize_or(Vec3::NEG_Z);
                 let behind = dir.z.max(0.0);
+                let v = self.shell.hear(v, dir, self.rate);
                 let [left, right] = [-1.0, 1.0].map(|side| round_the_head(dir, side));
                 f.left = self.ears[0].hear(v, left.0 * self.rate, left.1, behind, self.rate);
                 f.right = self.ears[1].hear(v, right.0 * self.rate, right.1, behind, self.rate);
@@ -515,6 +569,38 @@ mod tests {
         assert!((25.0..40.0).contains(&late), "{late}");
         let peak = |get: fn(&Frame) -> f32| f.iter().map(|f| get(f).abs()).fold(0.0, f32::max);
         assert!(peak(|f| f.right) > 2.0 * peak(|f| f.left));
+    }
+
+    #[test]
+    fn a_shell_says_how_high_a_sound_is() {
+        let hiss: Vec<f32> = (0..9600).map(|i| crate::audio::random(i, 1) - 0.5).collect();
+        let power = |v: &[f32]| v.iter().map(|v| v * v).sum::<f32>();
+        // How much of one pitch is left.
+        let pitch = |v: &[f32], hz: f32| {
+            let turn =
+                |f: fn(f32) -> f32| v.iter().enumerate().map(|(i, v)| v * f(TAU * hz * i as f32 / 48_000.0)).sum();
+            f32::hypot(turn(f32::sin), turn(f32::cos))
+        };
+        let from = |degrees: f32, v: &[f32]| {
+            let (mut s, a) = (Shell::new(), degrees.to_radians());
+            v.iter().map(|v| s.hear(*v, Vec3::new(0.0, a.sin(), -a.cos()), 48_000.0)).collect::<Vec<_>>()
+        };
+        let mut heard = Vec::new();
+        for degrees in [-40.0, 0.0, 40.0, 90.0, 180.0] {
+            let all = power(&from(degrees, &hiss)) / power(&hiss);
+            assert!((0.6..1.6).contains(&all), "{degrees}: {all}");
+            let of = |hz: f32| {
+                let tone: Vec<f32> = (0..4800).map(|i| (TAU * hz * i as f32 / 48_000.0).sin()).collect();
+                pitch(&from(degrees, &tone), hz) / pitch(&tone, hz)
+            };
+            heard.push((1..=12).map(|k| of(k as f32 * 1000.0)).collect::<Vec<f32>>());
+        }
+        for (i, a) in heard.iter().enumerate() {
+            for b in &heard[..i] {
+                let apart = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(apart > 0.25, "{apart}: {a:?} {b:?}");
+            }
+        }
     }
 
     #[test]

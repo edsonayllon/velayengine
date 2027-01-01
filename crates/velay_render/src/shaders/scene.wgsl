@@ -233,7 +233,7 @@ fn cloud_sun(p: vec3f) -> f32 {
 // The light of the sky `c` once clouds have closed it: grey, with the sun's in it, and lightning's.
 fn clouded(c: vec3f) -> vec3f {
     let luma = vec3f(0.2126, 0.7152, 0.0722);
-    let grey = dot(c, luma) * 0.85 + dot(frame.sun_color.rgb, luma) * max(-frame.sun_dir.y, 0.0) * frame.sun_dir.w * 0.08;
+    let grey = dot(c, luma) * 0.85 + dot(frame.sun_color.rgb, luma) * max(-frame.sun_dir.y, 0.0) * frame.sun_dir.w * 0.15;
     return mix(c, vec3f(0.96, 0.99, 1.04) * grey * (1.0 - 0.35 * frame.weather.z), frame.cloud_shade.z)
         + LIGHTNING * frame.cloud_shade.w;
 }

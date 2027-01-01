@@ -469,6 +469,7 @@ fn register_moves(world: &mut World) {
     world.register::<BoneControls>();
     world.register::<BoneSprings>();
     world.register::<Ragdoll>();
+    world.register::<crate::Worn>();
 }
 
 /// Adds the animation system (`forge.animate`) to a schedule. Run it after gameplay systems
@@ -794,6 +795,7 @@ pub fn animate(world: &mut World) {
     for e in used_up {
         world.remove::<PoseCarry>(e);
     }
+    crate::worn::wear(world, &mut lib, recheck);
     world.insert_resource(lib);
 }
 

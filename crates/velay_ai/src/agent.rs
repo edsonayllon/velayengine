@@ -3,6 +3,7 @@
 
 use crate::avoid::{Mover, dodge};
 use crate::nav::{NavMap, PathPoint, Profile, heading};
+use crate::space::{Seen, Space, Through, Traveller};
 use crate::{dt, find, place, put, sorted};
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -21,13 +22,19 @@ use velay_sim::{BodyKind, CharacterController, CharacterState, Collider, Collide
 /// too) and its `external_velocity`. A dynamic `RigidBody` gets its velocity set. Anything else
 /// is moved over the ground directly, which is cheapest for crowds.
 ///
+/// With `through` `air` or `water` it flies or swims instead, up and down as well, around whatever is solid: a bird, a
+/// drone, a fish. It is then a ball as wide as its `radius` about its own origin.
+///
 /// What it is doing is in `NavState`. Events: `nav_arrived`, `nav_blocked` (it is as near as can
 /// be reached) and `nav_stuck`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct NavAgent {
-    /// `false` stops it where it is.
+    /// `false` stops it where it is. (One that flies by a controller or a body falls.)
     pub enabled: bool,
+    /// What it moves through: `ground` (the default) walks, `air` flies, `water` swims in any `WaterBody`.
+    #[serde(skip_serializing_if = "is_ground")]
+    pub through: Through,
     /// Name of an entity to walk to, wherever it goes. Wins over `goal`.
     pub target: String,
     /// A place to walk to.
@@ -57,6 +64,9 @@ pub struct NavAgent {
     /// Who gives way: against a lower priority, this one hardly dodges.
     pub priority: f32,
 }
+fn is_ground(t: &Through) -> bool {
+    *t == Through::Ground
+}
 impl Component for NavAgent {
     const NAME: &'static str = "NavAgent";
 }
@@ -64,6 +74,7 @@ impl Default for NavAgent {
     fn default() -> Self {
         NavAgent {
             enabled: true,
+            through: Through::Ground,
             target: String::new(),
             goal: None,
             stop_distance: 0.2,
@@ -145,6 +156,9 @@ pub struct NavState {
     pub remaining: f32,
     /// Its velocity over the ground, in m/s.
     pub velocity: [f32; 2],
+    /// How fast it goes up, if it flies or swims.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rise: f32,
     /// Where the goal was when the path was found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<[f32; 3]>,
@@ -168,6 +182,9 @@ pub struct NavState {
     /// What its `Brain` wants, while it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<NavOrder>,
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 impl Component for NavState {
     const NAME: &'static str = "NavState";
@@ -207,7 +224,25 @@ struct Walker {
     legs: Legs,
     /// The velocity it would like.
     want: Vec2,
+    /// And up, if it flies or swims.
+    rise: f32,
     top_speed: f32,
+}
+
+impl Walker {
+    /// The height of its lowest point, and how tall it is.
+    fn stands(&self) -> (f32, f32) {
+        match self.agent.through {
+            Through::Ground => (self.at.y, self.agent.height),
+            _ => (self.at.y - self.agent.radius, self.agent.radius * 2.0),
+        }
+    }
+
+    fn traveller(&self, world: &World) -> Traveller {
+        let c = world.view::<Collider>();
+        let (layers, collides_with) = c.get(self.e).map_or((1, u32::MAX), |c| (c.layers, c.collides_with));
+        Traveller { through: self.agent.through, radius: self.agent.radius, layers, collides_with }
+    }
 }
 
 /// System: finds ways and walks every [`NavAgent`]. Runs once the physics know this tick's
@@ -220,6 +255,7 @@ pub fn navigate(world: &mut World) {
     let dt = dt(world);
     let mut map = world.take_resource::<NavMap>().unwrap_or_default();
     map.update(world);
+    let space = world.view::<NavAgent>().values().iter().any(|a| !is_ground(&a.through)).then(|| Space::new(world));
     let mut events: Vec<(EntityId, &'static str)> = Vec::new();
 
     let ids = sorted(&world.view::<NavAgent>());
@@ -239,8 +275,15 @@ pub fn navigate(world: &mut World) {
             profile = profile.on_layers(c.layers, c.collides_with);
         }
         let at = place(world, e).2;
-        let mut w = Walker { e, agent, state, profile, at, legs, want: Vec2::ZERO, top_speed: 0.0 };
-        if let Some(event) = plan(world, &mut map, &mut w, dt) {
+        let mut w = Walker { e, agent, state, profile, at, legs, want: Vec2::ZERO, rise: 0.0, top_speed: 0.0 };
+        let event = match &space {
+            Some(space) if !is_ground(&w.agent.through) => {
+                let seen = space.seen_by(world, w.traveller(world));
+                seen.and_then(|seen| plan_through(world, &seen, &mut w, dt))
+            }
+            _ => plan(world, &mut map, &mut w, dt),
+        };
+        if let Some(event) = event {
             events.push((e, event));
         }
         walkers.push(w);
@@ -249,7 +292,10 @@ pub fn navigate(world: &mut World) {
     steer(world, &mut walkers, dt);
 
     for w in walkers {
-        go(world, &mut map, w, dt);
+        match &space {
+            Some(space) if !is_ground(&w.agent.through) => go_through(world, space, w, dt),
+            _ => go(world, &mut map, w, dt),
+        }
     }
     world.insert_resource(map);
     for (e, kind) in events {
@@ -468,6 +514,145 @@ fn plan(world: &World, map: &mut NavMap, w: &mut Walker, dt: f32) -> Option<&'st
     event
 }
 
+/// Seconds before one that can't get where it is going looks again for a way: looking everywhere is dear.
+const RESEEK: f32 = 2.0;
+
+/// [`plan`], for one that flies or swims.
+fn plan_through(world: &World, seen: &Seen, w: &mut Walker, dt: f32) -> Option<&'static str> {
+    let aim = aim(world, w);
+    let s = &mut w.state;
+    let moved = s.last.map_or(0.0, |l| w.at.distance(Vec3::from_array(l)) / dt);
+    s.last = Some(w.at.to_array());
+    s.leap = None;
+    s.heading =
+        aim.face.map(|f| flat(f - w.at)).filter(|d| d.length_squared() > 1e-4).map(|d| exact::atan2(-d.x, -d.y));
+    w.top_speed = aim.speed;
+    let Some(to) = aim.to else {
+        s.status = NavStatus::Idle;
+        s.path.clear();
+        (s.remaining, s.stuck, s.replan, s.planned, s.settled) = (0.0, 0.0, 0.0, None, None);
+        return None;
+    };
+
+    let was = s.status;
+    let shift = s.planned.map_or(f32::MAX, |p| Vec3::from_array(p).distance(to));
+    let resting = matches!(was, NavStatus::Arrived | NavStatus::Blocked);
+    let loose = if resting { 0.3 } else { (w.at.distance(to) * 0.1).max(0.5) };
+    s.replan -= dt;
+    let wait = (w.e.0 % 16) as f32 * 0.02;
+    let mut due = false;
+    if s.replan <= 0.0 && (!resting || shift > 0.05 || was == NavStatus::Blocked) {
+        s.checks = s.checks.saturating_add(1);
+        s.replan = RECHECK + wait;
+        due = resting
+            || s.checks >= CHECKS
+            || !s.complete
+            || s.path.first().is_none_or(|p| !seen.clear(w.at, Vec3::from_array(p.at)));
+    }
+    // (Where there was no way, a goal that stirs is not worth a search each tick.)
+    let shut = !s.complete && s.planned.is_some() && s.replan > 0.0;
+    if s.planned.is_none() || (shift > loose && !shut) || due {
+        let found = seen.way(w.at, to);
+        s.planned = Some(to.to_array());
+        s.checks = 0;
+        match found {
+            Some(p) => (s.path, s.complete) = (p.points, p.complete),
+            None => {
+                s.path.clear();
+                s.complete = false;
+            }
+        }
+        s.replan = if s.complete { RECHECK } else { RESEEK } + wait;
+    } else if s.path.len() == 1 && s.complete && shift > 0.0 && seen.clear(w.at, to) {
+        s.path[0].at = to.to_array();
+    }
+    let step = aim.speed * dt;
+    while s.path.len() > 1 {
+        let d = w.at.distance(Vec3::from_array(s.path[0].at));
+        let cut = d < (w.agent.radius * 2.0).max(0.12 + step) && seen.clear(w.at, Vec3::from_array(s.path[1].at));
+        if d >= 0.02 + step && !cut {
+            break;
+        }
+        s.path.remove(0);
+    }
+
+    let mut from = w.at;
+    s.remaining = 0.0;
+    for p in &s.path {
+        let at = Vec3::from_array(p.at);
+        s.remaining += at.distance(from);
+        from = at;
+    }
+    let within = if s.complete { aim.within } else { 0.0 };
+    let slack = if resting { (w.agent.radius * 2.0).max(0.3) } else { 0.05 };
+    if s.path.is_empty() || s.remaining <= within + slack {
+        s.status = if s.complete { NavStatus::Arrived } else { NavStatus::Blocked };
+        s.stuck = 0.0;
+        return (was != s.status).then_some(if s.complete { "nav_arrived" } else { "nav_blocked" });
+    }
+    s.status = NavStatus::Moving;
+    let slow = (2.0 * w.agent.acceleration.max(0.1) * (s.remaining - within).max(0.0)).sqrt();
+    let speed = aim.speed.min(slow.max(0.3));
+    if aim.speed > 0.0 && moved < 0.2 * speed {
+        s.stuck += dt;
+    } else {
+        s.stuck = (s.stuck - 2.0 * dt).max(0.0);
+    }
+    let mut event = None;
+    if s.stuck > 2.0 {
+        (s.stuck, s.planned) = (0.0, None);
+        event = Some("nav_stuck");
+    }
+    let way = (Vec3::from_array(s.path[0].at) - w.at).normalize_or_zero();
+    // (To one side a little, as on the ground, for those who meet head on.)
+    w.want = (flat(way) + Vec2::new(-way.z, way.x) * 0.02) * speed;
+    w.rise = way.y * speed;
+    event
+}
+
+/// [`go`], for one that flies or swims.
+fn go_through(world: &mut World, space: &Space, w: Walker, dt: f32) {
+    let who = w.traveller(world);
+    let Walker { e, agent, mut state, at, legs, want, rise, .. } = w;
+    let pace = agent.acceleration.max(0.1) * dt;
+    let rise = state.rise + (rise - state.rise).clamp(-pace, pace);
+    let to = match space.seen_by(world, who) {
+        Some(seen) if want != Vec2::ZERO || rise != 0.0 => seen.slide(at, at + Vec3::new(want.x, rise, want.y) * dt),
+        _ => at,
+    };
+    let v = (to - at) / dt;
+    let active = agent.enabled || state.status != NavStatus::Idle || state.velocity != [0.0; 2] || state.rise != 0.0;
+    state.velocity = flat(v).to_array();
+    state.rise = if v.y.abs() > 1e-4 { v.y } else { 0.0 };
+    if state.heading.is_none() && flat(v).length() > 0.2 && state.status == NavStatus::Moving {
+        state.heading = Some(exact::atan2(-v.x, -v.z));
+    }
+    match legs {
+        // (Gravity is the controller's own: as much as it takes this tick is given back.)
+        Legs::Character if active => {
+            let mut c = world.get::<CharacterController>(e).unwrap();
+            let mut s = world.get::<CharacterState>(e).unwrap_or_default();
+            if agent.enabled {
+                s.vertical_speed = v.y + c.gravity * dt;
+                world.insert(e, s);
+            }
+            c.disabled = true;
+            c.external_velocity = [v.x, 0.0, v.z];
+            world.insert(e, c);
+        }
+        Legs::Body if active => {
+            let falls = world.view::<velay_sim::PhysicsSettings>().values().first().map_or(-9.81, |s| s.gravity[1]);
+            let falls = falls * world.view::<RigidBody>().get(e).map_or(1.0, |b| b.gravity_scale);
+            push(world, e, flat(v), agent.enabled.then_some(v.y - falls * dt));
+        }
+        Legs::Free if active && to != at => put(world, e, to, None),
+        _ => {}
+    }
+    if world.view::<NavState>().get(e) != Some(&state) {
+        world.insert(e, state);
+    }
+}
+
 /// Whether someone else stands right next to a walker.
 fn beside(world: &World, me: EntityId, at: Vec3, radius: f32) -> bool {
     let (agents, characters) = (world.view::<NavAgent>(), world.view::<CharacterController>());
@@ -505,8 +690,8 @@ fn steer(world: &World, walkers: &mut [Walker], dt: f32) {
         .map(|w| Other {
             e: w.e,
             mover: Mover { at: flat(w.at), velocity: Vec2::from_array(w.state.velocity), radius: w.agent.radius },
-            y: w.at.y,
-            height: w.agent.height,
+            y: w.stands().0,
+            height: w.stands().1,
             weight: w.agent.priority.clamp(0.01, 100.0),
         })
         .collect();
@@ -539,8 +724,9 @@ fn steer(world: &World, walkers: &mut [Walker], dt: f32) {
             let start = others.partition_point(|o| o.mover.at.x < me.at.x - NOTICE);
             for o in others[start..].iter().take_while(|o| o.mover.at.x <= me.at.x + NOTICE) {
                 let d = o.mover.at.distance(me.at);
-                let (lo, hi) = (o.y - w.agent.height, o.y + o.height);
-                if o.e == w.e || d > NOTICE || w.at.y < lo || w.at.y > hi {
+                let (foot, tall) = w.stands();
+                let (lo, hi) = (o.y - tall, o.y + o.height);
+                if o.e == w.e || d > NOTICE || foot < lo || foot > hi {
                     continue;
                 }
                 let own = w.agent.priority.clamp(0.01, 100.0);
@@ -693,22 +879,36 @@ pub fn turn(world: &mut World) {
         return;
     }
     let dt = dt(world);
-    let turns: BTreeMap<EntityId, (f32, f32)> = {
+    let turns: BTreeMap<EntityId, (Option<f32>, Option<f32>, f32)> = {
         let (agents, states) = (world.view::<NavAgent>(), world.view::<NavState>());
         states
             .iter()
-            .filter_map(|(e, s)| Some((e, (s.heading?, agents.get(e).filter(|a| a.enabled)?.turn_speed))))
+            .filter_map(|(e, s)| {
+                let a = agents.get(e).filter(|a| a.enabled)?;
+                // One that flies or swims points its nose where it goes, but never straight up or down.
+                let nose = (!is_ground(&a.through)).then(|| {
+                    let along = Vec2::from_array(s.velocity).length();
+                    exact::atan2(s.rise, along.max(0.3)).clamp(-1.0, 1.0)
+                });
+                (s.heading.is_some() || nose.is_some()).then_some((e, (s.heading, nose, a.turn_speed)))
+            })
             .collect()
     };
-    for (e, (to, speed)) in turns {
+    for (e, (to, nose, speed)) in turns {
         let (_, rotation, at) = place(world, e);
         let from = heading(rotation);
         let tau = std::f32::consts::TAU;
-        let left = (to - from + tau * 1.5).rem_euclid(tau) - tau * 0.5;
+        let left = to.map_or(0.0, |to| (to - from + tau * 1.5).rem_euclid(tau) - tau * 0.5);
         let most = speed.max(0.0).to_radians() * dt;
-        if left.abs() < 1e-4 || most == 0.0 {
+        let f = rotation * Vec3::NEG_Z;
+        let up = exact::atan2(f.y, flat(f).length());
+        // (Gently: a small change of height is no dive.)
+        let tip = nose.map_or(0.0, |n| ((n - up) * (dt * 6.0).min(1.0)).clamp(-most, most));
+        if (left.abs() < 1e-4 && tip.abs() < 1e-4) || most == 0.0 {
             continue;
         }
-        put(world, e, at, Some(Quat::from_rotation_y(from + left.clamp(-most, most))));
+        let turned = Quat::from_rotation_y(from + left.clamp(-most, most));
+        let turned = if nose.is_some() { turned * Quat::from_rotation_x(up + tip) } else { turned };
+        put(world, e, at, Some(turned));
     }
 }

@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 181 |
-| Partly | Some of it works; the note says what doesn't | 26 |
+| **New** | Just added | 186 |
+| Partly | Some of it works; the note says what doesn't | 24 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 22 |
+| Not yet | Not built | 19 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -329,7 +329,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Skeletal Animation | Yes | `Animator` |
 | Control Rig | **New** | `BoneControls`: bones turned, moved, aimed or linked, over any clip; no graph editor |
 | IK (Inverse Kinematics) | **New** | `Reach`: any limb of two bones |
-| Full-Body IK | Partly | `Reach {lean}`: the back bends to help an arm; the legs do not |
+| Full-Body IK | **New** | `Reach {lean, crouch}`: the back bends and the knees go down to bring a hand there, over feet that stay where they are |
 | Foot IK / Foot Placement | **New** | `FootPlant` |
 | Motion Matching | **New** | `MotionMatch`: ten times a second the best-fitting frame of a figure's clips |
 | Animation Blending | Yes | `Animator.blend_to`, `mix` |
@@ -343,7 +343,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Physical Animation | **New** | `Ragdoll {hold}`: muscles that hold a clip against pushes and what is solid |
 | Cloth Simulation | **New** | `Cloth`: flags, capes, curtains and table cloths, in the wind and over what they meet |
 | Hair / Groom | Yes | The forge grows hair as meshes |
-| Strand Hair | Not yet |  |
+| Strand Hair | **New** | `forge.strands` grows hair or fur strand by strand from any model; `Worn` and `BoneSprings` move it. Clumps swing, single strands follow theirs |
 | Facial Animation | Yes | `Expression` |
 | Blend Shapes / Morph Targets | Yes | `MorphWeights` |
 | Eye Shading | **New** | `surface.eye`: a bent-in iris under a bulging cornea, pupil, slit, reddened white |
@@ -362,7 +362,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Crowds | **New** | Agents step round one another |
 | Sight and Hearing | **New** | `Senses {notices}`; walls hide, and `Awareness` remembers where it last saw someone |
 | Behavior Trees | **New** | `Brain {tree}`, in JSON, with `like` to share one among a squad |
-| Swimming and Flying Paths | Not yet | Paths are over ground |
+| Swimming and Flying Paths | **New** | `NavAgent {through: "air"}` or `"water"` |
 
 ## VFX & Physics
 
@@ -408,11 +408,11 @@ model files with colours at their vertices, which show them now, as the format s
 | Technique | Support | How |
 |---|---|---|
 | Spatial Audio | Yes | `AudioSource {spatial}` |
-| HRTF | Partly | `AudioListener {headphones}`: a head modelled as a sphere (delay and shadow at each ear), not a measured set of ears |
+| HRTF | **New** | `AudioListener {headphones}`: a modelled head and ears (delay, shadow and the echoes of the ear's folds), the same for everybody, not measured ones |
 | Occlusion / Obstruction | **New** | `AudioSource {occlusion}`: colliders in the way muffle it; the room still hears it |
 | Reverb Zones | **New** | `AudioSpace` |
 | Convolution Reverb | **New** | `AudioSpace {impulse}` |
-| Ambisonics | Not yet |  |
+| Ambisonics | **New** | `AudioSource {ambisonic}` plays a first-order AmbiX WAV around the listener, who can turn in it |
 | Procedural Audio | **New** | `AudioSource {synth}`: tones, slides, notes, filtered noise, seamless loops |
 | Adaptive Music | **New** | `MusicScore`: layers in step, brought in and out by `intensity` |
 | Dynamic Mixing | **New** | `AudioMix`: buses that duck for one another; a looping source follows its volume and pitch |
