@@ -24,6 +24,7 @@ use rapier3d::prelude::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use velay_core::kept::Same;
 use velay_core::mesh::MeshData;
 use velay_core::storage::SparseSet;
 use velay_core::{Component, EntityId, MeshRenderer, MeshSource, Parent, Primitive, Tags, Time, Transform, World};
@@ -97,7 +98,8 @@ pub enum ColliderShape {
     /// Fits the entity's `MeshRenderer`: a primitive gets its matching shape (cube → box, sphere →
     /// ball, plane → thin box under the surface, capsule, cylinder, cone; torus → its mesh); a mesh
     /// asset (`{asset: "assets/x.glb"}`) gets its triangles like `mesh_from_renderer`. No mesh, or
-    /// an asset that can't be read → a 1 m box.
+    /// an asset that can't be read → a 1 m box. A `Terrain` gets its ground, a `Road` its surface,
+    /// and everything a `Scatter` sets out its own shape.
     #[default]
     Auto,
     /// A box with the given half sizes (a 2×1×2 m box has half_extents [1, 0.5, 1]).
@@ -288,6 +290,26 @@ struct ColliderKey {
     /// The owning body's mass when this is the body's own collider (0 = use density).
     mass: f32,
     dynamic: bool,
+    lie: Lie,
+}
+
+/// What the land makes of an entity: the ground or the road it is, and the places it is scattered
+/// over.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Lie {
+    ground: Option<Same<velay_core::Ground>>,
+    road: Option<Same<velay_core::spline::Laid>>,
+    places: Option<Same<Vec<Mat4>>>,
+}
+
+impl Lie {
+    fn of(world: &World, e: EntityId) -> Lie {
+        Lie {
+            ground: velay_core::ground(world, e).map(Same),
+            road: velay_core::road(world, e).map(Same),
+            places: velay_core::scattered(world, e).map(Same),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -558,6 +580,17 @@ const PLANE_HALF_THICKNESS: f32 = 0.05;
 /// assets resolve against `root` (the project's `AssetRoot`).
 fn build_shape(key: &ColliderKey, root: Option<&std::path::Path>) -> SharedShape {
     let s = key.scale;
+    if let Some(places) = &key.lie.places {
+        return scattered_shape(key, &places.0, root);
+    }
+    if matches!(key.collider.shape, ColliderShape::Auto | ColliderShape::MeshFromRenderer) && !key.dynamic {
+        if let Some(Same(g)) = &key.lie.ground {
+            return heightfield(&g.heights, g.rows as u32, g.cols as u32, g.size, s).unwrap_or_else(|| unit_box(s));
+        }
+        if let Some(Same(r)) = &key.lie.road {
+            return mesh_shape(&r.mesh, s, false).unwrap_or_else(|| unit_box(s));
+        }
+    }
     let prim = match &key.mesh {
         Some(MeshSource::Primitive(p)) => Some(p),
         _ => None,
@@ -611,6 +644,35 @@ fn build_shape(key: &ColliderKey, root: Option<&std::path::Path>) -> SharedShape
     }
 }
 
+/// The most things of one `Scatter` that are solid: what a wood has, not what a meadow has.
+const MOST_SCATTERED: usize = 20_000;
+
+/// One shape made of a scatter's many. Each is what its entity would have by itself, at its own
+/// place and size.
+fn scattered_shape(key: &ColliderKey, places: &[Mat4], root: Option<&std::path::Path>) -> SharedShape {
+    if places.len() > MOST_SCATTERED {
+        log::warn!("only the first {MOST_SCATTERED} of {} scattered things are solid", places.len());
+    }
+    // Sizes a sixteenth apart, so that a wood has a few dozen shapes and not thousands.
+    let mut sizes: BTreeMap<u32, (SharedShape, Vec3)> = BTreeMap::new();
+    let parts = places.iter().take(MOST_SCATTERED).map(|m| {
+        let (size, turned, at) = m.to_scale_rotation_translation();
+        let step = (size.x * 16.0).round().max(1.0) as u32;
+        let (shape, offset) = sizes.entry(step).or_insert_with(|| {
+            // (As for a moving body: a shape made of shapes takes no loose triangles.)
+            let one = ColliderKey {
+                scale: key.scale * (step as f32 / 16.0),
+                dynamic: true,
+                lie: Lie::default(),
+                ..key.clone()
+            };
+            (build_shape(&one, root), offset_of(&one))
+        });
+        (rpose(at * key.scale + turned * *offset, turned), shape.clone())
+    });
+    SharedShape::compound(parts.collect())
+}
+
 /// The collider for `key`, plus its offset from the entity origin in local (scaled) meters, which
 /// the caller composes with the attachment pose.
 fn collider_builder(key: &ColliderKey, e: EntityId, root: Option<&std::path::Path>) -> (ColliderBuilder, Vec3) {
@@ -646,6 +708,10 @@ fn collider_builder(key: &ColliderKey, e: EntityId, root: Option<&std::path::Pat
 /// Where the shape sits relative to the entity origin: the agent's `offset` plus any shape-specific
 /// shift (a plane's slab hangs below its surface).
 fn offset_of(key: &ColliderKey) -> Vec3 {
+    // Each of a scatter's things has its own offset already.
+    if key.lie.places.is_some() {
+        return Vec3::ZERO;
+    }
     let plane = matches!(
         (&key.collider.shape, &key.mesh),
         (ColliderShape::Auto, Some(MeshSource::Primitive(Primitive::Plane { .. })))
@@ -774,6 +840,8 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             parent: None,
             mass: if kind == BodyKind::Dynamic { cfg.mass } else { 0.0 },
             dynamic: kind == BodyKind::Dynamic,
+            // (What falls and turns is a shape of its own, not the land.)
+            lie: if kind == BodyKind::Dynamic || is_char { Lie::default() } else { Lie::of(world, e) },
             collider,
         };
 
@@ -792,6 +860,10 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             statics.retain(|_, c| c.key.parent.is_none_or(|(p, _, _)| p != e));
         }
 
+        if kind == BodyKind::Dynamic && (world.has::<velay_core::Terrain>(e) || world.has::<velay_core::Road>(e)) {
+            let name = world.name(e).map_or_else(|| e.to_string(), String::from);
+            log::warn!("{name} is land and can't fall: take its RigidBody off, or make it kind \"fixed\"");
+        }
         let vel = in_plane(&cfg, vels.get(e).copied().or(keep_vel).unwrap_or_default());
         let mut rb = RigidBodyBuilder::new(body_type(kind))
             .pose(rpose(wp.translation, wp.rotation))
@@ -834,6 +906,8 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
     wanted.sort_unstable();
     wanted.dedup();
     wanted.retain(|e| !bodies.contains_key(e));
+    // A scatter that found nowhere to stand has nothing to run into.
+    wanted.retain(|e| velay_core::scattered(world, *e).is_none_or(|p| !p.is_empty()));
     let wanted_set: BTreeSet<EntityId> = wanted.iter().copied().collect();
     let gone: Vec<EntityId> = statics.keys().copied().filter(|e| !wanted_set.contains(e)).collect();
     for e in gone {
@@ -860,6 +934,7 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             parent,
             mass: 0.0,
             dynamic: parent.is_some_and(|(p, _, _)| bodies[&p].kind == BodyKind::Dynamic),
+            lie: Lie::of(world, e),
             collider,
         };
         if let Some(entry) = statics.get_mut(&e) {

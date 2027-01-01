@@ -87,7 +87,9 @@ impl View {
         View::from_world(world).unwrap_or_else(|| {
             let flat = !world.view::<velay_core::Sprite>().is_empty()
                 && world.view::<velay_core::MeshRenderer>().is_empty()
-                && world.view::<velay_core::Splat>().is_empty();
+                && world.view::<velay_core::Splat>().is_empty()
+                && world.view::<velay_core::Terrain>().is_empty()
+                && world.view::<velay_core::Road>().is_empty();
             if flat {
                 let mut v = View::look_at(Vec3::new(0.0, 0.0, 500.0), Vec3::ZERO, 50.0);
                 v.ortho_height = 720.0;
@@ -97,7 +99,14 @@ impl View {
             let center = (lo + hi) * 0.5;
             let radius = ((hi - lo).length() * 0.5).max(1.0);
             let dir = Vec3::new(0.6, 0.45, 0.85).normalize();
-            View::look_at(center + dir * radius * 2.2, center, 45.0)
+            let mut eye = center + dir * radius * 2.2;
+            // Not from inside a hill.
+            for &t in world.view::<velay_core::Terrain>().entities() {
+                if let Some(h) = velay_core::land::height_under(world, t, eye) {
+                    eye.y = eye.y.max(h + 2.0 + radius * 0.2);
+                }
+            }
+            View::look_at(eye, center, 45.0)
         })
     }
 

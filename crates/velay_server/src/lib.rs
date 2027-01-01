@@ -11,6 +11,7 @@ mod history;
 mod hot;
 pub use hot::load_project_game;
 mod inspect;
+mod levels;
 mod lookdev;
 pub mod net;
 mod persist;

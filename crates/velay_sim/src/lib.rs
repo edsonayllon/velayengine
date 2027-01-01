@@ -38,7 +38,9 @@ pub mod controls;
 pub mod debug;
 pub mod events;
 mod feel;
+pub mod levels;
 pub mod particles;
+pub mod path;
 pub mod physics;
 pub mod pick;
 pub mod players;
@@ -62,6 +64,8 @@ pub use controls::{ControlAction, ControlDevice, ControlLabel, Controls, Control
 pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use feel::Squash;
+pub use levels::{FromLevel, LevelInstance, bring_in_levels};
+pub use path::FollowSpline;
 pub use physics::{
     BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity, touch_push,
     touch_ray,
@@ -101,6 +105,9 @@ pub fn setup(world: &mut World) {
     world.register::<SpriteAnimation>();
     world.register::<Timer>();
     world.register::<Waypoints>();
+    world.register::<FollowSpline>();
+    world.register::<LevelInstance>();
+    world.register::<FromLevel>();
     world.register::<AudioSource>();
     world.register::<AudioListener>();
     world.register::<AudioSpace>();
@@ -125,13 +132,14 @@ pub fn setup(world: &mut World) {
 ///
 /// 1. `events.prune` — drop old events (then `sim.hit_stop` counts down each `HitStop`; while one
 ///    holds, 3 to 9 stand still)
-/// 2. `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
+/// 2. `sim.levels` brings each `LevelInstance` in and out, then `ui.pointers` — taps, picks, buttons, focus and scrolling from `Input::pointers`
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
 ///    (then `sim.particles` advances each `ParticleEmitter`'s clock and `sim.sprites` shows
 ///    each `SpriteAnimation`'s frame; `sim.wind` and `sim.water` run the wind's and the water's clocks, `sim.weather` the
 ///    `Weather` and `sim.sky` the day, `TimeOfDay`)
-/// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
+/// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow), and
+///    `sim.paths`, `FollowSpline`
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
 /// 7. `physics.step` — rapier step, write-back, trigger events
@@ -144,6 +152,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("controls.map", controls::map_controls)
         .add("events.prune", events::prune_events)
         .add("sim.hit_stop", feel::hit_stop)
+        .add("sim.levels", feel::unless_held(levels::levels))
         .add("ui.pointers", pointer::ui_pointers)
         .add("ui.text_fields", pointer::ui_text_fields)
         .add("controls.rebind", controls::rebind_clicks)
@@ -159,6 +168,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("sim.sky", feel::unless_held(sky::time_of_day))
         .add("sim.sprites", feel::unless_held(behaviours::sprite_animations))
         .add("sim.animate", feel::unless_held(behaviours::animate))
+        .add("sim.paths", feel::unless_held(path::follow_splines))
         .add("physics.sync", feel::unless_held(physics::physics_sync))
         .add("physics.characters", character::character_move)
         .add("physics.step", feel::unless_held(physics::physics_step))

@@ -782,6 +782,8 @@ impl Engine {
             "world.query" => self.query(p),
             "assets.info" => self.assets_info(p),
             "light.bake" => self.light_bake(p),
+            "level.save" => self.level_save(p),
+            "level.partition" => self.level_partition(p),
             "reflection.bake" => self.reflection_bake(p),
             "sim.input" => self.sim_input(p),
             "sim.run" => match self.me.get().and_then(std::sync::Weak::upgrade) {
@@ -1318,7 +1320,7 @@ impl Engine {
         use velay_core::LightProbes;
         let t: Target = serde_json::from_value(p.clone())?;
         self.project.as_ref().context("light.bake needs a project")?;
-        let world = self.clone_world(&t)?;
+        let world = self.whole_scene(&t)?;
         let (entity, volume) = match p.get("entity") {
             Some(v) => {
                 let r: velay_core::EntityRef =
@@ -1329,12 +1331,17 @@ impl Engine {
                         "{v} has no LightProbes: add one with {{op: \"set\", component: \"LightProbes\", value: {{}}}}"
                     )
                 })?;
+                Self::not_from_level(&t, &world, e)?;
                 (e, l)
             }
             None => {
                 let all = world.view::<LightProbes>();
-                anyhow::ensure!(all.len() < 2, "the world has {} LightProbes: say which with {{entity}}", all.len());
-                let (e, l) = all.iter().next().context(
+                let own: Vec<_> = all.iter().filter(|(e, _)| Self::not_from_level(&t, &world, *e).is_ok()).collect();
+                anyhow::ensure!(own.len() < 2, "the world has {} LightProbes: say which with {{entity}}", own.len());
+                if let (true, Some((e, _))) = (own.is_empty(), all.iter().next()) {
+                    Self::not_from_level(&t, &world, e)?;
+                }
+                let (e, l) = own.into_iter().next().context(
                     "no LightProbes in the world: spawn {components: {Transform: {}, LightProbes: {}}} first \
                      (size [0,0,0] takes in the whole scene)",
                 )?;
@@ -1425,7 +1432,9 @@ impl Engine {
         use velay_core::ReflectionProbe;
         let t: Target = serde_json::from_value(p.clone())?;
         self.project.as_ref().context("reflection.bake needs a project")?;
-        let mut world = self.clone_world(&t)?;
+        let mut world = self.whole_scene(&t)?;
+        // Those a level brings, which can only be baked where they were made.
+        let mut in_levels: Vec<Value> = Vec::new();
         let probes: Vec<(velay_core::EntityId, ReflectionProbe)> = match p.get("entity") {
             Some(v) => {
                 let r: velay_core::EntityRef =
@@ -1437,9 +1446,19 @@ impl Engine {
                          value: {{size: [width, height, depth]}}}}"
                     )
                 })?;
+                Self::not_from_level(&t, &world, e)?;
                 vec![(e, probe)]
             }
-            None => world.view::<ReflectionProbe>().iter().map(|(e, r)| (e, r.clone())).collect(),
+            None => {
+                let all = world.view::<ReflectionProbe>();
+                let (own, theirs): (Vec<_>, Vec<_>) =
+                    all.iter().partition(|(e, _)| Self::not_from_level(&t, &world, *e).is_ok());
+                in_levels = theirs.iter().map(|(e, _)| world.name(*e).map_or_else(|| json!(e), |n| json!(n))).collect();
+                if let (true, Some((e, _))) = (own.is_empty(), theirs.first()) {
+                    Self::not_from_level(&t, &world, *e)?;
+                }
+                own.into_iter().map(|(e, r)| (e, r.clone())).collect()
+            }
         };
         anyhow::ensure!(
             !probes.is_empty(),
@@ -1472,7 +1491,11 @@ impl Engine {
                 "ms": round3(t0.elapsed().as_secs_f64() * 1000.0),
             }));
         }
-        Ok(json!({"baked": baked, "left_out": left_out}))
+        let mut out = json!({"baked": baked, "left_out": left_out});
+        if !in_levels.is_empty() {
+            out["not_baked_in_levels"] = json!(in_levels);
+        }
+        Ok(out)
     }
 
     /// `sim.input {session, events, held?, text?, screen?}`: a person's device input for a
@@ -1746,7 +1769,7 @@ impl Engine {
         let t: Target = serde_json::from_value(p.clone())?;
         let (specs, width, height) = Self::capture_params(&p, 960, 540)?;
         let t0 = Instant::now();
-        let mut world = self.clone_world(&t)?;
+        let mut world = self.scene(&t, &specs)?;
         // `"ui": false` draws the scene alone: a picture of the game without its words on top.
         if p.get("ui").and_then(Value::as_bool) == Some(false) {
             velay_ui::strip_screen_ui(&mut world);
@@ -1814,7 +1837,7 @@ impl Engine {
                 bail!("no channel {other:?}: lit, base_color, normal, roughness, occlusion, silhouette or metallic")
             }
         };
-        let mut world = self.clone_world(&t)?;
+        let mut world = self.scene(&t, &specs)?;
         if p.get("ui").and_then(Value::as_bool) == Some(false) {
             velay_ui::strip_screen_ui(&mut world);
         }
@@ -2095,8 +2118,18 @@ impl Engine {
 /// Everything that will move, or hangs on something that does, or is tagged `no_bake`: what a bake
 /// leaves out.
 fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
-    const MOVERS: [&str; 9] =
-        ["CharacterController", "NavAgent", "Waypoints", "Spin", "Bob", "Tween", "Follow", "Velocity", "Animator"];
+    const MOVERS: [&str; 10] = [
+        "CharacterController",
+        "NavAgent",
+        "Waypoints",
+        "FollowSpline",
+        "Spin",
+        "Bob",
+        "Tween",
+        "Follow",
+        "Velocity",
+        "Animator",
+    ];
     let parents = world.view::<velay_core::Parent>();
     let moves = |e: velay_core::EntityId| {
         let mut at = Some(e);

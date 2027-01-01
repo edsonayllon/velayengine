@@ -288,3 +288,133 @@ fn reflection_bake_writes_what_each_probe_sees() {
     assert!(format!("{err:#}").contains("above 0"), "{err:#}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A small street of three houses, a sun, a camera that looks at one of them, and a player.
+fn street(e: &Engine) {
+    let house =
+        |n: &str, x: f32| json!({"op": "spawn", "name": n, "components": {"Transform": {"translation": [x, 0, 0]}}});
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            house("first", 10.0), house("second", 90.0), house("third", 170.0),
+            {"op": "spawn", "name": "door", "components": {"Transform": {"translation": [1, 0, 2]}, "Parent": {"entity": "second"}}},
+            {"op": "spawn", "name": "camera", "components": {"Transform": {}, "Camera": {}, "LookAt": {"target": "third"}}},
+            {"op": "spawn", "name": "sun", "components": {"Transform": {}, "Light": {"intensity": 2}}},
+        ]}),
+    )
+    .unwrap();
+}
+
+fn standard(name: &str) -> (Engine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("velay_engine_test_{}_{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = Project::create(&dir, "t").unwrap();
+    let game = Game { name: "t", setup: |w| velay_sim::setup(w), schedule: velay_sim::schedule };
+    (Engine::new(game, Some(p)).unwrap(), dir)
+}
+
+#[test]
+fn a_part_of_the_world_is_kept_as_a_level_and_put_back() {
+    let (e, dir) = standard("level_save");
+    street(&e);
+    let before = e.trunk().world.hash();
+    let r = e.call("level.save", json!({"entities": ["second", "third"], "name": "row"})).unwrap();
+    assert_eq!((r["path"].as_str(), r["entities"].as_u64()), (Some("assets/levels/row.json"), Some(3)));
+    assert_eq!(r["still_named"], json!([{"by": "camera", "names": "third"}]));
+    assert!(dir.join("assets/levels/row.json").exists());
+    let mut w = e.trunk().world.clone();
+    assert!(w.find("door").is_none() && w.find("row").is_some());
+    // What a picture of it shows: all of it, where it was.
+    w.insert_resource(velay_core::AssetRoot(dir.clone()));
+    velay_sim::bring_in_levels(&mut w, &[]);
+    let door = velay_core::place_of(&w, w.find("row/door").unwrap()).w_axis;
+    assert!((door.x - 91.0).abs() < 1e-4 && (door.z - 2.0).abs() < 1e-4, "{door}");
+    e.call("world.undo", json!({"n": r["ops"]})).unwrap();
+    assert_eq!(e.trunk().world.hash(), before, "undone, it is as it was");
+}
+
+#[test]
+fn a_wide_world_is_cut_into_squares() {
+    let (e, dir) = standard("level_partition");
+    street(&e);
+    let r = e.call("level.partition", json!({"cell": 50, "keep": []})).unwrap();
+    let names: Vec<&str> = r["cells"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["cell_0_0", "cell_1_0"]);
+    let stayed = r["stayed"].as_array().unwrap();
+    assert!(["third", "camera", "sun"].iter().all(|n| stayed.contains(&json!(n))), "{stayed:?}");
+    assert!(dir.join("assets/levels/world/cell_1_0.json").exists());
+    let cell = e.trunk().world.find("cell_1_0").unwrap();
+    let own = e.trunk().world.get::<velay_sim::LevelInstance>(cell).unwrap();
+    assert_eq!((own.near, own.size), (75.0, [50.0, 50.0]));
+    // Played, only what is near is there, in its place.
+    e.call("sim.step", json!({"ticks": 3})).unwrap();
+    let find = |n: &str| {
+        let q = json!({"session": "play", "entities": [n]});
+        e.call("world.query", q).is_ok_and(|r| r["entities"].as_array().is_some_and(|a| a.len() == 1))
+    };
+    assert!(find("cell_0_0/first") && find("cell_1_0/door"), "50 m from its edge");
+    // A refused batch leaves the files as they were.
+    let was = std::fs::read(dir.join("assets/levels/world/cell_1_0.json")).unwrap();
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [{"op": "spawn", "name": "x", "components": {"Transform": {"translation": [60, 0, 9]}}}]}),
+    )
+    .unwrap();
+    let err = e.call("level.partition", json!({"cell": 50})).unwrap_err().to_string();
+    assert!(err.contains("there already"), "{err}");
+    let err = e.call("level.partition", json!({"cell": 50, "overwrite": true})).unwrap_err().to_string();
+    assert!(err.contains("cell_1_0"), "{err}");
+    assert_eq!(std::fs::read(dir.join("assets/levels/world/cell_1_0.json")).unwrap(), was);
+    for path in ["../x.json", "/tmp/x.json", "assets/x.txt", "velay.json", "assets/../velay.json", "assets/.x/y.json"] {
+        let p = json!({"entities": ["third"], "path": path});
+        assert!(e.call("level.save", p).unwrap_err().to_string().contains("kept in the project"));
+    }
+}
+
+#[test]
+fn a_level_is_not_written_over_another_or_over_the_trunks() {
+    let (e, dir) = standard("level_twice");
+    street(&e);
+    e.call("world.branch", json!({"name": "try"})).unwrap();
+    e.call("level.save", json!({"entities": ["second"]})).unwrap();
+    let kept = || std::fs::read_to_string(dir.join("assets/levels/second.json")).unwrap();
+    let was = kept();
+    assert!(was.contains("door"));
+    let again = json!({"entities": ["second", "third"]});
+    let err = e.call("level.save", again.clone()).unwrap_err().to_string();
+    assert!(err.contains("there already"), "{err}");
+    let mut over = again.clone();
+    over["overwrite"] = json!(true);
+    let err = e.call("level.save", over).unwrap_err().to_string();
+    assert!(err.contains("hold itself"), "{err}");
+    // On a branch it is a file of the branch's own.
+    let r = e.call("level.save", json!({"entities": ["second", "third"], "branch": "try"})).unwrap();
+    assert_eq!(r["path"], "assets/levels/second-try.json");
+    assert_eq!(kept(), was);
+    let r = e.call("level.partition", json!({"cell": 50, "branch": "try"})).unwrap();
+    assert_eq!(r["cells"][0]["path"], "assets/levels/world-try/cell_0_0.json");
+}
+
+#[test]
+fn a_bake_takes_in_far_levels_and_leaves_their_probes() {
+    let (e, _dir) = standard("level_bake");
+    street(&e);
+    let probes = json!({"Transform": {}, "LightProbes": {"size": [8, 4, 8], "spacing": 4}});
+    let red = json!({"Transform": {"translation": [0, 0, 0]}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [40, 40]}}});
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "floor", "components": red}]})).unwrap();
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "name": "glow", "components": probes}]})).unwrap();
+    e.call("world.apply_ops", json!({"ops": [{"op": "set", "entity": "camera", "component": "Transform", "value": {"translation": [900, 2, 0]}}]}))
+        .unwrap();
+    let bake = || {
+        let r = e.call("light.bake", json!({"rays": 16, "bounces": 1})).unwrap();
+        std::fs::read(e.project().unwrap().root.join(r["asset"].as_str().unwrap())).unwrap()
+    };
+    let whole = bake();
+    let r = e.call("level.partition", json!({"cell": 50, "near": 60})).unwrap();
+    assert!(r["stayed"].as_array().unwrap().contains(&json!("glow")), "{r}");
+    assert_eq!(bake(), whole, "the floor's square is far from the camera, and still in the bake");
+    // One that is in a level itself can't be told what was found.
+    e.call("level.save", json!({"entities": ["glow"], "name": "lit"})).unwrap();
+    let err = e.call("light.bake", json!({"rays": 16})).unwrap_err().to_string();
+    assert!(err.contains("lit/glow comes from the level of lit"), "{err}");
+}

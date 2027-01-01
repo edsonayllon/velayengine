@@ -70,6 +70,12 @@ colours over the 3D scene and under the UI, and takes taps (tap events carry spr
 SpriteAnimation {frames:[[x,y,w,h],..], fps, looping, playing} plays a sheet's frames (sprite_animation_end when a one-shot stops). \
 2D physics: RigidBody {flat:true} keeps a body in the XY plane (turning only about z); give sprite bodies an explicit Collider \
 {shape:{type:box, half_extents:[w/2,h/2,16]}} (auto fits meshes, not sprites) and set PhysicsSettings {gravity:[0,-1500,0]} or so at a unit per pixel. \
+Outdoors: Terrain {size:[x,z], hills:[{height, breadth, rough, ridged}], erosion 0..1, strokes:[{tool:raise|flatten|smooth|roughen|paint, at:[x,z], to, radius, height}], \
+paint:[{color or texture, slope_deg, height, patches}]} (ground that draws and paints itself, no mesh needed; add Collider {} to stand on it), \
+Spline {points:[[x,y,z],..], closed, straight} (a path), Road {width, shoulder, level, lines:{}, color or texture} on a Spline's entity (laid over the ground and cut into it), \
+Scatter {area:[x,z], count, spacing, slope_deg, height, clumps, off_road, keep_out, along (a spline), every, reach} on an entity with a MeshRenderer (sets that mesh out all over the ground: woods, stones, lamps along a road; add Collider {} to make them solid), \
+FollowSpline {spline, speed, mode:loop|pingpong|once, beside} (carts, trains, camera moves). LevelInstance {level (a file), near (metres; 0 always there)} brings a file of entities into the world at its Transform and takes it out again; \
+level_save turns entities into such a file, level_partition cuts a wide world into squares that come and go around the camera. \
 Input a game reads: Input.held has key_a..key_z, key_0..key_9, key_space, key_enter, key_escape, key_up/down/left/right, key_shift... \
 and mouse_right, mouse_middle; the left button and touches are Input.pointers. Players change their controls with \
 Controls {actions:[{name, label, bind:[key_f, pad_b], group}]} ({} = moving, jump, interact, run; read actions as Input.held names, axis halves as move_x-; add LocalSave {} beside it to keep changes), \

@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 108 |
-| Partly | Some of it works; the note says what doesn't | 27 |
+| **New** | Just added | 117 |
+| Partly | Some of it works; the note says what doesn't | 30 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 93 |
+| Not yet | Not built | 81 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -202,7 +202,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Occlusion Culling | Not yet |  |
 | Hi-Z Occlusion | Not yet |  |
 | Distance Culling | Partly | Distant models simplify; none are dropped |
-| Streaming | Not yet |  |
+| Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files load as they are needed |
 | Virtual Texturing | Not yet |  |
 | Runtime Virtual Texturing | Not yet |  |
 | Mipmapping | Yes |  |
@@ -264,12 +264,12 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Leaf Backlighting | **New** | `surface.translucent` |
 | Alpha-to-Coverage | Yes |  |
 | Dithered LOD Transition | Not yet | `opacity` can stipple a thing away |
-| Procedural Scattering | Not yet | An agent can place things by ops |
+| Procedural Scattering | **New** | `Scatter`: by slope, height, clumps, along a path |
 | Biome Rules | Not yet |  |
 | Ground Cover | Partly | `surface.cover`; no scattered plants |
-| Rocks & Debris Scattering | Not yet |  |
-| Terrain Blending | Not yet |  |
-| Landscape Layers | Not yet |  |
+| Rocks & Debris Scattering | **New** | `Scatter` with `lean`, `sink` and `clumps` |
+| Terrain Blending | Partly | `Terrain.paint` blends its own covers; meshes standing on it don't blend into it |
+| Landscape Layers | **New** | `Terrain.paint` by slope, height and patches, or by hand |
 
 ## Post-Processing & Camera
 
@@ -410,14 +410,14 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| World Partition / Streaming | Not yet |  |
-| Open World Streaming | Not yet |  |
-| Procedural Content Generation (PCG) | Partly | An agent builds by ops; there is no rule-based generator |
-| Data Layers | Partly | `Tags`, and branches of the world |
-| Level Instances | Not yet |  |
-| Landscape Sculpting | Not yet |  |
-| Spline Tools | Not yet | `Waypoints` move things along straight legs |
-| Road Generation | Not yet |  |
+| World Partition / Streaming | **New** | `level.partition` cuts a world into squares that come as the camera nears |
+| Open World Streaming | Partly | `LevelInstance {near}`; a file comes in whole within a tick, and the ground itself doesn't stream |
+| Procedural Content Generation (PCG) | Partly | `Terrain`, `Road`, `Scatter` from a seed; no general rule graph |
+| Data Layers | Partly | `LevelInstance {loaded}`, `Tags`, and branches of the world |
+| Level Instances | **New** | `LevelInstance` and `level.save`; they nest |
+| Landscape Sculpting | **New** | `Terrain.strokes`: raise, flatten, smooth, roughen, paint; and erosion |
+| Spline Tools | **New** | `Spline`, `FollowSpline`, `Road` and `Scatter {along}` |
+| Road Generation | **New** | `Road`: laid on the ground, cut into it, with lines |
 | Set Dressing | By hand | `world.apply_ops`, checked with `view.capture` |
 | Environmental Storytelling | By hand |  |
 | Composition | By hand | `view.capture` shows an agent the frame |
@@ -440,6 +440,6 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | PSO Precaching | Partly | Compiled several at a time, when first needed |
 | Variable Rate Shading | Not yet |  |
 | Overdraw Reduction | Yes |  |
-| Memory Streaming | Not yet |  |
+| Memory Streaming | Partly | Levels out of reach are taken out and texture files nothing names are freed; meshes read from files stay |
 | Bindless Rendering | Not yet |  |
 | Render Graph | Not yet |  |

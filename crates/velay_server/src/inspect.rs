@@ -115,9 +115,9 @@ impl Engine {
         )?;
         let (width, height) = (params.width.clamp(16, 4096), params.height.clamp(16, 4096));
         let t = Target { branch: params.branch.clone(), session: params.session.clone() };
-        let world = self.clone_world(&t)?;
-        let ids: Vec<EntityId> = params.entities.iter().map(|r| world.resolve(r)).collect::<Result<_, _>>()?;
         let specs: Vec<CameraSpec> = params.camera.iter().cloned().collect();
+        let world = self.scene(&t, &specs)?;
+        let ids: Vec<EntityId> = params.entities.iter().map(|r| world.resolve(r)).collect::<Result<_, _>>()?;
         let view: View = Engine::views(&world, &specs)?.remove(0);
         let root = self.project.as_ref().map(|p| p.root.clone());
         let layout = layout_for(&world, root.as_deref(), width as f32, height as f32);

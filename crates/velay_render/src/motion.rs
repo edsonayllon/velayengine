@@ -57,6 +57,8 @@ struct Kept {
     slots: FxHashMap<u32, (u32, u32)>,
     /// What bends each instance ([`Frame::bent_by`]).
     bent_by: Vec<u32>,
+    /// Which of its entity's each is ([`Frame::nth`]).
+    nth: Vec<u32>,
 }
 
 /// What a frame asks of its motion.
@@ -92,6 +94,9 @@ pub(crate) struct Frame<'a> {
     pub bytes: [&'a [u8]; 2],
     /// Whose each instance is. An entity's follow one another.
     pub entities: &'a [u32],
+    /// Which of its entity's instances each is, rising; one that is left out this frame leaves a gap, so
+    /// that the others are still known by theirs.
+    pub nth: &'a [u32],
     /// For an instance that bones or blend shapes bend, its model plus one; 0 for a rigid one.
     pub bent_by: &'a [u32],
     /// How long a tick of the world is, where this is a capture: one drawn some ticks after the
@@ -501,9 +506,17 @@ impl Motion {
         let mut slots: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
         for (i, (e, bent)) in f.entities.iter().zip(f.bent_by).enumerate() {
             let slot = slots.entry(*e).or_insert((i as u32, 0));
-            let k = slot.1;
-            slot.1 += 1;
-            let old = (self.before.slots.get(e).filter(|s| self.follows && k < s.1).map(|s| s.0 + k))
+            // (One that isn't next to its entity's others is a panel on it, and is new each time.)
+            let beside = slot.0 + slot.1 == i as u32;
+            slot.1 += beside as u32;
+            let old = (self.before.slots.get(e).filter(|_| self.follows && beside))
+                .and_then(|s| {
+                    let nth = &self.before.nth[s.0 as usize..(s.0 + s.1) as usize];
+                    // Mostly none was left out, before it or then.
+                    let k = f.nth[i];
+                    let guess = (nth.get(k as usize) == Some(&k)).then_some(k as usize);
+                    guess.or_else(|| nth.binary_search(&k).ok()).map(|at| s.0 + at as u32)
+                })
                 // Bones are read by the model's own numbering: another's would be anyone's.
                 .filter(|&o| self.before.bent_by[o as usize] == *bent);
             self.index.push(old.unwrap_or(NEW));
@@ -513,6 +526,8 @@ impl Motion {
             k.slots = slots;
             k.bent_by.clear();
             k.bent_by.extend_from_slice(f.bent_by);
+            k.nth.clear();
+            k.nth.extend_from_slice(f.nth);
             for (kept, new) in k.bytes.iter_mut().zip(f.bytes) {
                 kept.clear();
                 kept.extend_from_slice(new);
