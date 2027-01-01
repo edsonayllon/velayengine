@@ -28,6 +28,8 @@ const EDGE: i32 = 4;
 const INNER: i32 = WIDE as i32 - 2 * EDGE;
 /// Metres a texel of the finest level covers.
 const FINEST: f32 = 0.0025;
+/// Squares from the middle of the world, past which their texels could no longer be counted.
+const FAR: f32 = 1e7;
 /// Squares along each side of a layer, and layers.
 const ACROSS: u32 = 4;
 const LAYERS: u32 = 64;
@@ -687,7 +689,9 @@ impl Pages {
         self.asked = self.turn;
         let eye = self.turn * v.eye;
         let eye = Vec2::new(eye.x, -eye.y);
-        self.about = std::array::from_fn(|l| (eye / (texel(l) * INNER as f32)).floor().as_ivec2());
+        self.about = std::array::from_fn(|l| {
+            (eye / (texel(l) * INNER as f32)).floor().clamp(Vec2::splat(-FAR), Vec2::splat(FAR)).as_ivec2()
+        });
         let u = Mark {
             inv_view_proj: v.inv_view_proj.to_cols_array_2d(),
             from_world: self.light_from_world().to_cols_array_2d(),

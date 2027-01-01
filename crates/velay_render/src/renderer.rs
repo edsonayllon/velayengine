@@ -4347,6 +4347,8 @@ impl Renderer {
                             }
                             frame.camera_fwd[3] = c.count as f32;
                             paged = env.sharp_shadows
+                                && scene_lo.is_finite()
+                                && scene_hi.is_finite()
                                 && self.no_pages.is_some()
                                 && frame.rt[0] == 0.0
                                 && self.stereo.is_none()
