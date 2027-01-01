@@ -176,6 +176,8 @@ impl BoneControls {
                 None => None,
             };
             let want = if c.weight.is_finite() { c.weight.clamp(0.0, 1.0) } else { 0.0 };
+            // (What was kept may have been written by hand.)
+            now.shown = if now.shown.is_finite() { now.shown.clamp(0.0, 1.0) } else { 0.0 };
             now.shown += (want - now.shown) * ease(dt, c.ease_time);
             if (want - now.shown).abs() < 1e-4 {
                 now.shown = want;
@@ -214,7 +216,11 @@ impl BoneControls {
                 Quat::from_axis_angle(axis, angle.min(aim.max_deg.clamp(0.0, 180.0).to_radians()))
             });
             let had = Quat::from_array(now.aimed);
-            let had = if had.length_squared() > 0.5 { had.normalize() } else { Quat::IDENTITY };
+            let had = if had.is_finite() && (0.5..2.0).contains(&had.length_squared()) {
+                had.normalize()
+            } else {
+                Quat::IDENTITY
+            };
             let to = if had.dot(to) < 0.0 { -to } else { to };
             let aimed =
                 if had.angle_between(to) < 1e-4 { to } else { had.slerp(to, ease(dt, c.ease_time)).normalize() };

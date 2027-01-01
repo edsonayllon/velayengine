@@ -146,14 +146,19 @@ pub fn locomotion(world: &mut World) {
                     let own = Vec3::new(s.velocity[0], 0.0, s.velocity[2]);
                     if own.length_squared() > moved.length_squared() { own } else { moved }
                 });
-                m.going = Vec3::from_array(m.going).lerp(now, (15.0 * dt).min(1.0)).to_array();
+                let was = Some(Vec3::from_array(m.going)).filter(|v| v.is_finite()).unwrap_or_default();
+                m.going = was.lerp(now, (15.0 * dt).min(1.0)).to_array();
                 let ahead = globals
                     .as_ref()
                     .and_then(|g| g.get(&e))
                     .map_or(t.rotation, |g| g.to_scale_rotation_translation().1)
                     * Vec3::NEG_Z;
-                let faces = (-ahead.x).atan2(-ahead.z).to_degrees();
-                let turned = m.faced.map_or(0.0, |was| (faces - was + 180.0).rem_euclid(360.0) - 180.0);
+                let faces = velay_core::exact::atan2(-ahead.x, -ahead.z).to_degrees();
+                let turned = m
+                    .faced
+                    .filter(|f| f.is_finite())
+                    .map_or(0.0, |was| (faces - was + 180.0).rem_euclid(360.0) - 180.0);
+                m.turning = if m.turning.is_finite() { m.turning } else { 0.0 };
                 m.turning += (turned / dt - m.turning) * (10.0 * dt).min(1.0);
                 m.faced = Some(faces);
             }

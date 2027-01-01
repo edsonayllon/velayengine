@@ -8,8 +8,8 @@ use crate::limbs::{find, turned};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use velay_core::Component;
 use velay_core::mesh::Skeleton;
+use velay_core::{Component, exact};
 
 fn is_still(v: &[f32; 3]) -> bool {
     *v == [0.0; 3]
@@ -98,6 +98,8 @@ impl Default for MotionMatch {
 
 /// Frames a second the clips are looked at in.
 const RATE: f32 = 30.0;
+/// The longest all of a figure's clips may be together, in seconds.
+const LONGEST: f32 = 1800.0;
 /// How far ahead the way is compared, in seconds.
 const AHEAD: [f32; 3] = [0.2, 0.4, 0.6];
 /// Numbers to a frame: both feet, how they go, how the body goes, then the way ahead and the way faced there.
@@ -142,7 +144,7 @@ fn seen(f: Vec2, v: Vec2) -> Vec2 {
 
 /// The turn about the upright that brings `f` to straight ahead.
 fn back_turn(f: Vec2) -> Quat {
-    Quat::from_rotation_y(-(-f.x).atan2(-f.y))
+    Quat::from_rotation_y(-exact::atan2(-f.x, -f.y))
 }
 
 /// Whether `clip` is one round of something, though its file doesn't say so: as it ends each bone stands as it did when it
@@ -163,7 +165,8 @@ impl Laid {
     /// The two frames about `t` and how far it is on to the second.
     fn about(&self, t: f32) -> (usize, usize, f32) {
         let n = self.path.len();
-        let at = (t / self.step).max(0.0);
+        // (Within what a frame can be told apart by: a time written by hand may be anything.)
+        let at = (t / self.step).clamp(0.0, 1e7);
         let i = at.floor() as usize;
         if self.loops { (i % n, (i + 1) % n, at.fract()) } else { (i.min(n - 1), (i + 1).min(n - 1), at.fract()) }
     }
@@ -199,6 +202,12 @@ impl Moves {
         if of.is_empty() {
             return Err("no clip here loops: name the ones to choose from in `clips`".into());
         }
+        let long: f32 = of.iter().map(|c| c.duration).sum();
+        if long > LONGEST {
+            return Err(format!(
+                "these clips are {long:.0} s long together; at most {LONGEST:.0} s can be looked through"
+            ));
+        }
         // (Some rigs have a bone on the ground above the hips: the hips are what both legs hang from.)
         let above = |b: usize| {
             std::iter::successors(Some(b), |b| skel.bones[*b].parent.map(|p| p as usize)).collect::<Vec<_>>()
@@ -212,16 +221,20 @@ impl Moves {
             let loops = c.looping || ends_as_it_began(c, skel);
             let n = ((c.duration * RATE).ceil() as usize).max(2);
             let step = c.duration / if loops { n } else { n - 1 } as f32;
-            let poses: Vec<Vec<Mat4>> =
-                (0..n).map(|i| c.sample(skel, (i as f32 * step).min(last)).model_matrices(skel)).collect();
-            let ground = |m: &[Mat4]| Vec2::new(m[hips].w_axis.x, m[hips].w_axis.z);
-            let raw: Vec<Vec2> = poses.iter().map(|m| ground(m)).collect();
+            // The hips, then both feet, in each frame.
+            let at = |t: f32| {
+                let m = c.sample(skel, t.min(last)).model_matrices(skel);
+                [hips, left, right].map(|b| m[b])
+            };
+            let poses: Vec<[Mat4; 3]> = (0..n).map(|i| at(i as f32 * step)).collect();
+            let ground = |m: &[Mat4; 3]| Vec2::new(m[0].w_axis.x, m[0].w_axis.z);
+            let raw: Vec<Vec2> = poses.iter().map(ground).collect();
             // How the hips are turned about the upright alone: bent over or lying down they still face one way. On
             // their head they face none, and it stays the last.
             let mut last_faced = FORWARD;
             let faced: Vec<Vec2> = (poses.iter())
                 .map(|m| {
-                    let q = turned(&m[hips]) * rest.inverse();
+                    let q = turned(&m[0]) * rest.inverse();
                     if q.y * q.y + q.w * q.w > 0.05 {
                         let f = Quat::from_xyzw(0.0, q.y, 0.0, q.w).normalize() * Vec3::NEG_Z;
                         last_faced = Vec2::new(f.x, f.z).normalize_or(last_faced);
@@ -230,7 +243,7 @@ impl Moves {
                 })
                 .collect();
             let start = raw[0];
-            let lap = if loops { ground(&c.sample(skel, last).model_matrices(skel)) - start } else { Vec2::ZERO };
+            let lap = if loops { ground(&at(last)) - start } else { Vec2::ZERO };
             // What goes round and round goes evenly, and faces one way: its own, unless it is made for another. (Its
             // sway stays in it, or its feet would slide.) A recording goes where its body went, without the sway.
             let (path, faces) = if loops {
@@ -265,8 +278,8 @@ impl Moves {
             };
             let stands: Vec<[Vec3; 2]> = (poses.iter().enumerate())
                 .map(|(i, m)| {
-                    [left, right].map(|b| {
-                        let at = m[b].w_axis.truncate();
+                    [m[1], m[2]].map(|m| {
+                        let at = m.w_axis.truncate();
                         let flat = seen(laid.faces[i], Vec2::new(at.x, at.z) - laid.path[i]);
                         Vec3::new(flat.x, at.y, flat.y)
                     })
@@ -278,8 +291,8 @@ impl Moves {
                 for p in stands[i] {
                     out.felt.extend(p.to_array());
                 }
-                for k in 0..2 {
-                    out.felt.extend(((stands[next][k] - stands[i][k]) / step).to_array());
+                for (to, from) in stands[next].iter().zip(stands[i]) {
+                    out.felt.extend(((*to - from) / step).to_array());
                 }
                 let (here, face) = (laid.place(i, 0), laid.face(i, 0));
                 out.felt.extend((seen(face, laid.place(i, 1) - here) / step).to_array());
@@ -390,10 +403,10 @@ impl MotionMatch {
         let turn = if self.turning.is_finite() { self.turning.clamp(-720.0, 720.0).to_radians() } else { 0.0 };
         for (k, t) in AHEAD.iter().enumerate() {
             // It gets up to the speed it means to have within a third of a second or so.
-            let quick = 6.0;
-            let at = want * *t + (going - want) * ((1.0 - (-quick * t).exp()) / quick);
+            let quick: f32 = 6.0;
+            let at = want * *t + (going - want) * ((1.0 - exact::exp(-quick * t)) / quick);
             asked[KINDS[3] + k * 2..][..2].copy_from_slice(&at.to_array());
-            let (s, c) = (turn * t).sin_cos();
+            let (s, c) = (exact::sin(turn * t), exact::cos(turn * t));
             asked[KINDS[4] + k * 2..][..2].copy_from_slice(&[-s, -c]);
         }
 
@@ -661,9 +674,26 @@ mod tests {
     #[test]
     fn what_can_not_be_says_why() {
         let rig = standard_rig();
+        let mut long = RigData { skeleton: rig.skeleton.clone(), clips: rig.clips.clone(), morph_targets: Vec::new() };
+        long.clips[0].duration = 1e30;
+        let name = long.clips[0].name.clone();
+        assert!(Moves::new(&long, &[name]).err().unwrap().contains("long together"));
         assert!(Moves::new(&rig, &["fly".to_string()]).err().unwrap().contains("fly"));
         let bare = RigData { skeleton: Default::default(), clips: rig.clips.clone(), morph_targets: Vec::new() };
         assert!(Moves::new(&bare, &[]).err().unwrap().contains("foot_l"));
+    }
+
+    #[test]
+    fn a_time_written_by_hand_does_no_harm() {
+        let rig = rig();
+        let moves = Moves::new(&rig, &[]).unwrap();
+        for time in [f32::MAX, f32::INFINITY, -1e30] {
+            let (mut m, mut a) = (MotionMatch::default(), Animator { time, clip: "walk".into(), ..Default::default() });
+            (m.going, m.turning, m.wait) = ([1e39f64 as f32; 3], f32::INFINITY, 1.0);
+            m.choose(&moves, &rig, &mut a, Quat::IDENTITY, 1.0 / 60.0);
+            m.choose(&moves, &rig, &mut a, Quat::IDENTITY, 2.0);
+            assert!(a.speed.is_finite() && a.time.is_finite(), "{} {}", a.speed, a.time);
+        }
     }
 
     #[test]
