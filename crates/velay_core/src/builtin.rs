@@ -1677,6 +1677,25 @@ pub struct RayTracing {
     pub ao_radius: f32,
     /// Rays per pixel for ambient occlusion, 1..=16.
     pub ao_rays: u32,
+    /// Traced reflections, 0 (off) to 1: how much of what stands around them polished surfaces mirror, in the
+    /// picture or not. With `screen_reflections` too, a ray first looks for what the picture shows (figures that
+    /// move among it) and is traced only where that says nothing: past the picture's edges, behind things, on their
+    /// far sides; how strong they are is then that setting's to say. Where it meets nothing at all the baked room ([`ReflectionProbe`]) or the sky stays. What it meets
+    /// is lit by the sun, the lamps and the light around it, with pictures 64 pixels wide and no bumps. Figures,
+    /// cut-outs, glass and what sways are met by no ray. One ray a pixel, by the surface's roughness up to 0.9, whose
+    /// grain on rough surfaces `temporal` smooths away. `resolution` doesn't change it.
+    pub reflections: f32,
+    /// Light that things throw on each other as the game runs, 0 (off) to 1: a red wall reddens the floor by it, a
+    /// room is lit by the patch of sun on its floor, and what glows lights what is round it. Rays gather it, so it
+    /// needs no boxes, no baking and no lamps of its own, and dims corners and the foot of a wall by itself (`ao` is
+    /// left out with it). One bounce, and as many as there are with [`Environment::live_light`] or baked light,
+    /// which light what the rays meet. It is spread over the frames before: light that changes takes a few tenths of
+    /// a second to come through. Figures, cut-outs, glass and what sways throw none back.
+    pub bounce: f32,
+    /// Trace the shadows of lamps: every one of them that casts any (up to the 1024 a frame can hold, where shadow
+    /// maps serve 24), soft for a glowing rectangle, each pixel asking after one lamp a frame, the likelier the more
+    /// light it gives there. Figures go on casting by the maps.
+    pub lamps: bool,
     /// The share of the screen's resolution light is traced at, 0.25..=1. At the default 0.5
     /// it is traced for every second pixel each way and smoothed: a quarter of the rays, which
     /// is what keeps it fast on a phone, with soft edges that come out clean. At 1 every pixel
@@ -1693,6 +1712,9 @@ impl Default for RayTracing {
             ao: 0.0,
             ao_radius: 1.0,
             ao_rays: 4,
+            reflections: 0.0,
+            bounce: 0.0,
+            lamps: false,
             resolution: 0.5,
         }
     }
@@ -1705,7 +1727,7 @@ impl RayTracing {
 
     /// Whether anything is traced with these settings.
     pub fn active(&self) -> bool {
-        self.shadows || self.ao > 0.0
+        self.shadows || self.ao > 0.0 || self.reflections > 0.0 || self.bounce > 0.0 || self.lamps
     }
 }
 

@@ -7,6 +7,9 @@
 //!
 //! With `Environment::scattered_reflections` each pixel's ray goes a way of its own, as the surface's roughness has
 //! it, over a pyramid of the picture's nearest depths, and another pass gathers what the rays around a pixel found.
+//!
+//! With `RayTracing::reflections` a pass between the two traces the rays that found nothing on the screen through the
+//! scene itself (shaders/glance_hits.wgsl).
 
 use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
@@ -42,6 +45,16 @@ pub(crate) struct GlanceView {
     /// Each pixel looks a way of its own, another one each frame: this is the frame's number. `None`: all look
     /// straight where they mirror.
     pub scattered: Option<u32>,
+    /// The screen is looked over first (`Environment::screen_reflections`). Without it every ray is traced.
+    pub on_screen: bool,
+}
+
+/// What the rays that leave the screen are traced with (`RayTracing::reflections`).
+pub(crate) struct Traces<'a> {
+    /// Which variant of the scene's shader.
+    pub parts: u32,
+    pub frame: &'a wgpu::BindGroup,
+    pub met: &'a wgpu::BindGroup,
 }
 
 /// The passes of `scattered_reflections`.
@@ -51,6 +64,8 @@ struct Scattered {
     nearest: wgpu::RenderPipeline,
     look: wgpu::RenderPipeline,
     gather: wgpu::RenderPipeline,
+    /// Traces what the screen didn't show, for each variant of the scene's shader met so far.
+    traced: Vec<(u32, wgpu::RenderPipeline)>,
     sized: Option<ScatteredSized>,
 }
 
@@ -60,6 +75,8 @@ struct ScatteredSized {
     nearest: Vec<wgpu::TextureView>,
     /// What each pixel's ray found, and the way it went.
     found: [wgpu::TextureView; 2],
+    /// The same with what was traced, and what gathers that.
+    traced: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     /// What makes each level but the first reads; then what the rays read, and what gathers them.
     groups: Vec<wgpu::BindGroup>,
 }
@@ -105,11 +122,18 @@ impl Scattered {
             look: pipeline(device, shader, &both, "fs_scattered", &[Some(found.into()), Some(found.into())]),
             gather: pipeline(device, shader, &both, "fs_gathered", &[Some(onto)]),
             layout,
+            traced: Vec::new(),
             sized: None,
         }
     }
 
-    fn targets(&self, device: &wgpu::Device, size: (u32, u32), hdr: wgpu::TextureFormat) -> ScatteredSized {
+    fn targets(
+        &self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        hdr: wgpu::TextureFormat,
+        traces: bool,
+    ) -> ScatteredSized {
         let image = |format, levels| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("scattered reflections"),
@@ -136,7 +160,7 @@ impl Scattered {
             .collect();
         let found = [(); 2].map(|_| image(hdr, 1).create_view(&Default::default()));
         let whole = pyramid.create_view(&Default::default());
-        let group = |a, b| {
+        let group = |a: &wgpu::TextureView, b: &wgpu::TextureView| {
             let view = |binding, v| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) };
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("scattered reflections"),
@@ -147,7 +171,12 @@ impl Scattered {
         // (The first ones have no use for a second, and are given the first twice.)
         let mut groups: Vec<_> = nearest[..nearest.len() - 1].iter().map(|l| group(l, l)).collect();
         groups.extend([group(&whole, &whole), group(&found[0], &found[1])]);
-        ScatteredSized { nearest, found, groups }
+        let traced = traces.then(|| {
+            let view = image(hdr, 1).create_view(&Default::default());
+            let gathers = group(&view, &found[1]);
+            (view, gathers)
+        });
+        ScatteredSized { nearest, found, traced, groups }
     }
 }
 
@@ -169,6 +198,16 @@ fn pipeline(
     fs: &str,
     targets: &[Option<Target>],
 ) -> wgpu::RenderPipeline {
+    pipeline_from(device, shader, groups, ("vs_main", fs), targets)
+}
+
+fn pipeline_from(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    groups: &[Option<&wgpu::BindGroupLayout>],
+    (vs, fs): (&str, &str),
+    targets: &[Option<Target>],
+) -> wgpu::RenderPipeline {
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(fs),
         bind_group_layouts: groups,
@@ -179,7 +218,7 @@ fn pipeline(
         layout: Some(&pl),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(vs),
             buffers: &[],
             compilation_options: Default::default(),
         },
@@ -288,6 +327,31 @@ impl Glance {
         }
     }
 
+    /// Makes ready to trace what the screen doesn't show. `scene` makes the scene's shader with the text it is given
+    /// after it, in the variant `parts`.
+    pub fn prepare_traces(
+        &mut self,
+        device: &wgpu::Device,
+        parts: u32,
+        (frame, met): (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout),
+        scene: impl FnOnce(&str) -> String,
+    ) {
+        let scattered =
+            self.scattered.get_or_insert_with(|| Scattered::new(device, &self.shader, &self.layout, change(self.hdr)));
+        if scattered.traced.iter().any(|(p, _)| *p == parts) {
+            return;
+        }
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("traced reflections"),
+            source: wgpu::ShaderSource::Wgsl(
+                scene(concat!(include_str!("shaders/hits.wgsl"), include_str!("shaders/glance_hits.wgsl"))).into(),
+            ),
+        });
+        let groups = [Some(frame), Some(&self.layout), Some(&scattered.layout), Some(met)];
+        let made = pipeline_from(device, &module, &groups, ("vs_met", "fs_met"), &[Some(self.hdr.into())]);
+        scattered.traced.push((parts, made));
+    }
+
     /// Makes the images for a scene of `size`, unless they are there.
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         if self.sized.as_ref().is_some_and(|s| s.size == size) {
@@ -363,6 +427,7 @@ impl Glance {
         enc: &mut wgpu::CommandEncoder,
         hdr: (&wgpu::Texture, &wgpu::TextureView),
         v: &GlanceView,
+        traces: Option<Traces>,
         timer: &GpuTimer,
         draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) {
@@ -371,8 +436,8 @@ impl Glance {
             let scattered = self
                 .scattered
                 .get_or_insert_with(|| Scattered::new(device, &self.shader, &self.layout, change(self.hdr)));
-            if scattered.sized.is_none() {
-                scattered.sized = Some(scattered.targets(device, s.size, self.hdr));
+            if scattered.sized.as_ref().is_none_or(|s| s.traced.is_some() != traces.is_some()) {
+                scattered.sized = Some(scattered.targets(device, s.size, self.hdr, traces.is_some()));
             }
         } else {
             self.scattered = None;
@@ -382,7 +447,7 @@ impl Glance {
             inv_view_proj: v.view_proj.inverse().to_cols_array_2d(),
             eye: v.eye.extend(if v.ortho { 1.0 } else { 0.0 }).into(),
             lens: [v.near, v.far, v.strength, v.p11 * s.size.1 as f32 * 0.5],
-            more: [(v.scattered.unwrap_or(0) % 64) as f32, 0.0, 0.0, 0.0],
+            more: [(v.scattered.unwrap_or(0) % 64) as f32, v.on_screen as u8 as f32, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let empty = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
@@ -429,11 +494,20 @@ impl Glance {
             return;
         };
         let [making @ .., look, gather] = &to.groups[..] else { return };
-        flat(&[&to.nearest[0]], empty, &way.nearest_first, &[&s.group]);
-        for (level, group) in to.nearest[1..].iter().zip(making) {
-            flat(&[level], empty, &way.nearest, &[&s.group, group]);
+        if v.on_screen {
+            flat(&[&to.nearest[0]], empty, &way.nearest_first, &[&s.group]);
+            for (level, group) in to.nearest[1..].iter().zip(making) {
+                flat(&[level], empty, &way.nearest, &[&s.group, group]);
+            }
         }
         flat(&to.found.each_ref(), empty, &way.look, &[&s.group, look]);
+        let mut gather = gather;
+        if let (Some(t), Some((view, gathers))) = (traces, &to.traced)
+            && let Some((_, pipeline)) = way.traced.iter().find(|(p, _)| *p == t.parts)
+        {
+            flat(&[view], empty, pipeline, &[t.frame, &s.group, gather, t.met]);
+            gather = gathers;
+        }
         flat(&[hdr.1], wgpu::LoadOp::Load, &way.gather, &[&s.group, gather]);
     }
 }

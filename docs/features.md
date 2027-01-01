@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 190 |
-| Partly | Some of it works; the note says what doesn't | 20 |
+| **New** | Just added | 201 |
+| Partly | Some of it works; the note says what doesn't | 12 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 19 |
+| Not yet | Not built | 16 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -26,11 +26,11 @@ model files with colours at their vertices, which show them now, as the format s
 | Light Probes | Yes | `LightProbes` |
 | Irradiance Volumes | Yes | `LightProbes {size, spacing}` is one |
 | DDGI (Dynamic Diffuse Global Illumination) | **New** | `live_light` keeps such a grid of probes about the camera, a quarter of their rays traced each frame, through blocks and not with ray tracing hardware |
-| Radiance Cache | Not yet |  |
-| Surfel GI | Not yet |  |
+| Radiance Cache | Partly | `ray_tracing.bounce` reads what the last frame gathered where the picture saw the place, and `live_light`'s probes elsewhere; no cache of its own over the world |
+| Surfel GI | Not yet | `ray_tracing.bounce` does its job from the picture's own points |
 | Voxel GI (VXGI) | **New** | `live_light` draws the scene into blocks and lights them; rays walk them one by one, no cones |
 | Screen-Space GI (SSGI) | **New** | `Environment.near_light {bounce}`: one bounce, from what the picture shows |
-| Lumen-style Hybrid GI | Partly | `live_light` for the room, `near_light` for what is close up, `screen_reflections`; no light on rough reflections from off the screen |
+| Lumen-style Hybrid GI | **New** | `ray_tracing {bounce, reflections}` with `live_light` for what the rays meet and `screen_reflections`; on a GPU without ray queries the last two and `near_light` |
 | Multi-Bounce Indirect Light | Yes | `light.bake`; `live_light` adds a bounce each time round |
 | Color Bleeding | Yes | `light.bake` |
 | Sky Light | Yes | The sky lights everything on its own |
@@ -45,7 +45,7 @@ model files with colours at their vertices, which show them now, as the format s
 | LTC Area Lights | **New** | How `rect` lights are shaded, with soft shadows |
 | IES Light Profiles | **New** | `Light.profile` |
 | Light Functions / Gobos / Cookies | **New** | `Light.cookie` |
-| Emissive Lighting | **New** | Emissive surfaces glow, bloom, and with `near_light` light what is beside them on the screen |
+| Emissive Lighting | **New** | Emissive surfaces glow, bloom, and light what is round them: with `ray_tracing.bounce` wherever they stand, with `near_light` on the screen |
 | Practical Lights | By hand | A lamp model with a `Light` in it, in lumens and kelvin |
 | Motivated Lighting | By hand | Place lights where the scene has a source |
 | Three-Point Lighting | By hand | Three `rect` lights, or `FigureLight` on a character |
@@ -54,10 +54,10 @@ model files with colours at their vertices, which show them now, as the format s
 | Light Portals | Not yet |  |
 | Clustered Forward / Deferred Lighting | **New** | Up to 1024 lamps, found by cells of space; the 24 that matter most may cast shadows |
 | Tiled Lighting | **New** | The same cells, of the world rather than of the picture |
-| Many-Light Sampling | Partly | `view.trace` asks a few of many lamps, by how much each would give; a running game lights by all that reach a thing |
-| ReSTIR | Not yet |  |
-| MegaLights-style Stochastic Lighting | Not yet |  |
-| Light Leaking Prevention | Partly | Probes inside walls are left out, and `live_light` reads none it cannot see; walls far thinner than `spacing` / 8 may still let a trace by |
+| Many-Light Sampling | **New** | `ray_tracing.lamps`: each pixel asks after one lamp a frame, the likelier the more light it gives there; `view.trace` asks a few |
+| ReSTIR | Not yet | `ray_tracing.lamps` weighs every lamp that reaches a place, which up to 1024 needs no reservoirs |
+| MegaLights-style Stochastic Lighting | **New** | `ray_tracing.lamps`: shadows of every lamp, soft for a `rect` |
+| Light Leaking Prevention | **New** | `ray_tracing.bounce` goes through no wall; probes inside walls are left out, and `live_light` reads none it cannot see (walls far thinner than `spacing` / 8 may still let it by) |
 | Physically Based Light Units (Lux, Lumens, Candela) | **New** | `Light.unit` |
 | Kelvin Color Temperature | **New** | `Light.kelvin` |
 | Time-of-Day Lighting | **New** | `TimeOfDay` |
@@ -100,8 +100,8 @@ model files with colours at their vertices, which show them now, as the format s
 | Reflection Captures | **New** | The same: `reflection.bake` looks around from the probe |
 | Box-Projected / Parallax-Corrected Cubemaps | **New** | Every `ReflectionProbe`, by its `size` |
 | Planar Reflections | Yes | `Reflection` |
-| Ray-Traced Reflections | Partly | In `view.trace` stills; a running game has `screen_reflections` and baked rooms |
-| Hybrid Reflections (SSR + RT Fallback) | Partly | Screen reflections fall back to the baked room, then the sky; no traced ones |
+| Ray-Traced Reflections | **New** | `ray_tracing.reflections`, and in `view.trace` stills |
+| Hybrid Reflections (SSR + RT Fallback) | **New** | `screen_reflections` and `ray_tracing.reflections` together: the screen, then a ray, then the baked room, then the sky |
 | Stochastic SSR | **New** | `Environment.scattered_reflections`, with `screen_reflections`; `temporal` takes the last grain out |
 | Glossy Reflections | **New** | Of the sky, `rect` lights, baked rooms and what is on the screen |
 | Fresnel | Yes |  |
@@ -116,17 +116,17 @@ model files with colours at their vertices, which show them now, as the format s
 | Ray Queries / Inline Ray Tracing | Yes |  |
 | BVH (Bounding Volume Hierarchy) | Yes | Built by the driver |
 | TLAS / BLAS | Yes |  |
-| RT Global Illumination (RTGI) | Partly | In `view.trace` stills; a running game has `live_light`, which goes through blocks |
-| RT Reflections | Partly | In `view.trace` stills; a running game has `screen_reflections` and baked rooms |
+| RT Global Illumination (RTGI) | **New** | `ray_tracing.bounce`, and in `view.trace` stills |
+| RT Reflections | **New** | `ray_tracing.reflections`. Figures, glass and cut-outs are met by no ray; the screen shows those it can |
 | RT Shadows | Yes |  |
 | RT Translucency | Partly | In `view.trace` stills: glass that bends and tints, frosted or clear |
 | RT Caustics | Partly | In `view.trace` stills, from things that glow and the sky; the sun and lamps go straight through glass |
 | Path Tracing | **New** | `view.trace`: a still worked out path by path, beside the game's own; not for a running game |
 | Denoising | Yes | A spatial filter over ray-traced shadow and occlusion |
-| SVGF / Temporal Denoiser | Partly | `view.trace` cleans its stills with SVGF's filter over neighbours; nothing is carried over between frames |
-| NRD-style Denoising | Not yet |  |
+| SVGF / Temporal Denoiser | **New** | For `bounce` and `lamps`: laid over the last frames, then blurred by how much each pixel strays. Reflections are cleaned over neighbours, and by `temporal` |
+| NRD-style Denoising | **New** | The same, with old light held to what the new rays allow; the engine's own, not NVIDIA's library |
 | Importance Sampling | Yes | In the sky's blurred reflections |
-| Blue Noise Sampling | Partly | Interleaved gradient noise, a close stand-in; `view.trace` uses Halton points shifted by the pixel |
+| Blue Noise Sampling | **New** | The rays of `bounce` and `lamps`; elsewhere interleaved gradient noise, a close stand-in |
 
 ## Materials & Surfaces
 

@@ -8,7 +8,8 @@ struct Glance {
     // The camera's place, and for a view without perspective a 1 (then xyz is the way it looks)
     eye: vec4f,
     lens: vec4f, // x near, y far, z strength, w pixels a metre spans one metre away (or anywhere, without perspective)
-    more: vec4f, // x the number of this frame, where frames are laid over each other
+    // x the number of this frame, where frames are laid over each other; y 1 if the screen is looked over at all
+    more: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> u: Glance;
@@ -273,6 +274,9 @@ fn fs_scattered(@builtin(position) at: vec4f) -> Found {
         if (dot(way, n) <= 0.01) {
             return none;
         }
+    }
+    if (u.more.y < 0.5) {
+        return Found(vec4f(0.0), vec4f(way, 1.0));
     }
     // From a little off the surface, or a floor looked along would meet itself.
     let from_p = place + n * (0.0015 * select(ahead(z0), 1.0, u.eye.w > 0.5));

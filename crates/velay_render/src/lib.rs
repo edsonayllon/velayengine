@@ -4,6 +4,8 @@
 //! ([`Renderer::capture`]), so what an agent sees is exactly what ships.
 
 mod assets;
+mod blue;
+mod cast;
 mod cull;
 mod decals;
 mod dof;
@@ -15,6 +17,7 @@ mod gas;
 mod glance;
 mod glass;
 mod gpu;
+mod hits;
 mod ibl;
 mod ktx2;
 mod land;
