@@ -294,7 +294,7 @@ impl Solid {
             let middle = round.iter().sum::<Vec3>() / round.len() as f32;
             let x = normal.any_orthonormal_vector();
             let y = normal.cross(x);
-            let turn = |p: &Vec3| (*p - middle).dot(y).atan2((*p - middle).dot(x));
+            let turn = |p: &Vec3| velay_core::exact::atan2((*p - middle).dot(y), (*p - middle).dot(x));
             round.sort_by(|a, b| turn(a).total_cmp(&turn(b)));
             out.faces.push(Face { ring: round, normal, broken: true });
         }

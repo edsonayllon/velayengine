@@ -370,7 +370,7 @@ impl Ragdoll {
                     *n += (b.lerp(*c, along) - *n) * pull;
                 }
             }
-            let had = energy(&now, &was, PULL * step * step);
+            let had = energy(&now, &was, weight * step * step);
             for _ in 0..ROUNDS / PARTS {
                 hold(&f, &mut now, size, skel);
             }
@@ -387,7 +387,7 @@ impl Ragdoll {
             // What holds a figure together hands movement on and makes none. A knee wedged between a wall
             // and a floor would otherwise be pulled straight and pushed back tick by tick, until what
             // lay still leaps up.
-            let (moves, height) = energy(&now, &was, PULL * step * step);
+            let (moves, height) = energy(&now, &was, weight * step * step);
             let left = (had.0 + had.1 - height).max(0.0);
             if moves > left {
                 let slower = (left / moves).sqrt();

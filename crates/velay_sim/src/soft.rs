@@ -278,7 +278,7 @@ fn body(
     });
     // As stiff as makes its own weight squash it by so much of its height, whatever its size and mass.
     let mass = s.mass.max(1e-3);
-    let sag = 0.004 * 50f32.powf(s.softness.clamp(0.0, 1.0));
+    let sag = 0.004 * velay_core::exact::powf(50.0, s.softness.clamp(0.0, 1.0));
     let volume = (size.x * size.y * size.z * 0.6).max(1e-9);
     let damping = s.damping.clamp(0.0, 1.0);
     let mut b = filled
@@ -490,8 +490,8 @@ fn blow(world: &World, c: &Cloth, soft: &mut rapier3d::prelude::SoftBody) {
         return;
     }
     let dt = world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt);
-    let (z, x) = air.heading_deg.to_radians().sin_cos();
-    let toward = Vec3::new(x, 0.0, z);
+    let heading = air.heading_deg.to_radians();
+    let toward = Vec3::new(velay_core::exact::cos(heading), 0.0, velay_core::exact::sin(heading));
     let n = soft.num_particles();
     let mass = (soft.mass() / n as f32).max(1e-6);
     let mut push = vec![Vec3::ZERO; n];

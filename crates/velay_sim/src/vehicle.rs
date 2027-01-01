@@ -185,7 +185,7 @@ fn drive(world: &World, v: &Vehicle, at: Vec3, facing: Quat, going: f32) -> Opti
     let own = |p: Vec3| facing.inverse() * (p - at);
     let look = (going.abs() * 0.7).clamp(4.0, 25.0);
     let to = own(ahead(look)?.0);
-    let away = to.x.atan2(-to.z);
+    let away = velay_core::exact::atan2(to.x, -to.z);
     // Slower where the way bends further on, and at the end of one that ends.
     let (_, now) = ahead(1.0)?;
     let (_, then) = ahead(look * 1.8)?;
