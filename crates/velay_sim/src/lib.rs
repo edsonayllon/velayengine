@@ -166,7 +166,7 @@ pub fn setup(world: &mut World) {
 ///    and `Liquid` round where things are now)
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
 ///    (then `sim.squash` springs each `Squash` and `sim.footsteps` counts strides,
-///    `sim.treads` keeps the track of each `Treads`)
+///    `sim.treads` keeps the track of each `Treads`, and `sim.trails` of each `Trail`)
 /// 9. `sim.cameras` — `FollowCamera`, then `sim.shake` — `CameraShake`
 /// 10. `audio` — start and position sounds (no-op headless); runs after the game's own systems
 pub fn add_systems(schedule: &mut Schedule) {
@@ -210,6 +210,8 @@ pub fn add_systems(schedule: &mut Schedule) {
         // starts this tick. Run earlier, it would hear the event a tick late, and never at all
         // where events are taken between ticks (a session stepped one tick at a time, as the
         // studio plays a game).
+        // (Where the game's own systems have left it.)
+        .add_last("sim.trails", feel::unless_held(particles::trails))
         .add_last("audio", audio::audio)
         .add_last("controls.restore", controls::restore_input);
 }

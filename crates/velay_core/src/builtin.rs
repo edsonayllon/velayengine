@@ -54,6 +54,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::Decal>();
     w.register::<crate::FogVolume>();
     crate::flow::register(w);
+    w.register::<crate::Trail>();
     w.register::<crate::DrawDistance>();
     w.register::<crate::Billboard>();
     w.register::<crate::Impostor>();
@@ -1900,7 +1901,13 @@ pub enum ParticleBlend {
 ///
 /// `shape` and `direction` are in the emitter's space (its rotation turns them, its scale sizes
 /// the shape); `gravity` and `wind` are in the world's. Particles are hidden behind meshes in
-/// front of them and fade where they meet a surface (`soft`). They cast no shadows.
+/// front of them and fade where they meet a surface (`soft`). They cast no shadows, but for `solid` ones.
+///
+/// A flame: `{"max": 60, "lifetime": 0.9, "shape": "disc", "radius": 0.15, "gravity": [0, 3, 0], "lit": false,
+/// "blend": "additive", "swirl": {"speed": 0.5, "size": 0.4}, "over_life": [{"at": 0, "size": 0.1, "color": [6, 3, 1,
+/// 0.6]}, {"at": 0.4, "size": 0.35, "color": [5, 1.2, 0.2, 0.5]}, {"at": 1, "size": 0.1, "color": [1, 0.1, 0, 0]}]}`.
+/// Sparks that bounce: `{"burst": true, "gravity": [0, -9.8, 0], "drag": 0.2, "floor": {"height": 0.02}, "stretch":
+/// 0.03, "speed": [2, 5], "size": [0.03, 0.02], "lit": false, "color": [8, 4, 1, 1], "color_end": [4, 0.6, 0.1, 1]}`.
 ///
 /// Dust driven outward along the ground by air coming down, in a 6 m circle:
 /// `{"max": 900, "lifetime": 2.8, "shape": "ring", "inner_radius": 1.5, "radius": 6, "velocity":
@@ -1941,7 +1948,7 @@ pub struct ParticleEmitter {
     pub drag: f32,
     /// World-space wind, metres per second: what particles drift at once drag has slowed them.
     pub wind: [f32; 3],
-    /// A particle's width in metres when born and when it dies.
+    /// A particle's width in metres when born and when it dies, give or take a third.
     pub size: [f32; 2],
     /// Colour (linear RGB) and opacity when born.
     pub color: [f32; 4],
@@ -1979,6 +1986,41 @@ pub struct ParticleEmitter {
     /// `drag` and `size[1]` are then not used; give `stretch` as the camera's shutter (about
     /// 1/60 s) for the drops' streaks.
     pub water: Option<Water>,
+    /// A picture on each particle, or a sheet of them that plays, instead of a soft puff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<crate::ParticlePicture>,
+    /// Size and colour at moments of a life, in order, at most 8: used instead of `size`, `color` and `color_end`
+    /// when there are any. (`fade` still fades both ends.)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub over_life: Vec<crate::LifeKey>,
+    /// Eddies in the air that carry the particles about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swirl: Option<crate::Swirl>,
+    /// Places that draw them in, push them off or send them round, at most 4.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<crate::Pull>,
+    /// A level floor they land on and bounce from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor: Option<crate::ParticleFloor>,
+    /// Each bursts into more on its way: a firework.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<crate::Split>,
+    /// The entity on whose surface they are born, anywhere on it and straight out of it give or take `spread_deg`,
+    /// instead of at `shape`: something burning, dissolving, shedding dust; a terrain, all over. (This emitter's own name
+    /// works too. A figure gives them off as it stands in its file, not as it is posed.) Then `velocity`, `direction`,
+    /// `lift` and `jets` aren't used, and `speed` is metres per second whatever the scale of either.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub surface_of: String,
+    /// The particles are copies of this entity's own mesh, lit and shadowed like anything else, which then isn't drawn
+    /// where the entity stands: chips, shells, coins, leaves. `size` scales the mesh as it stands (so `[1, 1]` leaves it
+    /// as large, give or take a third), colours come from its material, and at most 1024 are drawn. For looks only:
+    /// nothing can touch them.
+    #[serde(skip_serializing_if = "is_false")]
+    pub solid: bool,
+    /// The most a particle turns each second, either way, in degrees. 0 stands each upright: flames, signs. Not
+    /// given, cards turn slowly and solid ones tumble, each from a way of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spin_deg: Option<f32>,
 }
 
 /// How a [`ParticleEmitter`]'s water moves: real water's numbers, in metres and seconds.
@@ -2049,6 +2091,15 @@ impl Default for ParticleEmitter {
             jets: 0,
             fade: [0.1, 0.34],
             water: None,
+            picture: None,
+            over_life: Vec::new(),
+            swirl: None,
+            pulls: Vec::new(),
+            floor: None,
+            split: None,
+            surface_of: String::new(),
+            solid: false,
+            spin_deg: None,
         }
     }
 }

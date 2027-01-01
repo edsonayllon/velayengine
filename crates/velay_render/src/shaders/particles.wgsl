@@ -1,7 +1,7 @@
 // Soft particles (`ParticleEmitter`): camera-facing cards drawn over the lit, resolved frame.
 // Nothing is stored per particle: each one's place, size and opacity is worked out here from
 // its slot number and the emitter (whose age is the clock), so the same tick always draws the
-// same cloud.
+// same cloud. (A trail's ribbon is laid through the same light and depth, from points worked out before.)
 
 struct Emitter {
     model: mat4x4f,
@@ -26,6 +26,16 @@ struct Emitter {
     water: vec4f,      // nozzle bore (world units; 0: not water), surface height (world), splash share, world units per metre
     water2: vec4f,     // laminar (1) or turbulent (0), has a surface (1), the height the fog lies
                        // up to, the metres it thins over (0 = even fog)
+    // What follows is worked out twice, here and in flight.rs, for particles that are solid things.
+    sheet: vec4f,      // frames across and down, frames a second (0: once a life), starts at any frame
+    turns: vec4f,      // radians a second at most (below 0: as ever), has a picture, places to be born at, the first
+    swirl: vec4f,      // speed, 1 / size, change, how many pulls
+    landing: vec4f,    // the floor's height, bounce, grip, there is one
+    split: vec4f,      // the step it is at, into how many (1: no split), keep, size
+    split2: vec4f,     // slowest, fastest; flown in steps (1); how many keys
+    up: vec4f,         // the axis pulls whirl about
+    pulls: array<vec4f, 8>,  // place, strength; whirl, -, -, reach
+    keys: array<vec4f, 16>,  // when, size; colour
 }
 
 // ----- water (`ParticleEmitter::water`) -----
@@ -168,6 +178,10 @@ fn water_flight(slot: u32, life_no: u32, age: f32, w0: vec3f, wv: vec3f) -> Flig
 
 @group(0) @binding(0) var<uniform> e: Emitter;
 @group(0) @binding(1) var depth_tex: texture_depth_multisampled_2d;
+// Places particles are born at, on some thing's surface, each followed by its normal.
+@group(0) @binding(2) var<storage, read> births: array<vec4f>;
+@group(1) @binding(0) var picture: texture_2d<f32>;
+@group(1) @binding(1) var picture_sampler: sampler;
 
 struct Out {
     @builtin(position) clip: vec4f,
@@ -179,8 +193,10 @@ struct Out {
     // x: how much of the card's width is a lens's blur, 0 (in focus) towards 1. y: how much of
     // a blurred particle shows past the blurred things in front of it, 0..1.
     @location(4) blur: vec2f,
-    // 1 for a streak (drawn along its motion), 0 for a round card.
+    // 1 for a streak (drawn along its motion), 0 for a round card, 2 for a trail's ribbon.
     @location(5) streak: f32,
+    // Which frame of the sheet it shows, the next, and how far it is on to that.
+    @location(6) @interpolate(flat) frame: vec3f,
 }
 
 // How far in front of the camera the scene is at a pixel.
@@ -193,6 +209,12 @@ fn scene_depth(at: vec2i) -> f32 {
         return near + d * (e.proj.y - near);
     }
     return near * e.proj.y / (e.proj.y - d * (e.proj.y - near));
+}
+
+// How far in front of the camera a place is, from its clip position.
+fn ahead(clip: vec4f) -> f32 {
+    let near = abs(e.proj.x);
+    return select(clip.w, near + clip.z * (e.proj.y - near), e.proj.x < 0.0);
 }
 
 fn pcg(v: u32) -> u32 {
@@ -225,6 +247,86 @@ fn fog_between(a: f32, b: f32, len: f32, base: f32, falloff: f32) -> f32 {
     return len * (fog_rise(b, base, falloff) - fog_rise(a, base, falloff)) / (b - a);
 }
 
+// The air's speed in eddies about a metre wide, at `p` in them.
+fn eddy(q: vec3f) -> vec3f {
+    return vec3f(sin(q.y) + cos(q.z + 1.3), sin(q.z) + cos(q.x + 2.1), sin(q.x) + cos(q.y + 0.7));
+}
+fn eddies(p: vec3f, t: f32) -> vec3f {
+    let v = eddy(p.yzx * (3.14159265 * 1.83) - 1.3 * t);
+    // (The second is the first with its axes changed about, and back, so that air still nowhere piles up.)
+    return eddy(p * 3.14159265 + vec3f(t, 1.7 * t, 0.6 * t)) * 0.45 + v.zxy * 0.25;
+}
+
+struct Flown {
+    p: vec3f,
+    v: vec3f,   // with the air that carries it
+    parted: bool,
+}
+
+// Flies a particle from its birth to `age` in even steps of its life, so that every frame finds it on the same path
+// (`Flight::fly` in flight.rs).
+fn fly(slot: u32, life_no: u32, p0: vec3f, v0: vec3f, age: f32, whole: f32) -> Flown {
+    var o = Flown(p0, v0, false);
+    let h0 = whole / 32.0;
+    let k = e.gravity.w;
+    let born = e.cam_right.w - age;
+    var carried = vec3f(0.0);
+    for (var i = 0; i < 32; i++) {
+        let t = f32(i) * h0;
+        if (t >= age) {
+            break;
+        }
+        if (e.split.y > 1.0 && f32(i) == e.split.x) {
+            o.parted = true;
+            let y = rnd(slot, life_no, 26u) * 2.0 - 1.0;
+            let a = rnd(slot, life_no, 27u) * 6.2831853;
+            let r = sqrt(max(1.0 - y * y, 0.0));
+            let fast = mix(e.split2.x, e.split2.y, rnd(slot, life_no, 28u));
+            o.v = o.v * e.split.z + vec3f(cos(a) * r, y, sin(a) * r) * fast;
+        }
+        let h = min(age - t, h0);
+        var acc = e.gravity.xyz;
+        var air = e.wind.xyz;
+        if (e.swirl.x != 0.0) {
+            air += eddies(o.p * e.swirl.y, (born + t) * e.swirl.z) * e.swirl.x;
+        }
+        for (var j = 0; j < i32(e.swirl.w); j++) {
+            let place = e.pulls[j * 2];
+            let round = e.pulls[j * 2 + 1];
+            let to = place.xyz - o.p;
+            let far = length(to);
+            let left = select(1.0, max(1.0 - far / max(round.w, 1e-6), 0.0), round.w > 0.0);
+            acc += to / (far + 0.1) * place.w * left;
+            let side = cross(to, e.up.xyz);
+            air += side / (length(side) + 0.1) * round.x * left;
+        }
+        let was_p = o.p;
+        let was_v = o.v;
+        if (k > 1e-3) {
+            let vt = air + acc / k;
+            let ek = exp(-k * h);
+            o.p += (o.v - vt) * (1.0 - ek) / k + vt * h;
+            o.v = (o.v - vt) * ek + vt;
+        } else {
+            o.p += (o.v + air) * h + acc * (0.5 * h * h);
+            o.v += acc * h;
+            carried = air;
+        }
+        if (e.landing.w > 0.5 && o.p.y < e.landing.x) {
+            let part = clamp((was_p.y - e.landing.x) / max(was_p.y - o.p.y, 1e-6), 0.0, 1.0);
+            var hit = mix(was_v, o.v, part);
+            let up = -min(hit.y, 0.0) * e.landing.y;
+            hit *= 1.0 - e.landing.z;
+            hit.y = select(0.0, up, up > 0.25);
+            o.p = mix(was_p, o.p, part) + hit * h * (1.0 - part);
+            o.p.y = max(o.p.y, e.landing.x);
+            o.v = hit;
+        }
+    }
+    o.v += carried;
+    return o;
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> Out {
     var o: Out;
@@ -232,16 +334,18 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     let t = e.cam_right.w;
     let count = max(e.size.z, 1.0);
     // Which slots are in use is fixed per slot, so turning intensity up or down adds and removes
-    // whole particles and never moves the others.
-    if (f32(pcg(slot * 2654435761u + 17u)) / 4294967295.0 > e.proj.w) {
+    // whole particles and never moves the others. What splits together is one until then, and goes by the first of them.
+    let into = max(u32(e.split.y), 1u);
+    let lead = slot / into;
+    if (f32(pcg(lead * 2654435761u + 17u)) / 4294967295.0 > e.proj.w) {
         return o;
     }
-    let life_len = max(e.cam_up.w, 1e-3) * (1.0 - clamp(e.cam_pos.w, 0.0, 0.95) * rnd(slot, 0u, 9u));
+    let life_len = max(e.cam_up.w, 1e-3) * (1.0 - clamp(e.cam_pos.w, 0.0, 0.95) * rnd(lead, 0u, 9u));
     var age = t;
     var life_no = 0u;
     if (e.shape.w < 0.5) {
         // Slots are born one after another across a lifetime, then again every lifetime.
-        let phase = (f32(slot) + rnd(slot, 0u, 8u)) / count;
+        let phase = (f32(lead) + rnd(lead, 0u, 8u)) / max(floor(count / f32(into)), 1.0);
         let cycles = t / life_len + phase;
         life_no = u32(floor(cycles));
         age = fract(cycles) * life_len;
@@ -258,9 +362,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     // along the line, each slot always from the same one, so each nozzle's drops follow one
     // another along one path: a jet. Without, anywhere on the shape.
     let jets = e.extra.x;
-    var nozzle = rnd(slot, life_no, 1u);
+    var nozzle = rnd(lead, life_no, 1u);
     if (jets >= 1.0) {
-        nozzle = (f32(slot % u32(jets)) + 0.5) / jets;
+        nozzle = (f32(lead % u32(jets)) + 0.5) / jets;
     }
     let a = nozzle * 6.2831853;
     var p0 = vec3f(0.0);
@@ -269,28 +373,34 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
         p0 = vec3f(mix(-e.shape.z, e.shape.z, nozzle), 0.0, 0.0);
     } else if (e.shape.x > 0.5) {
         let inner = select(0.0, e.shape.y, e.shape.x > 1.5);
-        var r = sqrt(mix(inner * inner, e.shape.z * e.shape.z, rnd(slot, life_no, 2u)));
+        var r = sqrt(mix(inner * inner, e.shape.z * e.shape.z, rnd(lead, life_no, 2u)));
         if (jets >= 1.0) {
             r = e.shape.z;
         }
         p0 = vec3f(cos(a) * r, 0.0, sin(a) * r);
     }
-    let speed = mix(e.velocity.y, e.velocity.z, rnd(slot, life_no, 3u));
+    var way = e.direction.xyz;
+    if (e.turns.z > 0.0) {
+        let at = u32(e.turns.w) + 2u * min(u32(rnd(lead, life_no, 22u) * e.turns.z), u32(e.turns.z) - 1u);
+        p0 = births[at].xyz;
+        way = births[at + 1u].xyz;
+    }
+    let speed = mix(e.velocity.y, e.velocity.z, rnd(lead, life_no, 3u));
     var v0: vec3f;
     if (e.velocity.x > 0.5) {
         // Outward from the axis: from where it stands on a disc or ring, or any way from a point.
         // From nozzles, straight out, give or take `spread`.
-        var jitter = (rnd(slot, life_no, 4u) - 0.5) * 0.6;
+        var jitter = (rnd(lead, life_no, 4u) - 0.5) * 0.6;
         if (jets >= 1.0) {
-            jitter = (rnd(slot, life_no, 4u) * 2.0 - 1.0) * e.velocity.w;
+            jitter = (rnd(lead, life_no, 4u) * 2.0 - 1.0) * e.velocity.w;
         }
         let out_dir = vec3f(cos(a + jitter), 0.0, sin(a + jitter));
-        v0 = out_dir * speed + vec3f(0.0, mix(e.direction.x, e.direction.y, rnd(slot, life_no, 5u)), 0.0);
+        v0 = out_dir * speed + vec3f(0.0, mix(e.direction.x, e.direction.y, rnd(lead, life_no, 5u)), 0.0);
     } else {
-        let axis = normalize(e.direction.xyz + vec3f(0.0, 1e-6, 0.0));
-        let cos_t = mix(1.0, cos(e.velocity.w), rnd(slot, life_no, 4u));
+        let axis = normalize(way + vec3f(0.0, 1e-6, 0.0));
+        let cos_t = mix(1.0, cos(e.velocity.w), rnd(lead, life_no, 4u));
         let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-        let b = rnd(slot, life_no, 5u) * 6.2831853;
+        let b = rnd(lead, life_no, 5u) * 6.2831853;
         let side = normalize(cross(axis, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(axis.x) > 0.9)));
         let side2 = cross(axis, side);
         v0 = (axis * cos_t + (side * cos(b) + side2 * sin(b)) * sin_t) * speed;
@@ -302,7 +412,21 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     let k = e.gravity.w;
     var pos: vec3f;
     var vel: vec3f;
-    var own = mix(e.size.x, e.size.y, u) * (0.7 + 0.6 * rnd(slot, life_no, 6u));
+    var wide = mix(e.size.x, e.size.y, u);
+    var col = mix(e.color, e.color_end, u);
+    let keys = i32(e.split2.w);
+    if (keys > 0) {
+        var i = 0;
+        while (i < keys && u >= e.keys[i * 2].x) {
+            i++;
+        }
+        let a = max(i - 1, 0) * 2;
+        let b = min(i, keys - 1) * 2;
+        let f = clamp((u - e.keys[a].x) / max(e.keys[b].x - e.keys[a].x, 1e-5), 0.0, 1.0);
+        wide = mix(e.keys[a].y, e.keys[b].y, f);
+        col = mix(e.keys[a + 1], e.keys[b + 1], f);
+    }
+    var own = wide * (0.7 + 0.6 * rnd(slot, life_no, 6u));
     var trail_s = e.direction.w;
     if (e.water.x > 0.0) {
         // Water from a nozzle (see `water_flight`): a glassy column, then drops, then a splash.
@@ -314,6 +438,14 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
         vel = f.v;
         own = e.size.x * f.size;
         trail_s = f.trail;
+    } else if (e.split2.z > 0.5) {
+        let f = fly(slot, life_no, w0, wv, age, life_len);
+        if (!f.parted && slot % into != 0u) {
+            return o;
+        }
+        pos = f.p;
+        vel = f.v;
+        own *= select(1.0, e.split.w, f.parted);
     } else if (k > 1e-3) {
         // Drag slows it toward the wind, gravity pulls throughout.
         let vt = e.wind.xyz + e.gravity.xyz / k;
@@ -333,18 +465,27 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     if (trail_s > 0.0) {
         // A streak: the card runs back along the way the particle is going, over `trail_s`
         // seconds of its motion, as wide as the particle, its round end at the particle.
-        let trail = vel * trail_s;
+        var trail = vel * trail_s;
+        if (e.split2.z > 0.5 && length(trail) < size) {
+            // One that has come to rest is still as long as it is wide.
+            trail = select(e.cam_up.xyz, normalize(trail), length(trail) > 1e-5) * size;
+        }
         let to_eye = normalize(e.cam_pos.xyz - pos);
         var side = cross(trail, to_eye);
         side = select(e.cam_right.xyz, normalize(side), length(side) > 1e-6) * size * 0.5;
         world = pos - trail * (0.5 - 0.5 * corner.y) + side * corner.x;
     } else {
         // Each card is turned its own way and keeps turning slowly, so the cloud never shows a grid.
-        let turn = rnd(slot, life_no, 7u) * 6.2831853 + (rnd(slot, 0u, 10u) - 0.5) * age * 0.8;
+        // (Or as fast as `spin_deg` says, and upright if that is 0.)
+        let each = rnd(slot, 0u, 10u) - 0.5;
+        let first = rnd(slot, life_no, 7u) * 6.2831853;
+        var turn = first + each * age * 0.8;
+        if (e.turns.x >= 0.0) {
+            turn = select(first, 0.0, e.turns.x == 0.0) + each * 2.0 * age * e.turns.x;
+        }
         let rc = vec2f(corner.x * cos(turn) - corner.y * sin(turn), corner.x * sin(turn) + corner.y * cos(turn));
         world = pos + (e.cam_right.xyz * rc.x + e.cam_up.xyz * rc.y) * size * 0.5;
     }
-    var col = mix(e.color, e.color_end, u);
     // In over the first part of its life and out over the last (`fade`), whatever the colours say.
     let fade_in = select(1.0, smoothstep(0.0, e.extra.y, u), e.extra.y > 0.0);
     let fade_out = select(1.0, 1.0 - smoothstep(1.0 - e.extra.z, 1.0, u), e.extra.z > 0.0);
@@ -376,9 +517,42 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
         }
     }
     o.blur = vec2f(disc / max(size, 1e-6), shows);
-    o.info = vec3f(o.clip.w, rnd(slot, life_no, 11u), size);
+    o.info = vec3f(ahead(o.clip), rnd(slot, life_no, 11u), size);
     o.world = pos;
+    let frames = max(e.sheet.x * e.sheet.y, 1.0);
+    let first = select(0.0, floor(rnd(slot, life_no, 29u) * frames), e.sheet.w > 0.5);
+    if (e.sheet.z > 0.0) {
+        let at = first + age * e.sheet.z;
+        o.frame = vec3f(floor(at) % frames, (floor(at) + 1.0) % frames, fract(at));
+    } else if (e.sheet.w > 0.5) {
+        o.frame = vec3f(first, first, 0.0);
+    } else {
+        let at = u * (frames - 1.0);
+        o.frame = vec3f(floor(at), min(floor(at) + 1.0, frames - 1.0), fract(at));
+    }
     return o;
+}
+
+// A trail's ribbon, laid out before (`ribbon` in particles.rs).
+@vertex
+fn vs_ribbon(@location(0) place: vec4f, @location(1) color: vec4f) -> Out {
+    var o: Out;
+    o.clip = e.view_proj * vec4f(place.xyz, 1.0);
+    o.uv = vec2f(place.w, 0.0);
+    o.color = color;
+    o.info = vec3f(ahead(o.clip), 0.0, 0.0);
+    o.world = place.xyz;
+    o.blur = vec2f(0.0, 1.0);
+    o.streak = 2.0;
+    return o;
+}
+
+// One frame of the sheet at `at`, 0 to 1 across it from its top left, never reaching into the ones beside it.
+fn frame_of(n: f32, at: vec2f, lod: f32) -> vec4f {
+    let cells = max(e.sheet.xy, vec2f(1.0));
+    let inset = min(0.5 * exp2(lod) * cells / vec2f(textureDimensions(picture)), vec2f(0.5));
+    let cell = vec2f(n % cells.x, floor(n / cells.x));
+    return textureSampleLevel(picture, picture_sampler, (cell + clamp(at, inset, 1.0 - inset)) / cells, lod);
 }
 
 // The mean opacity of a puff over its card's disc, as a share of an even disc's.
@@ -399,7 +573,22 @@ fn noise(p: vec2f) -> f32 {
 fn fs_main(i: Out) -> @location(0) vec4f {
     var r2 = dot(i.uv, i.uv);
     var alpha: f32;
-    if (i.streak > 0.5) {
+    var rgb = i.color.rgb;
+    // (Asked for here, ahead of anything that might leave a pixel out.)
+    let cell = vec2f(textureDimensions(picture)) / max(e.sheet.xy, vec2f(1.0)) * 0.5;
+    let texels = max(length(dpdx(i.uv) * cell), length(dpdy(i.uv) * cell));
+    if (i.streak > 1.5) {
+        // A ribbon: its edges a little soft.
+        alpha = i.color.a * (1.0 - smoothstep(0.7, 1.0, abs(i.uv.x)));
+        r2 = i.uv.x * i.uv.x;
+    } else if (e.turns.y > 0.5) {
+        let lod = clamp(log2(max(texels, 1e-6)), 0.0, max(log2(max(min(cell.x, cell.y), 1.0)) - 1.0, 0.0));
+        let at = vec2f(0.5 + 0.5 * i.uv.x, 0.5 - 0.5 * i.uv.y);
+        let shown = mix(frame_of(i.frame.x, at, lod), frame_of(i.frame.y, at, lod), i.frame.z);
+        rgb *= shown.rgb;
+        let even = smoothstep(0.0, 0.08, 1.0 - sqrt(r2)) * PUFF_FILL;
+        alpha = i.color.a * mix(shown.a, even, i.blur.x);
+    } else if (i.streak > 0.5) {
         // A streak of water: round across, its head full and its tail running out, smooth (no
         // puff's broken edge), so streaks laid end to end make one clean line.
         let across = 1.0 - i.uv.x * i.uv.x;
@@ -440,7 +629,6 @@ fn fs_main(i: Out) -> @location(0) vec4f {
         discard;
     }
 
-    var rgb = i.color.rgb;
     if (e.size.w > 0.5) {
         // Lit as a little ball of dust: its card's bulge takes the sun on one side.
         let toward = normalize(e.cam_pos.xyz - i.world);
@@ -452,5 +640,6 @@ fn fs_main(i: Out) -> @location(0) vec4f {
         rgb = mix(e.fog.rgb, rgb, exp(-e.fog.w * fog_between(e.cam_pos.y, i.world.y, distance(e.cam_pos.xyz, i.world), e.water2.z, e.water2.w)));
     }
     // Premultiplied: additive particles add their light and cover nothing.
-    return vec4f(rgb * alpha, select(alpha, 0.0, e.sun_dir.w > 0.5));
+    // (No brighter than half a float holds, or the lens would spread it as black squares.)
+    return vec4f(min(rgb * alpha, vec3f(6e4)), select(alpha, 0.0, e.sun_dir.w > 0.5));
 }

@@ -239,34 +239,28 @@ fn lay_over(into: &mut MeshData, world: &World, u: &Under, half: Vec3, most: f32
         }
         return;
     }
-    if let Some(g) = world.view::<MeshGeometry>().get(u.entity) {
+    if let Some(mesh) = triangles_of(world, u.entity, res) {
+        clip(into, &mesh, u.place, half, most);
+    }
+}
+
+/// The triangles entity `e`, no ground or road, is drawn with: a figure's as it stands in its file.
+pub(crate) fn triangles_of(world: &World, e: EntityId, res: &Resources) -> Option<Arc<MeshData>> {
+    if let Some(g) = world.view::<MeshGeometry>().get(e) {
         let (positions, normals) = (g.positions.clone(), g.normals.clone());
-        clip(
-            into,
-            &MeshData { positions, normals, indices: g.indices.clone(), ..Default::default() },
-            u.place,
-            half,
-            most,
-        );
-        return;
+        return Some(Arc::new(MeshData { positions, normals, indices: g.indices.clone(), ..Default::default() }));
     }
-    if let Some(m) = crate::land::raised_triangles(world, u.entity, res) {
-        clip(into, &m, u.place, half, most);
-        return;
+    if let Some(m) = crate::land::raised_triangles(world, e, res) {
+        return Some(m);
     }
-    let mesh = match world.view::<MeshRenderer>().get(u.entity).map(|r| r.mesh.clone()) {
-        Some(MeshSource::Primitive(p)) => Arc::new(MeshData::from_primitive(&p)),
+    match world.view::<MeshRenderer>().get(e)?.mesh.clone() {
+        MeshSource::Primitive(p) => Some(Arc::new(MeshData::from_primitive(&p))),
         // (One that can't be read isn't drawn either, and that is told of there.)
-        Some(MeshSource::Asset { asset }) => {
+        MeshSource::Asset { asset } => {
             let own = res.registered(&asset).cloned();
-            match own.or_else(|| velay_assets::load_mesh(&res.resolve(&asset)).ok()) {
-                Some(m) => m,
-                None => return,
-            }
+            own.or_else(|| velay_assets::load_mesh(&res.resolve(&asset)).ok())
         }
-        None => return,
-    };
-    clip(into, &mesh, u.place, half, most);
+    }
 }
 
 /// Adds the triangles of `mesh`, brought into the box's space by `place`, that face its +Y to within
