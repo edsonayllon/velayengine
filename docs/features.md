@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 88 |
-| Partly | Some of it works; the note says what doesn't | 30 |
+| **New** | Just added | 97 |
+| Partly | Some of it works; the note says what doesn't | 29 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 110 |
+| Not yet | Not built | 102 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -394,17 +394,17 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Technique | Support | How |
 |---|---|---|
 | Spatial Audio | Yes | `AudioSource {spatial}` |
-| HRTF | Not yet |  |
-| Occlusion / Obstruction | Not yet |  |
-| Reverb Zones | Not yet |  |
-| Convolution Reverb | Not yet |  |
+| HRTF | Partly | `AudioListener {headphones}`: a head modelled as a sphere (delay and shadow at each ear), not a measured set of ears |
+| Occlusion / Obstruction | **New** | `AudioSource {occlusion}`: colliders in the way muffle it; the room still hears it |
+| Reverb Zones | **New** | `AudioSpace` |
+| Convolution Reverb | **New** | `AudioSpace {impulse}` |
 | Ambisonics | Not yet |  |
-| Procedural Audio | Not yet |  |
-| Adaptive Music | Not yet |  |
-| Dynamic Mixing | Partly | Each source's volume can be changed as it plays |
-| Footstep Surface Detection | Not yet |  |
-| Doppler Effect | Not yet |  |
-| Ambient Soundscapes | Partly | Looping spatial sources |
+| Procedural Audio | **New** | `AudioSource {synth}`: tones, slides, notes, filtered noise, seamless loops |
+| Adaptive Music | **New** | `MusicScore`: layers in step, brought in and out by `intensity` |
+| Dynamic Mixing | **New** | `AudioMix`: buses that duck for one another; a looping source follows its volume and pitch |
+| Footstep Surface Detection | **New** | `Footsteps` and `Underfoot`; a made step for each ground without a recording |
+| Doppler Effect | **New** | `AudioSource {doppler}` |
+| Ambient Soundscapes | **New** | `Ambience` scatters sounds around the listener |
 
 ## World Building
 

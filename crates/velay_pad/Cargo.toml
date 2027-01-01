@@ -1,0 +1,18 @@
+[package]
+name = "velay_pad"
+description = "Gamepads for Velay's windows and exported players: pads folded into a tick's Input, and rumble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velay_core.workspace = true
+gilrs = "0.11"
+log.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Gamepad", "GamepadButton", "GamepadMappingType", "Navigator", "Window"] }
+
+[dev-dependencies]
+velay_sim.workspace = true

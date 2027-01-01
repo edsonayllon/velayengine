@@ -11,7 +11,7 @@ pub mod look;
 mod menu;
 pub mod on_target;
 #[cfg(not(target_os = "android"))]
-pub mod pad;
+pub use velay_pad as pad;
 pub mod replay;
 pub mod studio;
 mod window;

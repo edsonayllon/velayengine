@@ -23,6 +23,29 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_arch = "wasm32")))]
+use no_pads::{self as pads, PadState};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+use velay_pad::{self as pads, PadState};
+
+/// Android's window has no gamepads yet.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_arch = "wasm32")))]
+mod no_pads {
+    #[derive(PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub enum PadState {
+        None,
+        Idle,
+        Busy,
+    }
+    pub fn apply(_: &mut velay_core::Input) {}
+    pub fn state() -> PadState {
+        PadState::None
+    }
+    pub fn ignore() {}
+    pub fn rumble(_: f32, _: f32) {}
+}
+
 /// Where the project comes from.
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -68,6 +91,10 @@ struct App {
     rest_hz: Option<f32>,
     clock: Instant,
     last_drawn: Option<Instant>,
+    /// Whether the window is in front, as its last focus event said; none before the first. A
+    /// Wayland desktop without a keyboard never sends one.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    focused: Option<bool>,
 }
 
 impl App {
@@ -90,6 +117,7 @@ impl App {
             rest_hz: None,
             clock: Instant::now(),
             last_drawn: None,
+            focused: None,
         }
     }
 
@@ -146,8 +174,22 @@ impl App {
         Ok(w)
     }
 
+    /// Whether a pad plays this game: pads are heard whichever window is in front, and only the
+    /// game in front plays by them.
+    fn in_front(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            super::web::in_front()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.focused.unwrap_or(true)
+        }
+    }
+
     fn frame(&mut self) {
         let Some(window) = self.window.clone() else { return };
+        let in_front = self.in_front();
         let mut running = self.running.borrow_mut();
         let Some(r) = running.as_mut() else { return };
         let size = window.inner_size();
@@ -173,9 +215,21 @@ impl App {
         let shows = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
         self.input.set_max_fps(shows.map_or(0.0, |mhz| mhz as f32 / 1000.0));
         let input = &mut self.input;
-        r.session.advance_with(|| input.next_tick());
+        if !in_front {
+            pads::ignore();
+        } else if pads::state() == PadState::Busy {
+            // Playing on a pad keeps the game at its full rate, as keys do.
+            self.rest.input(self.clock.elapsed().as_secs_f64());
+        }
+        r.session.advance_with(|| {
+            let mut tick = input.next_tick();
+            if in_front {
+                pads::apply(&mut tick);
+            }
+            tick
+        });
         // What the game asked of its host on the ticks just run. This shell answers
-        // `fullscreen`; opening a page and buzzing a pad are each platform's own to add.
+        // `fullscreen` and buzzes the pad; opening a page is each platform's own to add.
         let tick = r.session.world.resource::<velay_core::Time>().map_or(0, |t| t.tick);
         if tick < self.host_tick {
             // The game was restarted: its ticks count from the start again.
@@ -183,11 +237,14 @@ impl App {
         }
         if let Some(events) = r.session.world.resource::<velay_sim::Events>() {
             for e in events.since(self.host_tick + 1) {
-                if let Some(velay_core::HostRequest::Fullscreen(on)) =
-                    velay_core::HostRequest::from_event(&e.kind, &e.data)
-                    && window.fullscreen().is_some() != on
-                {
-                    window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+                match velay_core::HostRequest::from_event(&e.kind, &e.data) {
+                    Some(velay_core::HostRequest::Fullscreen(on)) if window.fullscreen().is_some() != on => {
+                        window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+                    }
+                    Some(velay_core::HostRequest::Rumble { strength, seconds, .. }) if in_front => {
+                        pads::rumble(strength, seconds);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -321,6 +378,11 @@ impl ApplicationHandler for App {
             self.rest.input(self.clock.elapsed().as_secs_f64());
             self.rest_hz = None;
         }
+        if let WindowEvent::Focused(on) = event {
+            self.focused = Some(on);
+            // What was pressed for another window isn't this game's.
+            pads::ignore();
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.frame(),
@@ -436,6 +498,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 // Keys released while unfocused never arrive; drop them so nothing sticks.
                 self.input.release_keys();
+                pads::rumble(0.0, 0.0);
             }
             _ => {}
         }
@@ -447,7 +510,15 @@ impl ApplicationHandler for App {
         // otherwise each frame is drawn as the screen takes it.
         if let (Some(hz), Some(last)) = (self.rest_hz, self.last_drawn) {
             let next = last + std::time::Duration::from_secs_f32(1.0 / hz);
-            if Instant::now() < next {
+            let now = Instant::now();
+            // No event says a pad's button went down, so with one connected the wait looks.
+            let pad = if self.in_front() { pads::state() } else { PadState::None };
+            if pad == PadState::Busy {
+                self.rest.input(self.clock.elapsed().as_secs_f64());
+                self.rest_hz = None;
+            } else if now < next {
+                let look = now + std::time::Duration::from_millis(16);
+                let next = if pad == PadState::Idle { next.min(look) } else { next };
                 el.set_control_flow(ControlFlow::WaitUntil(next));
                 return;
             }

@@ -104,8 +104,7 @@ impl Sea {
         // Two real fields go through each transform, one in each part of the number.
         let mut fields = [vec![C::ZERO; N * N], vec![C::ZERO; N * N], vec![C::ZERO; N * N]];
         let i_times = |c: C| C::new(-c.y, c.x);
-        for i in 0..N * N {
-            let k = self.k[i];
+        for (i, &k) in self.k.iter().enumerate() {
             let far = k.length();
             if far == 0.0 {
                 continue;

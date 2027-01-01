@@ -85,6 +85,12 @@ Enter confirm, R restart, Esc quit on desktop), touch (left half is a virtual st
 jumps), Quest Touch controllers (left stick moves, A jumps, trigger interacts, grip runs, B
 confirms).
 
+Gamepads work in desktop, Steam and web exports as they do in `velay play`: the left stick and
+D-pad move, A jumps and confirms, X interacts, the left stick's click runs, and every button and
+stick is there by name (`pad_b`, `pad_right_x`). A game's `rumble` events buzz the pad, except on
+macOS and in a browser. The window has to be in front. Android, iOS and visionOS exports don't
+read pads yet.
+
 Those are the defaults: a game with a `Controls` component lets its players choose their own
 ([controls.md](controls.md)).
 
