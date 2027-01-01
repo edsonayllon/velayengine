@@ -303,6 +303,10 @@ impl Lies {
             Vec3::from_slice(&r.material.tint) * if own { Vec3::from_slice(&r.material.base_color) } else { Vec3::ONE }
         });
         let place = velay_core::place_of(world, t);
+        // (Scaled away to nothing there is no way back into its own space.)
+        if !place.inverse().is_finite() {
+            return None;
+        }
         let fine = world.get::<Terrain>(t)?.spacing * place.x_axis.truncate().length();
         let colors = colors.get(&ground.covers, root);
         Some(Lies { ground, place, fine: if fine > 0.05 { fine } else { 0.05 }, colors, tint })

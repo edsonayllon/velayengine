@@ -60,8 +60,9 @@ pub struct Scatter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<[f32; 2]>,
     /// Only where these covers of the terrain lie, by their places in its `paint` from 0 (with none given: 0
-    /// grass, 1 drier patches of it, 2 the earth of steep slopes, 3 the rock of steeper ones), and as thickly as the cover does. Flowers in the meadow, ferns on the wood's floor,
-    /// pebbles on the shore: paint the land, or change how it is painted, and what grows there follows.
+    /// grass, 1 drier patches of it, 2 the earth of steep slopes, 3 the rock of steeper ones), and as thickly as
+    /// the cover does. Flowers in the meadow, ferns on the wood's floor, pebbles on the shore: paint the land, or
+    /// change how it is painted, and what grows there follows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub on_paint: Vec<u32>,
     /// By how far it is to the nearest thing that another `Scatter` sets out: mushrooms under the trees,
@@ -237,8 +238,11 @@ impl About {
         let (x, y) = ((p.x / self.size).floor() as i32, (p.y / self.size).floor() as i32);
         far > 0.0
             && (-1..=1).any(|i| {
-                (-1..=1)
-                    .any(|j| self.squares.get(&(x + i, y + j)).is_some_and(|s| s.iter().any(|q| q.distance(p) <= far)))
+                (-1..=1).any(|j| {
+                    self.squares
+                        .get(&(x.saturating_add(i), y.saturating_add(j)))
+                        .is_some_and(|s| s.iter().any(|q| q.distance(p) <= far))
+                })
             })
     }
 }
