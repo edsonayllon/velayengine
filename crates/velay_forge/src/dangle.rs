@@ -63,6 +63,22 @@ fn end_of(skel: &Skeleton, i: usize) -> Vec3 {
 }
 
 impl BoneSprings {
+    /// The chain each bone swings in, if it is in one.
+    pub(crate) fn chain_of(&self, skel: &Skeleton) -> Vec<Option<usize>> {
+        let mut out = vec![None; skel.bones.len()];
+        for (c, chain) in self.chains.iter().enumerate() {
+            if let Some(i) = find(skel, &chain.from) {
+                out[i] = Some(c);
+            }
+        }
+        for i in 0..out.len() {
+            if out[i].is_none() {
+                out[i] = skel.bones[i].parent.and_then(|p| out[p as usize]);
+            }
+        }
+        out
+    }
+
     /// Swings the chains of `pose`. `own` places the figure in the world, and `push` keeps a ball
     /// out of what is solid.
     pub(crate) fn swing(
@@ -74,18 +90,10 @@ impl BoneSprings {
         dt: f32,
     ) {
         self.error = None;
-        let mut chain_of = vec![None; skel.bones.len()];
-        for (c, chain) in self.chains.iter().enumerate() {
-            match find(skel, &chain.from) {
-                Some(i) => chain_of[i] = Some(c),
-                None => self.error = Some(format!("this rig has no bone {:?} to swing", chain.from)),
-            }
+        if let Some(chain) = self.chains.iter().find(|c| find(skel, &c.from).is_none()) {
+            self.error = Some(format!("this rig has no bone {:?} to swing", chain.from));
         }
-        for i in 0..skel.bones.len() {
-            if chain_of[i].is_none() {
-                chain_of[i] = skel.bones[i].parent.and_then(|p| chain_of[p as usize]);
-            }
-        }
+        let chain_of = self.chain_of(skel);
         let bones: Vec<_> = (0..skel.bones.len()).filter_map(|i| Some((i, chain_of[i]?))).collect();
         let fresh = self.tips.len() != bones.len();
         self.tips.resize(bones.len(), [0.0; 6]);

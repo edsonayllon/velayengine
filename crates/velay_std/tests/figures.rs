@@ -435,3 +435,87 @@ fn a_figure_with_a_graph_still_turns_to_where_it_goes() {
     let ahead = w.get::<Transform>(hero).unwrap().rotation * Vec3::NEG_Z;
     assert!(ahead.x > 0.95, "{ahead}");
 }
+
+#[test]
+fn a_matched_figure_walks_as_it_goes() {
+    let (mut w, mut s) = new_world();
+    block(&mut w, "road", [0.0, -0.5, 0.0], [50.0, 0.5, 50.0]);
+    let hero = spawn(
+        &mut w,
+        "hero",
+        json!({"Transform": {"translation": [0, 0.01, 0]}, "Animator": {}, "MotionMatch": {}, "Velocity": {"linear": [0, 0, 0]}}),
+    );
+    let clip = |w: &World| w.get::<Animator>(hero).unwrap().clip;
+    s.run_ticks(&mut w, 60);
+    assert_eq!(clip(&w), "idle");
+    let mut before: Option<Vec<Vec3>> = None;
+    let bones = ["foot_l", "foot_r", "hand_l", "head"];
+    for (speed, want) in [(1.25, "walk"), (3.2, "run"), (0.0, "idle")] {
+        for _ in 0..120 {
+            let mut t = w.get::<Transform>(hero).unwrap();
+            t.translation.z -= speed / 60.0;
+            w.insert(hero, t);
+            s.run_ticks(&mut w, 1);
+            // Passing from clip to clip, nothing on it leaps.
+            let now: Vec<Vec3> = bones.iter().map(|b| at(&w, hero, b)).collect();
+            if let Some(b) = &before {
+                let most = b.iter().zip(&now).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
+                assert!(most < 0.22, "{most} m in a tick at {speed}");
+            }
+            before = Some(now);
+        }
+        assert_eq!(clip(&w), want);
+    }
+    // One that turns is told so.
+    w.set_json(hero, "Spin", json!({"axis": [0, 1, 0], "degrees_per_second": 90})).unwrap();
+    s.run_ticks(&mut w, 60);
+    let m = w.get::<velay_forge::MotionMatch>(hero).unwrap();
+    assert!((m.turning - 90.0).abs() < 5.0 && m.error.is_none(), "{m:?}");
+    w.set_json(hero, "MotionMatch", json!({"clips": ["fly"]})).unwrap();
+    s.run_ticks(&mut w, 1);
+    assert!(w.get::<velay_forge::MotionMatch>(hero).unwrap().error.unwrap().contains("fly"));
+}
+
+#[test]
+fn bones_are_worked_by_hand() {
+    let (mut w, mut s) = new_world();
+    let pose = |w: &World, e, a: &str, b: &str| (at(w, e, b) - at(w, e, a)).normalize();
+    let plain = spawn(&mut w, "plain", json!({"Transform": {}, "Animator": {"clip": "idle", "playing": false}}));
+    spawn(&mut w, "lamp", json!({"Transform": {"translation": [5, 1.4, 0]}}));
+    let hero = spawn(
+        &mut w,
+        "hero",
+        json!({"Transform": {}, "Animator": {"clip": "idle", "playing": false}, "BoneControls": {"controls": [
+            {"bone": "upper_arm_r", "aim": {"target": "lamp", "along": true, "max_deg": 180}},
+            {"bone": "upper_arm_l", "turn_deg": [90, 0, 0], "weight": 0.5},
+            {"bone": "head", "move": [0, 0.2, 0]},
+        ]}}),
+    );
+    s.run_ticks(&mut w, 120);
+    let b = w.get::<velay_forge::BoneControls>(hero).unwrap();
+    assert_eq!(b.error, None);
+    // The right arm points at the lamp on its right; the left has gone half of a quarter turn forward.
+    let arm = pose(&w, hero, "upper_arm_r", "lower_arm_r");
+    let to = (Vec3::new(5.0, 1.4, 0.0) - at(&w, hero, "upper_arm_r")).normalize();
+    assert!(arm.dot(to) > 0.97, "{arm} {to}");
+    let (was, is) = (pose(&w, plain, "upper_arm_l", "lower_arm_l"), pose(&w, hero, "upper_arm_l", "lower_arm_l"));
+    let up = |v: Vec3| (-v.z).atan2(-v.y).to_degrees();
+    assert!((up(is) - up(was) - 45.0).abs() < 4.0, "{} {}", up(was), up(is));
+    assert!((at(&w, hero, "head").y - at(&w, plain, "head").y - 0.2).abs() < 0.01);
+    // A bone that follows another takes its turn over; one there isn't says so.
+    let turning = json!({"op": "patch", "entity": "hero", "component": "BoneControls",
+        "value": {"controls": [{"bone": "head", "turn_deg": [0, 40, 0]}]}});
+    let turning: velay_core::Op = serde_json::from_value(turning).unwrap();
+    // (Told again every tick, it gets there all the same.)
+    for _ in 0..90 {
+        velay_core::ops::apply_batch(&mut w, std::slice::from_ref(&turning)).unwrap();
+        s.run_ticks(&mut w, 1);
+    }
+    assert!(w.get::<velay_forge::BoneControls>(hero).unwrap().now[0].shown > 0.99);
+    let follow = json!({"controls": [{"bone": "upper_arm_l", "turn_deg": [60, 0, 0], "ease_time": 0},
+        {"bone": "upper_arm_r", "follow": "upper_arm_l", "ease_time": 0}, {"bone": "tail"}]});
+    w.set_json(hero, "BoneControls", follow).unwrap();
+    s.run_ticks(&mut w, 2);
+    assert!(up(pose(&w, hero, "upper_arm_r", "lower_arm_r")) > 45.0);
+    assert!(w.get::<velay_forge::BoneControls>(hero).unwrap().error.unwrap().contains("tail"));
+}

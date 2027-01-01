@@ -17,10 +17,12 @@
 //! [`MorphWeights`] for the renderer, the way it writes [`Pose`] for skinning.
 
 use crate::clip::{Clip, LocalPose};
+use crate::controls::{self, BoneControls};
 use crate::dangle::{BoneSprings, Ragdoll};
 use crate::glb::read_glb;
 use crate::layered::{self, AnimationLayers, BlendSpace, PoseCarry, RootMotion};
 use crate::limbs::{FootPlant, Reach, Touch};
+use crate::matching::{self, MotionMatch, MovesKept};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -376,6 +378,8 @@ pub struct AnimationLibrary {
     /// Rigs with another file's clips made to fit them, by both paths (the standard rig's is
     /// empty), with the two they were made from.
     fitted: BTreeMap<(String, String), Fitted>,
+    /// Clips laid out for [`MotionMatch`] to look through.
+    moves: MovesKept,
 }
 
 /// A rig with another's clips, and the two it was made from.
@@ -461,6 +465,8 @@ fn register_moves(world: &mut World) {
     world.register::<RootMotion>();
     world.register::<FootPlant>();
     world.register::<Reach>();
+    world.register::<MotionMatch>();
+    world.register::<BoneControls>();
     world.register::<BoneSprings>();
     world.register::<Ragdoll>();
 }
@@ -547,10 +553,16 @@ pub fn animate(world: &mut World) {
     // Where the figures that touch the world stand in it.
     let (plants, reaches) = (world.view::<FootPlant>(), world.view::<Reach>());
     let (springs, dolls) = (world.view::<BoneSprings>(), world.view::<Ragdoll>());
-    let figures = plants.entities().iter().chain(reaches.entities()).chain(springs.entities()).chain(dolls.entities());
+    let (matches, handled) = (world.view::<MotionMatch>(), world.view::<BoneControls>());
+    let figures = (plants.entities().iter().chain(reaches.entities()).chain(springs.entities()))
+        .chain(dolls.entities())
+        .chain(matches.entities())
+        .chain(handled.entities());
     let globals: BTreeMap<EntityId, Mat4> = figures.map(|e| (*e, velay_core::global_transform(world, *e))).collect();
-    drop((plants, reaches, springs, dolls));
+    drop((plants, reaches, springs, dolls, matches, handled));
     let goals = reach_goals(world);
+    lib.moves.sweep();
+    let aims = controls::aims(world);
     let mut used_up = Vec::new();
     {
         let mut anims = world.view_mut::<Animator>();
@@ -565,6 +577,8 @@ pub fn animate(world: &mut World) {
         let mut roots = world.view_mut::<RootMotion>();
         let mut plants = world.view_mut::<FootPlant>();
         let mut reaches = world.view_mut::<Reach>();
+        let mut matches = world.view_mut::<MotionMatch>();
+        let mut handled = world.view_mut::<BoneControls>();
         let mut springs = world.view_mut::<BoneSprings>();
         let mut dolls = world.view_mut::<Ragdoll>();
         for (e, a) in anims.iter_mut() {
@@ -579,6 +593,21 @@ pub fn animate(world: &mut World) {
                     continue;
                 }
             };
+            // What it plays may be chosen for it.
+            let moves = matches.get_mut(e).filter(|m| m.enabled).and_then(|m| match lib.moves.of(&rig, &m.clips) {
+                Ok(moves) => {
+                    m.error = None;
+                    let own = globals.get(&e).map_or(Quat::IDENTITY, |g| g.to_scale_rotation_translation().1);
+                    if m.choose(&moves, &rig, a, own, dt) && poses.contains(e) {
+                        carries.insert(e, matching::carried(m));
+                    }
+                    Some(moves)
+                }
+                Err(err) => {
+                    m.error = Some(err);
+                    None
+                }
+            });
             swap_gaits(&rig, a);
             let w = a.mix_weight.clamp(0.0, 1.0);
             let rate = |name: &str| gaits(&rig, name, a.mix.as_deref()).map_or(1.0, |(x, y)| mixed_rate(x, y, w));
@@ -592,9 +621,10 @@ pub fn animate(world: &mut World) {
                     a.blend_clip_time += dt * a.speed * r;
                 }
             }
-            let (mix, looping) = (a.mix.clone(), a.looping);
+            let (mix, asked) = (a.mix.clone(), a.looping);
+            let looping = |name: &str| moves.as_ref().and_then(|m| m.loops(name)).or(asked);
             let sample = |rig: &RigData, name: &str, t: f32| -> Result<(LocalPose, bool), String> {
-                let (pose, done) = sample(rig, name, t, looping)?;
+                let (pose, done) = sample(rig, name, t, looping(name))?;
                 Ok(match gaits(rig, name, mix.as_deref()) {
                     // The same point of the stride in both.
                     Some((x, y)) if w > 0.0 => {
@@ -605,6 +635,8 @@ pub fn animate(world: &mut World) {
             };
             let (mut pose, done) = match sample(&rig, &a.clip, a.time) {
                 Ok(x) => x,
+                // (A turret with no clips at all is still worked by hand.)
+                Err(_) if rig.clips.is_empty() && handled.contains(e) => (LocalPose::rest(&rig.skeleton), false),
                 Err(err) => {
                     a.error = Some(err);
                     continue;
@@ -612,11 +644,18 @@ pub fn animate(world: &mut World) {
             };
             a.finished = done;
             a.error = None;
+            let root_at = layered::root_bone(&rig.skeleton);
+            if let Some(m) = &moves {
+                m.stand_still(&a.clip, a.time, &mut pose, root_at);
+            }
             // How far the clips themselves travelled this tick, in the shares they show in.
             let root = roots.get_mut(e).filter(|r| r.enabled);
             let went = |name: &str, from: f32, to: f32| match (&root, rig.clip(name)) {
+                (Some(_), Some(_)) if moves.as_ref().is_some_and(|m| m.travel(name, from, to).is_some()) => {
+                    moves.as_ref().and_then(|m| m.travel(name, from, to)).unwrap_or_default()
+                }
                 (Some(_), Some(c)) => {
-                    let own = layered::travel(c, &rig.skeleton, from, to, c.loops(looping));
+                    let own = layered::travel(c, &rig.skeleton, from, to, c.loops(looping(name)));
                     match gaits(&rig, name, mix.as_deref()) {
                         // Part of a stride of each, for a part of both strides.
                         Some((x, y)) if w > 0.0 => {
@@ -651,7 +690,10 @@ pub fn animate(world: &mut World) {
             }
             if let Some(next) = a.blend_to.clone() {
                 match sample(&rig, &next, a.blend_clip_time) {
-                    Ok((to, _)) => {
+                    Ok((mut to, _)) => {
+                        if let Some(m) = &moves {
+                            m.stand_still(&next, a.blend_clip_time, &mut to, root_at);
+                        }
                         let w = (a.blend_elapsed / a.blend_time.max(1e-3)).clamp(0.0, 1.0);
                         let share = w * w * (3.0 - 2.0 * w);
                         travelled = travelled.lerp(went(&next, before.1, a.blend_clip_time), share);
@@ -692,6 +734,9 @@ pub fn animate(world: &mut World) {
             if let Some(l) = layers.get_mut(e) {
                 l.play(&rig, &mut pose, if a.playing { dt } else { 0.0 });
             }
+            if let Some(b) = handled.get_mut(e) {
+                b.work(&mut pose, &rig.skeleton, aims.get(&e).map_or(&[], |a| a), dt);
+            }
             if let Some(look) = heads.get_mut(e) {
                 look.error = None;
                 let target = match looks.get(&e) {
@@ -717,8 +762,17 @@ pub fn animate(world: &mut World) {
             if let (Some(f), Some(t)) = (plants.get_mut(e).filter(|_| !limp), touch) {
                 f.plant(&mut pose, skel, own, |at, dir, far| (t.ray)(world, e, at, dir, far), dt);
             }
+            // What springs swing by themselves isn't carried: they go on from where they are.
+            let unsprung = carries.get(e).and_then(|_| last()).map(|mut l| {
+                if let Some(s) = springs.get(e) {
+                    for (i, _) in s.chain_of(skel).iter().enumerate().filter(|(_, c)| c.is_some()) {
+                        (l.rotations[i], l.translations[i]) = (pose.rotations[i], pose.translations[i]);
+                    }
+                }
+                l
+            });
             if let Some(c) = carries.get_mut(e)
-                && !c.carry(&mut pose, last(), dt)
+                && !c.carry(&mut pose, unsprung, dt)
             {
                 used_up.push(e);
             }
