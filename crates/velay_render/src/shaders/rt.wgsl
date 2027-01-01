@@ -92,6 +92,14 @@ fn rt_sun_at(p: vec3f, pixel: vec2f) -> f32 {
     return rt_sun_here(p, vec3f(0.0, 1.0, 0.0), pixel);
 }
 
+// Whether the sun's middle is seen from a point in the air.
+fn rt_sun_in_air(p: vec3f) -> f32 {
+    if (frame.rt.x < 0.5) {
+        return 1.0;
+    }
+    return rt_trace_sun(p, -frame.sun_dir.xyz, 0.0, 1u, vec2f(0.0));
+}
+
 // The sun's visible share alone, for shadow catchers: they need no ambient light.
 fn rt_sun_only(world_pos: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     if (frame.rt.x < 0.5) {

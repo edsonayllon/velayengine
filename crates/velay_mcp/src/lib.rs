@@ -77,7 +77,9 @@ Scatter {area:[x,z], count, spacing, slope_deg, height, clumps, off_road, keep_o
 FollowSpline {spline, speed, mode:loop|pingpong|once, beside} (carts, trains, camera moves). \
 Light close up: Environment {near_light:{}} (corners darken, colours bounce from one surface to the next, small things cast shadows where they stand), \
 Light {width_deg:0.5 to 5} on the sun (shadows soften the further they fall), \
-Decal {size:[x,z], depth, material, shape:rect|round, soft 0..1, on (an entity's name), order} (a stain, crack, poster or road mark thrown along its -Y onto what it touches; turn it 90 degrees about X for a wall that faces +Z). LevelInstance {level (a file), near (metres; 0 always there)} brings a file of entities into the world at its Transform and takes it out again; \
+Decal {size:[x,z], depth, material, shape:rect|round, soft 0..1, on (an entity's name), order} (a stain, crack, poster or road mark thrown along its -Y onto what it touches; turn it 90 degrees about X for a wall that faces +Z). \
+Fog that light shines in (shafts of sun, cones of spots, the glow round lamps): Environment {lit_fog:{density, color, base, falloff, ambient, patches, drift, reach}} everywhere, \
+FogVolume {size:[x,y,z], shape:box|round, density (below 0 clears fog), soft, color, glow} in one place. Up to 1024 point, spot and rect lights shine at once (24 may cast shadows): light a street lamp by lamp. LevelInstance {level (a file), near (metres; 0 always there)} brings a file of entities into the world at its Transform and takes it out again; \
 level_save turns entities into such a file, level_partition cuts a wide world into squares that come and go around the camera. \
 Input a game reads: Input.held has key_a..key_z, key_0..key_9, key_space, key_enter, key_escape, key_up/down/left/right, key_shift... \
 and mouse_right, mouse_middle; the left button and touches are Input.pointers. Players change their controls with \

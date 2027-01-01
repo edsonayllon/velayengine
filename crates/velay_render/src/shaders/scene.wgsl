@@ -1,5 +1,5 @@
-// Forward PBR: GGX specular, Lambert diffuse, one sun with cascaded shadows, up to 16 point/spot
-// lights, a sky-gradient ambient, and exponential fog. Output is linear HDR.
+// Forward PBR: GGX specular, Lambert diffuse, one sun with cascaded shadows, point, spot
+// and rectangle lights, a sky-gradient ambient, and exponential fog. Output is linear HDR.
 // (Prefixed with common.wgsl at build time.)
 
 const PI: f32 = 3.14159265;
@@ -64,7 +64,8 @@ struct Frame {
                            // sun's angular radius, z occlusion strength (0 = off), w its reach
     counts: vec4u,         // x light count, y shadow map size, z shadow rays, w occlusion rays
     lens: vec4f,           // x view depth past which the lens blurs a point wide enough that it
-                           // is shaded the cheap way (`soft_far`); 0 = shade everything fully
+                           // is shaded the cheap way (`soft_far`); 0 = shade everything fully;
+                           // y 1 / the side of a cell of `crowd_lamps`
     lights: array<Light, MAX_LIGHTS>,
     figures: array<Figure, MAX_FIGURES>,
     probe_min: vec4f,  // xyz the first light probe's place, w how strong they are (0 = none)
@@ -120,6 +121,21 @@ const ENV_LEVELS: f32 = 6.0;
 // <if mirrors>
 @group(0) @binding(20) var mirror_cubes: texture_cube_array<f32>;
 // </if mirrors>
+
+// <if crowd>
+// The lamps past those in `frame.lights`, and the cells of space they are found by (crowd.rs): where
+// each bucket's list begins, one more for where the last ends, then the lists.
+@group(0) @binding(21) var<storage, read> crowd_lamps: array<Light>;
+@group(0) @binding(22) var<storage, read> crowd_cells: array<u32>;
+const CROWD_BUCKETS = 16384u;
+
+// Which bucket holds the lamps that reach a point.
+fn crowd_bucket(p: vec3f) -> u32 {
+    let c = vec3u(vec3i(floor(p * frame.lens.y)));
+    let h = (c.x * 73856093u) ^ (c.y * 19349663u) ^ (c.z * 83492791u);
+    return (h ^ (h >> 15u)) % CROWD_BUCKETS;
+}
+// </if crowd>
 
 @group(1) @binding(0) var base_tex: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
@@ -1713,6 +1729,20 @@ fn fs_main(i: VsOut) -> Gathered {
         color += point_light(frame.lights[k], i.world_pos, n, v, base, metallic, rough);
     }
     // </if lights>
+    // <if crowd>
+    let cell = crowd_bucket(i.world_pos);
+    let cell_end = crowd_cells[cell + 1u];
+    for (var at = crowd_cells[cell]; at < cell_end; at++) {
+        let k = crowd_cells[at];
+        // <if area>
+        if (crowd_lamps[k].kind.x > 2.5) {
+            color += area_light(crowd_lamps[k], i.world_pos, n, v, base, metallic, rough);
+            continue;
+        }
+        // </if area>
+        color += point_light(crowd_lamps[k], i.world_pos, n, v, base, metallic, rough);
+    }
+    // </if crowd>
 
     // Ambient: diffuse from the sky hemisphere, specular from the sky in the reflected direction.
     let nv = max(dot(n, v), 1e-4);

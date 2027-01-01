@@ -7,6 +7,7 @@ mod assets;
 mod decals;
 mod dof;
 mod film;
+mod fog;
 mod glance;
 mod gpu;
 mod ibl;

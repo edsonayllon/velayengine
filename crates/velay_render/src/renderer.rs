@@ -24,6 +24,7 @@ use velay_core::{
     global_transforms, storage::SparseSet,
 };
 
+mod crowd;
 mod ids;
 pub use ids::{IdBuffer, PixelStats};
 
@@ -128,6 +129,7 @@ struct FrameUniform {
     counts: [u32; 4],
     /// x: the view depth past which the lens blurs a point at least `SOFT_SHADING_PX` wide, so
     /// a surface there is shaded the cheap way (0: no lens, shade everything fully).
+    /// y: 1 / the side of a cell of lamps, in metres (crowd.rs; 0: there are none)
     lens: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     figures: [GpuFigure; MAX_FIGURES],
@@ -191,8 +193,9 @@ pub struct FrameStats {
     pub missing_meshes: u32,
     /// Instances skipped by frustum culling in the camera pass.
     pub culled: u32,
-    /// Point and spot lights left out because the world has more than a frame can hold (24). The
-    /// ones that matter most to the view are kept: strong, near, and reaching into the picture.
+    /// Point, spot and rectangle lights left out because the world has more than a frame can hold
+    /// (1024). The ones that matter most to the view are kept: strong, near, and reaching into the
+    /// picture. Only the first 24 of them may cast shadows.
     pub lights_skipped: u32,
     /// Of `draw_calls`, those through the shader that can leave pixels out (cut-outs, stippled
     /// opacity, world-space UI panels): a tile-based GPU can't skip what is hidden behind them.
@@ -314,7 +317,7 @@ struct Bucket {
 
 impl Bucket {
     /// The part of `LeanKey::frame` that is the bucket's own.
-    fn made(&self) -> u16 {
+    fn made(&self) -> u32 {
         (if self.surface { LeanKey::SURFACE } else { 0 }) | (if self.laid > 0 { LeanKey::LAID } else { 0 })
     }
 }
@@ -541,7 +544,16 @@ impl Wants {
         let weather = !world.view::<velay_core::Weather>().is_empty();
         Wants {
             // One sample a pixel: a calm frame lays the scene's depth back (`Still`).
-            depth: ssao || env.near_light.is_some() || dof || shafts || particles || water || weather || samples == 1,
+            depth: ssao
+                || env.near_light.is_some()
+                || env.lit_fog.is_some()
+                || !world.view::<velay_core::FogVolume>().is_empty()
+                || dof
+                || shafts
+                || particles
+                || water
+                || weather
+                || samples == 1,
             ssao,
             screen_reflections: env.screen_reflections > 0.0,
             shafts,
@@ -683,6 +695,9 @@ impl Still {
     }
 }
 
+/// The bindings of the frame that the air's light is worked out from.
+const AIR_BINDINGS: [u32; 14] = [0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 21, 22];
+
 /// How far off ground mist is walked to, in metres.
 const MIST_REACH: f32 = 160.0;
 
@@ -759,7 +774,7 @@ struct LeanKey {
     /// The material has maps beyond its colour's (`Bucket::maps`).
     maps: bool,
     /// What this frame uses of the shader's optional parts: `LeanKey::DEBUG` and the rest.
-    frame: u16,
+    frame: u32,
     /// The format drawn into when the pass writes the finished image itself
     /// (`LeanKey::DIRECT`); `None` for the HDR scene target.
     out: Option<wgpu::TextureFormat>,
@@ -767,38 +782,40 @@ struct LeanKey {
 
 impl LeanKey {
     /// A debug view is shown (`Renderer::debug`).
-    const DEBUG: u16 = 1;
+    const DEBUG: u32 = 1;
     /// The world has point or spot lights.
-    const LIGHTS: u16 = 2;
+    const LIGHTS: u32 = 2;
     /// Something is lit by a `FigureLight`.
-    const FIGURES: u16 = 4;
+    const FIGURES: u32 = 4;
     /// Something has a painted material.
-    const PAINTED: u16 = 8;
+    const PAINTED: u32 = 8;
     /// The main pass draws straight into the target, tone mapped as it shades (see
     /// `Renderer::direct`): no HDR image and no full-screen pass after it.
-    const DIRECT: u16 = 16;
+    const DIRECT: u32 = 16;
     /// A point or spot light casts shadows.
-    const LAMP_SHADOWS: u16 = 32;
+    const LAMP_SHADOWS: u32 = 32;
     /// The world has baked light (`LightProbes`).
-    const PROBES: u16 = 64;
+    const PROBES: u32 = 64;
     /// The sky is a picture, whose light comes unevenly and whose air fades the distance.
-    const SKY: u16 = 128;
+    const SKY: u32 = 128;
     /// The world has a glowing rectangle (`LightKind::Rect`).
-    const AREA: u16 = 256;
+    const AREA: u32 = 256;
     /// A light has a profile or a cookie.
-    const MASKS: u16 = 512;
+    const MASKS: u32 = 512;
     /// The bucket's materials have a finer make-up (`Bucket::surface`).
-    const SURFACE: u16 = 1024;
+    const SURFACE: u32 = 1024;
     /// The world has baked reflections (`ReflectionProbe`).
-    const MIRRORS: u16 = 2048;
+    const MIRRORS: u32 = 2048;
     /// The pass that gathers which way each pixel mirrors (glance.rs), in place of the picture.
-    const GATHER: u16 = 4096;
+    const GATHER: u32 = 4096;
     /// The world has weather (`velay_core::Weather`): wet, snow, the shade of clouds.
-    const WEATHER: u16 = 8192;
+    const WEATHER: u32 = 8192;
     /// The bucket is a decal (`Bucket::laid`).
-    const LAID: u16 = 16384;
+    const LAID: u32 = 16384;
+    /// More lamps matter to the frame than its uniforms hold (`crowd.rs`).
+    const CROWD: u32 = 32768;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
-    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 12271, out: None };
+    const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
     /// The shader this is made from: samples, skinning and the target don't change its text.
     fn shader(self) -> LeanKey {
@@ -817,12 +834,13 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 17] {
+    fn parts(self) -> [(&'static str, bool); 18] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
             ("debug", self.frame & Self::DEBUG != 0),
             ("lights", self.frame & Self::LIGHTS != 0),
+            ("crowd", self.frame & Self::CROWD != 0),
             ("lamp_shadows", self.frame & Self::LAMP_SHADOWS != 0),
             ("probes", self.frame & Self::PROBES != 0),
             ("figures", self.frame & Self::FIGURES != 0),
@@ -1049,6 +1067,14 @@ pub struct Renderer {
     still_on: bool,
     /// Lights the last gathered frame had no room for ([`FrameStats::lights_skipped`]).
     lights_skipped: u32,
+    /// The lamps past those the frame's uniforms hold, and the buffers they are read from.
+    crowd: crowd::Crowd,
+    crowd_lamps: Storage,
+    crowd_cells: Storage,
+    /// Fog that light shines in, and what it reads of the frame: a part of `frame_bg`, for compute.
+    fog: Option<crate::fog::FogPass>,
+    air_layout: wgpu::BindGroupLayout,
+    air_bg: Option<wgpu::BindGroup>,
     shadow_array: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     targets: Option<Targets>,
@@ -1383,6 +1409,10 @@ impl Renderer {
                 count: None,
             });
         }
+        // The lamps past those in the uniforms, and the cells they are found by.
+        for binding in 21..=22 {
+            frame_entries.push(storage_entry(binding, wgpu::ShaderStages::FRAGMENT));
+        }
         // Rooms as their polished surfaces mirror them.
         let mirror_entry = wgpu::BindGroupLayoutEntry {
             binding: 20,
@@ -1418,6 +1448,16 @@ impl Renderer {
                 immediate_size: 0,
             })
         };
+        // What fog reads of the same: the lights, their shadows and what they shine through.
+        let air_entries: Vec<_> = frame_entries
+            .iter()
+            .filter(|e| AIR_BINDINGS.contains(&e.binding))
+            .map(|e| wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::COMPUTE, ..*e })
+            .collect();
+        let air_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame, for the air"),
+            entries: &air_entries,
+        });
         let scene_pl = pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout)], "scene");
         // The water pass binds the mirrored view alone; the sky its picture. Shadow
         // catchers read no maps.
@@ -1484,6 +1524,9 @@ impl Renderer {
             area_tables: crate::masks::area_tables(device, &gpu.queue),
             vein_sampler,
             frame_layout,
+            fog: None,
+            air_layout,
+            air_bg: None,
             shadow_layout,
             pipes,
             other_pipes: FxHashMap::default(),
@@ -1535,6 +1578,9 @@ impl Renderer {
             near: None,
             still_on: true,
             lights_skipped: 0,
+            crowd: Default::default(),
+            crowd_lamps: Storage::new(device, "crowd of lamps", 256),
+            crowd_cells: Storage::new(device, "cells of lamps", 256),
             shadow_array,
             shadow_sampler,
             targets: None,
@@ -1881,6 +1927,9 @@ impl Renderer {
         }
         if let Some(near) = &mut self.near {
             near.forget_targets();
+        }
+        if let Some(fog) = &mut self.fog {
+            fog.forget_targets();
         }
         // New targets hold nothing: the depth a kept frame's particles read is gone with them.
         self.still.forget();
@@ -2819,6 +2868,10 @@ impl Renderer {
         {
             near.forget_targets();
         }
+        let foggy = env.lit_fog.is_some() || !world.view::<velay_core::FogVolume>().is_empty();
+        if !foggy && let Some(fog) = &mut self.fog {
+            fog.forget_targets();
+        }
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
         let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {
@@ -2973,6 +3026,9 @@ impl Renderer {
         }
         // Whether a lamp casts shadows, and which of the lamps' maps is the first of the weather's two.
         let lamp_shadows;
+        // Whether there are more lamps than the frame's uniforms hold, and what kinds are among them.
+        let crowded;
+        let (mut crowd_area, mut crowd_masks) = (false, false);
         let mut shelter: Option<usize> = None;
         let mut cascades: Option<Cascades> = None;
         // Toward the sun of a `TimeOfDay`, which isn't the world's light once it has set, and how
@@ -3116,8 +3172,28 @@ impl Renderer {
                 // The frame's inputs name a mask only by its layer.
                 self.still.forget();
             }
-            let skipped = keep_brightest(&mut lamps, MAX_LIGHTS);
-            self.lights_skipped = skipped as u32;
+            self.lights_skipped = keep_brightest(&mut lamps, MAX_LIGHTS + crowd::MOST) as u32;
+            // The rest of a street's lamps, which cast no shadows, are found by where a point is.
+            let rest = split_brightest(&mut lamps, MAX_LIGHTS);
+            crowded = !rest.is_empty();
+            for (_, (lamp, ..)) in &rest {
+                crowd_area |= lamp.kind[0] > 2.5;
+                crowd_masks |= lamp.shape[2] + lamp.shape[3] > 0.0;
+            }
+            if crowded && self.crowd.set(rest.iter().map(|(_, (lamp, ..))| *lamp)) {
+                let (lamps, cells) =
+                    (bytemuck::cast_slice(self.crowd.lamps()), bytemuck::cast_slice(self.crowd.cells()));
+                if self.crowd_lamps.reserve(device, lamps.len() as u64)
+                    | self.crowd_cells.reserve(device, cells.len() as u64)
+                {
+                    self.frame_bg = None;
+                }
+                gpu.queue.write_buffer(&self.crowd_lamps.buf, 0, lamps);
+                gpu.queue.write_buffer(&self.crowd_cells.buf, 0, cells);
+                // (The kept frame's inputs say how wide a cell is, not whose lamps are in it.)
+                self.still.forget();
+            }
+            frame.lens[1] = if crowded { self.crowd.per_metre() } else { 0.0 };
             let n = lamps.len();
             for (slot, (_, (lamp, ..))) in frame.lights.iter_mut().zip(&lamps) {
                 *slot = *lamp;
@@ -3378,7 +3454,7 @@ impl Renderer {
                 // What the water shows is rippled and faint (and blurred as the water is, not by
                 // its own depth): every surface in it is shaded the cheap way (`soft_far`), one
                 // shadow tap and the sky's diffuse light for its reflection.
-                mf.lens = [1e-3, 0.0, 0.0, 0.0];
+                mf.lens = [1e-3, frame.lens[1], 0.0, 0.0];
                 // Its own size, no traced texture to read, and the frame's choice of shadow filter.
                 mf.viewport = [size.0 as f32, size.1 as f32, 0.0, frame.viewport[3]];
                 // No traced light in the mirrored view. It has no traced texture to look up, so
@@ -3444,6 +3520,20 @@ impl Renderer {
             let does = n.occlusion > 0.0 || n.bounce > 0.0 || n.contact > 0.0;
             does && self.debug == DebugView::Lit && !passthrough && self.splats.is_empty()
         });
+        let air = foggy
+            .then(|| {
+                let (transforms, parents) = (world.view::<Transform>(), world.view::<Parent>());
+                let volumes: Vec<_> = world
+                    .view::<velay_core::FogVolume>()
+                    .iter()
+                    .map(|(e, v)| (*v, global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache)))
+                    .collect();
+                let clock = world.resource::<Time>().map_or(0.0, |t| t.elapsed);
+                crate::fog::FogUniform::new(env.lit_fog.as_ref(), &volumes, view.eye, clock)
+            })
+            .flatten()
+            // (Splats leave no depth: they would be as deep in it as what is behind them.)
+            .filter(|_| self.debug == DebugView::Lit && !view.is_ortho() && !passthrough && self.splats.is_empty());
         let direct = passthrough
             && !backdrop
             && self.debug == DebugView::Lit
@@ -3470,6 +3560,7 @@ impl Renderer {
         let features = (if direct { LeanKey::DIRECT } else { 0 })
             | (if self.debug != DebugView::Lit { LeanKey::DEBUG } else { 0 })
             | (if frame.counts[0] > 0 { LeanKey::LIGHTS } else { 0 })
+            | (if crowded { LeanKey::CROWD } else { 0 })
             | (if frame.probe_min[3] > 0.0 { LeanKey::PROBES } else { 0 })
             | (if frame.mirror_count[0] > 0 { LeanKey::MIRRORS } else { 0 })
             | (if lamp_shadows { LeanKey::LAMP_SHADOWS } else { 0 })
@@ -3477,8 +3568,8 @@ impl Renderer {
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
             | (if self.scratch.painted { LeanKey::PAINTED } else { 0 })
             | (if frame.sky_image[0] > 0.5 { LeanKey::SKY } else { 0 })
-            | (if lights.iter().any(|l| l.kind[0] > 2.5) { LeanKey::AREA } else { 0 })
-            | (if frame.sun_cookie[0] > 0.0 || lights.iter().any(|l| l.shape[2] + l.shape[3] > 0.0) {
+            | (if crowd_area || lights.iter().any(|l| l.kind[0] > 2.5) { LeanKey::AREA } else { 0 })
+            | (if crowd_masks || frame.sun_cookie[0] > 0.0 || lights.iter().any(|l| l.shape[2] + l.shape[3] > 0.0) {
                 LeanKey::MASKS
             } else {
                 0
@@ -3509,12 +3600,15 @@ impl Renderer {
         // The parts of the scene's shader that say what light falls where.
         let near_parts = features
             & (LeanKey::LIGHTS
+                | LeanKey::CROWD
                 | LeanKey::LAMP_SHADOWS
                 | LeanKey::AREA
                 | LeanKey::MASKS
                 | LeanKey::PROBES
                 | LeanKey::SKY
                 | LeanKey::WEATHER);
+        // (A drop takes a glowing rectangle for a small one.)
+        let air_parts = near_parts & !LeanKey::AREA;
         if near_light.is_some() {
             let samples = self.samples;
             let pass = match self.near.take().filter(|p| p.samples() == samples) {
@@ -3523,6 +3617,19 @@ impl Renderer {
             };
             let pass = self.near.insert(pass);
             pass.prepare(device, near_parts, &self.frame_layout, |own| water_shader(&self.kit, near_parts, own));
+        }
+        // The same, for the air between.
+        if air.is_some() {
+            let samples = self.samples;
+            let pass = match self.fog.take().filter(|p| p.samples() == samples) {
+                Some(p) => p,
+                None => {
+                    self.frame_bg = None;
+                    crate::fog::FogPass::new(device, HDR_FORMAT, samples)
+                }
+            };
+            let pass = self.fog.insert(pass);
+            pass.prepare(device, air_parts, &self.air_layout, |own| water_shader(&self.kit, air_parts, own));
         }
         // What the gathering pass has no use for: lights, and how the finished colour is written.
         let gathering = features
@@ -3690,7 +3797,7 @@ impl Renderer {
         let still = if comparable {
             let k = &mut self.still.next;
             k.clear();
-            for v in [width, height, self.samples, mirror_samples, features as u32, particle_count.min(1)] {
+            for v in [width, height, self.samples, mirror_samples, features, particle_count.min(1)] {
                 put(k, &v);
             }
             put(k, &(if glancing { env.screen_reflections } else { 0.0 }));
@@ -3701,8 +3808,12 @@ impl Renderer {
             if let Some(w) = &weather {
                 w.put(k);
             }
-            for v in [dof_on, ssao_on, shafts_on, tracing, mist.is_some(), near_light.is_some()] {
+            for v in [dof_on, ssao_on, shafts_on, tracing, mist.is_some(), near_light.is_some(), air.is_some()] {
                 put(k, &(v as u8));
+            }
+            // (With how far it has drifted.)
+            if let Some(a) = &air {
+                put(k, a);
             }
             put(k, &self.probes.epoch);
             put(k, &self.mirrors.epoch);
@@ -3797,6 +3908,7 @@ impl Renderer {
             && !tracing
             && !ssao_on
             && near_light.is_none()
+            && air.is_none()
             && !glancing
             && !wet
             && weather.is_none()
@@ -4161,6 +4273,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: if ssao_on
                             || near_light.is_some()
+                            || air.is_some()
                             || wet
                             || weather.is_some()
                             || shafts_on
@@ -4481,6 +4594,13 @@ impl Renderer {
                 },
                 &self.timer,
             );
+        }
+
+        // ----- fog that light shines in -----
+        if let (Some(a), Some(fog), Some(bg)) = (air.filter(|_| !reuse && !under_water), &mut self.fog, &self.air_bg) {
+            let lit = (&targets.hdr_resolve, targets.size);
+            let seen = a.seen(frame.inv_view_proj, fwd, view.far);
+            fog.run(device, &gpu.queue, &mut enc, air_parts, bg, lit, &targets.depth, &seen, &self.timer);
         }
 
         // ----- rain, snow and hot air -----
@@ -4981,6 +5101,8 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(view),
                 });
             }
+            entries.push(wgpu::BindGroupEntry { binding: 21, resource: self.crowd_lamps.buf.as_entire_binding() });
+            entries.push(wgpu::BindGroupEntry { binding: 22, resource: self.crowd_cells.buf.as_entire_binding() });
             if let Some(view) = &self.mirrors.view {
                 entries.push(wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(view) });
             }
@@ -5000,14 +5122,24 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(trace.depth()),
                 });
             }
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let whole = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("frame"),
                 layout: &self.frame_layout,
                 entries: &entries,
-            })
+            });
+            entries.retain(|e| self.fog.is_some() && AIR_BINDINGS.contains(&e.binding));
+            let air = (!entries.is_empty()).then(|| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("frame, for the air"),
+                    layout: &self.air_layout,
+                    entries: &entries,
+                })
+            });
+            (whole, air)
         };
-        let (main, mirror) = (frame_bg(&self.frame_buf), frame_bg(&self.mirror_frame_buf));
+        let ((main, air), (mirror, _)) = (frame_bg(&self.frame_buf), frame_bg(&self.mirror_frame_buf));
         self.frame_bg = Some(main);
+        self.air_bg = air;
         self.mirror_frame_bg = Some(mirror);
         self.shadow_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow"),
@@ -5681,7 +5813,7 @@ fn scene_variant(source: &str, key: LeanKey) -> String {
 }
 
 /// The scene's shader with the parts in `frame`, and `own` (water.wgsl, near.wgsl) after it.
-fn water_shader(kit: &PipelineKit, frame: u16, own: &str) -> String {
+fn water_shader(kit: &PipelineKit, frame: u32, own: &str) -> String {
     let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
     format!("{}{}\n{}", kit.head, scene_variant(&format!("{}\n{own}", kit.scene_source), key), kit.rt_source)
 }
@@ -5992,15 +6124,22 @@ fn figure_uniform(f: &FigureLight, fwd: Vec3, sun: Option<Vec3>) -> GpuFigure {
 /// Keeps the `max` lights that matter most, in the order they were in (so a world with room for
 /// all of them draws exactly as it did), and returns how many were left out.
 fn keep_brightest<T: Copy>(lamps: &mut Vec<(f32, T)>, max: usize) -> usize {
-    let skipped = lamps.len().saturating_sub(max);
-    if skipped > 0 {
-        let mut order: Vec<usize> = (0..lamps.len()).collect();
-        order.sort_by(|&a, &b| lamps[b].0.total_cmp(&lamps[a].0).then(a.cmp(&b)));
-        order.truncate(max);
-        order.sort_unstable();
-        *lamps = order.into_iter().map(|i| lamps[i]).collect();
+    split_brightest(lamps, max).len()
+}
+
+/// Keeps the `max` lights that matter most and returns the others, both in the order they were in.
+fn split_brightest<T: Copy>(lamps: &mut Vec<(f32, T)>, max: usize) -> Vec<(f32, T)> {
+    if lamps.len() <= max {
+        return Vec::new();
     }
-    skipped
+    let mut order: Vec<usize> = (0..lamps.len()).collect();
+    order.sort_by(|&a, &b| lamps[b].0.total_cmp(&lamps[a].0).then(a.cmp(&b)));
+    let mut rest = order.split_off(max);
+    order.sort_unstable();
+    rest.sort_unstable();
+    let rest = rest.into_iter().map(|i| lamps[i]).collect();
+    *lamps = order.into_iter().map(|i| lamps[i]).collect();
+    rest
 }
 
 #[cfg(test)]
@@ -6032,11 +6171,11 @@ mod variant_tests {
         for (enable, tail) in &tails {
             // Every choice of the older parts, each with none of the newer ones and with some, which
             // go round: all of them together with all of those would take minutes.
-            for bits in 0..1024u16 {
+            for bits in 0..1024u32 {
                 let extra = if bits & 1 == 0 { 0 } else { (bits >> 1) % 7 + 1 };
                 let old = bits >> 1 | (bits & 1) << 9;
-                let on = |bit: u16, flag: u16| if old & bit != 0 { flag } else { 0 };
-                let also = |bit: u16, flag: u16| if extra & bit != 0 { flag } else { 0 };
+                let on = |bit: u32, flag: u32| if old & bit != 0 { flag } else { 0 };
+                let also = |bit: u32, flag: u32| if extra & bit != 0 { flag } else { 0 };
                 let key = LeanKey {
                     samples: 0,
                     skinned: false,
@@ -6046,7 +6185,7 @@ mod variant_tests {
                         | on(256, LeanKey::PROBES)
                         | on(64, LeanKey::DIRECT)
                         | on(128, LeanKey::LAMP_SHADOWS)
-                        | also(1, LeanKey::SKY)
+                        | also(1, LeanKey::SKY | LeanKey::CROWD)
                         | also(2, LeanKey::AREA | LeanKey::MASKS)
                         | also(4, LeanKey::SURFACE),
                     out: None,
@@ -6067,8 +6206,8 @@ mod variant_tests {
         assert_eq!(seen, 2048);
         // Baked reflections, the pass that gathers for the screen's, and the weather: with what they meet.
         for (enable, tail) in &tails {
-            for bits in 0..512u16 {
-                let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
+            for bits in 0..512u32 {
+                let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
                 let made = on(1, LeanKey::GATHER | LeanKey::FIGURES) | on(2, LeanKey::SURFACE) | on(4, LeanKey::PROBES);
                 let mirrors = if bits & 129 == 0 { LeanKey::MIRRORS } else { on(128, LeanKey::MIRRORS) };
                 let frame = made | mirrors | on(8, LeanKey::PAINTED) | on(16, LeanKey::SKY) | on(256, LeanKey::WEATHER);
@@ -6083,14 +6222,14 @@ mod variant_tests {
         }
         // Decals.
         for (enable, tail) in &tails {
-            for bits in 0..128u16 {
-                let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
+            for bits in 0..128u32 {
+                let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
                 let frame = LeanKey::LAID
                     | on(1, LeanKey::SURFACE)
                     | on(2, LeanKey::DEBUG)
                     | on(4, LeanKey::DIRECT)
                     | on(8, LeanKey::PAINTED | LeanKey::FIGURES)
-                    | on(16, LeanKey::LIGHTS | LeanKey::PROBES)
+                    | on(16, LeanKey::LIGHTS | LeanKey::CROWD | LeanKey::PROBES)
                     | on(32, LeanKey::SKY | LeanKey::WEATHER);
                 // (The pass that gathers knows no debug view, nor how a finished colour is written.)
                 let gathers = frame & !(LeanKey::DEBUG | LeanKey::DIRECT | LeanKey::LIGHTS) | LeanKey::GATHER;
@@ -6101,9 +6240,9 @@ mod variant_tests {
         }
         // The light between near surfaces, with every choice of what lights them.
         let near = format!("{}\n{}", include_str!("shaders/near_common.wgsl"), include_str!("shaders/near.wgsl"));
-        for bits in 0..128u16 {
-            let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
-            let frame = on(1, LeanKey::LIGHTS)
+        for bits in 0..128u32 {
+            let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
+            let frame = on(1, LeanKey::LIGHTS | LeanKey::CROWD)
                 | on(2, LeanKey::LAMP_SHADOWS)
                 | on(4, LeanKey::AREA)
                 | on(8, LeanKey::MASKS)
@@ -6114,10 +6253,23 @@ mod variant_tests {
             let tail = &tails[0].1;
             valid(&format!("{common}\n{}\n{tail}", scene_variant(&format!("{scene}\n{near}"), key)), key);
         }
+        // The air's.
+        let fog = format!("{}\n{}", include_str!("shaders/fog_common.wgsl"), include_str!("shaders/fog.wgsl"));
+        for bits in 0..32u32 {
+            let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
+            let frame = on(1, LeanKey::LIGHTS)
+                | on(2, LeanKey::LIGHTS | LeanKey::CROWD | LeanKey::LAMP_SHADOWS)
+                | on(4, LeanKey::MASKS)
+                | on(8, LeanKey::PROBES)
+                | on(16, LeanKey::SKY | LeanKey::WEATHER);
+            let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
+            let tail = &tails[0].1;
+            valid(&format!("{common}\n{}\n{tail}", scene_variant(&format!("{scene}\n{fog}"), key)), key);
+        }
         // And the water's, which comes after the scene's.
         for (enable, tail) in &tails {
-            for bits in 0..8u16 {
-                let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
+            for bits in 0..8u32 {
+                let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
                 let frame = on(1, LeanKey::MIRRORS) | on(2, LeanKey::SKY) | on(4, LeanKey::WEATHER);
                 let whole = format!("{scene}\n{}", include_str!("shaders/water.wgsl"));
                 let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };

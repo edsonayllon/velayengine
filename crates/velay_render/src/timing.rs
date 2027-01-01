@@ -143,6 +143,15 @@ impl GpuTimer {
         t.untimed.set(0);
     }
 
+    /// As [`GpuTimer::pass`], for a compute pass.
+    pub fn compute_pass(&self, stage: &'static str) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.pass(stage).map(|w| wgpu::ComputePassTimestampWrites {
+            query_set: w.query_set,
+            beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+            end_of_pass_write_index: w.end_of_pass_write_index,
+        })
+    }
+
     /// Timestamp writes for one pass of `stage`, or `None` (timer off, or the frame is full).
     pub fn pass(&self, stage: &'static str) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         let t = self.0.as_ref()?;

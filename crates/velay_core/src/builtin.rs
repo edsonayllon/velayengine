@@ -52,6 +52,7 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<crate::weather::Weather>();
     w.register::<crate::Cloth>();
     w.register::<crate::Decal>();
+    w.register::<crate::FogVolume>();
     w.register::<crate::Terrain>();
     w.register::<crate::Spline>();
     w.register::<crate::Road>();
@@ -1028,6 +1029,11 @@ pub struct Environment {
     /// over the screen at half its size. 0.2 to 0.4 is a hazy morning.
     #[serde(skip_serializing_if = "is_zero")]
     pub light_shafts: f32,
+    /// Fog that light shines in: shafts of sun, the glow round a lamp, the cone of a spot
+    /// ([`crate::LitFog`]). `{}` turns it on; a [`crate::FogVolume`] is fog in one place. None (default): no
+    /// such fog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lit_fog: Option<crate::LitFog>,
     /// Mist lying on the ground in drifting banks ([`Mist`]). None (default): no mist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mist: Option<Mist>,
@@ -1636,6 +1642,7 @@ impl Default for Environment {
             ssao: 0.0,
             ssao_radius: 0.5,
             near_light: None,
+            lit_fog: None,
             passthrough: false,
             ray_tracing: RayTracing::default(),
             render_scale: 1.0,

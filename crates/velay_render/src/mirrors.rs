@@ -223,6 +223,10 @@ impl Renderer {
         for e in weathers {
             world.remove::<velay_core::Weather>(e);
         }
+        let fogs: Vec<EntityId> = world.view::<velay_core::FogVolume>().iter().map(|(e, _)| e).collect();
+        for e in fogs {
+            world.remove::<velay_core::FogVolume>(e);
+        }
         // The light itself: nothing of a lens, nor what is worked out from one view of the scene.
         let envs: Vec<(EntityId, Environment)> =
             world.view::<Environment>().iter().map(|(e, v)| (e, v.clone())).collect();
@@ -233,6 +237,7 @@ impl Renderer {
                 render_scale: 1.0,
                 ssao: 0.0,
                 near_light: None,
+                lit_fog: None,
                 screen_reflections: 0.0,
                 light_shafts: 0.0,
                 passthrough: false,
