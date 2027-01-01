@@ -1,6 +1,6 @@
 //! Generation providers behind one trait: text/image → mesh (Meshy, Tripo), text → splat world
-//! (World Labs Marble), text → texture (Meshy), text → image (Google Gemini), text → sound
-//! effects, music and voice (ElevenLabs).
+//! (World Labs Marble), text → texture (Meshy), text → image (our own worker, Google Gemini),
+//! text → sound effects, music and voice (ElevenLabs).
 //!
 //! Every provider call goes through [`Http`] (blocking `ureq` in production, a mock in tests)
 //! and a [`Meter`] (the platform crate charges credits; the default is free). Keys come from
@@ -232,6 +232,12 @@ impl Keys {
             "trellis" if local_worker => {
                 var("HF_TOKEN").or_else(|| stored("huggingface")).or_else(|| stored("HF_TOKEN")).or_else(own)
             }
+            // Our workers usually share one key, so the object worker's serves for the image worker too.
+            // The local demo's key is a Hugging Face token, which no worker elsewhere should see.
+            "image" => {
+                let ours = |k: &String| !k.starts_with("hf_");
+                own().or_else(|| var("VELAY_TRELLIS_KEY").filter(ours)).or_else(|| stored("trellis").filter(ours))
+            }
             _ => own(),
         })
     }
@@ -245,6 +251,11 @@ fn world_base() -> String {
 /// The TRELLIS worker's address: `VELAY_TRELLIS_URL`, or the local demo worker.
 fn trellis_base() -> String {
     std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into())
+}
+
+/// The image worker's address: `VELAY_IMAGE_URL`, or empty when there is none.
+fn image_base() -> String {
+    std::env::var("VELAY_IMAGE_URL").unwrap_or_default()
 }
 
 /// Whether a URL's host is this machine.
@@ -1072,6 +1083,95 @@ impl Provider for Trellis {
     }
 }
 
+/// Our own image generator (an open model, `workers/image`) on a rented GPU: words, and reference
+/// pictures, -> a PNG.
+///
+/// `POST /v1/text_to_image {prompt, aspect_ratio, seed, reference_images?}` -> `{job_id}`,
+/// `GET /v1/jobs/{id}` -> `{status: pending|done|failed, progress, error}`, and
+/// `GET /v1/jobs/{id}/image.png`.
+pub struct ImageWorker {
+    pub base: String,
+}
+
+impl Default for ImageWorker {
+    fn default() -> Self {
+        ImageWorker { base: image_base().trim_end_matches('/').to_string() }
+    }
+}
+
+impl Provider for ImageWorker {
+    fn name(&self) -> &'static str {
+        "image"
+    }
+    fn key_env(&self) -> &'static str {
+        "VELAY_IMAGE_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::TextToImage]
+    }
+    fn ready(&self) -> bool {
+        !self.base.is_empty()
+    }
+    fn submit(
+        &self,
+        http: &dyn Http,
+        key: &str,
+        _kind: Kind,
+        req: &GenRequest,
+    ) -> Result<Result<String, Vec<OutFile>>> {
+        if self.base.is_empty() {
+            bail!(
+                "no image worker: deploy workers/image/modal_app.py and set VELAY_IMAGE_URL to the address it prints"
+            );
+        }
+        if req.prompt.trim().is_empty() {
+            bail!("the image worker needs a \"prompt\"");
+        }
+        if !req.images.is_empty() || req.image_url.is_some() {
+            bail!("text_to_image takes pictures as reference_images (project paths), not image_path or image_url");
+        }
+        if let Some(model) = req.options.get("model") {
+            bail!(
+                "the image worker has one model, so it can't use {model}; name a provider that has it, such as \"google\""
+            );
+        }
+        let body = with_options(json!({"prompt": req.prompt, "aspect_ratio": "3:4", "seed": 0}), &req.options);
+        let res = http
+            .request("POST", &format!("{}/v1/text_to_image", self.base), &bearer(key), Some(&body))
+            .with_context(|| format!("no image worker at {} (VELAY_IMAGE_URL)", self.base))?;
+        check(&res, "the image worker")?;
+        let v = res.json()?;
+        let id = v.get("job_id").and_then(Value::as_str).context("the image worker returned no job_id")?;
+        Ok(Ok(id.to_string()))
+    }
+    fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
+        let at = format!("{}/v1/jobs/{job}", self.base);
+        let res = http.request("GET", &at, &bearer(key), None)?;
+        if res.status == 404 {
+            // Jobs live in the worker's memory, and it stops when idle: asking again can't help.
+            return Ok(JobState::Failed("the image worker stopped before the picture was fetched; ask again".into()));
+        }
+        check(&res, "the image worker")?;
+        let v = res.json()?;
+        Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
+            "done" => {
+                // Downloaded here because the worker guards the file with its key.
+                let png = http.request("GET", &format!("{at}/image.png"), &bearer(key), None)?;
+                check(&png, "the image worker")?;
+                // No url: it would be saved with the asset, and the worker's address is private.
+                JobState::Done(vec![OutFile {
+                    ext: "png".into(),
+                    suffix: String::new(),
+                    url: None,
+                    bytes: Some(png.body),
+                }])
+            }
+            "failed" => JobState::Failed(v.get("error").and_then(Value::as_str).unwrap_or("failed").to_string()),
+            _ => JobState::Pending { progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 },
+        })
+    }
+}
+
 /// The built-in providers, in preference order per kind.
 pub fn builtin() -> Vec<Box<dyn Provider>> {
     vec![
@@ -1080,6 +1180,8 @@ pub fn builtin() -> Vec<Box<dyn Provider>> {
         Box::new(Marble::default()),
         Box::new(World::default()),
         Box::new(ElevenLabs::default()),
+        // Before Google: once the worker is set up, its pictures cost less than an API's.
+        Box::new(ImageWorker::default()),
         Box::new(Google::default()),
         Box::new(Trellis::default()),
     ]
@@ -1343,6 +1445,63 @@ pub mod mock {
         drop(log);
         let none = GenRequest::default();
         assert!(t.submit(&http, "hf", Kind::ImageToMesh, &none).unwrap_err().to_string().contains("one image"));
+    }
+
+    #[test]
+    fn image_worker_contract() {
+        let http = MockHttp::default();
+        http.on("GET", "/v1/jobs/j1/image.png", vec![MockHttp::bytes("image/png", b"png")]);
+        http.on("POST", "/v1/text_to_image", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
+        http.on(
+            "GET",
+            "/v1/jobs/j1",
+            vec![
+                MockHttp::json(200, json!({"status": "pending", "progress": 0.5})),
+                MockHttp::json(200, json!({"status": "done"})),
+                MockHttp::json(200, json!({"status": "failed", "error": "out of memory"})),
+                MockHttp::json(404, json!({"error": "no job j1"})),
+            ],
+        );
+        let w = ImageWorker { base: "http://worker".into() };
+        let kind = Kind::TextToImage;
+        let refs = json!([{"mime_type": "image/png", "data": "QQ=="}]);
+        let req = GenRequest {
+            prompt: "a brass lamp".into(),
+            options: json!({"aspect_ratio": "1:1", "reference_images": refs}),
+            ..Default::default()
+        };
+        assert_eq!(w.submit(&http, "k", kind, &req).unwrap().unwrap(), "j1");
+        assert_eq!(
+            http.log.lock().unwrap()[0].2.as_ref().unwrap(),
+            &json!({"prompt": "a brass lamp", "aspect_ratio": "1:1", "seed": 0, "reference_images": refs})
+        );
+        assert_eq!(w.poll(&http, "k", kind, "j1").unwrap(), JobState::Pending { progress: 0.5 });
+        let JobState::Done(files) = w.poll(&http, "k", kind, "j1").unwrap() else { panic!("not done") };
+        assert_eq!((files[0].ext.as_str(), files[0].bytes.as_deref()), ("png", Some(&b"png"[..])));
+        assert_eq!(files[0].url, None, "the worker's address stays out of the project");
+        assert_eq!(w.poll(&http, "k", kind, "j1").unwrap(), JobState::Failed("out of memory".into()));
+        let JobState::Failed(gone) = w.poll(&http, "k", kind, "j1").unwrap() else { panic!("not failed") };
+        assert!(gone.contains("ask again"), "a worker that stopped has forgotten the job: {gone}");
+        assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer k")));
+
+        let calls = http.calls();
+        let picture = GenRequest { images: vec![ImageInput::default()], ..req.clone() };
+        assert!(w.submit(&http, "k", kind, &picture).unwrap_err().to_string().contains("reference_images"));
+        let gemini = GenRequest { options: json!({"model": "gemini-3.1-flash-image"}), ..req.clone() };
+        assert!(w.submit(&http, "k", kind, &gemini).unwrap_err().to_string().contains("google"));
+        let nowhere = ImageWorker { base: String::new() };
+        assert!(!nowhere.ready() && w.ready());
+        assert!(nowhere.submit(&http, "k", kind, &req).unwrap_err().to_string().contains("VELAY_IMAGE_URL"));
+        assert_eq!(http.calls(), calls);
+
+        let find = |file: Value| Keys::find("image", "VELAY_IMAGE_KEY", |_| None, &file, false);
+        assert_eq!(find(json!({"trellis": "t"})).as_deref(), Some("t"));
+        assert_eq!(find(json!({"trellis": "t", "image": "i"})).as_deref(), Some("i"));
+        assert_eq!(find(json!({"huggingface": "hf"})), None);
+        assert_eq!(find(json!({"trellis": "hf_abc"})), None, "the person's token goes to no worker of ours");
+        let token = |n: &str| (n == "VELAY_TRELLIS_KEY").then(|| "hf_abc".to_string());
+        let stored = Keys::find("image", "VELAY_IMAGE_KEY", token, &json!({"trellis": "t"}), false);
+        assert_eq!(stored.as_deref(), Some("t"), "a token in the environment doesn't hide the worker's key");
     }
 
     #[test]

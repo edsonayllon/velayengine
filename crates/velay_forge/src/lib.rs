@@ -102,6 +102,15 @@ impl Forge {
             key["image_contents"] =
                 json!(images.iter().map(|i| blake3::hash(&i.bytes).to_hex()[..16].to_string()).collect::<Vec<_>>());
         }
+        let references = reference_images(&params, ctx.project_root)?;
+        if !references.is_empty() {
+            key["reference_contents"] = json!(
+                references
+                    .iter()
+                    .map(|r| blake3::hash(r["data"].as_str().unwrap_or("").as_bytes()).to_hex()[..16].to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
         let req = Request::new("forge.generate", &key);
         if let Some(e) = store.cached(&name, &req.hash) {
             let spawned = spawn(&mut ctx, &params, &e)?;
@@ -109,7 +118,7 @@ impl Forge {
             r["status"] = json!("done");
             return Ok(r);
         }
-        let g = GenRequest {
+        let mut g = GenRequest {
             prompt: params.get("prompt").and_then(Value::as_str).unwrap_or("").to_string(),
             image_url: params.get("image_url").and_then(Value::as_str).map(str::to_string),
             images,
@@ -118,28 +127,10 @@ impl Forge {
         if g.prompt.is_empty() && g.image_url.is_none() && g.images.is_empty() {
             bail!("forge.generate needs a \"prompt\", an \"image_path\" or an \"image_url\"");
         }
-        // Reference images (project paths) travel to the provider inline, so a new image can be
-        // made to resemble an existing one: a second character from the first one's face, a costume from a sketch.
-        let mut g = g;
-        if let Some(refs) = params.get("reference_images").and_then(Value::as_array) {
-            use base64::Engine as _;
-            let root = ctx.project_root.context("reference_images are project paths; open a project first")?;
-            let mut inline = Vec::new();
-            for r in refs {
-                let path = r.as_str().context("reference_images is a list of project paths")?;
-                let bytes =
-                    std::fs::read(root.join(path)).with_context(|| format!("no reference image at {path:?}"))?;
-                let mime = match image::guess_format(&bytes) {
-                    Ok(image::ImageFormat::Png) => "image/png",
-                    Ok(image::ImageFormat::Jpeg) => "image/jpeg",
-                    _ => bail!("reference image {path:?} must be a PNG or JPEG"),
-                };
-                inline
-                    .push(json!({"mime_type": mime, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}));
-            }
-            if let Some(o) = g.options.as_object_mut() {
-                o.insert("reference_images".into(), Value::Array(inline));
-            }
+        if !references.is_empty()
+            && let Some(o) = g.options.as_object_mut()
+        {
+            o.insert("reference_images".into(), Value::Array(references));
         }
         let wanted = params.get("provider").and_then(Value::as_str);
         let candidates: Vec<usize> = (0..self.providers.len())
@@ -407,6 +398,29 @@ fn local_images(params: &Value, root: Option<&Path>) -> Result<Vec<provider::Ima
                 _ => bail!("the image {path:?} must be a PNG, JPEG or WebP"),
             };
             Ok(provider::ImageInput { ext: ext.into(), bytes })
+        })
+        .collect()
+}
+
+/// The request's `reference_images` (project paths) as `{mime_type, data: base64}`: they travel to
+/// the provider inline, so a new image can be made to resemble an existing one (a second character
+/// from the first one's face, a costume from a sketch).
+fn reference_images(params: &Value, root: Option<&Path>) -> Result<Vec<Value>> {
+    use base64::Engine as _;
+    let Some(refs) = params.get("reference_images").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let root = root.context("reference_images are project paths; open a project first")?;
+    refs.iter()
+        .map(|r| {
+            let path = r.as_str().context("reference_images is a list of project paths")?;
+            let bytes = std::fs::read(root.join(path)).with_context(|| format!("no reference image at {path:?}"))?;
+            let mime = match image::guess_format(&bytes) {
+                Ok(image::ImageFormat::Png) => "image/png",
+                Ok(image::ImageFormat::Jpeg) => "image/jpeg",
+                _ => bail!("reference image {path:?} must be a PNG or JPEG"),
+            };
+            Ok(json!({"mime_type": mime, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}))
         })
         .collect()
 }
@@ -686,6 +700,54 @@ mod tests {
             "{err}"
         );
         assert_eq!(http.calls(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A key that serves for every worker of ours doesn't send pictures to a worker that isn't deployed.
+    #[test]
+    fn pictures_come_from_our_worker_once_it_has_an_address() {
+        use provider::mock::MockHttp;
+        let root = temp_project("image_worker");
+        let mut log = OpLog::new(World::new());
+        let (mut f, http) = mock_forge(&[("image", "k"), ("google", "g")]);
+        http.on("POST", "http://worker/v1/text_to_image", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
+        http.on("POST", ":generateContent", vec![MockHttp::json(500, json!({}))]);
+        let params = json!({"name": "lamp", "kind": "text_to_image", "prompt": "a brass lamp"});
+        for (base, picked) in [("", "generateContent"), ("http://worker", "http://worker/")] {
+            f.providers = vec![
+                Box::new(provider::ImageWorker { base: base.into() }),
+                Box::new(provider::Google { base: "http://google".into() }),
+            ];
+            let _ = f.call(ExtContext { project_root: Some(&root), trunk: &mut log }, "forge.generate", params.clone());
+            assert!(http.log.lock().unwrap().last().unwrap().1.contains(picked));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_edited_reference_picture_is_drawn_again() {
+        use provider::mock::MockHttp;
+        let root = temp_project("references");
+        let mut log = OpLog::new(World::new());
+        let (mut f, http) = mock_forge(&[("image", "k")]);
+        f.providers = vec![Box::new(provider::ImageWorker { base: "http://worker".into() })];
+        http.on("GET", "/image.png", vec![MockHttp::bytes("image/png", b"png")]);
+        http.on("GET", "/v1/jobs/j1", vec![MockHttp::json(200, json!({"status": "done"}))]);
+        http.on("POST", "/v1/text_to_image", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
+        let params =
+            json!({"name": "hero", "kind": "text_to_image", "prompt": "from behind", "reference_images": ["ref.png"]});
+        let mut ask = |method: &str, p: Value| {
+            f.call(ExtContext { project_root: Some(&root), trunk: &mut log }, method, p).unwrap()
+        };
+        let draw =
+            |shade| image::RgbImage::from_pixel(2, 2, image::Rgb([shade; 3])).save(root.join("ref.png")).unwrap();
+        draw(10);
+        let id = ask("forge.generate", params.clone())["job_id"].clone();
+        let done = ask("forge.job_status", json!({"job_id": id}));
+        assert!(!done.to_string().contains("http://worker"), "{done}");
+        assert_eq!(ask("forge.generate", params.clone())["cached"], true);
+        draw(200);
+        assert_eq!(ask("forge.generate", params)["status"], "pending");
         let _ = std::fs::remove_dir_all(root);
     }
 
