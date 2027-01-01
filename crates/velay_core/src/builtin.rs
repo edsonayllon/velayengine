@@ -1166,6 +1166,13 @@ pub struct Environment {
     /// its own. Off, a one-sample frame keeps its hard edges. No effect with 2 or 4 samples.
     #[serde(skip_serializing_if = "is_true")]
     pub edge_filter: bool,
+    /// Smooth those edges by their shape instead (off by default): each jagged edge is followed to where it turns,
+    /// and its pixels get the share of both sides that the slanting line it stands for would have given them. Long,
+    /// nearly level edges come out straight where `edge_filter` leaves steps, and lettering and patterns stay
+    /// sharper. Three passes of its own. Where `edge_filter` has no effect this has none either: with 2 or 4
+    /// samples, and under `temporal`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fine_edges: bool,
     /// A frame that would draw the same scene from the same place as the frame before copies the
     /// one it drew instead, and draws only what lies over it: particles, sprites and the UI.
     /// The picture is the same to the pixel, and a still view costs the GPU a fraction (on a
@@ -1780,6 +1787,7 @@ impl Default for Environment {
             texture_memory_mb: 0.0,
             lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
+            fine_edges: false,
             room_blur: None,
             atmosphere: None,
             hdri: None,

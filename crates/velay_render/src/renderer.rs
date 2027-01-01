@@ -1272,6 +1272,8 @@ pub struct Renderer {
     /// Water with a depth (`WaterBody`), made with the first frame that has any.
     water: Option<crate::water::WaterPass>,
     near: Option<crate::near::NearPass>,
+    /// Edges smoothed by their shape, while asked for (fine_edges.rs).
+    fine_edges: Option<crate::fine_edges::FineEdges>,
     /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
     still_on: bool,
     /// Lights the last gathered frame had no room for ([`FrameStats::lights_skipped`]).
@@ -1839,6 +1841,7 @@ impl Renderer {
             weather: None,
             water: None,
             near: None,
+            fine_edges: None,
             still_on: true,
             lights_skipped: 0,
             crowd: Default::default(),
@@ -3988,11 +3991,12 @@ impl Renderer {
         // A frame drawn with one sample a pixel has its edges smoothed in the composite
         // (`Environment::edge_filter`). A direct frame has no composite, and keeps hard edges; so
         // does passthrough, whose empty pixels hold no colour to blend an edge with.
-        let edge_filter_on = env.edge_filter
-            && self.samples == 1
-            && asked.keep.is_none()
-            && self.debug == DebugView::Lit
-            && !passthrough;
+        let edges_smoothed = self.samples == 1 && asked.keep.is_none() && self.debug == DebugView::Lit && !passthrough;
+        let fine_edges = env.fine_edges && edges_smoothed;
+        let edge_filter_on = env.edge_filter && edges_smoothed && !fine_edges;
+        if !fine_edges {
+            self.fine_edges = None;
+        }
 
         // ----- particles: one uniform per emitter, farthest first -----
         let particle_count = if self.debug == DebugView::Lit {
@@ -5680,6 +5684,13 @@ impl Renderer {
                 .filter(|_| gas_count > 0)
                 .map(|g| (g, g.group(device, &targets.depth, (&self.shadow_array, &self.shadow_sampler))));
             particles.draw(&mut enc, &targets.hdr_resolve, blurred, mist, gas, &self.timer);
+        }
+
+        // ----- jagged edges made smooth, before anything blurs them -----
+        if fine_edges {
+            let pass = self.fine_edges.get_or_insert_with(|| crate::fine_edges::FineEdges::new(device, HDR_FORMAT));
+            let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
+            pass.run(device, &gpu.queue, &mut enc, hdr, exposure, &self.timer);
         }
 
         let film_clock = world.resource::<Time>().map_or(0.0, |t| t.elapsed);

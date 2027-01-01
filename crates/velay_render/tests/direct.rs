@@ -118,6 +118,14 @@ fn edge_filter_smooths_a_one_sample_frame() {
     // Flat areas are untouched: most pixels are the same as without the filter.
     let same = hard.pixels().zip(smooth.pixels()).filter(|(x, y)| x == y).count();
     assert!(same as f64 > 0.85 * (320.0 * 240.0), "only {same} pixels unchanged");
+    // By their shape, the edges come about as close, and fewer other pixels are touched.
+    let fine = shot(&mut r, sky(json!({"edge_samples": 1, "fine_edges": true})));
+    fine.save(out_dir().join("edge_fine_1.png")).unwrap();
+    let kept = hard.pixels().zip(fine.pixels()).filter(|(x, y)| x == y).count();
+    assert!(err(&fine) < hard_off * 0.6, "{:.0} against {smooth_off:.0} ({hard_off:.0} unfiltered)", err(&fine));
+    assert!(kept > same, "{kept} pixels kept, {same} by the filter");
+    // With four samples there is nothing for it to do.
+    assert!(shot(&mut r, sky(json!({"edge_samples": 4, "fine_edges": true}))) == four);
 }
 
 #[test]
@@ -128,4 +136,44 @@ fn bloom_keeps_the_post_pass() {
     assert!(!r.drew_direct());
     r.capture(&gpu, &room(json!({"passthrough": false})), &view(), 160, 120).unwrap();
     assert!(!r.drew_direct(), "the sky has no direct variant yet");
+}
+
+/// A nearly upright edge, a step every dozen pixels: followed along its length it comes out as straight as with
+/// four samples, where the filter that looks only at each pixel's neighbours leaves the steps.
+#[test]
+fn a_long_slanting_edge_comes_out_straight() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut shot = |env: Value| {
+        let mut e = json!({"bloom": 0.0, "fog_density": 0.0, "sky_zenith": [0.1, 0.1, 0.1], "sky_horizon": [0.1, 0.1, 0.1],
+            "sky_ground": [0.1, 0.1, 0.1]});
+        e.as_object_mut().unwrap().extend(env.as_object().unwrap().clone());
+        let mut w = World::new();
+        let slab = json!({"Transform": {"rotation": [0, 0, 4]}, "MeshRenderer": {
+            "mesh": {"shape": "cube", "size": [2.0, 20.0, 0.1]},
+            "material": {"base_color": [1.0, 1.0, 1.0, 1.0], "unlit": true}}});
+        let ops = json!([{"op": "spawn", "components": {"Environment": e}}, {"op": "spawn", "components": slab}]);
+        apply_batch(&mut w, &serde_json::from_value::<Vec<Op>>(ops).unwrap()).unwrap();
+        r.capture(&gpu, &w, &View::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 45.0), 200, 160).unwrap()
+    };
+    // How much of each row the slab covers, which changes evenly along a straight edge: how unevenly it does is
+    // the roughness.
+    let rough = |img: &image::RgbaImage| {
+        let linear = |v: u8| (v as f32 / 255.0).powf(2.2);
+        let rows: Vec<f32> = (20..140)
+            .map(|y| {
+                let at = |x: u32| linear(img.get_pixel(x, y).0[0]);
+                (40..100).map(|x| (at(x) - at(40)) / (at(99) - at(40))).sum()
+            })
+            .collect();
+        let (first, last) = (rows[0], rows[rows.len() - 1]);
+        let even = |i: usize| first + (last - first) * i as f32 / (rows.len() - 1) as f32;
+        rows.iter().enumerate().map(|(i, v)| (v - even(i)).abs()).sum::<f32>() / rows.len() as f32
+    };
+    let hard = rough(&shot(json!({"edge_samples": 1, "edge_filter": false})));
+    let filtered = rough(&shot(json!({"edge_samples": 1})));
+    let fine = shot(json!({"edge_samples": 1, "fine_edges": true}));
+    fine.save(out_dir().join("edge_fine_slab.png")).unwrap();
+    let fine = rough(&fine);
+    assert!(fine < hard * 0.5 && fine < filtered * 0.6, "{fine} against {filtered} filtered, {hard} hard");
 }
