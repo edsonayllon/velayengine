@@ -326,3 +326,20 @@ fn walls_hide_them_in_a_flat_view() {
     let off = shot(&gpu, &mut r, &scene(json!({"visible": false}), json!({"visible": false})), "flat_bare");
     assert!(added(&on, &off).0 < 1.0, "{:?}", added(&on, &off));
 }
+
+/// However bright a spark or a ribbon is asked to be, the picture has no black holes where it is.
+#[test]
+fn a_spark_past_all_brightness_is_white() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let hot = [1e30, 1e30, 1e30, 1.0];
+    let points: Vec<[f32; 7]> = (0..9).map(|i| [i as f32 * 0.5 - 2.0, 2.4, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+    let w = world(json!([
+        {"op": "spawn", "components": {"Transform": {"translation": [0, 1, 0]}, "ParticleEmitter": {"max": 40, "age": 1.0,
+            "gravity": [0, 0, 0], "speed": [0.2, 0.5], "lit": false, "blend": "additive", "color": hot, "color_end": hot}}},
+        {"op": "spawn", "components": {"Transform": {}, "Trail": {"width": [0.3, 0.3], "color": hot, "color_end": hot, "glows": true, "points": points}}}]));
+    let view = View::look_at(glam::Vec3::new(0.0, 1.5, 6.0), glam::Vec3::new(0.0, 1.5, 0.0), 45.0);
+    let img = r.capture(&gpu, &w, &view, 160, 120).unwrap();
+    let px = img.get_pixel(80, 72);
+    assert!(px[0] > 200 && px[1] > 200 && px[2] > 200, "{px:?}");
+}

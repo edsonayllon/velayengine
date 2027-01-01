@@ -2012,8 +2012,9 @@ pub struct ParticleEmitter {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub surface_of: String,
     /// The particles are copies of this entity's own mesh, lit and shadowed like anything else, which then isn't drawn
-    /// where the entity stands: chips, shells, coins, leaves. `size` scales the mesh as it stands (so `[1, 1]` leaves it as large, give or take a third),
-    /// colours come from its material, and at most 1024 are drawn. For looks only: nothing can touch them.
+    /// where the entity stands: chips, shells, coins, leaves. `size` scales the mesh as it stands (so `[1, 1]` leaves it
+    /// as large, give or take a third), colours come from its material, and at most 1024 are drawn. For looks only:
+    /// nothing can touch them.
     #[serde(skip_serializing_if = "is_false")]
     pub solid: bool,
     /// The most a particle turns each second, either way, in degrees. 0 stands each upright: flames, signs. Not

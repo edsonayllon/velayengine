@@ -640,5 +640,6 @@ fn fs_main(i: Out) -> @location(0) vec4f {
         rgb = mix(e.fog.rgb, rgb, exp(-e.fog.w * fog_between(e.cam_pos.y, i.world.y, distance(e.cam_pos.xyz, i.world), e.water2.z, e.water2.w)));
     }
     // Premultiplied: additive particles add their light and cover nothing.
-    return vec4f(rgb * alpha, select(alpha, 0.0, e.sun_dir.w > 0.5));
+    // (No brighter than half a float holds, or the lens would spread it as black squares.)
+    return vec4f(min(rgb * alpha, vec3f(6e4)), select(alpha, 0.0, e.sun_dir.w > 0.5));
 }
