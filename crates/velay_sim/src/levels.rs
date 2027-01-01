@@ -106,6 +106,14 @@ pub struct LevelEntity {
 /// The fields by which a component names another entity.
 const NAMING: [&str; 6] = ["target", "spline", "along", "on", "of", "entity"];
 
+/// The same for those of one component alone: in others such a field is something else.
+const NAMING_IN: [(&str, &[&str]); 3] = [
+    ("NavAgent", &["face"]),
+    ("Senses", &["notices"]),
+    // (`memory` and `remember` hold values under names, and a value may be an entity's.)
+    ("Brain", &["like", "to", "from", "around", "points", "face", "about", "despawn", "memory", "remember"]),
+];
+
 /// The components that hold another entity's id, not its name, and where. In a level it is a string:
 /// the other's name, or `#` and its place in the list from 0.
 const HOLDING: [(&str, &str); 2] = [("Mist", "space"), ("UiPin", "entity")];
@@ -116,30 +124,49 @@ pub fn id_in(component: &str, v: &Value) -> Option<EntityId> {
     v.get(field)?.as_u64().map(EntityId)
 }
 
-/// Changes every name of another entity in a component's value by `to`.
-fn rename(v: &mut Value, to: &dyn Fn(&str) -> Option<String>) {
-    match v {
-        Value::Object(m) => {
-            for (k, v) in m.iter_mut() {
-                match v {
-                    Value::String(s) if NAMING.contains(&k.as_str()) => {
-                        if let Some(n) = to(s) {
-                            *s = n;
+/// Changes every name of another entity in the value of `component` by `to`.
+fn rename(component: &str, v: &mut Value, to: &dyn Fn(&str) -> Option<String>) {
+    fn change(s: &mut String, to: &dyn Fn(&str) -> Option<String>) {
+        if let Some(n) = to(s) {
+            *s = n;
+        }
+    }
+    fn walk(v: &mut Value, own: &[&str], to: &dyn Fn(&str) -> Option<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m.iter_mut() {
+                    let k = k.as_str();
+                    if NAMING.contains(&k) || own.contains(&k) {
+                        match v {
+                            // (A brain's `check` says under which name to look: that is no entity.)
+                            Value::String(s) if k != "memory" => change(s, to),
+                            Value::Array(a) => a.iter_mut().filter_map(text).for_each(|s| change(s, to)),
+                            Value::Object(m) if matches!(k, "memory" | "remember") => {
+                                m.values_mut().filter_map(text).for_each(|s| change(s, to));
+                            }
+                            _ => {}
                         }
                     }
-                    _ => rename(v, to),
+                    if !v.is_string() {
+                        walk(v, own, to);
+                    }
                 }
             }
+            Value::Array(a) => a.iter_mut().for_each(|v| walk(v, own, to)),
+            _ => {}
         }
-        Value::Array(a) => a.iter_mut().for_each(|v| rename(v, to)),
-        _ => {}
     }
+    fn text(v: &mut Value) -> Option<&mut String> {
+        if let Value::String(s) = v { Some(s) } else { None }
+    }
+    let own = NAMING_IN.iter().find(|(c, _)| *c == component).map_or(&[][..], |(_, k)| k);
+    walk(v, own, to);
 }
 
-/// The names of other entities a component's value holds.
-pub fn names_in(v: &Value) -> BTreeSet<String> {
+/// The names of other entities the value of `component` holds.
+pub fn names_in(component: &str, v: &Value) -> BTreeSet<String> {
     let found = Mutex::new(BTreeSet::new());
-    rename(&mut v.clone(), &|n| {
+    rename(component, &mut v.clone(), &|n| {
         found.lock().unwrap().insert(n.to_string());
         None
     });
@@ -236,7 +263,7 @@ impl Level {
                             .ok_or_else(|| format!("{called}: {component} names {n:?}, which isn't in the level"))?;
                         value[field] = json!(other);
                     }
-                    rename(&mut value, &full);
+                    rename(component, &mut value, &full);
                     world.set_json(e, component, value).map_err(|e| format!("{called}: {e}"))?;
                 }
                 let up = match &own.parent {
@@ -295,6 +322,18 @@ fn depth(world: &World, mut e: EntityId) -> usize {
             up.is_some()
         })
         .count()
+}
+
+/// Whether `level` is one that instance `e` itself came with, which would bring it again without end.
+fn holds_itself(world: &World, mut e: EntityId, level: &str) -> bool {
+    for _ in 0..=DEEPEST {
+        let Some(f) = world.get::<FromLevel>(e) else { break };
+        e = f.instance;
+        if world.get::<LevelInstance>(e).is_some_and(|i| i.level == level) {
+            return true;
+        }
+    }
+    false
 }
 
 /// How far the nearest of `eyes` is from the edge of what an instance takes up.
@@ -359,7 +398,9 @@ fn come_and_go(world: &mut World, eyes: &[Vec3], tick: u64, gently: bool) {
             let Some(own) = world.get::<LevelInstance>(e) else { continue };
             let path = velay_assets::resolve(root.as_deref(), &own.level);
             let came = if depth(world, e) >= DEEPEST {
-                Err(format!("levels lie in levels only {DEEPEST} deep; does this one hold itself?"))
+                Err(format!("levels lie in levels only {DEEPEST} deep"))
+            } else if holds_itself(world, e, &own.level) {
+                Err(format!("{} holds itself, in one of its own levels if not at once", own.level))
             } else {
                 Level::read(&path).and_then(|l| l.enter(world, e))
             };
@@ -467,7 +508,7 @@ pub fn cut_up(world: &World, size: f32, keep: &BTreeSet<EntityId>) -> (Vec<Cell>
         {
             stay.insert(top(e));
         }
-        let named = own.values().flat_map(names_in).filter_map(|n| world.find(&n));
+        let named = own.iter().flat_map(|(c, v)| names_in(c, v)).filter_map(|n| world.find(&n));
         let held = own.iter().filter_map(|(c, v)| id_in(c, v)).filter(|o| world.contains(*o));
         stay.extend(named.chain(held).map(top).filter(|o| *o != top(e)));
     }

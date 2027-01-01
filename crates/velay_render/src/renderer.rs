@@ -440,9 +440,9 @@ struct Scratch {
     part_sets: Vec<u32>,
     /// This frame's ray-traced casters: (model, 3x4 world matrix in rows).
     traced: Vec<(u32, [f32; 12])>,
-    /// Terrains and roads as they are drawn.
     /// Whether there was more to draw than there is room for.
     crowded: bool,
+    /// Terrains and roads as they are drawn.
     lands: crate::land::Lands,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
     /// fingerprint of its arrays). Entities whose arrays are the same share one uploaded model
@@ -2144,7 +2144,10 @@ impl Renderer {
                         let off = world_m.transform_point3(from.clamp(llo, lhi)).distance(lod.eye);
                         let nearer = (off / lod.near.max(1e-4) * 3e-7).clamp(0.001, 0.02);
                         let eye = Mat4::from_translation(lod.eye);
-                        world_m = eye * Mat4::from_scale(Vec3::splat(1.0 - nearer)) * eye.inverse() * world_m;
+                        // (One scaled to nothing has no such place.)
+                        if nearer.is_finite() {
+                            world_m = eye * Mat4::from_scale(Vec3::splat(1.0 - nearer)) * eye.inverse() * world_m;
+                        }
                     }
                     // Out at the end of a scatter's reach its things shrink away, and past it there are none.
                     if let Some(reach) = scatter.map(|s| s.reach).filter(|r| *r > 0.0 && !lod.ortho) {

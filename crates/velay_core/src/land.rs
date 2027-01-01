@@ -379,7 +379,7 @@ fn wild_heights(t: &Terrain) -> Vec<f32> {
         let rough = hills.rough.clamp(0.0, 1.0) * 0.65;
         // Ups and downs too small for the samples would only be jagged.
         let octaves = (1..9).take_while(|o| breadth / (1 << o) as f32 >= cell.max_element() * 2.0).count() + 1;
-        let whole: f32 = (0..octaves).map(|o| rough.powi(o as i32)).sum();
+        let whole: f32 = std::iter::successors(Some(1.0), |s| Some(s * rough)).take(octaves).sum();
         for row in 0..grid.rows {
             for col in 0..grid.cols {
                 let p = grid.at(col, row) / breadth;
@@ -503,6 +503,13 @@ fn build(t: &Terrain, heights: Vec<f32>, roads: &[Crossing]) -> Ground {
     }
     g.firm = firm;
     g
+}
+
+/// Degrees from level, of ground that faces up by `up` (the y of its normal). The same on every
+/// machine: what stands where, and so what is solid, depends on it.
+pub(crate) fn steepness(up: f32) -> f32 {
+    let up = up.clamp(-1.0, 1.0);
+    crate::exact::atan2((1.0 - up * up).sqrt(), up).to_degrees()
 }
 
 impl Ground {
@@ -692,7 +699,7 @@ impl Ground {
     pub fn covered(&self, x: f32, z: f32, out: &mut Vec<f32>) {
         out.clear();
         let up = self.normal(x, z).y;
-        let steep = up.clamp(0.0, 1.0).acos().to_degrees();
+        let steep = steepness(up);
         let height = self.held(x, z);
         for (i, c) in self.covers.iter().enumerate() {
             // Edges wander and run into each other over a few metres and degrees.
@@ -767,6 +774,9 @@ impl Ground {
     /// Where a ray in its space first meets it within `far` lengths of `dir`: how many of them, and
     /// which way it faces there. From above or below.
     pub fn raycast(&self, origin: Vec3, dir: Vec3, far: f32) -> Option<(f32, Vec3)> {
+        if !origin.is_finite() || !dir.is_finite() {
+            return None;
+        }
         let grid = self.grid();
         let (cell, half) = (grid.cell(), Vec2::from(self.size) * 0.5);
         // In cells, from the corner.
@@ -974,6 +984,9 @@ mod tests {
             assert!(g.raycast(o, d, far * 0.99).is_none());
         }
         assert!(g.raycast(Vec3::new(90.0, 10.0, 0.0), Vec3::NEG_Y, 100.0).is_none());
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(g.raycast(Vec3::Y * 9.0, Vec3::new(bad, -1.0, 0.0), 100.0).is_none());
+        }
     }
 
     #[test]

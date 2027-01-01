@@ -119,7 +119,7 @@ pub fn follow_splines(world: &mut World) {
                 let turn =
                     a.with_y(0.0).normalize_or_zero().cross(b.with_y(0.0).normalize_or_zero()).y.clamp(-1.0, 1.0);
                 let turn = if ahead == d { turn } else { -turn };
-                lean = (turn.asin() * 0.5 * f.bank).clamp(-1.0, 1.0);
+                lean = (velay_core::exact::atan2(turn, (1.0 - turn * turn).sqrt()) * 0.5 * f.bank).clamp(-1.0, 1.0);
             }
             let (_, frame, _) = into.to_scale_rotation_translation();
             t.rotation = (frame * turned * Quat::from_rotation_z(lean)).normalize();

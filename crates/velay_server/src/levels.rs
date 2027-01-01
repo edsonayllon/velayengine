@@ -157,7 +157,7 @@ impl Engine {
             .flat_map(|e| {
                 let who = world.name(e).map_or_else(|| json!(e), |n| json!(n));
                 let own = world.components_json(e);
-                let mut names: BTreeSet<String> = own.values().flat_map(names_in).collect();
+                let mut names: BTreeSet<String> = own.iter().flat_map(|(c, v)| names_in(c, v)).collect();
                 let held = own.iter().filter_map(|(c, v)| id_in(c, v)).filter(|o| inside.contains(o));
                 names.extend(held.filter_map(|o| world.name(o).map(String::from)));
                 names.into_iter().filter(|n| named.contains(n.as_str())).map(move |n| json!({"by": who, "names": n}))

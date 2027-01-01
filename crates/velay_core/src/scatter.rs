@@ -3,7 +3,7 @@
 use crate::component::Component;
 use crate::entity::EntityId;
 use crate::kept::{Kept, Same};
-use crate::land::{Ground, ground, terrain_named};
+use crate::land::{Ground, ground, steepness, terrain_named};
 use crate::noise::{Chance, noise, smoothstep};
 use crate::spline::{Laid, Line, line_of, place_of, road};
 use crate::world::World;
@@ -202,7 +202,7 @@ fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
                 return false;
             }
             let n = g.0.normal(q.x, q.z);
-            let steep = n.y.clamp(-1.0, 1.0).acos().to_degrees();
+            let steep = steepness(n.y);
             if steep < s.slope_deg[0] || steep > s.slope_deg[1] {
                 return false;
             }
@@ -234,7 +234,7 @@ fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
             let Some((p, d)) = line.at(i as f32 * gap) else { break };
             let ahead = d.with_y(0.0).normalize_or(Vec3::NEG_Z);
             let right = ahead.cross(Vec3::Y);
-            let facing = Quat::from_rotation_y((-ahead.x).atan2(-ahead.z));
+            let facing = Quat::from_rotation_y(crate::exact::atan2(-ahead.x, -ahead.z));
             for (side, half_turn) in [(s.beside, 0.0), (-s.beside, std::f32::consts::PI)] {
                 if out.len() < most {
                     place(p + right * side, facing * Quat::from_rotation_y(half_turn), &mut chance, &mut out);
@@ -265,7 +265,11 @@ fn set_out((s, under, line, roads, others): &Key) -> Vec<Mat4> {
         let bare = spacing > 0.0 && {
             let (x, y) = square(p);
             (-1..=1).any(|i| {
-                (-1..=1).any(|j| taken.get(&(x + i, y + j)).is_some_and(|t| t.iter().any(|q| q.distance(p) < spacing)))
+                (-1..=1).any(|j| {
+                    taken
+                        .get(&(x.wrapping_add(i), y.wrapping_add(j)))
+                        .is_some_and(|t| t.iter().any(|q| q.distance(p) < spacing))
+                })
             })
         };
         let q = p / s.clump_size.max(0.1);
