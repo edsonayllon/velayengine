@@ -22,10 +22,10 @@ non-commercial (`modal_app.py` lists each model's licence). `--workflow` is the
 image-to-3D graph saved from ComfyUI in API format (Workflow > Export (API)); the worker puts
 the uploaded image in its `LoadImage` node, sets any `seed`, `decimation_target` (ComfyUI's
 `target_face_count`), `texture_size` and `fov` inputs the request names, and returns the first
-.glb the graph saves. `fov` is how many degrees wide the lens sees across the object itself, once the
-picture is cropped to it. The request's `resolution` is left to the graph: there the name belongs to several unrelated inputs
-(voxel grid, remesh, bakes), each with its own range. On a
-rented GPU, bind it to the network and give it a key the engine must send:
+.glb the graph saves. `fov` is how many degrees wide the lens sees across the object itself, once
+the picture is cropped to it (the space backend ignores it). The request's `resolution` is left to
+the graph: there the name belongs to several unrelated inputs (voxel grid, remesh, bakes), each with
+its own range. On a rented GPU, bind it to the network and give it a key the engine must send:
 
     VELAY_WORKER_KEY=... python3 workers/trellis/worker.py --backend comfy \\
         --workflow trellis2_api.json --bind 0.0.0.0
