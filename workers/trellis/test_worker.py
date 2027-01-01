@@ -6,6 +6,7 @@
 
 import base64
 import json
+import pathlib
 import threading
 import time
 import unittest
@@ -164,6 +165,19 @@ class ComfyBackend(unittest.TestCase):
         job, status = self.generate(key="secret")
         self.assertEqual(status["status"], "done", status)
         self.assertEqual(call(f"{self.url}/v1/jobs/{job}/model.glb")[0], 401)
+
+    def test_the_shipped_graph_takes_the_request_settings(self):
+        shipped = json.loads((pathlib.Path(__file__).parent / "trellis2_api.json").read_text())
+        graph = worker.build_graph(shipped, "a.png", {"seed": 7, "decimation_target": 40000, "texture_size": 1024})
+
+        def node(kind):
+            return [n["inputs"] for n in graph.values() if n["class_type"] == kind]
+
+        self.assertEqual([n["target_face_count"] for n in node("DecimateMesh")], [40000])
+        self.assertEqual({n["seed"] for n in node("KSampler")}, {7})
+        # The texture size is one primitive that the bake and the unwrap both read.
+        link = node("BakeTextureFromVoxel")[0]["texture_size"]
+        self.assertEqual(graph[link[0]]["inputs"]["value"], 1024)
 
     def test_a_workflow_needs_one_image_loader(self):
         with self.assertRaisesRegex(RuntimeError, "exactly one LoadImage"):
