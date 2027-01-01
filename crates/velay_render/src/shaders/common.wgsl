@@ -108,13 +108,11 @@ fn blown(inst: Instance, at: vec3f) -> vec3f {
     // Bending like a rod held at one end: hardly at all near it, most at the tip.
     let k = min(abs(up) * shape.x, 1.5);
     let bend = k * k;
-    // Gusts are waves that travel with the wind; three that never line up keep it from repeating.
     let far = length(lean);
     let dir = select(vec2f(1.0, 0.0), lean / max(far, 1e-9), far > 0.0);
     let along = dot(at.xz, dir);
     let side = dot(at.xz, vec2f(-dir.y, dir.x));
-    let gust = 0.45 + 0.3 * sin(along * 0.35 + side * 0.11 - t * 1.1)
-        + 0.17 * sin(along * 0.9 - side * 0.4 - t * 2.3 + 1.7) + 0.08 * sin(along * 2.1 + side * 1.3 - t * 4.1);
+    let gust = gust_at(along, side, t);
     let across = 0.25 * sin(side * 0.7 + along * 0.2 - t * 1.7);
     var move_by = (dir * gust + vec2f(-dir.y, dir.x) * across) * far * bend;
     let leaf = vec3f(
@@ -161,11 +159,62 @@ struct Morphed {
     normal: vec3f,
 }
 
+// How hard it blows at a place, 0.45 on the whole: waves that travel with the wind, three of them that never line up,
+// so that it doesn't repeat.
+fn gust_at(along: f32, side: f32, t: f32) -> f32 {
+    return 0.45 + 0.3 * sin(along * 0.35 + side * 0.11 - t * 1.1)
+        + 0.17 * sin(along * 0.9 - side * 0.4 - t * 2.3 + 1.7) + 0.08 * sin(along * 2.1 + side * 1.3 - t * 4.1);
+}
+
+// A branch or a leaf turned by the wind about where it hangs (swing.rs): `own` that place and its length, `on` the
+// same of the branch that carries it, which it goes along with.
+fn swung(inst: Instance, flex: f32, own: vec4f, on: vec4f, o: Morphed) -> Morphed {
+    return swung_by(inst, flex, on, swung_by(inst, flex, own, o));
+}
+
+fn swung_by(inst: Instance, flex: f32, piece: vec4f, o: Morphed) -> Morphed {
+    if (piece.w <= 0.0 || (inst.wind.x == 0.0 && inst.wind.y == 0.0)) {
+        return o;
+    }
+    var lean = inst.wind.xy;
+    if (inst.wind.w < 0.0) {
+        lean = vec2f(unpack2x16float(bitcast<u32>(inst.wind.x)).x, unpack2x16float(bitcast<u32>(inst.wind.y)).x);
+    }
+    let far = length(lean);
+    if (far <= 0.0) {
+        return o;
+    }
+    let dir = lean / far;
+    let low = abs(unpack2x16float(bitcast<u32>(inst.wind.w)).x); // 1 / the plant's height
+    let a = vec3f(inst.row0.x, inst.row1.x, inst.row2.x);
+    let long = max(piece.w * length(a), 1e-3);
+    let h = vec4f(piece.xyz, 1.0);
+    let at = vec3f(dot(inst.row0, h), dot(inst.row1, h), dot(inst.row2, h));
+    let t = inst.wind.z;
+    // Each at a moment of its own, and the shorter the quicker, as a pendulum is.
+    let own = fract(sin(dot(at, vec3f(12.99, 78.23, 37.72))) * 4375.5);
+    let rate = 5.0 / sqrt(max(long, 0.06));
+    let gust = gust_at(dot(at.xz, dir), dot(at.xz, vec2f(-dir.y, dir.x)), t);
+    let beat = sin(t * rate + own * 6.2832) + 0.5 * sin(t * rate * 1.73 + own * 23.0);
+    let turn = min(far * low * min(1.0 + 0.5 / max(long * low, 1e-3), 6.0) * flex, 0.7) * gust * (0.5 + 0.7 * beat);
+    // Over with the wind, and a little to the side.
+    let about = vec3f(dir.y, (own - 0.5) * 1.4, -dir.x);
+    let axis = normalize(vec3f(dot(a, about), dot(vec3f(inst.row0.y, inst.row1.y, inst.row2.y), about),
+        dot(vec3f(inst.row0.z, inst.row1.z, inst.row2.z), about)));
+    let c = cos(turn);
+    let s = sin(turn);
+    let p = o.pos - piece.xyz;
+    let n = o.normal;
+    return Morphed(piece.xyz + p * c + cross(axis, p) * s + axis * dot(axis, p) * (1.0 - c),
+        n * c + cross(axis, n) * s + axis * dot(axis, n) * (1.0 - c));
+}
+
 // Blend shapes, in bind space before skinning: pos += Σ wᵢ·ΔPOSITIONᵢ (and the same for normals
 // when the model has normal deltas). `h` indexes the header in `joints`:
 //   [0] = (first joint, delta base, first vertex, vertex count), [1].xy = (targets, stride),
-// followed by the weights, 16 per matrix. `vid` is the model-wide vertex index.
-fn apply_morphs(h: u32, vid: u32, pos: vec3f, normal: vec3f) -> Morphed {
+// followed by the weights, 16 per matrix. With [1].z above 0 it is a plant whose branches swing that much, and the
+// deltas are what each vertex turns about (`swung`). `vid` is the model-wide vertex index.
+fn apply_morphs(inst: Instance, h: u32, vid: u32, pos: vec3f, normal: vec3f) -> Morphed {
     var o = Morphed(pos, normal);
     let base = u32(joints[h][0].y);
     let first = u32(joints[h][0].z);
@@ -176,6 +225,9 @@ fn apply_morphs(h: u32, vid: u32, pos: vec3f, normal: vec3f) -> Morphed {
         return o;
     }
     let v = vid - first;
+    if (joints[h][1].z > 0.0) {
+        return swung(inst, joints[h][1].z, morph_deltas[base + v * 2u], morph_deltas[base + v * 2u + 1u], o);
+    }
     for (var t = 0u; t < targets; t++) {
         let w = joints[h + 1u + t / 16u][(t / 4u) % 4u][t % 4u];
         if (w != 0.0) {

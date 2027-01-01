@@ -380,6 +380,30 @@ pub(crate) struct Scene {
     ambient_intensity: f32,
     /// Those whose material has more to it than a path sees.
     pub simplified: Vec<EntityId>,
+    /// The openings that the sky is looked for in ([`velay_core::LightPortal`]).
+    portals: Vec<Portal>,
+}
+
+/// An opening the sky's light comes in by: its middle, half its sides, the way it faces and its area.
+struct Portal {
+    at: Vec3,
+    half: [Vec3; 2],
+    way: Vec3,
+    area: f32,
+}
+
+impl Portal {
+    /// How likely the way `d` from `o` was to be picked among all the places of it, a steradian: 0 past its sides.
+    fn odds(&self, o: Vec3, d: Vec3) -> f32 {
+        let slant = d.dot(self.way);
+        if slant.abs() < 1e-5 {
+            return 0.0;
+        }
+        let t = (self.at - o).dot(self.way) / slant;
+        let p = o + d * t - self.at;
+        let inside = self.half.iter().all(|h| p.dot(*h).abs() <= h.length_squared());
+        if t > 0.0 && inside { t * t / (slant.abs() * self.area) } else { 0.0 }
+    }
 }
 
 pub(crate) struct Hit {
@@ -405,7 +429,7 @@ fn linear(c: u8) -> f32 {
 
 impl Scene {
     /// The scene as the bake sees it: what stands still, and spreads light.
-    fn new(world: &World, root: Option<&Path>, skip: &dyn Fn(EntityId) -> bool) -> Result<Scene> {
+    pub fn new(world: &World, root: Option<&Path>, skip: &dyn Fn(EntityId) -> bool) -> Result<Scene> {
         Scene::gather(world, root, skip, None)
     }
 
@@ -439,7 +463,17 @@ impl Scene {
             ambient: env.ambient_color.map(|c| (c.into(), env.ambient_sky_mix.clamp(0.0, 1.0))),
             ambient_intensity: env.ambient_intensity,
             simplified: Vec::new(),
+            portals: Vec::new(),
         };
+        for (e, p) in world.view::<velay_core::LightPortal>().iter() {
+            let m = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+            let half = [m.x_axis.truncate() * (p.size[0] * 0.5), m.y_axis.truncate() * (p.size[1] * 0.5)];
+            let across = half[0].cross(half[1]);
+            let area = across.length() * 4.0;
+            if area > 1e-8 && area.is_finite() {
+                s.portals.push(Portal { at: m.w_axis.truncate(), half, way: across.normalize(), area });
+            }
+        }
         let mut to_sun = None;
         for (e, l) in world.view::<Light>().iter() {
             let m = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
@@ -966,13 +1000,42 @@ impl Scene {
         sum / std::f32::consts::PI
     }
 
+    /// The sky's light that a surface facing `n` gets through the portals, each asked at a place of its own, over pi.
+    ///
+    /// A ray that leaves the surface by chance may find the same sky. Each of the two counts by how likely it was
+    /// to (Veach's balance heuristic), so that together they bring it once.
+    pub fn through_portals(&self, o: Vec3, n: Vec3, rng: &mut u32) -> Vec3 {
+        let mut sum = Vec3::ZERO;
+        for p in &self.portals {
+            let (a, b) = (random(rng) * 2.0 - 1.0, random(rng) * 2.0 - 1.0);
+            let d = (p.at + p.half[0] * a + p.half[1] * b - o).normalize_or_zero();
+            let c = n.dot(d);
+            if c > 0.0 && p.odds(o, d) > 0.0 && self.hit(o, d, 1e5).is_none() {
+                sum += self.open(d) * (c / PI / (c / PI + self.odds(o, d)));
+            }
+        }
+        sum
+    }
+
+    fn odds(&self, o: Vec3, d: Vec3) -> f32 {
+        self.portals.iter().map(|p| p.odds(o, d)).sum()
+    }
+
     /// The light arriving from direction `d`, and whether the first thing it met was the back of
-    /// a solid surface (the start is inside something).
-    fn trace(&self, mut o: Vec3, mut d: Vec3, bounces: u32, rng: &mut u32) -> (Vec3, bool) {
+    /// a solid surface (the start is inside something). `from` is the way the surface faces that it left as a
+    /// matt one spreads light, if it did: what [`Scene::through_portals`] brings there isn't brought twice.
+    pub fn trace(&self, mut o: Vec3, mut d: Vec3, bounces: u32, mut from: Option<Vec3>, rng: &mut u32) -> (Vec3, bool) {
         let (mut sum, mut through, mut inside) = (Vec3::ZERO, Vec3::ONE, false);
         for bounce in 0..=bounces {
             let Some(h) = self.hit(o, d, 1e5) else {
-                sum += through * self.open(d);
+                let own = from.map_or(1.0, |n| match self.odds(o, d) {
+                    0.0 => 1.0,
+                    odds => {
+                        let c = n.dot(d).max(0.0) / PI;
+                        c / (c + odds)
+                    }
+                });
+                sum += through * self.open(d) * own;
                 break;
             };
             let look = &self.instances[h.instance].look;
@@ -987,7 +1050,7 @@ impl Scene {
             // A metal gives back what it mirrors; here that counts as spread, like the rest.
             through *= h.color.clamp(Vec3::ZERO, Vec3::splat(0.95));
             let p = o + d * h.t;
-            sum += through * self.direct(p, h.normal);
+            sum += through * (self.direct(p, h.normal) + self.through_portals(p + h.normal * 2e-3, h.normal, rng));
             if bounce == bounces || through.max_element() < 0.01 {
                 break;
             }
@@ -997,6 +1060,7 @@ impl Scene {
             let r = (1.0 - z * z).max(0.0).sqrt();
             d = (h.normal + Vec3::new(r * turn.cos(), r * turn.sin(), z) * 0.999).normalize();
             o = p + h.normal * 2e-3;
+            from = Some(h.normal);
         }
         let top = sum.max_element();
         (if top > FIREFLY { sum * (FIREFLY / top) } else { sum }, inside)
@@ -1070,7 +1134,7 @@ pub fn bake(
         let mut backs = 0;
         let (mut even, mut along) = (Vec3::ZERO, [Vec3::ZERO; 3]);
         for d in &dirs {
-            let (l, inside) = scene.trace(p, *d, settings.bounces.clamp(1, 16), &mut rng);
+            let (l, inside) = scene.trace(p, *d, settings.bounces.clamp(1, 16), None, &mut rng);
             backs += inside as u32;
             even += l;
             for (a, sum) in along.iter_mut().enumerate() {

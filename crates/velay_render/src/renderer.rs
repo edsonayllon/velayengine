@@ -330,6 +330,8 @@ struct Bucket {
     tinted: bool,
     /// Those say where things lie on it, and don't colour it (`Surface::corners_place`).
     placed: bool,
+    /// Light is baked onto it (`LightMap`), at places its vertices say where another's have colours.
+    mapped: bool,
     /// Its surfaces are clear (`Surface::glass`), and drawn after the scene (glass.rs).
     glass: bool,
     /// Indices into the frame's instance list.
@@ -343,6 +345,7 @@ impl Bucket {
             | (if self.glass { LeanKey::GLASS } else { 0 })
             | (if self.laid > 0 { LeanKey::LAID } else { 0 })
             | (if self.tinted { LeanKey::TINTED } else { 0 })
+            | (if self.mapped { LeanKey::LIGHT_MAP } else { 0 })
     }
 }
 
@@ -1056,6 +1059,8 @@ impl LeanKey {
     const BOUNCE: u32 = 2097152;
     /// Rays found which lamps each place sees.
     const LAMP_RAYS: u32 = 4194304;
+    /// The bucket has light baked onto it (`Bucket::mapped`).
+    const LIGHT_MAP: u32 = 8388608;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -1076,7 +1081,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 26] {
+    fn parts(self) -> [(&'static str, bool); 28] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -1085,6 +1090,8 @@ impl LeanKey {
             ("crowd", self.frame & Self::CROWD != 0),
             ("lamp_shadows", self.frame & Self::LAMP_SHADOWS != 0),
             ("probes", self.frame & Self::PROBES != 0),
+            ("light_map", self.frame & Self::LIGHT_MAP != 0),
+            ("baked", self.frame & (Self::PROBES | Self::LIGHT_MAP) != 0),
             ("figures", self.frame & Self::FIGURES != 0),
             ("painted", self.frame & Self::PAINTED != 0),
             ("area", self.frame & Self::AREA != 0),
@@ -2465,6 +2472,8 @@ impl Renderer {
         let emitters = world.view::<velay_core::ParticleEmitter>();
         s.births.sweep();
         let any_land = !bare.is_empty()
+            || !world.view::<velay_core::LightMap>().is_empty()
+            || sways.iter().any(|(_, s)| s.branches > 0.0)
             || !world.view::<velay_core::Terrain>().is_empty()
             || !world.view::<velay_core::Road>().is_empty()
             || !world.view::<velay_core::Displace>().is_empty();
@@ -2618,7 +2627,8 @@ impl Renderer {
                     Some(relief) if !relief.map.is_empty() => {
                         res.material_texture_for(&gpu.device, &gpu.queue, &relief.map)
                     }
-                    _ => WHITE,
+                    // (The picture of the light baked onto it lies where the heights would.)
+                    _ => res.model(model_id).light.unwrap_or(WHITE),
                 };
                 if from_asset && r.material.keeps_asset_materials() {
                     for pi in (0..res.model(model_id).full_parts).filter(|_| height != WHITE) {
@@ -2697,6 +2707,27 @@ impl Renderer {
                 let mut morph_header = 0u32;
                 let weights = if model.morph.is_some() { morphs.get(e) } else { None };
                 let (llo, lhi) = match (&model.morph, weights) {
+                    (Some(info), _) if info.swings => match sways.get(e).filter(|w| w.branches > 0.0) {
+                        Some(w) => {
+                            morph_header = s.joints.len() as u32;
+                            let mut head = [0.0f32; 16];
+                            head[1..8].copy_from_slice(&[
+                                info.base as f32,
+                                info.first_vertex as f32,
+                                info.vertex_count as f32,
+                                0.0,
+                                info.stride as f32,
+                                w.branches.min(4.0),
+                                0.0,
+                            ]);
+                            s.joints.push(head);
+                            // (As far as the longest can turn: `swung` in common.wgsl.)
+                            let pad =
+                                Vec3::splat(info.reach * (w.amount.abs() * 6.0 * w.branches.min(4.0)).min(0.7) * 2.0);
+                            (llo - pad, lhi + pad)
+                        }
+                        None => (llo, lhi),
+                    },
                     (Some(info), Some(mw)) if mw.weights.iter().take(info.targets as usize).any(|w| *w != 0.0) => {
                         morph_header = s.joints.len() as u32;
                         let mut head = [0.0f32; 16];
@@ -3098,21 +3129,25 @@ impl Renderer {
                         let set = if use_asset && s.part_sets.is_empty() { pm.set } else { s.part_sets[pi] };
                         let normal_scale = if pm.normal == FLAT_NORMAL { 0.0 } else { pm.normal_scale };
                         let cut = cutoff > 0.0 || left_out > 0.0;
-                        let level = if part.morphed && morph_header > 0 {
-                            None
-                        } else {
-                            part.levels.iter().rev().find(|(_, error)| *error < unseen)
-                        };
+                        let level =
+                            if part.morphed && morph_header > 0 && !model.morph.as_ref().is_some_and(|m| m.swings) {
+                                None
+                            } else {
+                                part.levels.iter().rev().find(|(_, error)| *error < unseen)
+                            };
                         let drawn = level.map_or(pi as u16, |l| l.0);
                         // (A material put in place of a file's own brings its own colour, all over.)
                         let tinted =
                             pm.colored && (use_asset || !model.from_asset || finer.is_some_and(|f| f.corners_place));
                         let placed = tinted && finer.is_some_and(|f| f.corners_place);
+                        let relief = finer.is_some_and(|f| f.relief.as_ref().is_some_and(|r| !r.map.is_empty()));
+                        let mapped = model.light.is_some() && !relief && !unlit;
                         let made = cut as u8
                             | ((surface > 0) as u8) << 1
                             | (glass as u8) << 3
                             | (tinted as u8) << 4
-                            | (placed as u8) << 5;
+                            | (placed as u8) << 5
+                            | (mapped as u8) << 6;
                         let key = (model_id, drawn, set, made);
                         let b = if last_bucket.0 == key {
                             last_bucket.1
@@ -3132,6 +3167,7 @@ impl Renderer {
                                 glass,
                                 tinted,
                                 placed,
+                                mapped,
                                 items: Vec::new(),
                             });
                             let b = (s.buckets.len() - 1) as u32;
@@ -3309,6 +3345,7 @@ impl Renderer {
                         laid: 0,
                         glass: false,
                         tinted: false,
+                        mapped: false,
                         placed: false,
                         items: Vec::new(),
                     });
@@ -3426,6 +3463,7 @@ impl Renderer {
                     laid: 0,
                     glass: false,
                     tinted: false,
+                    mapped: false,
                     placed: false,
                     items: Vec::new(),
                 });
@@ -7354,6 +7392,7 @@ fn empty_bucket() -> Bucket {
         laid: 0,
         glass: false,
         tinted: false,
+        mapped: false,
         placed: false,
         items: Vec::new(),
     }
@@ -7736,7 +7775,7 @@ mod variant_tests {
                     | on(2, LeanKey::LIGHTS | LeanKey::AREA | LeanKey::MASKS)
                     | on(4, LeanKey::CROWD | LeanKey::LAMP_SHADOWS)
                     | on(8, LeanKey::PROBES | LeanKey::FIGURES)
-                    | on(16, LeanKey::PAINTED | LeanKey::TINTED)
+                    | on(16, LeanKey::PAINTED | LeanKey::LIGHT_MAP)
                     | on(32, LeanKey::SKY | LeanKey::WEATHER)
                     | on(64, LeanKey::MIRRORS | LeanKey::LIMBS);
                 let key = LeanKey { cut: bits & 128 != 0, maps: bits & 128 == 0, frame, ..LeanKey::ALL };

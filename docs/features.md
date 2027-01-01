@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 206 |
-| Partly | Some of it works; the note says what doesn't | 8 |
+| **New** | Just added | 209 |
+| Partly | Some of it works; the note says what doesn't | 9 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 15 |
+| Not yet | Not built | 11 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -22,7 +22,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Global Illumination (GI) | **New** | `Environment.live_light` as the game runs, `LightProbes` baked; close up `near_light` |
 | Real-time GI | **New** | `Environment.live_light {reach, spacing}`: sun, lamps, sky and glowing surfaces, whatever moves |
 | Baked GI | Yes | `LightProbes`, then `light.bake` |
-| Lightmaps | Not yet | Probes light still and moving things alike, more coarsely than a lightmap would |
+| Lightmaps | **New** | `LightMap` on a still shape or model, then `light.bake`, which lays the mesh out flat by itself; bounce and sky light, while the sun and lamps stay live |
 | Light Probes | Yes | `LightProbes` |
 | Irradiance Volumes | Yes | `LightProbes {size, spacing}` is one |
 | DDGI (Dynamic Diffuse Global Illumination) | **New** | `live_light` keeps such a grid of probes about the camera, a quarter of their rays traced each frame, through blocks and not with ray tracing hardware |
@@ -51,7 +51,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Three-Point Lighting | By hand | Three `rect` lights, or `FigureLight` on a character |
 | Rim Light | Yes | `FigureLight {rim}` |
 | Bounce Card / Fill Light | **New** | A large, dim `rect` light |
-| Light Portals | Not yet |  |
+| Light Portals | **New** | `LightPortal` in a window or a doorway, for `light.bake` |
 | Clustered Forward / Deferred Lighting | **New** | Up to 1024 lamps, found by cells of space; the 24 that matter most may cast shadows |
 | Tiled Lighting | **New** | The same cells, of the world rather than of the picture |
 | Many-Light Sampling | **New** | `ray_tracing.lamps`: each pixel asks after one lamp a frame, the likelier the more light it gives there; `view.trace` asks a few |
@@ -205,7 +205,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Distance Culling | **New** | `DrawDistance`, for a thing, a group or each thing of a `Scatter` |
 | Streaming | **New** | `LevelInstance {near}`: whole levels come and go; their files are read ahead |
 | Virtual Texturing | Not yet |  |
-| Runtime Virtual Texturing | Not yet |  |
+| Runtime Virtual Texturing | Partly | Each piece of a `Terrain` has its covers laid into one picture as it is made, which is all the ground costs to draw; what lies on it (decals) is drawn over, and nothing else reads it |
 | Mipmapping | Yes |  |
 | Texture Streaming | **New** | `Environment.texture_memory_mb`: each picture of a material is held as fine as its nearest pixel shows, within the memory given; finer levels are read in the background. A picture's first appearance still reads it whole, and the pictures of terrain, UI and sprites are always whole |
 
@@ -257,7 +257,7 @@ model files with colours at their vertices, which show them now, as the format s
 |---|---|---|
 | Foliage Wind Animation | Yes | `Sway` |
 | Vertex Wind | Yes | `Sway` |
-| Pivot Painter | Not yet |  |
+| Pivot Painter | **New** | `Sway.branches`: branches and leaves that are pieces of their own are found by themselves, and each swings about where it hangs; two deep |
 | Grass Instancing | Yes | Same mesh, one draw |
 | Grass Interaction | **New** | `Treads` on whoever walks: tufts with a `Sway` bend away, lie down and rise again |
 | Tree Impostors | **New** | `impostor.bake` on a `Scatter`: every tree of the wood is a card from afar |

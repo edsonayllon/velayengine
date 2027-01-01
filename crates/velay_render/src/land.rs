@@ -3,6 +3,7 @@
 //! (`Displace`).
 
 use crate::assets::{AssetImage, AssetMaterial, ModelData, ModelPart, load_image};
+use crate::lightmap::LightMapFile;
 use crate::resources::Resources;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use image::{Rgba, RgbaImage};
@@ -14,7 +15,9 @@ use std::time::{Duration, SystemTime};
 use velay_core::mesh::MeshData;
 use velay_core::noise::noise;
 use velay_core::spline::Laid;
-use velay_core::{Displace, EntityId, Ground, MeshRenderer, MeshSource, MiddleLine, Paint, Road, Terrain, World};
+use velay_core::{
+    Displace, EntityId, Ground, LightMap, MeshRenderer, MeshSource, MiddleLine, Paint, Road, Terrain, World,
+};
 use web_time::Instant;
 
 /// The share of a piece's picture that shows the ground round it, on each side, so that its smaller
@@ -53,7 +56,8 @@ const A_FRAME: usize = 2;
 impl Drawn {
     /// Its models: none for a mesh that couldn't be shaped, which is then drawn as it is.
     fn models(&self) -> Option<Arc<[String]>> {
-        (!self.keys.is_empty() || !matches!(self.of, Of::Raised(..))).then(|| self.keys.clone())
+        (!self.keys.is_empty() || !matches!(self.of, Of::Raised(..) | Of::Lit(..) | Of::Swings(..)))
+            .then(|| self.keys.clone())
     }
 }
 
@@ -62,6 +66,10 @@ enum Of {
     Road(Arc<Laid>, Road),
     /// (The last is the mesh itself, where a game registered it.)
     Raised(Displace, MeshSource, Option<Arc<MeshData>>),
+    /// (The same.)
+    Lit(LightMap, MeshSource, Option<Arc<MeshData>>),
+    /// A plant whose branches swing (`Sway::branches`).
+    Swings(MeshSource, Option<Arc<MeshData>>),
 }
 
 /// The models of every terrain and road in the world.
@@ -123,6 +131,63 @@ pub(crate) fn shaped(world: &World, e: EntityId) -> Option<(Displace, MeshSource
     Some((d, world.get::<MeshRenderer>(e)?.mesh))
 }
 
+/// The model of a `MeshRenderer`'s mesh, as it is.
+pub(crate) fn plain(
+    mesh: &MeshSource,
+    own: Option<&MeshData>,
+    root: Option<&std::path::Path>,
+) -> anyhow::Result<ModelData> {
+    Ok(match (own, mesh) {
+        (Some(m), _) => ModelData::from_mesh(m),
+        (_, MeshSource::Asset { asset }) => crate::resources::load_model_file(&velay_assets::resolve(root, asset))?,
+        (_, MeshSource::Primitive(p)) => ModelData::from_mesh(&MeshData::from_primitive(p)),
+    })
+}
+
+/// The light baked onto entity `e`, if its mesh is one that light can lie on, and that mesh.
+fn lit(world: &World, e: EntityId) -> Option<(LightMap, MeshSource)> {
+    let map = world.get::<LightMap>(e).filter(|m| !m.asset.is_empty())?;
+    let own = world.has::<velay_core::MeshGeometry>(e)
+        || world.has::<velay_core::Cloth>(e)
+        || world.has::<velay_core::Liquid>(e);
+    Some((map, world.get::<MeshRenderer>(e).filter(|_| !own)?.mesh))
+}
+
+/// The mesh of entity `e`, if its branches are to swing by themselves.
+fn swings(world: &World, e: EntityId) -> Option<MeshSource> {
+    world.get::<velay_core::Sway>(e).filter(|s| s.branches > 0.0 && s.amount > 0.0)?;
+    let own = world.has::<velay_core::MeshGeometry>(e)
+        || world.has::<velay_core::Cloth>(e)
+        || world.has::<velay_core::Liquid>(e);
+    Some(world.get::<MeshRenderer>(e).filter(|_| !own)?.mesh)
+}
+
+/// `mesh` with what its branches and leaves turn about, where it has any.
+fn swinging(mesh: &MeshSource, own: Option<&MeshData>, root: Option<&std::path::Path>) -> anyhow::Result<ModelData> {
+    let mut model = plain(mesh, own, root)?;
+    let stiff = model.parts.iter().all(|p| !p.mesh.is_skinned() && p.morph_positions.is_empty());
+    let meshes: Vec<&MeshData> = model.parts.iter().map(|p| &p.mesh).collect();
+    let swing = if stiff { crate::swing::pieces(&meshes) } else { None };
+    model.swing = swing;
+    Ok(model)
+}
+
+/// `mesh` cut as the light baked onto it lies, with that light.
+fn lighted(
+    map: &LightMap,
+    mesh: &MeshSource,
+    own: Option<&MeshData>,
+    root: Option<&std::path::Path>,
+) -> anyhow::Result<ModelData> {
+    use anyhow::Context;
+    let mut model = plain(mesh, own, root)?;
+    let file = velay_assets::read(&velay_assets::resolve(root, &map.asset))
+        .with_context(|| format!("can't read {}", map.asset))?;
+    Arc::new(LightMapFile::from_bytes(&file).with_context(|| map.asset.clone())?).lay(&mut model)?;
+    model.light_scale = if map.intensity.is_finite() { map.intensity.max(0.0) } else { 1.0 };
+    Ok(model)
+}
+
 /// `mesh` as `d` shapes it. `own` is the mesh itself where a game registered it.
 fn raised(
     d: &Displace,
@@ -130,11 +195,7 @@ fn raised(
     own: Option<&MeshData>,
     root: Option<&std::path::Path>,
 ) -> anyhow::Result<ModelData> {
-    let mut model = match (own, mesh) {
-        (Some(m), _) => ModelData::from_mesh(m),
-        (_, MeshSource::Asset { asset }) => crate::resources::load_model_file(&velay_assets::resolve(root, asset))?,
-        (_, MeshSource::Primitive(p)) => ModelData::from_mesh(&MeshData::from_primitive(p)),
-    };
+    let mut model = plain(mesh, own, root)?;
     let map = match d.map.as_str() {
         "" => None,
         map => Some(load_image(&velay_assets::resolve(root, map))?),
@@ -167,6 +228,17 @@ fn written(d: &Displace, mesh: &MeshSource, own: bool, res: &Resources) -> Vec<O
 }
 
 fn raised_key(d: &Displace, mesh: &MeshSource, own: Option<&MeshData>, stamps: &[Option<SystemTime>]) -> String {
+    made_key("raised", d, mesh, own, stamps)
+}
+
+/// What the model made of `mesh` by `d` is kept under.
+fn made_key(
+    how: &str,
+    d: &impl std::fmt::Debug,
+    mesh: &MeshSource,
+    own: Option<&MeshData>,
+    stamps: &[Option<SystemTime>],
+) -> String {
     let mut h = FxHasher::default();
     h.write(format!("{d:?}{mesh:?}{stamps:?}").as_bytes());
     if let Some(m) = own {
@@ -176,7 +248,7 @@ fn raised_key(d: &Displace, mesh: &MeshSource, own: Option<&MeshData>, stamps: &
         h.write(bytemuck::cast_slice(&m.uvs));
         h.write(bytemuck::cast_slice(&m.colors));
     }
-    format!("land:raised:{:016x}", h.finish())
+    format!("land:{how}:{:016x}", h.finish())
 }
 
 /// The triangles entity `e` is drawn with, where a height map shapes it, for what lies on them.
@@ -232,6 +304,12 @@ impl Lands {
         } else if let Some((d, mesh)) = shaped(world, e) {
             let own = registered(&mesh, res);
             Of::Raised(d, mesh, own)
+        } else if let Some((map, mesh)) = lit(world, e).filter(|_| !world.has::<Road>(e)) {
+            let own = registered(&mesh, res);
+            Of::Lit(map, mesh, own)
+        } else if let Some(mesh) = swings(world, e).filter(|_| !world.has::<Road>(e)) {
+            let own = registered(&mesh, res);
+            Of::Swings(mesh, own)
         } else {
             let own = world.get::<Road>(e)?;
             if !own.visible {
@@ -248,6 +326,10 @@ impl Lands {
             Of::Road(_, r) => vec![&r.texture],
             Of::Raised(d, MeshSource::Asset { asset }, None) => vec![&d.map, asset],
             Of::Raised(d, ..) => vec![&d.map],
+            Of::Lit(l, MeshSource::Asset { asset }, None) => vec![&l.asset, asset],
+            Of::Lit(l, ..) => vec![&l.asset],
+            Of::Swings(MeshSource::Asset { asset }, None) => vec![asset],
+            Of::Swings(..) => vec![],
         };
         let textures: Vec<&str> = textures.into_iter().filter(|t| !t.is_empty()).collect();
         let stamps = || -> Vec<Option<SystemTime>> {
@@ -279,6 +361,16 @@ impl Lands {
                     return None;
                 }
             }
+            Of::Lit(_, mesh, _) => {
+                if !textures.iter().skip(1).all(|t| res.is_there(t)) || res.model_for(gpu.0, gpu.1, mesh).is_none() {
+                    return None;
+                }
+            }
+            Of::Swings(mesh, _) => {
+                if !textures.iter().all(|t| res.is_there(t)) || res.model_for(gpu.0, gpu.1, mesh).is_none() {
+                    return None;
+                }
+            }
             _ => textures.iter().for_each(|t| {
                 res.material_texture_for(gpu.0, gpu.1, t);
             }),
@@ -294,13 +386,29 @@ impl Lands {
         };
         let first = later.is_some().then_some(FIRST);
         let (made, failed) = match &of {
-            Of::Raised(d, mesh, own) => {
-                let key = raised_key(d, mesh, own.as_deref(), &pictures);
-                let data = (!res.has_asset(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
+            Of::Raised(..) | Of::Lit(..) | Of::Swings(..) => {
+                let (key, data, what) = match &of {
+                    Of::Lit(l, mesh, own) => {
+                        let key = made_key("lit", l, mesh, own.as_deref(), &pictures);
+                        let data = (!res.has_asset(&key)).then(|| lighted(l, mesh, own.as_deref(), Some(&root)));
+                        (key, data, "LightMap")
+                    }
+                    Of::Swings(mesh, own) => {
+                        let key = made_key("swings", &"", mesh, own.as_deref(), &pictures);
+                        let data = (!res.has_asset(&key)).then(|| swinging(mesh, own.as_deref(), Some(&root)));
+                        (key, data, "Sway")
+                    }
+                    Of::Raised(d, mesh, own) => {
+                        let key = raised_key(d, mesh, own.as_deref(), &pictures);
+                        let data = (!res.has_asset(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
+                        (key, data, "Displace")
+                    }
+                    _ => unreachable!(),
+                };
                 match data.transpose() {
                     Ok(data) => (vec![(key, data)], None),
                     Err(why) => {
-                        res.tell(&key, format!("Displace: {why:#}"));
+                        res.tell(&key, format!("{what}: {why:#}"));
                         // The last one that could be made stays; without one it is drawn plain.
                         let old = self.drawn.get(&e).map_or(Vec::new(), |d| d.keys.to_vec());
                         (old.into_iter().map(|k| (k, None)).collect(), Some(key))
@@ -311,8 +419,10 @@ impl Lands {
         };
         // A file's materials count as they do in the file; what has none is as its renderer says.
         let (file, own) = match &of {
-            Of::Raised(_, MeshSource::Asset { asset }, None) => (Some(res.resolve(asset)), true),
-            Of::Raised(..) => (None, false),
+            Of::Raised(_, MeshSource::Asset { asset }, None)
+            | Of::Lit(_, MeshSource::Asset { asset }, None)
+            | Of::Swings(MeshSource::Asset { asset }, None) => (Some(res.resolve(asset)), true),
+            Of::Raised(..) | Of::Lit(..) | Of::Swings(..) => (None, false),
             _ => (None, true),
         };
         let keys: Arc<[String]> = made.iter().map(|(k, _)| k.clone()).collect();
@@ -403,17 +513,17 @@ impl Lands {
 
 impl Of {
     fn same(&self, other: &Of) -> bool {
+        let alike = |own: &Option<Arc<MeshData>>, other: &Option<Arc<MeshData>>| match (own, other) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         match (self, other) {
             (Of::Ground(a), Of::Ground(b)) => Arc::ptr_eq(a, b),
             (Of::Road(a, x), Of::Road(b, y)) => Arc::ptr_eq(a, b) && x == y,
-            (Of::Raised(d, m, own), Of::Raised(e, n, other)) => {
-                let same = match (own, other) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (None, None) => true,
-                    _ => false,
-                };
-                same && d == e && m == n
-            }
+            (Of::Raised(d, m, own), Of::Raised(e, n, other)) => alike(own, other) && d == e && m == n,
+            (Of::Lit(d, m, own), Of::Lit(e, n, other)) => alike(own, other) && d == e && m == n,
+            (Of::Swings(m, own), Of::Swings(n, other)) => alike(own, other) && m == n,
             _ => false,
         }
     }
@@ -428,7 +538,7 @@ impl Of {
         texels: Option<usize>,
     ) -> Vec<(String, Option<ModelData>)> {
         match self {
-            Of::Raised(..) => Vec::new(),
+            Of::Raised(..) | Of::Lit(..) | Of::Swings(..) => Vec::new(),
             Of::Road(laid, own) => {
                 let mut h = FxHasher::default();
                 h.write(bytemuck::cast_slice(&laid.mesh.positions));
@@ -843,7 +953,11 @@ fn model(mesh: MeshData, fixed: Vec<bool>, picture: RgbaImage, roughness: f32) -
             morph_positions: Vec::new(),
             morph_normals: Vec::new(),
             fixed,
+            light_at: Vec::new(),
         }],
+        light: None,
+        light_scale: 1.0,
+        swing: None,
         skeleton: None,
         images: vec![AssetImage { pixels: picture, linear: false, recipe: None }],
     }

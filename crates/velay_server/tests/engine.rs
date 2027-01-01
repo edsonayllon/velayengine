@@ -229,6 +229,35 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// It bakes every `LightMap` as well, or one alone, and won't bake light onto what moves.
+#[test]
+fn light_bake_lays_light_onto_what_asks_for_it() {
+    let (e, dir) = engine("bake_maps");
+    let thing = |name: &str, extra: serde_json::Value| {
+        let mut c = json!({"Transform": {}, "LightMap": {"texels": 2}, "MeshRenderer": {"mesh": {"shape": "cube"}}});
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"op": "spawn", "name": name, "components": c})
+    };
+    e.call("world.apply_ops", json!({"ops": [thing("shelf", json!({})), thing("bench", json!({}))]})).unwrap();
+    let r = e.call("light.bake", json!({"rays": 16})).unwrap();
+    let maps = r["maps"].as_array().unwrap();
+    assert_eq!(maps.len(), 2, "{r}");
+    assert!(r.get("probes").is_none(), "{r}");
+    for name in ["shelf", "bench"] {
+        let asset = format!("assets/lightmaps/{name}.light");
+        assert!(maps.iter().any(|m| m["entity"] == name && m["asset"] == asset.as_str()), "{r}");
+        let w = &e.trunk().world;
+        assert_eq!(w.get::<velay_core::LightMap>(w.find(name).unwrap()).unwrap().asset, asset);
+        velay_render::LightMapFile::from_bytes(&std::fs::read(dir.join(asset)).unwrap()).unwrap();
+    }
+    let r = e.call("light.bake", json!({"rays": 16, "entity": "shelf"})).unwrap();
+    assert_eq!(r["maps"].as_array().unwrap().len(), 1, "{r}");
+    e.call("world.apply_ops", json!({"ops": [thing("cart", json!({"RigidBody": {}}))]})).unwrap();
+    let why = e.call("light.bake", json!({"rays": 16})).unwrap_err().to_string();
+    assert!(why.contains("cart moves"), "{why}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `view.trace` returns the true picture and the game's own, and says what it couldn't trace.
 #[test]
 fn view_trace_shows_the_scene_as_light_would() {

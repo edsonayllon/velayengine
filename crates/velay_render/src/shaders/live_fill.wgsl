@@ -42,7 +42,7 @@ fn vs_fill(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid
     let idx = draw_indices[ii];
     let inst = instances[idx];
     if (inst.params.z < 0.0) {
-        let m = apply_morphs(u32(-inst.params.z), vid, v.pos, v.normal);
+        let m = apply_morphs(inst, u32(-inst.params.z), vid, v.pos, v.normal);
         return filled(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v);
     }
     return filled(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v);
@@ -58,7 +58,7 @@ fn vs_fill_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builti
     if (inst.params.z < 0.0) {
         let h = u32(-inst.params.z);
         base = u32(joints[h][0].x);
-        let m = apply_morphs(h, vid, pos, normal);
+        let m = apply_morphs(inst, h, vid, pos, normal);
         pos = m.pos;
         normal = m.normal;
     }

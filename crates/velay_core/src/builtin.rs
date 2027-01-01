@@ -47,6 +47,8 @@ pub(crate) fn register_builtins(w: &mut World) {
     w.register::<UiSettings>();
     w.register::<Reflection>();
     w.register::<LightProbes>();
+    w.register::<LightMap>();
+    w.register::<LightPortal>();
     w.register::<ReflectionProbe>();
     w.register::<crate::water::WaterBody>();
     w.register::<crate::weather::Weather>();
@@ -1492,11 +1494,17 @@ pub struct Sway {
     /// The height (metres) over which the lean builds up to `amount`. 0 (default) takes the
     /// mesh's own, from its origin.
     pub height: f32,
+    /// Lets each branch and each leaf swing by itself about where it hangs, a leaf along with its branch, quicker
+    /// the shorter it is: 1 is natural, 2 a storm. They must be pieces of the mesh of their own that touch or poke
+    /// into what carries them, as leaf cards and most trees' branches do; a mesh in one piece only leans. 0
+    /// (default): the whole plant leans as one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub branches: f32,
 }
 
 impl Default for Sway {
     fn default() -> Self {
-        Sway { amount: 0.06, flutter: 0.3, height: 0.0 }
+        Sway { amount: 0.06, flutter: 0.3, height: 0.0, branches: 0.0 }
     }
 }
 component!(Sway, "Sway");
@@ -1627,6 +1635,52 @@ impl Default for LightProbes {
     }
 }
 component!(LightProbes, "LightProbes");
+
+/// A picture of the bounce light on a thing that stands still, laid over it finer than [`LightProbes`] can
+/// tell: the dark under a shelf and in the corner of a room, the red a carpet throws on the foot of a wall.
+///
+/// Add it to an entity with a `MeshRenderer` (a shape or a `.glb`), then call `light.bake`, which works the
+/// light out from the scene as it stands, writes the file `asset` names and lays the mesh out flat by itself. It
+/// takes the place of `LightProbes` and of the sky's light on this entity; what moves is still lit by those.
+/// The sun and the lamps shine on it live, as on anything. Bake again after moving or reshaping it, or
+/// changing what is round it. Not for a mesh that bends, a `Scatter`, or one with colours at its vertices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct LightMap {
+    /// Texels to a metre. 8 shows the dark under a table; 2 or less does for the walls of a hall. Fewer are
+    /// used where the picture would grow past 2048 across.
+    pub texels: f32,
+    /// The baked light, a project path. `light.bake` writes it and fills this in.
+    pub asset: String,
+    /// Scales the light (1 = as baked). Each change lays the picture out anew: not one to animate.
+    pub intensity: f32,
+}
+
+impl Default for LightMap {
+    fn default() -> Self {
+        LightMap { texels: 8.0, asset: String::new(), intensity: 1.0 }
+    }
+}
+component!(LightMap, "LightMap");
+
+/// An opening that lets the sky's light into a room: a window or a doorway, lying in the entity's x and y.
+///
+/// Only the bakes look at it (`light.bake`, `reflection.bake`). Few of a room's rays find a small window, and the
+/// light they bring is blotched; with one of these in each, every place they come to asks the window itself
+/// how much sky it sees. It brings no light of its own, and one that is walled up brings none at all.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct LightPortal {
+    /// The opening's width and height in metres (scaled with the entity). No larger than the hole in the wall.
+    pub size: [f32; 2],
+}
+
+impl Default for LightPortal {
+    fn default() -> Self {
+        LightPortal { size: [1.0, 1.0] }
+    }
+}
+component!(LightPortal, "LightPortal");
 
 /// A room as its polished surfaces mirror it: a marble floor shows the walls and lamps around it,
 /// where without this it mirrors the open sky, indoors as out.

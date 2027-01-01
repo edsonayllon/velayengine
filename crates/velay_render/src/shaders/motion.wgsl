@@ -47,7 +47,7 @@ fn vs_motion(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) v
     let inst = instances[idx];
     var p = Morphed(v.pos, v.normal);
     if (inst.params.z < 0.0) {
-        p = apply_morphs(u32(-inst.params.z), vid, p.pos, p.normal);
+        p = apply_morphs(inst, u32(-inst.params.z), vid, p.pos, p.normal);
     }
     let at = model_point(inst, p.pos);
     var before = at;
@@ -56,7 +56,7 @@ fn vs_motion(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) v
         let was = was_instances[old];
         var q = v.pos;
         if (was.params.z < 0.0) {
-            q = was_apply_morphs(u32(-was.params.z), vid, q, v.normal).pos;
+            q = was_apply_morphs(was, u32(-was.params.z), vid, q, v.normal).pos;
         }
         before = model_point(was, q);
     }
@@ -72,7 +72,7 @@ fn vs_motion_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @buil
     if (inst.params.z < 0.0) {
         let h = u32(-inst.params.z);
         base = u32(joints[h][0].x);
-        p = apply_morphs(h, vid, p.pos, p.normal);
+        p = apply_morphs(inst, h, vid, p.pos, p.normal);
     }
     let bones = skin_matrix(s, base);
     let at = model_point(inst, (bones * vec4f(p.pos, 1.0)).xyz);
@@ -85,7 +85,7 @@ fn vs_motion_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @buil
         if (was.params.z < 0.0) {
             let h = u32(-was.params.z);
             was_base = u32(was_joints[h][0].x);
-            q = was_apply_morphs(h, vid, q, v.normal).pos;
+            q = was_apply_morphs(was, h, vid, q, v.normal).pos;
         }
         before = model_point(was, (was_skin_matrix(s, was_base) * vec4f(q, 1.0)).xyz);
     }
