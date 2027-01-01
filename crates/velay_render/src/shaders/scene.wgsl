@@ -69,7 +69,7 @@ struct Frame {
     lights: array<Light, MAX_LIGHTS>,
     figures: array<Figure, MAX_FIGURES>,
     probe_min: vec4f,  // xyz the first light probe's place, w how strong they are (0 = none)
-    probe_size: vec4f, // xyz the box the probes stand in, w metres between them
+    probe_size: vec4f, // xyz the box the probes stand in, w metres between them (negative: live light)
     // x the height the fog lies up to, y the metres it thins over (0 = even fog); z the tangent of half
     // the sun's width (0 = every shadow is as soft)
     mist: vec4f,
@@ -419,14 +419,26 @@ fn room_light(p: vec3f, r: vec3f, rough: f32) -> vec4f {
 // The baked light a surface facing `n` receives, and in w how much of it to use: 1 in the box,
 // fading to 0 over the space between two probes past its sides.
 fn probe_light(world_pos: vec3f, n: vec3f) -> vec4f {
-    let gap = frame.probe_size.w;
+    let gap = abs(frame.probe_size.w);
+    // Read a little way off the surface, so a wall takes the light of its own side.
+    var p = world_pos + n * gap * 0.35;
+    if (frame.probe_size.w < 0.0) {
+        // Live light goes finer than walls are thick, and in a corner that leads out past the other wall:
+        // nothing stands between here and the eye.
+        let clear = select(1e6, distance(frame.camera_pos.xyz, world_pos) * 0.7, frame.camera_pos.w > 0.5);
+        p += view_dir(world_pos) * min(gap * 0.35, clear);
+    }
+    return probes_read(world_pos, p, n);
+}
+
+// The light that `n` faces at `p`, faded out with how far `world_pos` lies past the probes.
+fn probes_read(world_pos: vec3f, p: vec3f, n: vec3f) -> vec4f {
+    let gap = abs(frame.probe_size.w);
     let past = max(frame.probe_min.xyz - world_pos, world_pos - frame.probe_min.xyz - frame.probe_size.xyz);
     let share = 1.0 - clamp(max(past.x, max(past.y, past.z)) / gap, 0.0, 1.0);
     if (share <= 0.0) {
         return vec4f(0.0);
     }
-    // Read a little way off the surface, so a wall takes the light of its own side.
-    let p = world_pos + n * gap * 0.35;
     let counts = vec3f(textureDimensions(probes_r));
     let at = (clamp((p - frame.probe_min.xyz) / frame.probe_size.xyz, vec3f(0.0), vec3f(1.0)) * (counts - 1.0) + 0.5) / counts;
     let facing = vec4f(n, 1.0);
@@ -1887,13 +1899,16 @@ fn fs_main(i: VsOut) -> Gathered {
     var baked = probe_light(i.world_pos, n);
     // <if weather>
     // (Baked under a clear sky: as much less, or more, as the sky's own light has become.
-    // Lightning comes in by as much as the sky does, and not where lamps outshine it.)
+    // Lightning comes in by as much as the sky does, and not where lamps outshine it. Live light knows of
+    // both by itself.)
     let bright = vec3f(0.2126, 0.7152, 0.0722);
     let was = max(dot(clear_hemi, bright), 1e-4);
     let flash = LIGHTNING * frame.cloud_shade.w;
     var let_in = dot(baked.rgb, bright) / was;
     let_in = min(let_in, 1.0) * smoothstep(3.0, 1.5, let_in);
-    baked = vec4f(baked.rgb * max(dot(hemi - flash, bright), 0.0) / was + flash * let_in, baked.w);
+    if (frame.probe_size.w >= 0.0) {
+        baked = vec4f(baked.rgb * max(dot(hemi - flash, bright), 0.0) / was + flash * let_in, baked.w);
+    }
     // </if weather>
     if (baked.w > 0.0) {
         diffuse_amb = mix(diffuse_amb, baked.rgb * own_share, baked.w);

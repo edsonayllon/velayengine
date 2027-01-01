@@ -1094,6 +1094,11 @@ pub struct Environment {
     /// it on, in place of `ssao`. None (default): off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub near_light: Option<NearLight>,
+    /// Light that goes from surface to surface as the game runs, with nothing baked ([`LiveLight`]):
+    /// a sunlit floor lights the ceiling, a red wall its corner, a shut door darkens the room. `{}`
+    /// turns it on. None (default): off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_light: Option<LiveLight>,
     /// Mixed reality: no sky, and the frame's alpha shows where nothing was drawn, so the real
     /// room (an XR headset's passthrough camera) shows behind the game. Painterly is off in this
     /// mode. Captures come back with transparent backgrounds.
@@ -1253,6 +1258,40 @@ pub struct NearLight {
 impl Default for NearLight {
     fn default() -> Self {
         NearLight { occlusion: 1.0, radius: 1.5, bounce: 1.0, contact: 1.0, contact_length: 0.25 }
+    }
+}
+
+/// Bounced light that is worked out while the game runs ([`Environment::live_light`]).
+///
+/// What the sun, the lamps, the sky and glowing surfaces throw from one surface to the next, any number of
+/// times over, for everything within reach of the camera, whatever moves: doors, characters, a torch, the
+/// time of day. There is nothing to bake, and it takes the place of any [`LightProbes`]. A change shows at
+/// once and is all there within a second, and once nothing changes it costs nothing.
+///
+/// The scene is held as blocks an eighth of `spacing` wide, so light comes in through openings that wide
+/// or wider, and walls thinner than that still keep it out. Past `reach` surfaces go back to the
+/// light of the sky, so an interior should lie well within it. Cost and memory go up steeply as `reach` over `spacing`
+/// does: 16 over 2 takes about 50 MB; 16 over 4 about 7, for a phone.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct LiveLight {
+    /// Scales the light (1 = as it is).
+    pub intensity: f32,
+    /// How far from the camera it goes, in metres, to each side; about half as far up and down. At most 12
+    /// times `spacing`.
+    pub reach: f32,
+    /// Metres between the places light is gathered at: about half a room's height for rooms, more for
+    /// open ground.
+    pub spacing: f32,
+    /// The middle of what is lit, for a game that stays in one place or is seen from far off. None: about the
+    /// camera.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center: Option<[f32; 3]>,
+}
+
+impl Default for LiveLight {
+    fn default() -> Self {
+        LiveLight { intensity: 1.0, reach: 16.0, spacing: 2.0, center: None }
     }
 }
 
@@ -1660,6 +1699,7 @@ impl Default for Environment {
             ssao: 0.0,
             ssao_radius: 0.5,
             near_light: None,
+            live_light: None,
             lit_fog: None,
             passthrough: false,
             ray_tracing: RayTracing::default(),

@@ -23,7 +23,8 @@ fn all_round(p: vec3f, n: vec3f) -> vec3f {
     // <if probes>
     let luma = vec3f(0.2126, 0.7152, 0.0722);
     let baked = probe_light(p, n);
-    light = mix(light, baked.rgb * dot(hemi, luma) / max(dot(clear, luma), 1e-4), baked.w);
+    let less = select(dot(hemi, luma) / max(dot(clear, luma), 1e-4), 1.0, frame.probe_size.w < 0.0);
+    light = mix(light, baked.rgb * less, baked.w);
     // </if probes>
     return light;
 }

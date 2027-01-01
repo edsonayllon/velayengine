@@ -75,7 +75,8 @@ paint:[{color or texture, slope_deg, height, patches}]} (ground that draws and p
 Spline {points:[[x,y,z],..], closed, straight} (a path), Road {width, shoulder, level, lines:{}, color or texture} on a Spline's entity (laid over the ground and cut into it), \
 Scatter {area:[x,z], count, spacing, slope_deg, height, clumps, off_road, keep_out, along (a spline), every, reach} on an entity with a MeshRenderer (sets that mesh out all over the ground: woods, stones, lamps along a road; add Collider {} to make them solid), \
 FollowSpline {spline, speed, mode:loop|pingpong|once, beside} (carts, trains, camera moves). \
-Light close up: Environment {near_light:{}} (corners darken, colours bounce from one surface to the next, small things cast shadows where they stand), \
+Light close up: Environment {near_light:{}} (corners darken, colours bounce from one surface to the next, small things cast shadows where they stand). \
+Bounced light with nothing baked, that follows whatever moves: Environment {live_light:{reach 16, spacing 2, intensity, center}} (metres from the camera; put 1 for small rooms, 4 for phones and open ground; no LightProbes needed), \
 Light {width_deg:0.5 to 5} on the sun (shadows soften the further they fall), \
 Decal {size:[x,z], depth, material, shape:rect|round, soft 0..1, on (an entity's name), order} (a stain, crack, poster or road mark thrown along its -Y onto what it touches; turn it 90 degrees about X for a wall that faces +Z). \
 Fog that light shines in (shafts of sun, cones of spots, the glow round lamps): Environment {lit_fog:{density, color, base, falloff, ambient, patches, drift, reach}} everywhere, \
