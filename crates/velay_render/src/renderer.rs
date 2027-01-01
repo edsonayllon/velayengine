@@ -4354,7 +4354,7 @@ impl Renderer {
                                 }
                                 let pages = self.pages.as_mut().expect("made above");
                                 pages.begin(c.light_rot, scene_lo, scene_hi);
-                                frame.pages_vp = pages.from_world().to_cols_array_2d();
+                                frame.pages_vp = pages.light_from_world().to_cols_array_2d();
                                 let tall = if asked.keep.is_some() { out_height } else { height } as f32;
                                 let pixel = 2.0 / (view.proj_matrix(aspect).y_axis.y * tall);
                                 let [far, same] = if view.is_ortho() { [0.0, pixel] } else { [pixel, 0.0] };
@@ -8049,7 +8049,7 @@ fn casters_of(s: &Scratch, res: &Resources) -> Vec<crate::pages::Caster> {
                 h.write_u64(*moves.get_or_insert_with(|| {
                     let mut h = rustc_hash::FxHasher::default();
                     h.write(bytemuck::cast_slice(&s.joints));
-                    h.write_u64(res.morph_generation as u64);
+                    h.write_u64(res.morph_generation);
                     h.finish()
                 }));
             }
