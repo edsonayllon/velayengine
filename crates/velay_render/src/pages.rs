@@ -328,7 +328,7 @@ impl Pages {
     }
 
     /// From the world to metres on the light's plane (y down, as the maps lie) and depth in them.
-    pub fn from_world(&self) -> Mat4 {
+    pub fn light_from_world(&self) -> Mat4 {
         let (near, far) = self.depths;
         let long = 1.0 / (far - near).max(1e-3);
         let flat = Mat4::from_cols(
@@ -741,7 +741,7 @@ impl Pages {
         self.looked += 1;
         let u = Mark {
             inv_view_proj: v.inv_view_proj.to_cols_array_2d(),
-            from_world: self.from_world().to_cols_array_2d(),
+            from_world: self.light_from_world().to_cols_array_2d(),
             eye: v.eye.extend(v.pixel[0]).into(),
             forward: v.forward.extend(v.pixel[1]).into(),
             steps: [step, nth % step, nth / 4 % step, 0],
