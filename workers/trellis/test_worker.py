@@ -175,9 +175,21 @@ class ComfyBackend(unittest.TestCase):
 
         self.assertEqual([n["target_face_count"] for n in node("DecimateMesh")], [40000])
         self.assertEqual({n["seed"] for n in node("KSampler")}, {7})
-        # The texture size is one primitive that the bake and the unwrap both read.
-        link = node("BakeTextureFromVoxel")[0]["texture_size"]
-        self.assertEqual(graph[link[0]]["inputs"]["value"], 1024)
+        # One primitive gives both the bake and the unwrap their texture size.
+        self.assertEqual([n["texture_size"] for n in node("BakeTextureFromVoxel")], [1024])
+        self.assertEqual([n["resolution"] for n in node("UnwrapMesh")], [1024])
+
+    def test_a_shared_number_changes_only_where_it_means_the_setting(self):
+        graph = {
+            "1": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+            "2": {"class_type": "PrimitiveInt", "inputs": {"value": 1024}},
+            "3": {"class_type": "BakeTextureFromVoxel", "inputs": {"texture_size": ["2", 0]}},
+            "4": {"class_type": "RemeshMesh", "inputs": {"resolution": ["2", 0]}},
+        }
+        built = worker.build_graph(graph, "a.png", {"texture_size": 4096})
+        self.assertEqual(built["3"]["inputs"]["texture_size"], 4096)
+        self.assertEqual(built["4"]["inputs"]["resolution"], ["2", 0])
+        self.assertEqual(built["2"]["inputs"]["value"], 1024, "the remesh grid keeps its own number")
 
     def test_a_workflow_needs_one_image_loader(self):
         with self.assertRaisesRegex(RuntimeError, "exactly one LoadImage"):

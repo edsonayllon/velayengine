@@ -19,8 +19,8 @@ same machine. TRELLIS.2's code and weights are MIT, and ComfyUI's built-in TRELL
 replace the NVIDIA libraries, so nothing in this path is non-commercial. `--workflow` is the
 image-to-3D graph saved from ComfyUI in API format (Workflow > Export (API)); the worker puts
 the uploaded image in its `LoadImage` node, sets any `seed`, `decimation_target` (ComfyUI's
-`target_face_count`) and `texture_size` inputs the request names, and returns the first .glb the graph saves. The
-request's `resolution` is left to the graph: there the name belongs to several unrelated inputs
+`target_face_count`) and `texture_size` inputs the request names, and returns the first .glb
+the graph saves. The request's `resolution` is left to the graph: there the name belongs to several unrelated inputs
 (voxel grid, remesh, bakes), each with its own range. On a
 rented GPU, bind it to the network and give it a key the engine must send:
 
@@ -132,17 +132,26 @@ def comfy_upload(image_path):
 
 
 def set_input(graph, inputs, name, value):
-    """Writes `value` into a node input, or into the primitive node that feeds it.
+    """Writes `value` into a node input.
 
-    A list is a link to another node's output. Only a primitive (a bare number shared by several
-    inputs, as the template's texture size is) may be set through one; other links stay."""
-    if isinstance(inputs[name], list):
-        source = graph.get(str(inputs[name][0]), {})
-        if not source.get("class_type", "").startswith("Primitive"):
-            return
-        inputs, name = source["inputs"], "value"
-    old = inputs.get(name)
-    inputs[name] = type(old)(value) if isinstance(old, (int, float, str)) else value
+    A list is a link to another node's output, and stays, unless it leads to a primitive: a bare
+    number that several inputs share. Then only this input gets `value`, along with the
+    `UnwrapMesh` that packs the UVs for the same texture; anything else that reads the primitive
+    keeps its number."""
+    link = inputs[name]
+    if not isinstance(link, list):
+        inputs[name] = type(link)(value) if isinstance(link, (int, float, str)) else value
+        return
+    source = graph.get(str(link[0]), {})
+    if not source.get("class_type", "").startswith("Primitive"):
+        return
+    old = source["inputs"].get("value")
+    value = type(old)(value) if isinstance(old, (int, float, str)) else value
+    inputs[name] = value
+    if name == "texture_size":
+        for node in graph.values():
+            if node.get("class_type") == "UnwrapMesh" and node["inputs"].get("resolution") == link:
+                node["inputs"]["resolution"] = value
 
 
 def build_graph(workflow, image_name, p):
@@ -152,7 +161,7 @@ def build_graph(workflow, image_name, p):
     if len(loaders) != 1:
         raise RuntimeError(f"the workflow needs exactly one LoadImage node for the reference image; it has {len(loaders)}")
     loaders[0]["inputs"]["image"] = image_name
-    for node in list(graph.values()):
+    for node in graph.values():
         inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
         for key, names in GRAPH_PARAMS.items():
             for name in names:
