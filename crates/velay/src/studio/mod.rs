@@ -221,6 +221,7 @@ fn shows_something(world: &World) -> bool {
         || !world.view::<velay_core::Splat>().is_empty()
         || !world.view::<velay_core::WaterBody>().is_empty()
         || world.view::<velay_core::Terrain>().iter().any(|(_, t)| t.visible)
+        || !world.view::<velay_core::Cloth>().is_empty()
         || world.view::<velay_core::Road>().iter().any(|(_, r)| r.visible)
         || !world.view::<velay_core::UiText>().is_empty()
 }

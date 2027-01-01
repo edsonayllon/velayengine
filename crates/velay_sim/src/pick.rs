@@ -10,7 +10,9 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, OnceLock};
 use velay_core::mesh::MeshData;
-use velay_core::{Camera, EntityId, MeshRenderer, MeshSource, Primitive, Road, Terrain, World, global_transforms};
+use velay_core::{
+    Camera, Cloth, EntityId, MeshGeometry, MeshRenderer, MeshSource, Primitive, Road, Terrain, World, global_transforms,
+};
 
 /// A ray in world space. `dir` is normalized.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +155,7 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
     let own = |e: &EntityId| !renderers.contains(*e);
     let mut bare: Vec<EntityId> = world.view::<Terrain>().entities().iter().copied().filter(own).collect();
     bare.extend(world.view::<Road>().entities().iter().copied().filter(own));
+    bare.extend(world.view::<Cloth>().entities().iter().copied().filter(own));
     bare.sort_unstable();
     bare.dedup();
     let plain = MeshRenderer::default();
@@ -186,7 +189,17 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
         if world.has::<Road>(e) && (road.is_none() || !world.get::<Road>(e).unwrap().visible) {
             continue;
         }
-        let of_file = if road.is_some() { None } else { mesh_for(&r.mesh, root.as_deref()) };
+        let of_file = match &road {
+            Some(_) => None,
+            // What is worked out as the game runs (cloth, jelly, the pieces of something broken) is
+            // hit where it is now.
+            None => (worked_out(world, e).then(|| world.get::<MeshGeometry>(e)).flatten())
+                .map(|g| {
+                    Arc::new(MeshData { positions: g.positions, uvs: g.uvs, indices: g.indices, ..Default::default() })
+                })
+                .or_else(|| velay_core::cloth_laid_out(world, e))
+                .or_else(|| mesh_for(&r.mesh, root.as_deref())),
+        };
         let Some(mesh) = road.as_ref().map(|r| &r.mesh).or(of_file.as_deref()) else { continue };
         let (lo, hi) = mesh.bounds();
         let places = velay_core::scattered(world, e);
@@ -282,6 +295,12 @@ fn intersect(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f
 
 /// The CPU mesh for a renderer's source: primitives built once per shape, assets through
 /// `velay_assets`' cache.
+/// Whether the simulation makes its `MeshGeometry` (a game's own is the game's to test).
+fn worked_out(world: &World, e: EntityId) -> bool {
+    crate::soft::is_soft(world, e)
+        || world.get::<crate::Collider>(e).is_some_and(|c| matches!(c.shape, crate::ColliderShape::Hull { .. }))
+}
+
 fn mesh_for(src: &MeshSource, root: Option<&std::path::Path>) -> Option<Arc<MeshData>> {
     match src {
         MeshSource::Asset { asset } => velay_assets::load_mesh(&velay_assets::resolve(root, asset)).ok(),

@@ -709,7 +709,8 @@ pub fn animate(world: &mut World) {
             let push = |from: Vec3, at: Vec3, radius: f32| touch.and_then(|t| (t.push)(world, e, from, at, radius));
             // What was on screen last tick, for what goes on from there.
             let last = || poses.get(e).and_then(|p| layered::unskinned(p, skel));
-            let limp = dolls.get(e).is_some_and(|d| d.limp);
+            // (One that its muscles hold up stands on its feet.)
+            let limp = dolls.get(e).is_some_and(|d| d.limp && d.hold < 0.4);
             if let Some(r) = reaches.get_mut(e) {
                 r.reach(&mut pose, skel, goals.get(&e).unwrap_or(&BTreeMap::new()), dt);
             }

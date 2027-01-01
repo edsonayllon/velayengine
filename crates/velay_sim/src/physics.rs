@@ -21,6 +21,7 @@ use rapier3d::prelude::{
     ActiveCollisionTypes, ColliderBuilder, ColliderHandle, Group, InteractionGroups, InteractionTestMode, PhysicsWorld,
     RigidBodyBuilder, RigidBodyHandle, RigidBodyType, SharedShape,
 };
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,6 +130,11 @@ pub enum ColliderShape {
     /// hull for dynamic ones. Mesh assets (`.glb`/`.gltf`) are read from the project (the
     /// `AssetRoot`) and rebuilt when the file changes; a missing or unreadable file → a 1 m box.
     MeshFromRenderer,
+    /// The smallest solid without hollows round these points, in metres from the entity's origin.
+    Hull {
+        #[serde(default)]
+        points: Vec<[f32; 3]>,
+    },
     /// A height grid for terrain, centred on the entity: `rows` × `cols` heights in meters,
     /// row-major, rows running along +Z and columns along +X, spanning `size` = [x, z] meters.
     /// Cheaper and more robust than a triangle mesh for large ground. Fixed bodies only.
@@ -333,6 +339,17 @@ struct StaticEntry {
     last_pose: (Vec3, Quat),
 }
 
+/// A character run into something.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Knock {
+    pub who: EntityId,
+    pub on: EntityId,
+    pub force: f32,
+    pub at: Vec3,
+    /// Away from what it ran into.
+    pub faces: Vec3,
+}
+
 /// The rapier world and the mapping from entities to rapier handles. Runtime only: it is not
 /// saved or cloned with the world and is rebuilt from components when missing.
 pub struct PhysicsState {
@@ -340,9 +357,14 @@ pub struct PhysicsState {
     /// Collider `user_data` holds the owning entity id.
     pub rapier: PhysicsWorld,
     pub(crate) bodies: BTreeMap<EntityId, BodyEntry>,
+    pub(crate) softs: BTreeMap<EntityId, crate::soft::SoftEntry>,
     statics: BTreeMap<EntityId, StaticEntry>,
     inside: BTreeSet<(EntityId, EntityId)>,
-    refresh_queries: bool,
+    /// How each body moved before this tick's step, where something listens for hits: its middle,
+    /// its speed and its spin.
+    before: FxHashMap<RigidBodyHandle, (Vec3, Vec3, Vec3)>,
+    /// What the characters ran into this tick.
+    pub(crate) knocks: Vec<Knock>,
     /// Asset file times, re-read at most every [`ASSET_POLL_TICKS`] per path (tick last checked).
     asset_stamps: BTreeMap<String, (u64, Option<std::time::SystemTime>)>,
 }
@@ -355,9 +377,11 @@ impl Default for PhysicsState {
         PhysicsState {
             rapier: PhysicsWorld::new(),
             bodies: BTreeMap::new(),
+            softs: BTreeMap::new(),
             statics: BTreeMap::new(),
             inside: BTreeSet::new(),
-            refresh_queries: false,
+            before: FxHashMap::default(),
+            knocks: Vec::new(),
             asset_stamps: BTreeMap::new(),
         }
     }
@@ -367,6 +391,16 @@ impl PhysicsState {
     /// The entity owning a collider.
     pub fn collider_entity(&self, h: ColliderHandle) -> Option<EntityId> {
         self.rapier.colliders.get(h).map(|c| EntityId(c.user_data as u64))
+    }
+
+    /// How fast a body's place `at` moved before this tick's step. (One that is moved by hand has the
+    /// speed of its move.)
+    pub(crate) fn speed_before(&self, body: Option<RigidBodyHandle>, at: Vec3) -> Vec3 {
+        let Some(h) = body else { return Vec3::ZERO };
+        match self.rapier.bodies.get(h) {
+            Some(b) if b.is_kinematic() => gv(b.velocity_at_point(rv(at))),
+            _ => self.before.get(&h).map_or(Vec3::ZERO, |(middle, v, spin)| *v + spin.cross(at - *middle)),
+        }
     }
 
     /// The rapier body of an entity, if it has one.
@@ -383,7 +417,8 @@ impl PhysicsState {
         max_dist: f32,
         exclude: Option<EntityId>,
     ) -> Option<(EntityId, f32)> {
-        let mut filter = rapier3d::prelude::QueryFilter::new().exclude_sensors();
+        let counts = |_: ColliderHandle, c: &rapier3d::prelude::Collider| solid(c);
+        let mut filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&counts);
         if let Some(h) = exclude.and_then(|e| self.body_handle(e)) {
             filter = filter.exclude_rigid_body(h);
         }
@@ -411,7 +446,7 @@ impl PhysicsState {
         let mut around: Vec<ColliderHandle> = Vec::new();
         loop {
             let wanted = |h: ColliderHandle, c: &rapier3d::prelude::Collider| {
-                !around.contains(&h) && counts(EntityId(c.user_data as u64))
+                !around.contains(&h) && solid(c) && counts(EntityId(c.user_data as u64))
             };
             let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
             let (h, far) = self.rapier.query_pipeline_with_filter(filter).cast_ray(&ray, max_dist, true)?;
@@ -430,7 +465,8 @@ impl PhysicsState {
         max_dist: f32,
         counts: &dyn Fn(EntityId) -> bool,
     ) -> Option<(Vec3, Vec3)> {
-        let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| counts(EntityId(c.user_data as u64));
+        let wanted =
+            |_: ColliderHandle, c: &rapier3d::prelude::Collider| solid(c) && counts(EntityId(c.user_data as u64));
         let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
         let ray = rapier3d::prelude::Ray::new(rv(origin), rv(dir));
         let (_, hit) = self.rapier.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&ray, max_dist, true)?;
@@ -482,7 +518,7 @@ pub fn touch_push(world: &World, who: EntityId, from: Vec3, at: Vec3, radius: f3
         p = at + faces * ((on - at).dot(faces) + radius);
         pushed = Some(faces);
     }
-    let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| counts(EntityId(c.user_data as u64));
+    let wanted = |_: ColliderHandle, c: &rapier3d::prelude::Collider| solid(c) && counts(EntityId(c.user_data as u64));
     let filter = rapier3d::prelude::QueryFilter::new().exclude_sensors().predicate(&wanted);
     // Out of one thing can be into another: a floor and a wall.
     for _ in 0..3 {
@@ -509,7 +545,15 @@ pub(crate) fn with_state<R>(world: &mut World, f: impl FnOnce(&mut World, &mut P
     r
 }
 
-fn settings(world: &World) -> PhysicsSettings {
+/// Set in a collider's `user_data`, over its entity's id: rays and characters go through it.
+pub(crate) const THROUGH: u128 = 1 << 64;
+
+/// Whether a collider stops rays and characters.
+pub(crate) fn solid(c: &rapier3d::prelude::Collider) -> bool {
+    c.user_data & THROUGH == 0
+}
+
+pub(crate) fn settings(world: &World) -> PhysicsSettings {
     let s = world.view::<PhysicsSettings>();
     s.iter().min_by_key(|(e, _)| *e).map(|(_, s)| s.clone()).unwrap_or_default()
 }
@@ -610,6 +654,13 @@ fn build_shape(key: &ColliderKey, root: Option<&std::path::Path>) -> SharedShape
     match (&key.collider.shape, prim) {
         (ColliderShape::Box { half_extents: h }, _) => {
             SharedShape::cuboid(pos(h[0] * s.x), pos(h[1] * s.y), pos(h[2] * s.z))
+        }
+        (ColliderShape::Hull { points }, _) => {
+            let points: Vec<_> = points.iter().map(|p| rv(Vec3::from_array(*p) * s)).collect();
+            SharedShape::convex_hull(&points).unwrap_or_else(|| {
+                log::warn!("a hull collider needs at least four points that aren't all in one plane");
+                unit_box(s)
+            })
         }
         (ColliderShape::Sphere { radius }, _) => SharedShape::ball(pos(radius * s.abs().max_element())),
         (ColliderShape::Capsule { radius, height }, _) => capsule(*radius, *height, s),
@@ -783,9 +834,9 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
     let transforms = world.view::<Transform>();
     let parents = world.view::<Parent>();
     let vels = world.view::<Velocity>();
-    let PhysicsState { rapier, bodies, statics, refresh_queries, asset_stamps, .. } = st;
-    // Bodies added this tick (see where collision detection is refreshed, below).
-    let mut inserted = Vec::new();
+    let PhysicsState { rapier, bodies, statics, asset_stamps, .. } = st;
+    // The colliders that are new or have been moved this tick.
+    let mut fresh = Vec::new();
     // The file time of a mesh asset a collider is built from (checked every ASSET_POLL_TICKS).
     let mut stamp_of = |collider: &Collider, mesh: Option<&MeshSource>| -> Option<std::time::SystemTime> {
         let (ColliderShape::Auto | ColliderShape::MeshFromRenderer, Some(MeshSource::Asset { asset })) =
@@ -804,7 +855,11 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
     };
 
     // Bodies whose components went away (or whose entity was despawned).
-    let gone: Vec<EntityId> = bodies.keys().copied().filter(|e| !rbs.contains(*e) && !ccs.contains(*e)).collect();
+    let gone: Vec<EntityId> = bodies
+        .keys()
+        .copied()
+        .filter(|e| (!rbs.contains(*e) && !ccs.contains(*e)) || crate::soft::is_soft(world, *e))
+        .collect();
     for e in gone {
         let b = bodies.remove(&e).unwrap();
         rapier.remove_body_with_colliders(b.handle, true);
@@ -815,6 +870,7 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
     let mut candidates: Vec<EntityId> = rbs.entities().iter().chain(ccs.entities()).copied().collect();
     candidates.sort_unstable();
     candidates.dedup();
+    candidates.retain(|e| !crate::soft::is_soft(world, *e));
 
     for e in candidates {
         let is_char = ccs.contains(e);
@@ -882,7 +938,6 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             rb = rb.lock_rotations();
         }
         let handle = rapier.insert_body(rb);
-        inserted.push(handle);
         let (b, offset) = collider_builder(&key, e, root.as_deref());
         let collider = rapier.insert_collider(b.translation(rv(offset)), Some(handle));
         bodies.insert(
@@ -898,14 +953,14 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
                 asleep: false,
             },
         );
-        *refresh_queries = true;
+        fresh.push(collider);
     }
 
     // Colliders without their own body: attached to an ancestor's body, or static.
     let mut wanted: Vec<EntityId> = cols.entities().iter().chain(trig.entities()).copied().collect();
     wanted.sort_unstable();
     wanted.dedup();
-    wanted.retain(|e| !bodies.contains_key(e));
+    wanted.retain(|e| !bodies.contains_key(e) && !crate::soft::is_soft(world, *e));
     // A scatter that found nowhere to stand has nothing to run into.
     wanted.retain(|e| velay_core::scattered(world, *e).is_none_or(|p| !p.is_empty()));
     let wanted_set: BTreeSet<EntityId> = wanted.iter().copied().collect();
@@ -944,7 +999,7 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
                         c.set_position(static_pose(&wp, offset_of(&entry.key)));
                     }
                     entry.last_pose = (wp.translation, wp.rotation);
-                    *refresh_queries = true;
+                    fresh.push(entry.handle);
                 }
                 continue;
             }
@@ -958,22 +1013,17 @@ fn sync(world: &mut World, st: &mut PhysicsState) {
             None => rapier.insert_collider(b.position(static_pose(&wp, offset)), None),
         };
         statics.insert(e, StaticEntry { handle, key, last_pose: (wp.translation, wp.rotation) });
-        *refresh_queries = true;
+        fresh.push(handle);
     }
 
     drop((rbs, ccs, cols, trig, meshes, transforms, parents, vels));
-    if std::mem::take(&mut st.refresh_queries) {
-        // New colliders only enter rapier's query structures during a step; run collision
-        // detection now so the character controller and ray casts see them this tick.
-        st.rapier.detect_collisions(&(), &());
-        // That pass takes in what changed about each body without the simulation's islands, so
-        // a body added once the world is running would never be given one: rapier's step then
-        // fails its own checks (a panic in a development build). Touching the body marks it
-        // changed again, and the step, which does know the islands, takes it in properly.
-        for handle in inserted {
-            if let Some(body) = st.rapier.bodies.get_mut(handle) {
-                body.wake_up(true);
-            }
+    // New colliders only enter rapier's query structures during a step: they are put there now, so
+    // that the character controller and ray casts see them this tick. (Not by a whole pass of
+    // collision detection: that knows nothing of the simulation's islands, and fails rapier's own
+    // checks, a panic in a development build, where a new body touches another.)
+    for handle in fresh {
+        if let Some(c) = rapier.colliders.get(handle) {
+            rapier.broad_phase.set_aabb(&rapier.integration_parameters, handle, c.compute_aabb());
         }
     }
 }
@@ -1048,6 +1098,13 @@ pub fn physics_step(world: &mut World) {
 }
 
 fn step(world: &mut World, st: &mut PhysicsState) {
+    st.before.clear();
+    if !world.view::<crate::Impact>().is_empty() || !world.view::<crate::Breakable>().is_empty() {
+        st.before.extend(st.bodies.values().filter_map(|b| {
+            let body = st.rapier.bodies.get(b.handle).filter(|b| b.is_dynamic())?;
+            Some((b.handle, (gv(body.center_of_mass()), gv(body.linvel()), gv(body.angvel()))))
+        }));
+    }
     st.rapier.step();
 
     {
@@ -1094,16 +1151,18 @@ fn triggers(world: &mut World, st: &mut PhysicsState) {
         if trig.is_empty() && st.inside.is_empty() {
             return;
         }
+        let softs = world.view::<crate::SoftBody>();
+        let enters = |e: EntityId| st.bodies.contains_key(&e) || softs.contains(e);
         for (h1, h2, intersecting) in st.rapier.narrow_phase.intersection_pairs() {
             if !intersecting {
                 continue;
             }
             let (Some(a), Some(b)) = (st.collider_entity(h1), st.collider_entity(h2)) else { continue };
             // Overlaps with level geometry (static colliders) aren't interesting entries.
-            if trig.contains(a) && st.bodies.contains_key(&b) {
+            if trig.contains(a) && enters(b) {
                 now.insert((a, b));
             }
-            if trig.contains(b) && st.bodies.contains_key(&a) {
+            if trig.contains(b) && enters(a) {
                 now.insert((b, a));
             }
         }

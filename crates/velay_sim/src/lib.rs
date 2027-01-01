@@ -10,6 +10,9 @@
 //! | [`Collider`] | collision shape and surface (auto-fits the mesh by default) |
 //! | [`Velocity`] | linear/angular velocity, written for dynamic bodies, settable |
 //! | [`PhysicsSettings`] | gravity, solver iterations, pause |
+//! | [`Vehicle`] | cars and carts: wheels that spring, grip and steer |
+//! | `Cloth` (in `velay_core`), [`SoftBody`] | flags, capes, curtains / jelly, cushions, tyres |
+//! | [`Breakable`], [`Impact`] | goes to pieces when hit / sparks, sound and shake where it is hit |
 //! | [`Trigger`] | sensor that emits enter/exit events |
 //! | [`CharacterController`] | input-driven walk/run/jump with slopes and steps |
 //! | [`CharacterState`] | grounded flag and velocity, written by the controller |
@@ -32,6 +35,7 @@
 
 pub mod audio;
 pub mod behaviours;
+pub mod breaks;
 pub mod camera;
 pub mod character;
 pub mod controls;
@@ -46,9 +50,11 @@ pub mod pick;
 pub mod players;
 pub mod pointer;
 mod sky;
+pub mod soft;
 pub mod steps;
 pub mod store;
 mod util;
+pub mod vehicle;
 pub mod weather;
 
 pub use audio::{
@@ -58,6 +64,7 @@ pub use audio::{
 pub use behaviours::{
     Bob, Ease, Follow, Lifetime, LookAt, PathMode, Spin, SpriteAnimation, Timer, Tween, TweenStart, Waypoints,
 };
+pub use breaks::{Breakable, Impact};
 pub use camera::FollowCamera;
 pub use character::{CharacterController, CharacterState, MOVE_WORLD_X, MOVE_WORLD_Z};
 pub use controls::{ControlAction, ControlDevice, ControlLabel, Controls, ControlsMenu};
@@ -76,7 +83,9 @@ pub use pick::{
 pub use players::{PlayerInputs, PlayerSlot, camera_yaw, player_input};
 pub use pointer::{FocusRequest, PointerTarget, Pointers, request_focus, ui_layout};
 pub use rapier3d;
+pub use soft::{SoftBody, SoftState};
 pub use steps::{Footsteps, Underfoot};
+pub use vehicle::{Vehicle, Wheel};
 
 use velay_core::{Schedule, World};
 
@@ -88,6 +97,11 @@ pub fn setup(world: &mut World) {
     world.register::<Velocity>();
     world.register::<PhysicsSettings>();
     world.register::<Trigger>();
+    world.register::<SoftBody>();
+    world.register::<SoftState>();
+    world.register::<Vehicle>();
+    world.register::<Breakable>();
+    world.register::<Impact>();
     world.register::<CharacterController>();
     world.register::<CharacterState>();
     world.register::<Controls>();
@@ -141,8 +155,11 @@ pub fn setup(world: &mut World) {
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow), and
 ///    `sim.paths`, `FollowSpline`
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
+///    (then `physics.soft` does the same for `Cloth` and `SoftBody`)
 /// 6. `physics.characters` — `CharacterController` movement from `Input`
-/// 7. `physics.step` — rapier step, write-back, trigger events
+///    (then `physics.vehicles` drives each `Vehicle`)
+/// 7. `physics.step` — rapier step, write-back, trigger events (then `physics.soft_write` the soft things and
+///    `sim.impacts` breaks each `Breakable` and shows each `Impact`)
 /// 8. `sim.follow` — `Follow`, `LookAt` track where things ended up
 ///    (then `sim.squash` springs each `Squash` and `sim.footsteps` counts strides)
 /// 9. `sim.cameras` — `FollowCamera`, then `sim.shake` — `CameraShake`
@@ -170,8 +187,12 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("sim.animate", feel::unless_held(behaviours::animate))
         .add("sim.paths", feel::unless_held(path::follow_splines))
         .add("physics.sync", feel::unless_held(physics::physics_sync))
+        .add("physics.soft", feel::unless_held(soft::soft_sync))
         .add("physics.characters", character::character_move)
+        .add("physics.vehicles", feel::unless_held(vehicle::vehicles))
         .add("physics.step", feel::unless_held(physics::physics_step))
+        .add("physics.soft_write", feel::unless_held(soft::soft_write))
+        .add("sim.impacts", feel::unless_held(breaks::impacts))
         .add("sim.follow", feel::unless_held(behaviours::follow))
         .add("sim.squash", feel::unless_held(feel::squash))
         .add("sim.footsteps", feel::unless_held(steps::footsteps))

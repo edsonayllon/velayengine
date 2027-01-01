@@ -10,6 +10,7 @@
 
 pub mod approve;
 pub mod builtin;
+pub mod cloth;
 pub mod component;
 pub mod entity;
 pub mod exact;
@@ -39,6 +40,7 @@ pub mod language;
 
 pub use approve::{Approved, ApprovedLock, LockViolation, Override};
 pub use builtin::*;
+pub use cloth::{Cloth, Pinned, cloth_laid_out};
 pub use component::{Component, ComponentInfo};
 pub use entity::{EntityId, EntityRef};
 pub use ext::{ExtContext, Extension, ToolDef};

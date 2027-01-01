@@ -30,6 +30,7 @@ fn heap(n: usize) -> World {
 fn press(w: &mut World, tick: u32) {
     let mut i = Input::default();
     i.axes.insert("move_world_z".into(), if tick % 90 < 60 { -1.0 } else { 1.0 });
+    i.axes.insert("move_y".into(), 1.0);
     if tick % 40 < 5 {
         i.held.insert("jump".into());
     }
@@ -51,12 +52,50 @@ fn bits(w: &World) -> Vec<u32> {
         .collect()
 }
 
+/// What bends, drives, breaks and falls limp, beside a heap.
+fn yard() -> World {
+    let mut w = heap(8);
+    let crate_ = |x: f32| {
+        json!({"op": "spawn", "components": {"Transform": {"translation": [x, 0.5, -6]}, "RigidBody": {"mass": 20},
+            "Collider": {"shape": {"type": "box"}}, "MeshRenderer": {}, "Breakable": {"strength": 30, "pieces": 6, "lasts": 1}}})
+    };
+    let ops = vec![
+        json!({"op": "spawn", "name": "flag", "components": {"Transform": {"translation": [6, 3, 0]},
+            "Cloth": {"spacing": 0.25, "pinned": "left"}}}),
+        json!({"op": "spawn", "name": "air", "components": {"Environment": {"wind": {"strength": 2, "heading_deg": 37}}}}),
+        json!({"op": "spawn", "name": "jelly", "components": {"Transform": {"translation": [-6, 1.5, 0]},
+            "SoftBody": {"detail": 2}, "MeshRenderer": {}}}),
+        json!({"op": "spawn", "name": "car", "components": {"Transform": {"translation": [0, 0.9, 12]},
+            "RigidBody": {"mass": 1200}, "Collider": {"shape": {"type": "box", "half_extents": [0.85, 0.35, 2]}},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [1.7, 0.7, 4]}},
+            "Vehicle": {"player": true, "throttle": 1}, "PlayerSlot": {}}}),
+        json!({"op": "spawn", "name": "mira", "components": {"Transform": {"translation": [3, 0, 3]},
+            "Animator": {"clip": "idle"}, "Ragdoll": {"limp": true, "push": [2, 0, -5]}}}),
+        crate_(-1.0),
+        crate_(0.5),
+    ];
+    let ops: Vec<Op> = ops.into_iter().map(|o| serde_json::from_value(o).unwrap()).collect();
+    velay_core::ops::apply_batch(&mut w, &ops).unwrap();
+    w
+}
+
 #[test]
 fn a_restored_world_carries_on_to_the_last_bit() {
-    let mut straight = heap(40);
-    let mut back_and_forth = heap(40);
+    back_and_on(|| heap(40), 400);
+}
+
+#[test]
+fn what_bends_drives_and_breaks_is_restored_too() {
+    let w = back_and_on(yard, 260);
+    let drove = w.get::<velay_core::Transform>(w.find("car").unwrap()).unwrap().translation;
+    assert!(drove.z < 8.0, "the player drives the car: {drove}");
+}
+
+fn back_and_on(make: impl Fn() -> World, ticks: u32) -> World {
+    let mut straight = make();
+    let mut back_and_forth = make();
     let (mut s1, mut s2) = (velay_std::schedule(), velay_std::schedule());
-    for tick in 0..400 {
+    for tick in 0..ticks {
         press(&mut straight, tick);
         s1.step(&mut straight);
         // Every seventh tick: five ticks of a wrong future, then back.
@@ -76,9 +115,11 @@ fn a_restored_world_carries_on_to_the_last_bit() {
         press(&mut back_and_forth, tick);
         s2.step(&mut back_and_forth);
         assert!(bits(&straight) == bits(&back_and_forth), "they part at tick {tick}");
+        assert_eq!(straight.hash(), back_and_forth.hash(), "they part at tick {tick}");
         assert_eq!(straight.next_id(), back_and_forth.next_id());
         assert_eq!(straight.resource::<Time>(), back_and_forth.resource::<Time>());
     }
+    straight
 }
 
 /// `cargo test -p velay_netplay --test exact --release -- --ignored --nocapture`

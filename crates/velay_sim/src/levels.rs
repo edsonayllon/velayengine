@@ -103,8 +103,9 @@ pub struct LevelEntity {
     pub components: BTreeMap<String, Value>,
 }
 
-/// The fields by which a component names another entity.
-const NAMING: [&str; 6] = ["target", "spline", "along", "on", "of", "entity"];
+/// The fields by which a component names another entity. (`shown` is a vehicle's wheel; a
+/// `LevelInstance`'s own is a file, which no entity is called.)
+const NAMING: [&str; 7] = ["target", "spline", "along", "on", "of", "entity", "shown"];
 
 /// The same for those of one component alone: in others such a field is something else.
 const NAMING_IN: [(&str, &[&str]); 3] = [

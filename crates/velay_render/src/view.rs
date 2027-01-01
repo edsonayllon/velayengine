@@ -89,7 +89,8 @@ impl View {
                 && world.view::<velay_core::MeshRenderer>().is_empty()
                 && world.view::<velay_core::Splat>().is_empty()
                 && world.view::<velay_core::Terrain>().is_empty()
-                && world.view::<velay_core::Road>().is_empty();
+                && world.view::<velay_core::Road>().is_empty()
+                && world.view::<velay_core::Cloth>().is_empty();
             if flat {
                 let mut v = View::look_at(Vec3::new(0.0, 0.0, 500.0), Vec3::ZERO, 50.0);
                 v.ortho_height = 720.0;

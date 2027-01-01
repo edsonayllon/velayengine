@@ -232,3 +232,24 @@ fn what_names_or_holds_another_means_its_own_in_a_level() {
     assert_eq!(own("hero/skin", "Squash")["of"], "hero/body");
     assert_eq!(own("hero/mist", "Mist")["space"], json!(w.find("hero/body").unwrap()));
 }
+
+#[test]
+fn a_car_in_a_level_has_its_own_wheels_and_a_broken_crate_goes_with_it() {
+    let root = scratch("car");
+    let level = json!({"entities": [
+        {"name": "car", "components": {"Transform": {}, "Vehicle": {"wheels": [{"shown": "wheel"}]}}},
+        {"name": "wheel", "parent": "car", "components": {"Transform": {}}},
+        {"name": "crate", "components": {"Transform": {}, "Collider": {}, "Breakable": {"broken": true, "lasts": 0, "inside": [1, 1, 1]},
+            "MeshRenderer": {"mesh": {"shape": "cube"}}}}]});
+    write(&root, "street.json", level);
+    let (mut w, mut s) = new_world(&root);
+    let street = spawn(&mut w, "street", json!({"Transform": {}, "LevelInstance": {"level": "assets/street.json"}}));
+    s.step(&mut w);
+    s.step(&mut w);
+    let car = w.get::<velay_sim::Vehicle>(w.find("street/car").unwrap()).unwrap();
+    assert_eq!(car.wheels[0].shown, "street/wheel");
+    assert!(w.find("street/crate").is_none() && w.entity_count() > 10, "the crate is in pieces");
+    w.insert(street, LevelInstance { loaded: false, ..own(&w, street) });
+    s.step(&mut w);
+    assert_eq!(w.entity_count(), 1, "which are part of the level too");
+}

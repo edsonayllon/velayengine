@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 117 |
-| Partly | Some of it works; the note says what doesn't | 30 |
+| **New** | Just added | 125 |
+| Partly | Some of it works; the note says what doesn't | 27 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 81 |
+| Not yet | Not built | 76 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -339,8 +339,8 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Procedural Animation | Yes | Forge gaits, `HeadLook`, `Sway`, `Squash` |
 | Additive Animation | **New** | `AnimationLayers`, with `additive`; layers for some bones only as well |
 | Ragdoll | **New** | `Ragdoll`: joints held at their lengths, over anything solid |
-| Physical Animation | Partly | `BoneSprings` and `Ragdoll`; no muscles that hold a pose against a push |
-| Cloth Simulation | Not yet |  |
+| Physical Animation | **New** | `Ragdoll {hold}`: muscles that hold a clip against pushes and what is solid |
+| Cloth Simulation | **New** | `Cloth`: flags, capes, curtains and table cloths, in the wind and over what they meet |
 | Hair / Groom | Yes | The forge grows hair as meshes |
 | Strand Hair | Not yet |  |
 | Facial Animation | Yes | `Expression` |
@@ -361,13 +361,13 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Soft Particles | Yes |  |
 | Fluid Simulation | Not yet |  |
 | Smoke / Fire Simulation | Not yet | Particles can look the part |
-| Destruction | Not yet |  |
-| Fracture | Not yet |  |
+| Destruction | **New** | `Breakable`: goes to pieces when it is hit hard enough, or when told to |
+| Fracture | **New** | `Breakable {pieces, inside}`: cut as the game runs, finer where it was hit |
 | Rigid Body Physics | Yes | `RigidBody` |
-| Vehicle Physics | Not yet |  |
-| Soft Body | Not yet |  |
-| Debris | Partly | Spawn `RigidBody` pieces with a `Lifetime` |
-| Impact Effects | Partly | Particle `burst`, `HitStop`, `CameraShake`, set off by the game |
+| Vehicle Physics | **New** | `Vehicle`: springs, grip, steering, a driver that follows a road |
+| Soft Body | **New** | `SoftBody` makes any closed mesh jelly, cushion or rubber |
+| Debris | **New** | The pieces of a `Breakable`, gone after `lasts` seconds; `Lifetime` for others |
+| Impact Effects | **New** | `Impact`: particles, sound, shake and hit stop where something is hit |
 | Screen-Space Effects | Yes | SSAO, light shafts, film |
 
 ## Game Feel

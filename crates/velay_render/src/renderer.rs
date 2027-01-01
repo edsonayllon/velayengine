@@ -442,6 +442,8 @@ struct Scratch {
     traced: Vec<(u32, [f32; 12])>,
     /// Whether there was more to draw than there is room for.
     crowded: bool,
+    /// The cloths drawn as they were cut.
+    sheets: FxHashMap<EntityId, std::sync::Arc<MeshData>>,
     /// Terrains and roads as they are drawn.
     lands: crate::land::Lands,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
@@ -1918,6 +1920,14 @@ impl Renderer {
                 (e, s.joints.len() as u32 - 1)
             })
             .collect();
+        let cloths = world.view::<velay_core::Cloth>();
+        // (Once it runs, or is gone, it is drawn by its geometry.)
+        let ended: Vec<EntityId> =
+            s.sheets.keys().copied().filter(|e| !cloths.contains(*e) || geometry.contains(*e)).collect();
+        for e in ended {
+            s.sheets.remove(&e);
+            res.unregister(&format!("cloth:{}", e.0));
+        }
         for seen in s.geometry.values_mut() {
             seen.1 = false;
         }
@@ -1959,10 +1969,23 @@ impl Renderer {
                 // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
                 // its own when it is new or its version has changed.
                 let own_geometry = (land.is_none() && !geometry.is_empty()).then(|| geometry.get(e)).flatten();
+                // A cloth in a world that hasn't run hangs as it was cut.
+                let hanging = (!cloths.is_empty() && own_geometry.is_none() && cloths.contains(e))
+                    .then(|| velay_core::cloth_laid_out(world, e))
+                    .flatten();
                 let model_id = match last_mesh {
                     _ if land.is_some() => {
                         let asset = land.as_ref().unwrap()[piece].clone();
                         res.model_for(&gpu.device, &gpu.queue, &MeshSource::Asset { asset })
+                    }
+                    _ if hanging.is_some() => {
+                        let key = format!("cloth:{}", e.0);
+                        let sheet = hanging.as_ref().unwrap();
+                        if s.sheets.get(&e).is_none_or(|k| !std::sync::Arc::ptr_eq(k, sheet)) {
+                            res.register(&gpu.device, &gpu.queue, &key, sheet);
+                            s.sheets.insert(e, sheet.clone());
+                        }
+                        res.model_for(&gpu.device, &gpu.queue, &MeshSource::Asset { asset: key })
                     }
                     _ if own_geometry.is_some() => {
                         let g = own_geometry.unwrap();
@@ -5692,8 +5715,21 @@ pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
     let renderers = world.view::<MeshRenderer>();
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for (e, r) in renderers.iter() {
-        let (mlo, mhi) = match &r.mesh {
+    let cloths = world.view::<velay_core::Cloth>();
+    let built = world.view::<MeshGeometry>();
+    let mut shown: Vec<(EntityId, MeshSource)> = renderers.iter().map(|(e, r)| (e, r.mesh.clone())).collect();
+    let bare = cloths.entities().iter().filter(|e| !renderers.contains(**e));
+    shown.extend(bare.map(|e| (*e, MeshRenderer::default().mesh)));
+    for (e, mesh) in shown {
+        let own = built.get(e).filter(|g| !g.positions.is_empty()).map(|g| {
+            (g.positions.iter().map(|p| Vec3::from_array(*p)))
+                .fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(a, b), p| (a.min(p), b.max(p)))
+        });
+        let (mlo, mhi) = match &mesh {
+            _ if own.is_some() => own.unwrap(),
+            _ if cloths.contains(e) => {
+                velay_core::cloth_laid_out(world, e).map_or_else(Default::default, |m| m.bounds())
+            }
             MeshSource::Primitive(p) => MeshData::from_primitive(p).bounds(),
             MeshSource::Asset { .. } => (Vec3::splat(-0.5), Vec3::splat(0.5)),
         };
