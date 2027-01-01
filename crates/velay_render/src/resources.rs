@@ -45,6 +45,12 @@ impl Vertex {
     pub const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
         0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4, 6 => Unorm8x4];
 
+    /// Where it lies on the picture of the light baked onto it, in place of a colour: 16 bits each way.
+    pub fn placed([u, v]: [u16; 2]) -> [u8; 4] {
+        let ([a, b], [c, d]) = (u.to_be_bytes(), v.to_be_bytes());
+        [a, b, c, d]
+    }
+
     pub fn colored(c: [f32; 3]) -> [u8; 4] {
         let [r, g, b] = c.map(|v| (v.clamp(0.0, 1.0).sqrt() * 255.0).round() as u8);
         [r, g, b, 255]
@@ -114,6 +120,9 @@ pub(crate) struct MorphInfo {
     pub stride: u32,
     /// The longest position delta: how far a morph can move a vertex past the rest bounds.
     pub reach: f32,
+    /// What is kept is where each vertex's branch and leaf turn instead (swing.rs), and there are no targets;
+    /// `reach` is then how long the longest branch is.
+    pub swings: bool,
 }
 
 /// Skeleton data the renderer needs per frame: the rest pose and per-bone bounds.
@@ -143,6 +152,8 @@ pub(crate) struct GpuModel {
     pub from_asset: bool,
     /// Embedded textures this model owns (freed with it).
     pub textures: Vec<u32>,
+    /// The picture of the light baked onto it, one of those, which its vertices say their places on.
+    pub light: Option<u32>,
     /// The model's static parts as ray-tracing geometry, on devices that trace rays. `None` for
     /// a model with nothing static in it or with a cut-out part (rays would hit the whole card,
     /// holes included); those cast through the shadow maps.
@@ -961,6 +972,9 @@ impl Resources {
             .iter()
             .map(|img| self.upload_texture(device, queue, &img.pixels, img.linear, source(img)))
             .collect();
+        let mut textures = textures;
+        let light = data.light.as_ref().map(|l| self.upload_light(device, queue, l, data.light_scale));
+        textures.extend(light);
         let mut verts: Vec<Vertex> = Vec::new();
         let mut skin_verts: Vec<SkinVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
@@ -990,7 +1004,10 @@ impl Resources {
                     uv: m.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                     // Unused without a normal map (the shader skips it), but kept valid.
                     tangent: if has_tangents { m.tangents[i] } else { [1.0, 0.0, 0.0, 1.0] },
-                    color: m.colors.get(i).map_or([255; 4], |c| Vertex::colored(*c)),
+                    color: match part.light_at.get(i) {
+                        Some([u, v]) => Vertex::placed([*u, *v]),
+                        None => m.colors.get(i).map_or([255; 4], |c| Vertex::colored(*c)),
+                    },
                 });
                 if any_skinned {
                     skin_verts.push(if skinned {
@@ -1011,13 +1028,13 @@ impl Resources {
                 (tex(a.texture, WHITE), tex(a.orm_texture, WHITE), tex(a.emissive_texture, WHITE));
             // A normal map is only usable with tangents to read it by.
             let normal = if has_tangents { tex(a.normal_texture, FLAT_NORMAL) } else { FLAT_NORMAL };
-            let set = self.material_set(device, [texture, normal, orm, emissive_map, WHITE]);
+            let set = self.material_set(device, [texture, normal, orm, emissive_map, light.unwrap_or(WHITE)]);
             parts.push(GpuPart {
                 first_index,
                 index_count: m.indices.len() as u32,
                 base_vertex,
                 skinned,
-                morphed: !part.morph_positions.is_empty(),
+                morphed: !part.morph_positions.is_empty() || data.swing.is_some(),
                 material: PartMaterial {
                     base_color: a.base_color,
                     metallic: a.metallic,
@@ -1132,6 +1149,7 @@ impl Resources {
             morph,
             from_asset,
             textures,
+            light,
             blas,
         };
         (model, block)
@@ -1311,9 +1329,25 @@ impl Resources {
         self.made += 1;
         let made = self.made;
         let streamed = source.map(|source| Streamed::new(source, linear, count, top, made));
-        let (view, bind_group, pixel_bind_group) = self.shown(device, &tex);
-        let t = GpuTexture { bind_group, pixel_bind_group, view, size: (w, h), texture: tex, streamed };
-        let id = match self.free_textures.pop() {
+        let id = self.keep_texture(device, tex, (w, h), streamed);
+        if top > 0 {
+            levels.truncate(top as usize);
+            self.streaming.fresh.insert(id, levels);
+        }
+        id
+    }
+
+    /// Finds `texture` a place among the others: its id.
+    fn keep_texture(
+        &mut self,
+        device: &wgpu::Device,
+        texture: wgpu::Texture,
+        size: (u32, u32),
+        streamed: Option<Streamed>,
+    ) -> u32 {
+        let (view, bind_group, pixel_bind_group) = self.shown(device, &texture);
+        let t = GpuTexture { bind_group, pixel_bind_group, view, size, texture, streamed };
+        match self.free_textures.pop() {
             Some(id) => {
                 self.textures[id as usize] = Some(t);
                 id
@@ -1322,12 +1356,34 @@ impl Resources {
                 self.textures.push(Some(t));
                 (self.textures.len() - 1) as u32
             }
-        };
-        if top > 0 {
-            levels.truncate(top as usize);
-            self.streaming.fresh.insert(id, levels);
         }
-        id
+    }
+
+    /// The picture of the light baked onto a model, as it is drawn.
+    fn upload_light(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        light: &crate::lightmap::LightMapFile,
+        scale: f32,
+    ) -> u32 {
+        self.content_epoch += 1;
+        let [width, height] = light.size;
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("light map"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: None };
+        queue.write_texture(tex.as_image_copy(), bytemuck::cast_slice(&light.texels_of(scale)), rows, size);
+        self.made += 1;
+        self.keep_texture(device, tex, (width, height), None)
     }
 
     /// An empty texture for the levels of a picture of `size` from `top` down.
@@ -1518,6 +1574,18 @@ fn build_blas(
 }
 
 fn morph_block(data: &ModelData, parts: &[GpuPart]) -> (Option<MorphInfo>, Vec<[f32; 4]>) {
+    if let Some(swing) = &data.swing {
+        let info = MorphInfo {
+            base: 0,
+            first_vertex: 0,
+            vertex_count: swing.len() as u32 / 2,
+            targets: 0,
+            stride: 2,
+            reach: swing.iter().map(|v| v[3]).fold(0.0, f32::max),
+            swings: true,
+        };
+        return (Some(info), swing.clone());
+    }
     let morphing = || data.parts.iter().zip(parts).filter(|(p, _)| !p.morph_positions.is_empty());
     let Some(first) = morphing().map(|(_, g)| g.base_vertex as u32).min() else { return (None, Vec::new()) };
     let end = morphing().map(|(p, g)| g.base_vertex as u32 + p.mesh.positions.len() as u32).max().unwrap_or(first);
@@ -1552,6 +1620,7 @@ fn morph_block(data: &ModelData, parts: &[GpuPart]) -> (Option<MorphInfo>, Vec<[
         targets: targets as u32,
         stride: stride as u32,
         reach,
+        swings: false,
     };
     (Some(info), block)
 }

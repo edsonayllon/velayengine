@@ -1328,65 +1328,94 @@ impl Engine {
     }
 
     /// `light.bake {entity?, rays?, bounces?, branch?|session?}`: works out the bounce light of a
-    /// [`velay_core::LightProbes`] volume from the world as it stands, writes it under
-    /// `assets/probes/` and points the volume at it (an op, like any other change).
+    /// [`velay_core::LightProbes`] volume and of every [`velay_core::LightMap`] (or of `entity`'s alone) from the
+    /// world as it stands, writes it under `assets/probes/` and `assets/lightmaps/`, and points them at it (an
+    /// op, like any other change).
     fn light_bake(&self, p: Value) -> Result<Value> {
-        use velay_core::LightProbes;
+        use velay_core::{LightMap, LightProbes};
         let t: Target = serde_json::from_value(p.clone())?;
         self.project.as_ref().context("light.bake needs a project")?;
         let world = self.whole_scene(&t)?;
-        let (entity, volume) = match p.get("entity") {
+        let (volume, maps) = match p.get("entity") {
             Some(v) => {
                 let r: velay_core::EntityRef =
                     serde_json::from_value(v.clone()).context("entity is a name or an id")?;
                 let e = world.resolve(&r)?;
-                let l = world.get::<LightProbes>(e).with_context(|| {
-                    format!(
-                        "{v} has no LightProbes: add one with {{op: \"set\", component: \"LightProbes\", value: {{}}}}"
-                    )
-                })?;
+                let (l, m) = (world.get::<LightProbes>(e), world.get::<LightMap>(e));
+                anyhow::ensure!(
+                    l.is_some() || m.is_some(),
+                    "{v} has no LightProbes or LightMap: add one with {{op: \"set\", component: \"LightProbes\", value: {{}}}}"
+                );
                 Self::not_from_level(&t, &world, e)?;
-                (e, l)
+                (l.map(|l| (e, l)), m.map(|m| (e, m)).into_iter().collect())
             }
             None => {
+                let own = |e: &velay_core::EntityId| Self::not_from_level(&t, &world, *e).is_ok();
+                let maps = world.view::<LightMap>();
+                let mine: Vec<_> = maps.iter().filter(|(e, _)| own(e)).map(|(e, m)| (e, m.clone())).collect();
                 let all = world.view::<LightProbes>();
-                let own: Vec<_> = all.iter().filter(|(e, _)| Self::not_from_level(&t, &world, *e).is_ok()).collect();
-                anyhow::ensure!(own.len() < 2, "the world has {} LightProbes: say which with {{entity}}", own.len());
-                if let (true, Some((e, _))) = (own.is_empty(), all.iter().next()) {
-                    Self::not_from_level(&t, &world, e)?;
+                let volumes: Vec<_> = all.iter().filter(|(e, _)| own(e)).collect();
+                let n = volumes.len();
+                anyhow::ensure!(n < 2, "the world has {n} LightProbes: say which with {{entity}}");
+                let volume = volumes.into_iter().next().map(|(e, l)| (e, l.clone()));
+                if volume.is_none() && mine.is_empty() {
+                    if let Some(e) = all.iter().map(|(e, _)| e).chain(maps.iter().map(|(e, _)| e)).next() {
+                        Self::not_from_level(&t, &world, e)?;
+                    }
+                    bail!(
+                        "no LightProbes or LightMap in the world: spawn {{components: {{Transform: {{}}, LightProbes: {{}}}}}} \
+                         first (size [0,0,0] takes in the whole scene)"
+                    );
                 }
-                let (e, l) = own.into_iter().next().context(
-                    "no LightProbes in the world: spawn {components: {Transform: {}, LightProbes: {}}} first \
-                     (size [0,0,0] takes in the whole scene)",
-                )?;
-                (e, l.clone())
+                (volume, mine)
             }
         };
         // What will move is lit by this light but mustn't leave its own mark where it stands now.
         let movers = movers(&world);
         let moves = |e: velay_core::EntityId| movers.contains(&e);
+        let called = |e: velay_core::EntityId| world.name(e).map_or_else(|| e.0.to_string(), String::from);
+        if let Some((e, _)) = maps.iter().find(|(e, _)| moves(*e)) {
+            bail!("{} moves, and light baked onto it would move with it: take its LightMap away", called(*e));
+        }
         let mut out: Vec<velay_core::EntityId> = movers.iter().copied().collect();
         out.sort_unstable();
-        let left_out: Vec<String> =
-            out.into_iter().map(|e| world.name(e).map_or_else(|| e.0.to_string(), String::from)).collect();
-        let center =
-            velay_core::global_transforms(&world).get(&entity).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
+        let left_out: Vec<String> = out.into_iter().map(called).collect();
         let number = |k: &str, d: u32| p.get(k).and_then(Value::as_u64).map_or(d, |v| v.min(1 << 16) as u32);
         let standard = velay_render::BakeSettings::default();
         let settings = velay_render::BakeSettings {
             rays: number("rays", standard.rays),
             bounces: number("bounces", standard.bounces),
         };
+        let root = self.asset_root.as_deref();
         let t0 = Instant::now();
-        let grid = velay_render::bake_probes(&world, self.asset_root.as_deref(), &volume, center, settings, &moves)?;
-        let bytes = grid.to_bytes();
-        let asset = self.keep_bake(&p, &t, &world, entity, ("probes", "probes"), "LightProbes", &bytes)?;
-        Ok(json!({
-            "asset": asset, "bytes": bytes.len(), "probes": grid.light.len(), "counts": grid.counts,
-            "min": grid.min.to_array(), "size": grid.size.to_array(), "inside_something": grid.buried,
-            "rays": settings.rays, "bounces": settings.bounces, "left_out": left_out,
-            "ms": round3(t0.elapsed().as_secs_f64() * 1000.0),
-        }))
+        let mut told = json!({"rays": settings.rays, "bounces": settings.bounces, "left_out": left_out});
+        // (All is worked out before any of it is written, so that a mistake in one leaves the rest as it was.)
+        let lit = velay_render::bake_maps(&world, root, &maps, settings, &moves)?;
+        if let Some((entity, volume)) = volume {
+            let center =
+                velay_core::global_transforms(&world).get(&entity).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
+            let grid = velay_render::bake_probes(&world, root, &volume, center, settings, &moves)?;
+            let bytes = grid.to_bytes();
+            let asset = self.keep_bake(&p, &t, &world, entity, ("probes", "probes"), "LightProbes", &bytes)?;
+            let more = json!({
+                "asset": asset, "bytes": bytes.len(), "probes": grid.light.len(), "counts": grid.counts,
+                "min": grid.min.to_array(), "size": grid.size.to_array(), "inside_something": grid.buried,
+            });
+            told.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        }
+        let mut done = Vec::new();
+        for ((entity, _), file) in maps.iter().zip(&lit) {
+            let bytes = file.to_bytes();
+            let asset = self.keep_bake(&p, &t, &world, *entity, ("lightmaps", "light"), "LightMap", &bytes)?;
+            done.push(json!({
+                "entity": called(*entity), "asset": asset, "bytes": bytes.len(), "size": file.size, "texels": round3(file.texels as f64),
+            }));
+        }
+        if !done.is_empty() {
+            told["maps"] = done.into();
+        }
+        told["ms"] = json!(round3(t0.elapsed().as_secs_f64() * 1000.0));
+        Ok(told)
     }
 
     /// Writes what was baked for `entity` to `assets/<folder>/<its name>.<ending>` and points its

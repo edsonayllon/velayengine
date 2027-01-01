@@ -70,6 +70,8 @@ pub(crate) struct ModelPart {
     pub morph_normals: Vec<Vec<[f32; 3]>>,
     /// The vertices every level of detail keeps where they are; empty for none.
     pub fixed: Vec<bool>,
+    /// Where each vertex lies on [`ModelData::light`], 65535 = 1; empty without one.
+    pub light_at: Vec<[u16; 2]>,
 }
 
 /// A decoded texture image and how its texels are stored.
@@ -97,6 +99,12 @@ pub(crate) struct ModelData {
     pub parts: Vec<ModelPart>,
     pub skeleton: Option<Skeleton>,
     pub images: Vec<AssetImage>,
+    /// The light baked onto it (lightmap.rs).
+    pub light: Option<std::sync::Arc<crate::lightmap::LightMapFile>>,
+    /// How much brighter than baked that is drawn.
+    pub light_scale: f32,
+    /// Where each vertex's branch and leaf turn (swing.rs), for a plant they move on by themselves.
+    pub swing: Option<Vec<[f32; 4]>>,
 }
 
 impl ModelData {
@@ -110,8 +118,9 @@ impl ModelData {
             morph_positions: Vec::new(),
             morph_normals: Vec::new(),
             fixed: Vec::new(),
+            light_at: Vec::new(),
         };
-        ModelData { parts: vec![part], skeleton, images: Vec::new() }
+        ModelData { parts: vec![part], skeleton, images: Vec::new(), light: None, light_scale: 1.0, swing: None }
     }
 }
 
@@ -485,7 +494,14 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
                 subsurface: subsurface(&mat),
             };
             let key = (mat.index(), skinned);
-            let piece = ModelPart { mesh: m, material, morph_positions, morph_normals, fixed: Vec::new() };
+            let piece = ModelPart {
+                mesh: m,
+                material,
+                morph_positions,
+                morph_normals,
+                fixed: Vec::new(),
+                light_at: Vec::new(),
+            };
             match parts.iter_mut().find(|(k, s, _)| (*k, *s) == key) {
                 Some((_, _, part)) => append_part(part, &piece),
                 None => parts.push((key.0, key.1, piece)),
@@ -500,6 +516,9 @@ pub(crate) fn load_gltf_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Model
         parts: parts.into_iter().map(|(_, _, p)| p).collect(),
         skeleton: if skinned_any { skeleton } else { None },
         images,
+        light: None,
+        light_scale: 1.0,
+        swing: None,
     })
 }
 

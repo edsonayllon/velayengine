@@ -168,6 +168,9 @@ struct VsOut {
     // <if tinted>
     @location(5) color: vec3f,
     // </if tinted>
+    // <if light_map>
+    @location(6) light_at: vec2f, // on the picture of the light baked onto it (lightmap.rs)
+    // </if light_map>
 }
 
 fn vs_out(idx: u32, wp: vec3f, n: vec3f, v: VsIn, t: vec4f) -> VsOut {
@@ -181,6 +184,9 @@ fn vs_out(idx: u32, wp: vec3f, n: vec3f, v: VsIn, t: vec4f) -> VsOut {
     // <if tinted>
     o.color = v.color.rgb * v.color.rgb;
     // </if tinted>
+    // <if light_map>
+    o.light_at = vec2f(dot(v.color.xy, vec2f(65280.0, 255.0)), dot(v.color.zw, vec2f(65280.0, 255.0))) / 65535.0;
+    // </if light_map>
     return o;
 }
 
@@ -189,7 +195,7 @@ fn vs_main(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid
     let idx = draw_indices[ii];
     let inst = instances[idx];
     if (inst.params.z < 0.0) {
-        let m = apply_morphs(u32(-inst.params.z), vid, v.pos, v.normal);
+        let m = apply_morphs(inst, u32(-inst.params.z), vid, v.pos, v.normal);
         return vs_out(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v, model_tangent(inst, v.tangent));
     }
     return vs_out(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v, model_tangent(inst, v.tangent));
@@ -205,7 +211,7 @@ fn vs_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(ver
     if (inst.params.z < 0.0) {
         let h = u32(-inst.params.z);
         base = u32(joints[h][0].x);
-        let m = apply_morphs(h, vid, pos, normal);
+        let m = apply_morphs(inst, h, vid, pos, normal);
         pos = m.pos;
         normal = m.normal;
     }
@@ -2104,8 +2110,15 @@ fn fs_main(i: VsOut) -> Gathered {
     // Traced occlusion does the same for what stands near the surface.
     var diffuse_amb = hemi * amb;
     var spec_amb = spec_env * amb;
-    // <if probes>
+    // <if baked>
+    // <if light_map>
+    var baked = vec4f(textureSampleLevel(height_tex, base_sampler, i.light_at, 0.0).rgb, 1.0);
+    let live = false;
+    // </if light_map>
+    // <unless light_map>
     var baked = probe_light(i.world_pos, n);
+    let live = frame.probe_size.w < 0.0;
+    // </unless light_map>
     // <if weather>
     // (Baked under a clear sky: as much less, or more, as the sky's own light has become.
     // Lightning comes in by as much as the sky does, and not where lamps outshine it. Live light knows of
@@ -2115,7 +2128,7 @@ fn fs_main(i: VsOut) -> Gathered {
     let flash = LIGHTNING * frame.cloud_shade.w;
     var let_in = dot(baked.rgb, bright) / was;
     let_in = min(let_in, 1.0) * smoothstep(3.0, 1.5, let_in);
-    if (frame.probe_size.w >= 0.0) {
+    if (!live) {
         baked = vec4f(baked.rgb * max(dot(hemi - flash, bright), 0.0) / was + flash * let_in, baked.w);
     }
     // </if weather>
@@ -2126,7 +2139,7 @@ fn fs_main(i: VsOut) -> Gathered {
         let seen = clamp(dot(baked.rgb, luma) / max(dot(hemi, luma) * frame.sky_zenith.w, 1e-4), 0.0, 1.0);
         spec_amb *= mix(1.0, seen, baked.w);
     }
-    // </if probes>
+    // </if baked>
     // <if bounce>
     if (cast_here.bounce.w > 0.0) {
         diffuse_amb = mix(diffuse_amb, cast_here.bounce.rgb * own_share, cast_here.bounce.w);

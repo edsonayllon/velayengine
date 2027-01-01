@@ -168,13 +168,14 @@ fn builtin_json() -> Value {
         {
             "name": "light.bake",
             "description": "Work out the bounce light of a LightProbes volume from the scene as it stands (sun, lamps, sky, glowing \
-    surfaces, and the colours they pick up off walls and ground), write it to assets/probes/ and point the volume at it. Needs no GPU; \
+    surfaces, and the colours they pick up off walls and ground), write it to assets/probes/ and point the volume at it; and the light of every LightMap {texels: a metre}, \
+    a fine picture of it on one mesh that stands still (floors, walls, furniture; returned as maps). Needs no GPU; \
     seconds for most scenes. Spawn {Transform, LightProbes: {size, spacing}} first (size [0,0,0] = the whole scene). What moves is left out \
-    on its own (dynamic bodies, characters, animated things) and listed as left_out; tag anything else that will move no_bake. Bake again \
+    on its own (dynamic bodies, characters, animated things) and listed as left_out; tag anything else that will move no_bake. Put a LightPortal {size: [w, h]} in each window of a room the sky lights, or the light is blotched. Bake again \
     after changing the scene, the sun or the sky.",
             "inputSchema": {"type": "object", "properties": with_target(json!({
-                "entity": {"description": "The LightProbes entity, by name or id (not needed when there is one)"},
-                "rays": {"type": "integer", "description": "Rays from each probe (default 512; 2048 for a final bake)"},
+                "entity": {"description": "The LightProbes or LightMap entity, by name or id (not given: the one LightProbes and every LightMap)"},
+                "rays": {"type": "integer", "description": "Rays from each probe and texel (default 512; 2048 for a final bake)"},
                 "bounces": {"type": "integer", "description": "Surfaces light may bounce off on its way (default 3)"}
             }))}
         },

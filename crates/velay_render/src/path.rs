@@ -543,7 +543,7 @@ struct Sum {
 }
 
 /// Does `work` for each row of `rows`, several at a time.
-fn by_rows<T: Send>(rows: &mut [T], width: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn by_rows<T: Send>(rows: &mut [T], width: usize, work: impl Fn(usize, &mut [T]) + Sync) {
     #[cfg(target_arch = "wasm32")]
     for (y, row) in rows.chunks_mut(width).enumerate() {
         work(y, row);

@@ -19,7 +19,7 @@ fn vs_shadow(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) v
     }
     var pos = v.pos;
     if (inst.params.z < 0.0) {
-        pos = apply_morphs(u32(-inst.params.z), vid, pos, v.normal).pos;
+        pos = apply_morphs(inst, u32(-inst.params.z), vid, pos, v.normal).pos;
     }
     return cascade.view_proj * vec4f(model_point(inst, pos), 1.0);
 }
@@ -36,7 +36,7 @@ fn vs_shadow_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @buil
     if (inst.params.z < 0.0) {
         let h = u32(-inst.params.z);
         base = u32(joints[h][0].x);
-        pos = apply_morphs(h, vid, pos, v.normal).pos;
+        pos = apply_morphs(inst, h, vid, pos, v.normal).pos;
     }
     let p = (skin_matrix(s, base) * vec4f(pos, 1.0)).xyz;
     return cascade.view_proj * vec4f(model_point(inst, p), 1.0);
