@@ -11,7 +11,7 @@ struct Light {
     color_intensity: vec4f, // rgb color, w intensity
     dir_cos: vec4f,         // xyz direction the spot points, w cos(cone half-angle)
     // x: 1 point, 2 spot, 3 rectangle; y its first shadow map + 1 (0 = casts none; a point light has six, for
-    // +X -X +Y -Y +Z -Z); z the width of a shadow texel a metre from the light
+    // +X -X +Y -Y +Z -Z); z the width of a shadow texel a metre from the light; w 1 if rays may find it hidden
     kind: vec4f,
     right: vec4f, // xyz the light's own right, w half a rectangle's width
     // x half a rectangle's height, y what is added to the squared distance, z its profile's layer
@@ -65,7 +65,8 @@ struct Frame {
     counts: vec4u,         // x light count, y shadow map size, z shadow rays, w occlusion rays
     lens: vec4f,           // x view depth past which the lens blurs a point wide enough that it
                            // is shaded the cheap way (`soft_far`); 0 = shade everything fully;
-                           // y 1 / the side of a cell of `crowd_lamps`
+                           // y 1 / the side of a cell of `crowd_lamps`; z how much of the light all round
+                           // rays gathered, w 1 if they ask for the lamps' shadows too (cast.rs)
     lights: array<Light, MAX_LIGHTS>,
     figures: array<Figure, MAX_FIGURES>,
     probe_min: vec4f,  // xyz the first light probe's place, w how strong they are (0 = none)
@@ -2019,6 +2020,10 @@ fn fs_main(i: VsOut) -> Gathered {
         amb *= own_share;
     }
     // </if figures>
+    // <if cast>
+    let cast_here = rt_cast(i.world_pos, n, i.clip.xy);
+    let before_lamps = color;
+    // </if cast>
     // <if lights>
     // The point and spot lights whose range reaches this instance (`Instance::veins_shape.z`).
     var reached = u32(inst.veins_shape.z);
@@ -2048,6 +2053,9 @@ fn fs_main(i: VsOut) -> Gathered {
         color += point_light(crowd_lamps[k], i.world_pos, n, v, base, metallic, rough);
     }
     // </if crowd>
+    // <if lamp_rays>
+    color = before_lamps + (color - before_lamps) * cast_here.lamps;
+    // </if lamp_rays>
 
     // Ambient: diffuse from the sky hemisphere, specular from the sky in the reflected direction.
     let nv = max(dot(n, v), 1e-4);
@@ -2119,6 +2127,15 @@ fn fs_main(i: VsOut) -> Gathered {
         spec_amb *= mix(1.0, seen, baked.w);
     }
     // </if probes>
+    // <if bounce>
+    if (cast_here.bounce.w > 0.0) {
+        diffuse_amb = mix(diffuse_amb, cast_here.bounce.rgb * own_share, cast_here.bounce.w);
+        // (What is mirrored goes by it as it does by baked light.)
+        let bright = vec3f(0.2126, 0.7152, 0.0722);
+        let open = clamp(dot(cast_here.bounce.rgb, bright) / max(dot(hemi, bright) * frame.sky_zenith.w, 1e-4), 0.0, 1.0);
+        spec_amb = mix(spec_amb, spec_env * amb * open, cast_here.bounce.w);
+    }
+    // </if bounce>
     // <if mirrors>
     let room = room_light(i.world_pos, r, rough);
     spec_amb = room.rgb * own_share + spec_amb * room.w;

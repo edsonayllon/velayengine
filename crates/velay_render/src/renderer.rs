@@ -1,3 +1,5 @@
+use crate::cast::{CastPass, CastView};
+use crate::hits::{HitBook, HitPart, Traced};
 use crate::ibl::{EnvCube, SkyColors, SkyKey};
 use crate::lod::LodView;
 use crate::masks::LightMasks;
@@ -131,6 +133,8 @@ struct FrameUniform {
     /// x: the view depth past which the lens blurs a point at least `SOFT_SHADING_PX` wide, so
     /// a surface there is shaded the cheap way (0: no lens, shade everything fully).
     /// y: 1 / the side of a cell of lamps, in metres (crowd.rs; 0: there are none)
+    /// z: how much of the light from all round is what rays gathered, w: 1 if they saw to the lamps
+    /// too (cast.rs)
     lens: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
     figures: [GpuFigure; MAX_FIGURES],
@@ -494,8 +498,9 @@ struct Scratch {
     silhouette_parts: Vec<(u32, u16, u32)>,
     /// The current renderer's material set per part when its material replaces the asset's.
     part_sets: Vec<u32>,
-    /// This frame's ray-traced casters: (model, 3x4 world matrix in rows).
-    traced: Vec<(u32, [f32; 12])>,
+    /// What this frame's rays are cast against, and the parts of what reflections show.
+    traced: Vec<Traced>,
+    hit_parts: Vec<HitPart>,
     /// Whether there was more to draw than there is room for.
     crowded: bool,
     /// The cloths drawn as they were cut.
@@ -627,7 +632,7 @@ impl Wants {
                 || weather
                 || samples == 1,
             ssao,
-            screen_reflections: env.screen_reflections > 0.0,
+            screen_reflections: env.screen_reflections > 0.0 || env.ray_tracing.reflections > 0.0,
             shafts,
             dof,
             particles,
@@ -775,6 +780,35 @@ const AIR_BINDINGS: [u32; 14] = [0, 4, 5, 8, 9, 12, 13, 14, 15, 16, 17, 18, 21, 
 /// How often a material's bumps repeat for each repeat of its own texture.
 fn tiles_of(surface: Option<&velay_core::Surface>) -> f32 {
     surface.and_then(|f| f.relief.as_ref()).map_or(1.0, |r| r.tiles.max(1e-3))
+}
+
+/// What stands in for the light that rays gather where none do.
+fn no_cast_light(device: &wgpu::Device) -> [wgpu::TextureView; 2] {
+    let size = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+    let texel = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("no cast light"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    [texel.clone(), texel]
+}
+
+/// What a frame's rays are for.
+#[derive(Clone, Copy)]
+struct Rays {
+    /// The sun's shadow.
+    shadows: bool,
+    /// What the ray meets is looked at: for reflections, and for the light things throw on each other.
+    looks: bool,
+    /// The lamps' shadows, and the lamps' shadow maps are read by nothing else.
+    lamps: bool,
 }
 
 /// How far off ground mist is walked to, in metres.
@@ -1013,6 +1047,10 @@ impl LeanKey {
     const LIMBS: u32 = 524288;
     /// The pass that gathers the light on skin (skin.rs), in place of which way each pixel mirrors.
     const SKIN: u32 = 1048576;
+    /// Rays gathered the light from all round (cast.rs).
+    const BOUNCE: u32 = 2097152;
+    /// Rays found which lamps each place sees.
+    const LAMP_RAYS: u32 = 4194304;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -1033,7 +1071,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 23] {
+    fn parts(self) -> [(&'static str, bool); 26] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -1058,6 +1096,9 @@ impl LeanKey {
             ("direct", self.frame & Self::DIRECT != 0),
             ("limbs", self.frame & Self::LIMBS != 0),
             ("skin", self.frame & Self::SKIN != 0),
+            ("bounce", self.frame & Self::BOUNCE != 0),
+            ("lamp_rays", self.frame & Self::LAMP_RAYS != 0),
+            ("cast", self.frame & (Self::BOUNCE | Self::LAMP_RAYS) != 0),
         ]
     }
 }
@@ -1336,6 +1377,12 @@ pub struct Renderer {
     gas: Option<crate::gas::GasPass>,
     /// The ray-traced scene, on devices with ray queries.
     rt: Option<SceneTlas>,
+    /// What reflections need of all that rays can meet, made when a world first asks for traced ones.
+    hits: Option<HitBook>,
+    /// Light gathered by rays (`RayTracing::bounce` and `lamps`), made when a world first asks for it.
+    cast: Option<CastPass>,
+    /// A texel to bind where there is none.
+    no_cast: [wgpu::TextureView; 2],
     /// Traces a frame's light (with `rt`).
     trace: Option<TracePass>,
     /// The ID pass, made on the first [`Renderer::capture_ids`].
@@ -1596,6 +1643,18 @@ impl Renderer {
                 },
                 count: None,
             });
+            for binding in [23, 24] {
+                frame_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+            }
             frame_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: 11,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1713,7 +1772,7 @@ impl Renderer {
         let glass_pl =
             pipeline_layout(&[Some(&frame_layout), Some(&res.material_layout), Some(&glass_layout)], "glass");
         // The frame's 10 textures, a material's 5, the picture behind and the fog; and what is traced.
-        let reads = 17 + ray_tracing as u32 * 2;
+        let reads = 17 + ray_tracing as u32 * 4;
         let glass_fog_pl = (device.limits().max_sampled_textures_per_shader_stage >= reads).then(|| {
             let fog = crate::fog::layout_before(device);
             pipeline_layout(
@@ -1883,6 +1942,9 @@ impl Renderer {
             particles: None,
             gas: None,
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
+            hits: None,
+            cast: None,
+            no_cast: no_cast_light(device),
             trace: ray_tracing.then(|| TracePass::new(device)),
             ids: None,
             timer: crate::timing::GpuTimer::new(device, &gpu.queue),
@@ -2270,9 +2332,10 @@ impl Renderer {
 
     /// Gathers every visible `MeshRenderer` into instances grouped by (model, part, texture).
     /// Returns the scene bounds and how many renderers had no mesh.
-    /// `traced`: `None` when this frame traces nothing; `Some(shadows)` when static casters go
-    /// into the ray-traced scene, and, if `shadows`, stay out of the shadow maps.
-    fn gather(&mut self, gpu: &Gpu, world: &World, traced: Option<bool>, lod: LodView) -> (Vec3, Vec3, u32) {
+    /// `traced`: `None` when this frame traces nothing; otherwise static casters go into the
+    /// ray-traced scene, and, if `shadows`, stay out of the shadow maps. With `looks` what
+    /// casts none goes in too.
+    fn gather(&mut self, gpu: &Gpu, world: &World, traced: Option<Rays>, lod: LodView) -> (Vec3, Vec3, u32) {
         let Renderer { res, scratch: s, .. } = self;
         let given = world.view::<Environment>().values().first().map_or(0.0, |e| e.texture_memory_mb);
         res.streaming.begin((given > 0.0).then_some((given as f64 * (1 << 20) as f64) as u64));
@@ -2284,6 +2347,7 @@ impl Renderer {
         }
         let figure_shade = world.view::<Environment>().values().first().and_then(|e| e.figure_shade);
         s.traced.clear();
+        s.hit_parts.clear();
         for b in &mut s.buckets {
             b.items.clear();
         }
@@ -2313,6 +2377,7 @@ impl Renderer {
         let morphs = world.view::<MorphWeights>();
         let renderers = world.view::<MeshRenderer>();
         let figure_lights = world.view::<FigureLight>();
+        let lamps = world.view::<Light>();
         let sways = world.view::<Sway>();
         let mut air = world.view::<Environment>().values().first().map(|e| e.wind.clone()).unwrap_or_default();
         air.strength *=
@@ -2863,7 +2928,7 @@ impl Renderer {
                     let in_rays = traced.is_some()
                         && !swaying
                         && pictured.is_none()
-                        && r.cast_shadows
+                        && (r.cast_shadows || traced.is_some_and(|t| t.looks))
                         && !catcher
                         && model.blas.is_some()
                         && morph_header == 0
@@ -2872,9 +2937,17 @@ impl Renderer {
                         && clear <= 0.0
                         && shown.mostly();
                     if in_rays {
-                        s.traced.push((model_id, [rows[0], rows[1], rows[2]].concat().try_into().unwrap()));
+                        let shows = traced.is_some_and(|t| t.looks);
+                        s.traced.push(Traced {
+                            model: model_id,
+                            rows: [rows[0], rows[1], rows[2]].concat().try_into().unwrap(),
+                            mask: if r.cast_shadows { crate::hits::SHADES | crate::hits::DIMS } else { 0 }
+                                | if shows { crate::hits::SHOWS } else { 0 },
+                            first: s.hit_parts.len() as u32,
+                            parts: 0,
+                        });
                     }
-                    let rays_shadow = in_rays && traced == Some(true);
+                    let rays_shadow = in_rays && r.cast_shadows && traced.is_some_and(|t| t.shadows);
                     // How far a coarser level may stray here before it shows. Full detail for what the
                     // rays hit (they are cast against the full surface, and a level a hair inside it would
                     // shadow itself), for the mirror (drawn again as water, to the same depth) and for a
@@ -3056,6 +3129,25 @@ impl Renderer {
                             veins_shape,
                             wind,
                         });
+                        // (The parts that `Resources` built the model's traced geometry of, in the same order.)
+                        if in_rays
+                            && !part.skinned
+                            && part.index_count >= 3
+                            && let Some(t) = s.traced.last_mut().filter(|t| t.mask & crate::hits::SHOWS != 0)
+                        {
+                            t.parts += 1;
+                            s.hit_parts.push(HitPart {
+                                instance: idx,
+                                vertices: part.base_vertex as u32,
+                                indices: part.first_index,
+                                pictures: set,
+                                tiles: tiles_of(finer),
+                                // (A picture laid on from the sides has coordinates of its own.)
+                                span: if finer.is_some_and(|f| f.triplanar > 0.0) { 1e9 } else { part.span.min(1e9) },
+                                tinted: tinted as u32,
+                                _pad: 0,
+                            });
+                        }
                         if stands > 0 {
                             s.settled.stands.push((idx, stands));
                         }
@@ -3069,9 +3161,17 @@ impl Renderer {
                             _ => Casts::No,
                         });
                         s.nths.push(nth);
-                        s.lamp_casts.push(if !casts || cards.is_some() {
+                        let glows = unlit || emissive.iter().any(|c| *c > 0.0);
+                        if in_rays
+                            && (glows || lamps.contains(e))
+                            && let Some(t) = s.traced.last_mut()
+                        {
+                            t.mask &= !crate::hits::DIMS;
+                        }
+                        let ray_casts = in_rays && !part.skinned && traced.is_some_and(|t| t.lamps);
+                        s.lamp_casts.push(if !casts || cards.is_some() || ray_casts {
                             LampCaster::No
-                        } else if unlit || emissive.iter().any(|c| *c > 0.0) {
+                        } else if glows {
                             LampCaster::Glows
                         } else {
                             LampCaster::Yes
@@ -3564,7 +3664,20 @@ impl Renderer {
         let mut rt = env.ray_tracing.clone();
         // (Smoke finds its shade in the shadow maps, which lack what the rays see to.)
         rt.shadows &= world.view::<velay_core::Smoke>().is_empty();
-        let tracing = self.rt.is_some() && rt.active() && self.debug == DebugView::Lit;
+        // (Splats lie over the surfaces without being any, and a traced picture has all of its own light in it.)
+        let flat = self.debug == DebugView::Lit && self.over.is_none() && self.splats.is_empty();
+        rt.reflections = if flat { rt.reflections.clamp(0.0, 1.0) } else { 0.0 };
+        let any_rays = self.rt.is_some() && rt.active() && self.debug == DebugView::Lit;
+        // (Two eyes would each undo what the other's frames gathered; without perspective it has no eye.)
+        rt.bounce = if flat && !view.is_ortho() { rt.bounce.clamp(0.0, 1.0) } else { 0.0 };
+        rt.lamps &= flat && !view.is_ortho();
+        let casting = any_rays && (rt.bounce > 0.0 || rt.lamps);
+        if casting && rt.bounce > 0.0 {
+            // (It knows what stands in the way of the light from all round by itself.)
+            rt.ao = 0.0;
+        }
+        let tracing = any_rays && (rt.shadows || rt.ao > 0.0 || casting);
+        let mirroring = any_rays && rt.reflections > 0.0;
         // The light is traced in its own pass, at this size, and the scene pass looks it up:
         // rays cast from inside the multisampled scene pass cost several times as much.
         let trace_scale = rt.resolution.clamp(0.25, 1.0);
@@ -3574,6 +3687,15 @@ impl Renderer {
         if let (Some((w, h)), Some(trace)) = (trace_size, &mut self.trace)
             && trace.resize(device, w, h)
         {
+            self.frame_bg = None;
+            self.cast = None;
+        }
+        if casting && let (Some(size), Some(trace)) = (trace_size, &self.trace) {
+            let cast = self.cast.get_or_insert_with(|| CastPass::new(device, &gpu.queue));
+            if cast.resize(device, size, trace.depth()) {
+                self.frame_bg = None;
+            }
+        } else if self.cast.take().is_some() {
             self.frame_bg = None;
         }
         let mut lod = LodView::new(view, (width, height), env.lod_pixels);
@@ -3586,7 +3708,18 @@ impl Renderer {
         self.scratch.glassy = self.debug == DebugView::Lit && !passthrough;
         self.scratch.to_sun = self.way_to_sun(world, &env);
         self.scratch.lands.at_once = self.capturing;
-        let (scene_lo, scene_hi, missing) = self.gather(gpu, world, tracing.then_some(rt.shadows), lod);
+        // What looks for a lamp's shade where no ray was cast for it: in the air, in water, off a mirror.
+        let maps_read = env.lit_fog.is_some()
+            || env.near_light.is_some()
+            || env.live_light.is_some()
+            || !world.view::<velay_core::Smoke>().is_empty()
+            || !world.view::<velay_core::FogVolume>().is_empty()
+            || !world.view::<velay_core::WaterBody>().is_empty()
+            || world.view::<Reflection>().iter().any(|(_, m)| m.visible);
+        let looking = mirroring || casting && rt.bounce > 0.0;
+        let rays =
+            any_rays.then_some(Rays { shadows: rt.shadows, looks: looking, lamps: casting && rt.lamps && !maps_read });
+        let (scene_lo, scene_hi, missing) = self.gather(gpu, world, rays, lod);
         if !self.scratch.glass
             && let Some(glass) = &mut self.glass
         {
@@ -3812,7 +3945,7 @@ impl Renderer {
                             pos_range: pos.extend(l.range).into(),
                             color_intensity: color.extend(strength).into(),
                             dir_cos: dir.extend(half_angle.to_radians().cos()).into(),
-                            kind: [kind, 0.0, 0.0, 0.0],
+                            kind: [kind, 0.0, 0.0, l.cast_shadows as u8 as f32],
                             right: (rot * Vec3::X).normalize().extend(size.x * 0.5).into(),
                             shape: [
                                 size.y * 0.5,
@@ -3897,7 +4030,7 @@ impl Renderer {
                 for (k, f) in faces.iter().enumerate() {
                     frame.lamp_vp[first + k] = f.view_proj.to_cols_array_2d();
                 }
-                g.kind = [g.kind[0], (first + 1) as f32, texel, 0.0];
+                g.kind = [g.kind[0], (first + 1) as f32, texel, g.kind[3]];
                 self.scratch.lamp_faces.extend(faces);
             }
             lamp_shadows = !self.scratch.lamp_faces.is_empty();
@@ -3928,6 +4061,9 @@ impl Renderer {
                 }
                 inst.veins_shape[2] = bits as f32;
             }
+        }
+        if casting {
+            (frame.lens[2], frame.lens[3]) = (rt.bounce, rt.lamps as u8 as f32);
         }
         if tracing && rt.ao > 0.0 {
             frame.rt[2] = rt.ao.min(1.0);
@@ -4253,8 +4389,10 @@ impl Renderer {
         // (Splats lie over the surfaces without being any: a ray would find what is behind them.)
         // (A traced picture has all of its own light in it already.)
         let traced = self.over.is_some();
-        let glancing =
-            env.screen_reflections > 0.0 && !traced && self.debug == DebugView::Lit && self.splats.is_empty();
+        let glancing = (env.screen_reflections > 0.0 || mirroring)
+            && !traced
+            && self.debug == DebugView::Lit
+            && self.splats.is_empty();
         let skin_reach = if env.skin_scatter > 0.0 { env.skin_scatter.min(crate::skin::MOST) } else { 0.0 };
         let skins: Vec<bool> = if skin_reach > 0.0 && !traced && self.debug == DebugView::Lit && !passthrough {
             let s = &self.scratch;
@@ -4418,6 +4556,8 @@ impl Renderer {
             | (if frame.probe_min[3] > 0.0 { LeanKey::PROBES } else { 0 })
             | (if frame.mirror_count[0] > 0 { LeanKey::MIRRORS } else { 0 })
             | (if lamp_shadows { LeanKey::LAMP_SHADOWS } else { 0 })
+            | (if casting && rt.bounce > 0.0 { LeanKey::BOUNCE } else { 0 })
+            | (if casting && rt.lamps { LeanKey::LAMP_RAYS } else { 0 })
             | (if weather.is_some() { LeanKey::WEATHER } else { 0 })
             | (if !self.scratch.figures.is_empty() { LeanKey::FIGURES } else { 0 })
             | (if self.scratch.painted { LeanKey::PAINTED } else { 0 })
@@ -4462,6 +4602,24 @@ impl Renderer {
                 | LeanKey::PROBES
                 | LeanKey::SKY
                 | LeanKey::WEATHER);
+        // What light falls on a thing that only a reflection shows.
+        let met_parts = near_parts | features & (LeanKey::MIRRORS | LeanKey::LAMP_RAYS | LeanKey::BOUNCE);
+        let kit = &self.kit;
+        if looking || casting {
+            self.hits.get_or_insert_with(|| HitBook::new(device));
+        } else if env.ray_tracing.reflections <= 0.0 && env.ray_tracing.bounce <= 0.0 && !env.ray_tracing.lamps {
+            self.hits = None;
+        }
+        if casting && let (Some(cast), Some(hits)) = (&mut self.cast, &self.hits) {
+            cast.prepare(device, met_parts, (&self.frame_layout, &hits.layout), |own| {
+                water_shader(kit, met_parts, own)
+            });
+        }
+        if mirroring && let (Some(glance), Some(hits)) = (&mut self.glance, &self.hits) {
+            glance.prepare_traces(device, met_parts, (&self.frame_layout, &hits.layout), |own| {
+                water_shader(kit, met_parts, own)
+            });
+        }
         // (A drop takes a glowing rectangle for a small one.)
         let air_parts = near_parts & !LeanKey::AREA;
         if near_light.is_some() {
@@ -4496,6 +4654,7 @@ impl Renderer {
         // What the gathering pass has no use for: lights, and how the finished colour is written.
         let gathering = features
             & (LeanKey::PROBES
+                | LeanKey::BOUNCE
                 | LeanKey::FIGURES
                 | LeanKey::MIRRORS
                 | LeanKey::PAINTED
@@ -4565,10 +4724,17 @@ impl Renderer {
         let listed: usize = self.scratch.pass_indices.iter().map(Vec::len).sum();
         let live_from = listed + if hides { self.scratch.pass_indices[0].len() } else { 0 };
         let index_total = live_from + live_draws.0.len();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         // The ray-traced scene: this frame's casters (none when nothing traces), built once per
         // frame; a stereo frame's second eye reuses the first's.
         let mut build_tlas = false;
         if !second_eye && let Some(rt) = &mut self.rt {
+            if (looking || casting)
+                && let Some(hits) = &mut self.hits
+            {
+                let s = &mut self.scratch;
+                hits.prepare(device, &gpu.queue, &mut enc, &self.res, &mut s.traced, &mut s.hit_parts);
+            }
             let count = self.scratch.traced.len() as u32;
             if count > rt.capacity {
                 *rt = SceneTlas::new(device, count.next_power_of_two());
@@ -4577,9 +4743,9 @@ impl Renderer {
             // An empty scene that is already built as empty stays as it is.
             if count > 0 || rt.live != 0 {
                 for i in 0..count.max(if rt.live == u32::MAX { 0 } else { rt.live }) as usize {
-                    rt.tlas[i] = self.scratch.traced.get(i).and_then(|(model, rows)| {
-                        let blas = self.res.model(*model).blas.as_ref()?;
-                        Some(wgpu::TlasInstance::new(blas, *rows, 0, 0xFF))
+                    rt.tlas[i] = self.scratch.traced.get(i).filter(|t| t.mask > 0).and_then(|t| {
+                        let blas = self.res.model(t.model).blas.as_ref()?;
+                        Some(wgpu::TlasInstance::new(blas, t.rows, t.first, t.mask))
                     });
                 }
                 rt.live = count;
@@ -4593,7 +4759,6 @@ impl Renderer {
         self.reserve_buffers(device, index_total);
         // Bulk per-frame data goes through reused staging chunks: `Queue::write_buffer` would
         // allocate a fresh staging buffer per call, which at 100k instances is most of the cost.
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         if build_tlas && let Some(rt) = &self.rt {
             enc.build_acceleration_structures(std::iter::empty(), [&rt.tlas]);
         }
@@ -4683,6 +4848,8 @@ impl Renderer {
                 put(k, &v);
             }
             put(k, &(if glancing { env.screen_reflections } else { 0.0 }));
+            put(k, &(if mirroring { rt.reflections } else { 0.0 }));
+            put(k, &[if casting { rt.bounce } else { 0.0 }, (casting && rt.lamps) as u8 as f32]);
             put(k, &((glancing && env.scattered_reflections) as u8));
             put(k, &(if skinny { skin_reach } else { 0.0 }));
             // (With their clocks in it: water is still only while the world is.)
@@ -4780,6 +4947,14 @@ impl Renderer {
             }
             _ => still,
         };
+        // So does light that rays gather a little more of each frame.
+        let gathering_light = self.cast.as_mut().is_some_and(|c| !c.settle(same_scene));
+        let still = if gathering_light {
+            self.still.kept = false;
+            StillStep::Draw
+        } else {
+            still
+        };
         let finishing = asked.keep.is_some() && still != StillStep::Reuse;
         let reuse = still == StillStep::Reuse;
         if reuse {
@@ -4840,7 +5015,7 @@ impl Renderer {
             missing_meshes: missing,
             splats: splat_count,
             particles: particle_count,
-            traced_instances: if tracing { s.traced.len() as u32 } else { 0 },
+            traced_instances: if any_rays { s.traced.len() as u32 } else { 0 },
             ..Default::default()
         };
         let res = &self.res;
@@ -5076,23 +5251,45 @@ impl Renderer {
                     }
                 }
             }
-            trace.run(
-                device,
-                &gpu.queue,
-                &mut enc,
-                scene,
-                &TraceParams {
-                    inv_view_proj: Mat4::from_cols_array_2d(&frame.inv_view_proj),
-                    camera: view.eye,
-                    to_sun: (frame.rt[0] > 0.5)
-                        .then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2])),
-                    sun_radius: frame.rt[1],
-                    shadow_rays: frame.counts[2],
-                    ao_radius: (frame.rt[2] > 0.0).then_some(frame.rt[3]),
-                    ao_rays: frame.counts[3],
-                },
-                &self.timer,
-            );
+            if casting && let (Some(cast), Some(hits)) = (&mut self.cast, &self.hits) {
+                let pixel = 2.0 / (view.proj_matrix(aspect).y_axis.y * height as f32);
+                // A picture taken by itself has no frames before it: it gathers several times over.
+                let first = self.capturing && self.part == 0 || self.stereo.is_some();
+                let (times, rays) = if self.capturing && self.part == 0 { (8, 2) } else { (1, 1) };
+                let at = CastView {
+                    view_proj: Mat4::from_cols_array_2d(&frame.view_proj),
+                    eye: view.eye,
+                    pixel,
+                    bounce: rt.bounce > 0.0,
+                    lamps: rt.lamps,
+                    times,
+                    rays,
+                    goes_on: !first,
+                };
+                let (frame_bg, met) = (self.frame_bg.as_ref().unwrap(), hits.group(device));
+                cast.run(&gpu.queue, &mut enc, met_parts, frame_bg, &met, &at, &self.timer);
+            }
+            let asks = frame.rt[0] > 0.5 || frame.rt[2] > 0.0;
+            let trace = asks.then_some(trace);
+            if let Some(trace) = trace {
+                trace.run(
+                    device,
+                    &gpu.queue,
+                    &mut enc,
+                    scene,
+                    &TraceParams {
+                        inv_view_proj: Mat4::from_cols_array_2d(&frame.inv_view_proj),
+                        camera: view.eye,
+                        to_sun: (frame.rt[0] > 0.5)
+                            .then(|| -Vec3::new(frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2])),
+                        sun_radius: frame.rt[1],
+                        shadow_rays: frame.counts[2],
+                        ao_radius: (frame.rt[2] > 0.0).then_some(frame.rt[3]),
+                        ao_rays: frame.counts[3],
+                    },
+                    &self.timer,
+                );
+            }
         }
 
         // ----- mirrored view -----
@@ -5478,13 +5675,19 @@ impl Renderer {
                 near: view.near,
                 far: view.far,
                 p11: view.proj_matrix(aspect).y_axis.y,
-                strength: env.screen_reflections.clamp(0.0, 1.0),
-                scattered: env
-                    .scattered_reflections
+                strength: if env.screen_reflections > 0.0 { env.screen_reflections.min(1.0) } else { rt.reflections },
+                on_screen: env.screen_reflections > 0.0,
+                scattered: (env.scattered_reflections || mirroring)
                     .then(|| self.motion.as_ref().filter(|_| asked.keep.is_some()).map_or(0, |m| m.count())),
             };
             let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
-            glance.run(device, &gpu.queue, &mut enc, hdr, &at, &self.timer, |pass| {
+            let met = self.hits.as_ref().filter(|_| mirroring).map(|h| h.group(device));
+            let traces = met.as_ref().map(|met| crate::glance::Traces {
+                parts: met_parts,
+                frame: self.frame_bg.as_ref().unwrap(),
+                met,
+            });
+            glance.run(device, &gpu.queue, &mut enc, hdr, &at, traces, &self.timer, |pass| {
                 pass.set_bind_group(0, self.frame_bg.as_ref().unwrap(), &[]);
                 let (mut bound, mut maps) = (None, u32::MAX);
                 for (k, d) in s.pass_draws[0].iter().enumerate() {
@@ -6220,6 +6423,10 @@ impl Renderer {
                     binding: 11,
                     resource: wgpu::BindingResource::TextureView(trace.depth()),
                 });
+                let light = self.cast.as_ref().and_then(|c| c.light()).unwrap_or(self.no_cast.each_ref());
+                for (binding, view) in [(23, light[0]), (24, light[1])] {
+                    entries.push(wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) });
+                }
             }
             let whole = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("frame"),
@@ -7557,6 +7764,29 @@ mod variant_tests {
             let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
             let tail = &tails[0].1;
             valid(&format!("{common}\n{}\n{tail}", scene_variant(&format!("{scene}\n{fog}"), key)), key);
+        }
+        // What rays gather, and the passes that trace them, which are only where there are ray queries.
+        let hits = include_str!("shaders/hits.wgsl");
+        let owns =
+            ["", include_str!("shaders/cast.wgsl"), include_str!("shaders/glance_hits.wgsl")].map(|own| match own {
+                "" => String::new(),
+                own => format!("{hits}{own}"),
+            });
+        for own in &owns {
+            for bits in 0..256u32 {
+                let on = |bit: u32, flag: u32| if bits & bit != 0 { flag } else { 0 };
+                let frame = on(1, LeanKey::LIGHTS | LeanKey::CROWD)
+                    | on(2, LeanKey::LAMP_SHADOWS | LeanKey::MIRRORS)
+                    | on(4, LeanKey::AREA)
+                    | on(8, LeanKey::MASKS | LeanKey::SKY)
+                    | on(16, LeanKey::PROBES)
+                    | on(32, LeanKey::WEATHER)
+                    | on(64, LeanKey::BOUNCE)
+                    | on(128, LeanKey::LAMP_RAYS);
+                let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
+                let (enable, tail) = &tails[1];
+                valid(&format!("{enable}{common}\n{}\n{tail}", scene_variant(&format!("{scene}\n{own}"), key)), key);
+            }
         }
         // And the water's, which comes after the scene's.
         for (enable, tail) in &tails {

@@ -164,6 +164,13 @@ pub(crate) struct GpuTexture {
     streamed: Option<Streamed>,
 }
 
+impl GpuTexture {
+    /// The texture that `view` is of: another one when it is read in finer or coarser.
+    pub fn shows(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+}
+
 /// A texture a world-space UI panel is drawn into, with a full mip chain so the panel stays
 /// clean when it is small or seen at an angle.
 pub(crate) struct PanelTarget {
@@ -1083,7 +1090,12 @@ impl Resources {
             indices.extend([0, 0, 0]);
         }
         let trace = self.ray_tracing && !cut_out && !traced.is_empty();
-        let traced_usage = if trace { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() };
+        // (Read once more for the book of what rays meet; hits.rs.)
+        let traced_usage = if trace {
+            wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::empty()
+        };
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vertices"),
             contents: bytemuck::cast_slice(&verts),

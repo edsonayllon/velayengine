@@ -32,7 +32,7 @@ fn rt_trace_sun(origin: vec3f, l: vec3f, tan_radius: f32, count: u32, pixel: vec
         let r = sqrt((f32(k) + 0.5) / f32(rays)) * tan_radius;
         let a = f32(k) * GOLDEN_ANGLE + turn;
         let dir = normalize(l + (basis[0] * cos(a) + basis[1] * sin(a)) * r);
-        rayQueryInitialize(&rq, scene_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xFFu, 0.0, 1.0e5, origin, dir));
+        rayQueryInitialize(&rq, scene_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0x1u, 0.0, 1.0e5, origin, dir));
         while (rayQueryProceed(&rq)) {}
         if (rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE) {
             lit += 1.0;
@@ -55,7 +55,7 @@ fn rt_trace_ao(origin: vec3f, n: vec3f, radius: f32, count: u32, pixel: vec2f) -
         let r = sqrt(u);
         let a = f32(k) * GOLDEN_ANGLE + turn;
         let dir = normalize((basis[0] * cos(a) + basis[1] * sin(a)) * r + n * sqrt(1.0 - u));
-        rayQueryInitialize(&rq, scene_tlas, RayDesc(RAY_FLAG_NONE, 0xFFu, 0.0, radius, origin, dir));
+        rayQueryInitialize(&rq, scene_tlas, RayDesc(RAY_FLAG_NONE, 0x1u, 0.0, radius, origin, dir));
         while (rayQueryProceed(&rq)) {}
         let hit = rayQueryGetCommittedIntersection(&rq);
         if (hit.kind != RAY_QUERY_INTERSECTION_NONE) {
