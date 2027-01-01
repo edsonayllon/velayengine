@@ -2814,6 +2814,11 @@ impl Renderer {
         {
             pass.rest();
         }
+        if env.near_light.is_none()
+            && let Some(near) = &mut self.near
+        {
+            near.forget_targets();
+        }
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
         let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {

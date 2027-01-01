@@ -22,7 +22,7 @@ fn fs_spread(@builtin(position) clip: vec4f) -> Spread {
     let px = full_px(half_px);
     let p = seen_at(px);
     let own = textureLoad(near_change, half_px, 0).rgb;
-    let shown = textureLoad(near_picture, px, 0).rgb;
+    let shown = picture_at(px);
     if (p.w == 0.0) {
         return Spread(vec4f(own, 1.0), vec4f(shown, 1.0));
     }
@@ -37,7 +37,7 @@ fn fs_spread(@builtin(position) clip: vec4f) -> Spread {
             let from_px = full_px(at);
             let w = same_surface(seen_at(from_px), p.xyz, n);
             sum += textureLoad(near_change, at, 0).rgb * w;
-            mean += textureLoad(near_picture, from_px, 0).rgb * w;
+            mean += picture_at(from_px) * w;
             weight += w;
         }
     }
@@ -75,7 +75,7 @@ fn fs_lay(@builtin(position) clip: vec4f) -> @location(0) vec4f {
     }
     // More where the surface is lighter than round it, less where it is darker, as its colour gives
     // back light; but not by more than that, for the light on it may differ too, at a shadow's edge.
-    let shown = textureLoad(near_picture, px, 0).rgb;
+    let shown = picture_at(px);
     let own = clamp(shown * weight / max(mean, vec3f(1e-9)), vec3f(0.0), vec3f(1.5));
     return vec4f(max(sum / weight * own, -shown), 0.0);
 }

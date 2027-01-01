@@ -121,7 +121,12 @@ impl Decals {
             let half = Vec3::new(d.size[0], d.depth, d.size[1]).abs() * 0.5;
             let place = place_of(e);
             let cover = d.material.base_color[3] * d.material.tint[3] * d.material.opacity;
-            if !d.visible || cover <= 0.0 || half.min_element() <= 0.0 || place.determinant().abs() < 1e-12 {
+            if !d.visible
+                || cover <= 0.0
+                || !half.is_finite()
+                || half.min_element() <= 0.0
+                || place.determinant().abs() < 1e-12
+            {
                 continue;
             }
             seen.insert(e);

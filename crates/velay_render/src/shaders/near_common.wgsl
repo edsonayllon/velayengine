@@ -34,6 +34,12 @@ fn seen_at(px: vec2i) -> vec4f {
     return vec4f(p.xyz / p.w, select(1.0, 0.0, d >= 1.0));
 }
 
+// The lit scene at a pixel. (Its light is kept in half floats, in which a glint may be infinite: the
+// difference of two such is no number, and would spread as black squares.)
+fn picture_at(px: vec2i) -> vec3f {
+    return clamp(textureLoad(near_picture, px, 0).rgb, vec3f(0.0), vec3f(6e4));
+}
+
 fn depth_at(px: vec2i) -> f32 {
     return textureLoad(near_depth, clamp(px, vec2i(0), near_size() - 1), 0);
 }

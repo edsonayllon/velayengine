@@ -440,3 +440,18 @@ fn by_moonlight_an_open_floor_keeps_its_light() {
     let on = at(&r.capture(&gpu, &world(env(json!({})), ops), &v, W, H).unwrap(), &v, [0.0; 3]);
     assert!(off[0] > 40.0 && (off[0] - on[0]).abs() < 6.0, "{off:?}, then {on:?}");
 }
+
+/// Brighter than the picture's numbers go, a lamp is white with a lit floor round it, not black squares.
+#[test]
+fn a_glare_past_all_numbers_leaves_no_holes() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut lamp = block([0.0, 0.5, 0.0], [1.0, 1.0, 1.0], WHITE);
+    lamp["components"]["MeshRenderer"]["material"]["emissive"] = json!([1e6, 1e6, 1e6]);
+    let ops = json!([block([0.0, -0.5, 0.0], [20.0, 1.0, 20.0], WHITE), lamp]);
+    let v = View::look_at(Vec3::new(0.0, 3.0, 5.0), Vec3::ZERO, 50.0);
+    let on = r.capture(&gpu, &world(json!({"near_light": {}}), ops), &v, W, H).unwrap();
+    on.save(out_dir().join("near_glare.png")).unwrap();
+    assert!(on.pixels().all(|p| p[0] > 60), "{:?}", on.pixels().map(|p| p[0]).min());
+    assert!(at(&on, &v, [0.0, 0.5, 0.5])[0] > 250.0);
+}

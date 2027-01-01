@@ -128,7 +128,7 @@ fn fs_near(@builtin(position) clip: vec4f) -> @location(0) vec4f {
                 let newly = covers & ~shut;
                 shut |= covers;
                 if (newly != 0u) {
-                    let c = textureLoad(near_picture, qx, 0).rgb;
+                    let c = picture_at(qx);
                     // (A glint or the sun's own disc would sparkle.)
                     thrown += min(c, vec3f(16.0)) * f32(countOneBits(newly)) / 32.0 * share;
                 }
@@ -202,7 +202,7 @@ fn fs_near(@builtin(position) clip: vec4f) -> @location(0) vec4f {
 
     // What is brighter than the light on it glows by itself, and the air between is lit elsewhere.
     let luma = vec3f(0.2126, 0.7152, 0.0722);
-    let shown = textureLoad(near_picture, px, 0).rgb;
+    let shown = picture_at(px);
     var part = min(1.0, dot(before, luma) / max(dot(shown, luma), 1e-9));
     if (frame.ground.w > 0.0) {
         part *= exp(-frame.ground.w * fog_to(wp));
