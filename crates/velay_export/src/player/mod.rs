@@ -571,6 +571,7 @@ impl Screen {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&gpu.device, &config);
         let mut renderer = Renderer::new(&gpu);
+        renderer.set_stream_in_background(true);
         // A shipped native game's files don't change under it; the web's arrive late.
         renderer.set_watch_files(cfg!(feature = "dev") || cfg!(target_arch = "wasm32"));
         log::info!("player on {}", gpu.adapter_name());

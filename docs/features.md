@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 148 |
+| **New** | Just added | 149 |
 | Partly | Some of it works; the note says what doesn't | 25 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 55 |
+| Not yet | Not built | 54 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -206,7 +206,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Virtual Texturing | Not yet |  |
 | Runtime Virtual Texturing | Not yet |  |
 | Mipmapping | Yes |  |
-| Texture Streaming | Not yet | Textures out of use are freed, not streamed by size |
+| Texture Streaming | **New** | `Environment.texture_memory_mb`: each picture of a material is held as fine as its nearest pixel shows, within the memory given; finer levels are read in the background. A picture's first appearance still reads it whole, and the pictures of terrain, UI and sprites are always whole |
 
 ## Atmosphere & Sky
 

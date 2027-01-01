@@ -33,6 +33,7 @@ mod shafts;
 mod sky_image;
 mod splat;
 mod ssao;
+mod streaming;
 mod timing;
 mod ui;
 mod view;

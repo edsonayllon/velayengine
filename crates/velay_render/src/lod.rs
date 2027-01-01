@@ -96,12 +96,23 @@ pub(crate) struct LodView {
     pub allowed: f32,
     /// Where the view begins, which its depth is finest at.
     pub near: f32,
+    /// The angle from `forward` to the furthest corner of the picture.
+    pub corner: f32,
+    /// Pixels a metre covers at a distance of 1 in the middle of the picture (at any, in an orthographic one).
+    dense: f32,
+    /// How far from `eye` an eye may really be.
+    pub pad: f32,
 }
 
 impl LodView {
-    pub fn new(view: &View, height: u32, allowed: f32) -> LodView {
+    pub fn new(view: &View, (width, height): (u32, u32), allowed: f32) -> LodView {
         let ortho = view.is_ortho();
         let span = if ortho { view.ortho_height } else { 2.0 * (view.fov_y_deg.to_radians() * 0.5).tan() };
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        let proj = view.proj_matrix(aspect);
+        let back = proj.inverse();
+        let corner = |x, y| back.project_point3(Vec3::new(x, y, 0.5)).angle_between(Vec3::NEG_Z);
+        let corners = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0)];
         LodView {
             eye: view.eye,
             forward: view.rotation * Vec3::NEG_Z,
@@ -109,12 +120,36 @@ impl LodView {
             ortho,
             allowed: allowed.max(0.0),
             near: view.near,
+            corner: corners.into_iter().fold(0.0, f32::max),
+            dense: proj.y_axis.y * height as f32 * 0.5,
+            pad: 0.0,
         }
     }
 
     /// The same, for what goes by where the camera is.
     pub fn viewer(&self) -> velay_core::Viewer {
         velay_core::Viewer { eye: self.eye, forward: self.forward, ortho: self.ortho }
+    }
+
+    /// How many pixels a metre covers at most anywhere on a thing in the box `lo` to `hi` placed by `m`,
+    /// and whether some of it may be in view, as everything may that something `mirrors`.
+    pub fn finest(&self, m: &glam::Mat4, lo: Vec3, hi: Vec3, mirrors: bool) -> (f32, bool) {
+        if self.ortho {
+            return (self.dense, true);
+        }
+        let nearest = m.transform_point3(m.inverse().transform_point3(self.eye).clamp(lo, hi));
+        let near = (nearest.distance(self.eye) - self.pad).max(self.near).max(1e-3);
+        let centre = m.transform_point3((lo + hi) * 0.5) - self.eye;
+        let axes = [m.x_axis, m.y_axis, m.z_axis].map(|a| a.truncate().length());
+        let radius = (hi - lo).length() * 0.5 * axes[0].max(axes[1]).max(axes[2]) + self.pad;
+        let off = centre.length();
+        let wide = if off > radius { (radius / off).asin() } else { std::f32::consts::PI };
+        let angle = centre.angle_between(self.forward);
+        if angle - wide > self.corner && !mirrors {
+            return (self.dense / near, false);
+        }
+        // A picture's pixels cover less of an angle towards its corners.
+        (self.dense / near / (angle + wide).min(self.corner).cos().powi(2), true)
     }
 
     /// The largest error, in world units, that stays unseen anywhere in the sphere.
@@ -166,7 +201,7 @@ mod tests {
 
     #[test]
     fn what_goes_unseen_grows_with_distance() {
-        let v = LodView::new(&View::look_at(Vec3::ZERO, Vec3::NEG_Z, 90.0), 1000, 1.0);
+        let v = LodView::new(&View::look_at(Vec3::ZERO, Vec3::NEG_Z, 90.0), (1000, 1000), 1.0);
         // 90 degrees: 1000 pixels span 2 units at a distance of 1, so a pixel is 2 mm there.
         assert!((v.unseen(Vec3::NEG_Z * 11.0, 1.0) - 0.02).abs() < 1e-5);
         assert_eq!(v.unseen(Vec3::NEG_Z * 0.5, 1.0), 0.0, "full detail with the eye inside it");
