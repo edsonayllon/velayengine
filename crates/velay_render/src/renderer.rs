@@ -2213,6 +2213,15 @@ impl Renderer {
                     .collect::<Vec<_>>()
             })
             .collect();
+        // The ground each track covers, outside which a field of grass needn't be held against it.
+        let mut tracks: Vec<(EntityId, Vec2, Vec2)> = Vec::new();
+        for t in &trodden {
+            let (at, out) = (Vec2::new(t.at.x, t.at.z), Vec2::splat(t.radius * 1.5));
+            match tracks.last_mut().filter(|l| l.0 == t.by) {
+                Some((_, lo, hi)) => (*lo, *hi) = (lo.min(at - out), hi.max(at + out)),
+                None => tracks.push((t.by, at - out, at + out)),
+            }
+        }
         let geometry = world.view::<MeshGeometry>();
         // The spaces solid patterns are laid in, each with its matrix's place in `joints`.
         let pattern_spaces: Vec<(EntityId, u32)> = world
@@ -2603,7 +2612,10 @@ impl Renderer {
                             let height = if w.height > 0.0 { w.height } else { tall };
                             let lean = w.amount * height * air.strength;
                             // What has grown well over the one who treads it stands.
-                            let (mut under, reach) = pressed(world_m.w_axis.truncate(), &trodden, |by| {
+                            let foot = world_m.w_axis.truncate();
+                            let on = Vec2::new(foot.x, foot.z);
+                            let near = tracks.iter().any(|(_, lo, hi)| on.cmpge(*lo).all() && on.cmple(*hi).all());
+                            let (mut under, reach) = pressed(foot, if near { &trodden } else { &[] }, |by| {
                                 std::iter::successors(Some(e), |&e| parents.get(e).map(|p| p.entity))
                                     .take(16)
                                     .any(|a| a == by)
