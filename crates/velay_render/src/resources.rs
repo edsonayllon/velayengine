@@ -661,17 +661,13 @@ impl Resources {
     }
 
     /// Whether there is a model under `key`, and not only word that it couldn't be made.
-    pub fn has_model(&self, key: &str) -> bool {
+    pub fn has_asset(&self, key: &str) -> bool {
         self.assets.get(key).is_some_and(|s| s.id.is_some())
     }
 
     /// Whether there is a file `key`, now.
     pub fn is_there(&self, key: &str) -> bool {
         velay_assets::file_stamp(&self.resolve(key)).is_some()
-    }
-
-    pub fn has_asset(&self, key: &str) -> bool {
-        self.assets.get(key).is_some_and(|s| s.id.is_some())
     }
 
     /// Pixel size of an already loaded texture file.

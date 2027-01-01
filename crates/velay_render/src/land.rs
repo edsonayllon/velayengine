@@ -271,7 +271,7 @@ impl Lands {
         let (made, failed) = match &of {
             Of::Raised(d, mesh, own) => {
                 let key = raised_key(d, mesh, own.as_deref(), &pictures);
-                let data = (!res.has_model(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
+                let data = (!res.has_asset(&key)).then(|| raised(d, mesh, own.as_deref(), Some(&root)));
                 match data.transpose() {
                     Ok(data) => (vec![(key, data)], None),
                     Err(why) => {
@@ -293,7 +293,7 @@ impl Lands {
         let keys: Arc<[String]> = made.iter().map(|(k, _)| k.clone()).collect();
         for (key, data) in made {
             *self.users.entry(key.clone()).or_insert(0) += 1;
-            if let Some(data) = data.filter(|_| !res.has_model(&key)) {
+            if let Some(data) = data.filter(|_| !res.has_asset(&key)) {
                 res.register_model(gpu.0, gpu.1, &key, &data, file.as_deref(), own);
             }
         }
