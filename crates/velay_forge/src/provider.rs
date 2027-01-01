@@ -193,29 +193,56 @@ impl Keys {
         if !self.system {
             return None;
         }
-        if let Ok(k) = std::env::var(env)
-            && !k.is_empty()
-        {
-            return Some(k);
-        }
-        let text = std::fs::read_to_string(Self::file()?).ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        // The platform writes `{"version": 1, "keys": {"meshy": "..."}}`; a flat map also works.
-        let keys = v.get("keys").filter(|k| k.is_object()).unwrap_or(&v);
-        // The platform calls World Labs "worldlabs"; the forge's adapter is "marble".
-        // The platform calls World Labs "worldlabs"; the TRELLIS worker uses the Hugging Face token.
-        let alias = match provider {
-            "marble" => "worldlabs",
-            "trellis" => "huggingface",
-            other => other,
-        };
-        keys.get(provider)
-            .or_else(|| keys.get(alias))
-            .or_else(|| keys.get(env))
-            .and_then(Value::as_str)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string)
+        let file = Self::file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        Self::find(provider, env, |name| std::env::var(name).ok(), &file, is_loopback(&trellis_base()))
     }
+
+    /// The key for `provider` from the environment, then from the parsed keys file.
+    /// `local_worker` is whether the TRELLIS worker runs on this machine.
+    fn find(
+        provider: &str,
+        env: &str,
+        vars: impl Fn(&str) -> Option<String>,
+        file: &Value,
+        local_worker: bool,
+    ) -> Option<String> {
+        // The platform writes `{"version": 1, "keys": {"meshy": "..."}}`; a flat map also works.
+        let keys = file.get("keys").filter(|k| k.is_object()).unwrap_or(file);
+        let var = |name: &str| vars(name).filter(|k| !k.is_empty());
+        let stored = |name: &str| keys.get(name).and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_string);
+        let own = || stored(provider).or_else(|| stored(env));
+        var(env).or_else(|| match provider {
+            // The platform calls World Labs "worldlabs"; the forge's adapter is "marble".
+            "marble" => stored("marble").or_else(|| stored("worldlabs")).or_else(|| stored(env)),
+            // A worker on this machine is usually the Hugging Face demo's, which passes the key on
+            // as the token: so the token goes first, and a rented worker's stored key isn't sent
+            // to Hugging Face. A worker elsewhere is never sent the person's token.
+            "trellis" if local_worker => {
+                var("HF_TOKEN").or_else(|| stored("huggingface")).or_else(|| stored("HF_TOKEN")).or_else(own)
+            }
+            _ => own(),
+        })
+    }
+}
+
+/// The TRELLIS worker's address: `VELAY_TRELLIS_URL`, or the local demo worker.
+fn trellis_base() -> String {
+    std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into())
+}
+
+/// Whether a URL's host is this machine.
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// One generation request.
@@ -846,16 +873,16 @@ impl Provider for Google {
 /// model runs: `POST /v1/image_to_3d {image_base64, ext, resolution, seed}` -> `{job_id}`,
 /// `GET /v1/jobs/{id}` -> `{status: pending|done|failed, progress, error}`, and
 /// `GET /v1/jobs/{id}/model.glb`. `workers/trellis/worker.py` implements it today by calling
-/// Microsoft's TRELLIS.2 demo with your Hugging Face token (the `trellis` key falls back to
-/// `huggingface`); a worker on our own GPU will implement the same calls.
+/// Microsoft's TRELLIS.2 demo with your Hugging Face token, or by running the model on a GPU we
+/// rent (`workers/trellis/modal_app.py`). The key is the worker's own (`VELAY_TRELLIS_KEY`, or
+/// `trellis` in `keys.json`); a worker on this machine is sent the Hugging Face token first.
 pub struct Trellis {
     pub base: String,
 }
 
 impl Default for Trellis {
     fn default() -> Self {
-        let base = std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into());
-        Trellis { base: base.trim_end_matches('/').to_string() }
+        Trellis { base: trellis_base().trim_end_matches('/').to_string() }
     }
 }
 
@@ -864,7 +891,7 @@ impl Provider for Trellis {
         "trellis"
     }
     fn key_env(&self) -> &'static str {
-        "HF_TOKEN"
+        "VELAY_TRELLIS_KEY"
     }
     fn kinds(&self) -> &'static [Kind] {
         &[Kind::ImageToMesh]
@@ -907,12 +934,19 @@ impl Provider for Trellis {
         check(&res, "TRELLIS worker")?;
         let v = res.json()?;
         Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
-            "done" => JobState::Done(vec![OutFile {
-                ext: "glb".into(),
-                suffix: String::new(),
-                url: Some(format!("{}/v1/jobs/{job}/model.glb", self.base)),
-                bytes: None,
-            }]),
+            "done" => {
+                // Downloaded here because the worker guards the file with its key, and the forge
+                // downloads a `url` without one (the other providers' links are already signed).
+                let url = format!("{}/v1/jobs/{job}/model.glb", self.base);
+                let glb = http.request("GET", &url, &bearer(key), None)?;
+                check(&glb, "TRELLIS worker")?;
+                JobState::Done(vec![OutFile {
+                    ext: "glb".into(),
+                    suffix: String::new(),
+                    url: Some(url),
+                    bytes: Some(glb.body),
+                }])
+            }
             "failed" => JobState::Failed(v.get("error").and_then(Value::as_str).unwrap_or("failed").to_string()),
             _ => JobState::Pending { progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 },
         })
@@ -959,12 +993,15 @@ pub mod mock {
     type Route = (String, String, Vec<Response>);
     /// (method, URL, JSON body) of each request made.
     type Sent = (String, String, Option<Value>);
+    /// The `Authorization` header of each request made, in the same order.
+    type Auth = Option<String>;
 
     /// Canned responses by URL substring, recording every request.
     #[derive(Clone, Default)]
     pub struct MockHttp {
         pub routes: Arc<Mutex<Vec<Route>>>,
         pub log: Arc<Mutex<Vec<Sent>>>,
+        pub auth: Arc<Mutex<Vec<Auth>>>,
     }
 
     impl MockHttp {
@@ -987,9 +1024,11 @@ pub mod mock {
             &self,
             method: &str,
             url: &str,
-            _headers: &[(String, String)],
+            headers: &[(String, String)],
             body: Option<&Value>,
         ) -> Result<Response> {
+            let auth = headers.iter().find(|(k, _)| k == "Authorization").map(|(_, v)| v.clone());
+            self.auth.lock().unwrap().push(auth);
             self.log.lock().unwrap().push((method.into(), url.into(), body.cloned()));
             let mut routes = self.routes.lock().unwrap();
             for (m, part, responses) in routes.iter_mut() {
@@ -1066,8 +1105,42 @@ pub mod mock {
     }
 
     #[test]
+    fn the_trellis_key_depends_on_where_the_worker_runs() {
+        let find = |vars: &[(&str, &str)], file: Value, local| {
+            let var = |n: &str| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+            Keys::find("trellis", "VELAY_TRELLIS_KEY", var, &file, local)
+        };
+        let hf = [("HF_TOKEN", "hf_env")];
+        let both = json!({"version": 1, "keys": {"trellis": "worker", "huggingface": "hf_file"}});
+        // On this machine: the Hugging Face token, the environment's first.
+        assert_eq!(find(&hf, both.clone(), true).as_deref(), Some("hf_env"));
+        assert_eq!(find(&[], both.clone(), true).as_deref(), Some("hf_file"));
+        assert_eq!(find(&[], json!({"HF_TOKEN": "hf_flat"}), true).as_deref(), Some("hf_flat"));
+        assert_eq!(find(&[], json!({"trellis": "worker"}), true).as_deref(), Some("worker"));
+        // Elsewhere: only the worker's own key.
+        assert_eq!(find(&hf, both.clone(), false).as_deref(), Some("worker"));
+        assert_eq!(find(&hf, json!({"huggingface": "hf_file", "HF_TOKEN": "x"}), false), None);
+        // Its own variable wins everywhere.
+        let own = [("HF_TOKEN", "hf_env"), ("VELAY_TRELLIS_KEY", "mine")];
+        assert_eq!(find(&own, both.clone(), true).as_deref(), Some("mine"));
+        assert_eq!(find(&own, both, false).as_deref(), Some("mine"));
+
+        let marble = Keys::find("marble", "WORLDLABS_API_KEY", |_| None, &json!({"keys": {"worldlabs": "w"}}), true);
+        assert_eq!(marble.as_deref(), Some("w"));
+
+        for url in ["http://127.0.0.1:8765", "http://localhost/", "http://[::1]:8765", "HTTP://LOCALHOST:1"] {
+            assert!(is_loopback(url), "{url}");
+        }
+        for url in ["https://w.modal.run", "http://127.0.0.1.evil.com", "http://localhost@evil.com", "http://10.0.0.2"]
+        {
+            assert!(!is_loopback(url), "{url}");
+        }
+    }
+
+    #[test]
     fn trellis_worker_contract() {
         let http = MockHttp::default();
+        http.on("GET", "/v1/jobs/j1/model.glb", vec![MockHttp::bytes("model/gltf-binary", b"glTF")]);
         http.on("POST", "/v1/image_to_3d", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
         http.on(
             "GET",
@@ -1084,6 +1157,9 @@ pub mod mock {
         assert_eq!(t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap(), JobState::Pending { progress: 0.4 });
         let JobState::Done(files) = t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap() else { panic!("not done") };
         assert_eq!(files[0].url.as_deref(), Some("http://worker/v1/jobs/j1/model.glb"));
+        assert_eq!(files[0].bytes.as_deref(), Some(&b"glTF"[..]));
+        // The worker refuses any call without its key, the download included.
+        assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer hf")));
         let log = http.log.lock().unwrap();
         assert_eq!(log[0].2.as_ref().unwrap()["image_base64"], "AQID");
         drop(log);
