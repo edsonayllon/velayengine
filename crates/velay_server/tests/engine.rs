@@ -593,5 +593,10 @@ fn a_layout_is_made_and_made_again() {
     assert_eq!((dry["places"].as_array().unwrap().len(), e.trunk().world.entities().count()), (20, n));
     let missing = json!({"entity": "camp", "steps": [{"id": "a", "put": [{"level": "assets/no.json"}]}]});
     assert!(e.call("layout.make", missing).unwrap_err().to_string().contains("assets/no.json"));
+    // (A component written as something else than its fields is said, with the step it is in.)
+    std::fs::write(dir.join("box.glb"), b"").unwrap();
+    let odd = json!({"id": "b", "places": {"ring": {"radius": 1, "count": 1}}, "put": [{"mesh": "box.glb", "components": {"MeshRenderer": "box"}}]});
+    let why = format!("{:#}", e.call("layout.make", json!({"entity": "camp", "steps": [odd]})).unwrap_err());
+    assert!(why.contains("step \"b\"") && why.contains("MeshRenderer is an object"), "{why}");
     std::fs::remove_dir_all(&dir).ok();
 }
