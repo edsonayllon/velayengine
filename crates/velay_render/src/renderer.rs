@@ -1242,9 +1242,9 @@ pub struct Renderer {
     glance_covers: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     /// The baked reflections in use (`ReflectionProbe`).
     pub(crate) mirrors: crate::mirrors::Mirrors,
-    /// The lit scene of a still view, kept for the frames that would draw it again.
     /// A picture to lay over the scene (`capture_over`).
     over: Option<crate::over::Over>,
+    /// The lit scene of a still view, kept for the frames that would draw it again.
     still: Still,
     /// Ground mist, made with the first frame that has any.
     mist: Option<crate::mist::MistPass>,

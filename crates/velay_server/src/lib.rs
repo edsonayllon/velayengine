@@ -3,6 +3,9 @@
 //! source control: clients are thin, commits are cheap, and nothing takes a global lock for
 //! longer than one call.
 
+// (The list of tools is one long `json!`.)
+#![recursion_limit = "256"]
+
 pub mod engine;
 pub mod feed;
 mod fuzz;

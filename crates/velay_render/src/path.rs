@@ -1012,6 +1012,21 @@ mod tests {
         assert_eq!(dark, 0);
     }
 
+    /// Points that no normals were given for, and edges the scene asks to be sharp, are as the renderer has them.
+    #[test]
+    fn a_block_whose_normals_are_worked_out_is_flat() {
+        let corner = |i: u32| [1, 2, 4].map(|b| if i & b == 0 { -1.0 } else { 1.0 });
+        let points: Vec<[f32; 3]> = (0..8).map(corner).collect();
+        let faces = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let indices: Vec<u32> = faces.iter().flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]]).collect();
+        let block = json!({"positions": points, "indices": indices, "smooth_deg": 40});
+        let more = json!([{"op": "spawn", "components": {"Transform": {}, "MeshGeometry": block, "MeshRenderer": {"mesh": {"shape": "cube"}, "material": {"roughness": 1}}}}]);
+        let t = quick(&floor(night(), more), &down(), (41, 41));
+        // The top, 2 m across and 9 m below: the same from its middle to near its edge.
+        let (middle, edge) = (at(&t, 20, 20), at(&t, 23, 20));
+        assert!(middle.x > 0.2 && (edge.x / middle.x - 1.0).abs() < 0.05, "{middle} {edge}");
+    }
+
     /// The leaves' shade that drifts over the ground stands where it is by now.
     #[test]
     fn a_drifting_cookie_is_where_it_has_drifted_to() {

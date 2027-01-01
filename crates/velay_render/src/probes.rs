@@ -579,13 +579,17 @@ impl Scene {
             if !loaded.contains_key(&key) {
                 let one = || -> Result<ModelData> {
                     Ok(match (own, &r.mesh) {
-                        (Some(g), _) => ModelData::from_mesh(&velay_core::mesh::MeshData {
-                            positions: g.positions.clone(),
-                            normals: g.normals.clone(),
-                            uvs: g.uvs.clone(),
-                            indices: g.indices.clone(),
-                            ..Default::default()
-                        }),
+                        (Some(g), _) => {
+                            let mesh = velay_core::mesh::MeshData {
+                                positions: g.positions.clone(),
+                                normals: g.normals.clone(),
+                                uvs: g.uvs.clone(),
+                                indices: g.indices.clone(),
+                                ..Default::default()
+                            };
+                            // (Smoothed as the renderer has it.)
+                            ModelData::from_mesh(&if g.smooth_deg > 0.0 { mesh.shaded(g.smooth_deg) } else { mesh })
+                        }
                         (None, MeshSource::Asset { asset }) => {
                             assets::load_gltf(&velay_assets::resolve(root, asset))
                                 .with_context(|| format!("the bake can't read {asset}"))?
