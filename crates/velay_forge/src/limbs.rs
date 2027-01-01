@@ -229,8 +229,8 @@ impl FootPlant {
         // single foot over an edge rests at the height of the other.
         let known = ground[0].or(ground[1]).map(|g| (g.0, Vec3::Y));
         let k = ease(dt, self.ease_time);
-        for i in 0..2 {
-            let (h, faces) = ground[i].or(known).unwrap_or((0.0, Vec3::Y));
+        for (i, under) in ground.iter().enumerate() {
+            let (h, faces) = under.or(known).unwrap_or((0.0, Vec3::Y));
             self.raised[i] += (h * weight - self.raised[i]) * k;
             let was = Vec3::from_array(self.facing[i]);
             self.facing[i] = was.lerp(faces, k).normalize_or(Vec3::Y).to_array();
