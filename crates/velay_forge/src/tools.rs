@@ -461,7 +461,7 @@ fn provider_tools() -> Vec<ToolDef> {
         ToolDef::new(
             "forge.generate",
             "Generate an asset with an external AI provider and save it under assets/forge/: text_to_mesh / image_to_mesh \
-(Meshy, Tripo, TRELLIS.2 -> <name>.glb; for a person, then forge.rig makes it a playable character), text_to_world (World Labs Marble, from a prompt or an image -> <name>.spz splats plus <name>_500k.spz, <name>_100k.spz, <name>_collider.glb, <name>_pano and <name>_meta.json with the scale needed to place them; options {model: \"marble-1.0-draft\"} is a cheap test), text_to_texture \
+(Meshy, Tripo, TRELLIS.2 -> <name>.glb; for a person, then forge.rig makes it a playable character), text_to_world (World Labs Marble, from a prompt or an image -> <name>.spz splats plus <name>_500k.spz, <name>_100k.spz, <name>_collider.glb, <name>_pano and <name>_meta.json with the scale needed to place them; options {model: \"marble-1.0-draft\"} is a cheap test; or provider \"world\", our own open-model worker at VELAY_WORLD_URL: the same files, already upright with the ground at y = 0, so place them with no rotation or scale), text_to_texture \
 (Meshy -> <name>.png), text_to_image (Google Gemini -> <name>.png; options {model, aspect_ratio}, default 3:4), text_to_sfx / text_to_music / text_to_voice (ElevenLabs -> <name>.mp3). Keys come from MESHY_API_KEY, \
 TRIPO_API_KEY, WORLDLABS_API_KEY, ELEVENLABS_API_KEY, GEMINI_API_KEY or ~/.velay/keys.json ({\"meshy\": \"...\"}); may cost provider credits. \
 Mesh and world jobs take minutes: this returns {job_id, status:\"pending\"}; poll forge.job_status. Audio returns {status:\"done\", path}. \
@@ -477,7 +477,7 @@ Example: {\"name\":\"lion\",\"kind\":\"text_to_mesh\",\"prompt\":\"a maned lion 
                     "image_path": {"type": "string", "description": "Project path of a PNG, JPEG or WebP: the reference for image_to_mesh (Meshy) or text_to_world (Marble). Sent to the provider."},
                     "image_paths": {"type": "array", "items": {"type": "string"}, "description": "image_to_mesh (Meshy): up to 4 project paths showing one object from different angles, front first."},
                     "reference_images": {"type": "array", "items": {"type": "string"}, "description": "text_to_image: project paths of PNG/JPEG images the new one should resemble (a character's face, a style sheet, a sketch). Sent with the prompt."},
-                    "provider": {"type": "string", "enum": ["meshy", "tripo", "marble", "elevenlabs", "google", "trellis"], "description": "Pick one; default is the first with a key. trellis: open-weights TRELLIS.2 image_to_mesh through a Velay GPU worker (workers/trellis/worker.py), key = your Hugging Face token."},
+                    "provider": {"type": "string", "enum": ["meshy", "tripo", "marble", "elevenlabs", "google", "trellis", "world"], "description": "Pick one; default is the first with a key. trellis: open-weights TRELLIS.2 image_to_mesh through a Velay GPU worker (workers/trellis/worker.py), key = your Hugging Face token. world: text_to_world on our own GPU (workers/world), from a prompt, an image_path or both; options {seed, paths: 1..3 walks, eye_height, panorama: true when the image is a 2:1 panorama}."},
                     "options": {"type": "object", "description": "Provider extras merged into the request, e.g. {\"art_style\":\"sculpture\"} (Meshy), {\"voice_id\":\"...\"} or {\"duration_seconds\":4} (ElevenLabs)."},
                     "spawn": spawn_schema()
                 },
