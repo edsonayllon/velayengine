@@ -340,3 +340,20 @@ fn traced_shadows_cut_the_sun_out_of_fog() {
     let shut = shoot(&gpu, &[env, sun, roof], &view).get_pixel(160, 100)[1];
     assert!(open > 60 && shut < 5, "{open} in the open, {shut} under a roof");
 }
+
+/// A lamp brighter than a half float holds whites its fog out; it doesn't leave black squares in it.
+#[test]
+fn fog_bears_any_brightness() {
+    let Some(gpu) = gpu() else { return };
+    let ops = [
+        dark(json!({"lit_fog": {"density": 0.5, "ambient": 0.0}})),
+        lamp("sun", [0.0, 2.0, 0.0], json!({"intensity": 1e9, "range": 30.0})),
+        spawn(
+            "portal",
+            json!({"FogVolume": {"glow": [1e30, 1e30, 1e30], "density": 1e30}, "Transform": {"translation": [3.0, 1.0, 0.0]}}),
+        ),
+    ];
+    let shot = shoot(&gpu, &ops, &above());
+    let darkest = shot.pixels().map(|p| p.0[0].min(p.0[1]).min(p.0[2])).min().unwrap();
+    assert!(darkest > 200, "{darkest}");
+}

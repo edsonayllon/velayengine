@@ -23,7 +23,7 @@ fn cs_add(@builtin(global_invocation_id) id: vec3u) {
         // The cell hides some of its own light too.
         sent += through * air.rgb * select((1.0 - left) / max(air.w, 1e-9), 0.0, air.w <= 0.0);
         through *= left;
-        textureStore(fog_sum, vec3u(id.xy, k), vec4f(sent, through));
+        textureStore(fog_sum, vec3u(id.xy, k), vec4f(min(sent, vec3f(6e4)), through));
         start = end;
     }
 }

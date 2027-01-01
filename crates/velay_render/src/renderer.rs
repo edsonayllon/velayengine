@@ -1928,6 +1928,9 @@ impl Renderer {
         if let Some(near) = &mut self.near {
             near.forget_targets();
         }
+        if let Some(fog) = &mut self.fog {
+            fog.forget_targets();
+        }
         // New targets hold nothing: the depth a kept frame's particles read is gone with them.
         self.still.forget();
     }
@@ -2865,6 +2868,10 @@ impl Renderer {
         {
             near.forget_targets();
         }
+        let foggy = env.lit_fog.is_some() || !world.view::<velay_core::FogVolume>().is_empty();
+        if !foggy && let Some(fog) = &mut self.fog {
+            fog.forget_targets();
+        }
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
         let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {
@@ -3513,7 +3520,7 @@ impl Renderer {
             let does = n.occlusion > 0.0 || n.bounce > 0.0 || n.contact > 0.0;
             does && self.debug == DebugView::Lit && !passthrough && self.splats.is_empty()
         });
-        let air = (env.lit_fog.is_some() || !world.view::<velay_core::FogVolume>().is_empty())
+        let air = foggy
             .then(|| {
                 let (transforms, parents) = (world.view::<Transform>(), world.view::<Parent>());
                 let volumes: Vec<_> = world

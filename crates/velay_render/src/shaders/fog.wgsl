@@ -240,5 +240,6 @@ fn cs_fill(@builtin(global_invocation_id) id: vec3u) {
     }
     light += lamps * fog.light.y / f32(places);
     // </if lights>
-    textureStore(fog_made, id, vec4f(light * tint + glow, thick));
+    // (Past what a half float holds is infinity, which would turn into black squares.)
+    textureStore(fog_made, id, vec4f(min(light * tint + glow, vec3f(6e4)), thick));
 }

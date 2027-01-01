@@ -51,6 +51,7 @@ impl FogUniform {
     /// `None` where there is no fog to draw. `volumes` with where each stands; `clock` in seconds.
     pub fn new(fog: Option<&LitFog>, volumes: &[(FogVolume, Mat4)], eye: Vec3, clock: f64) -> Option<FogUniform> {
         let tidy = |v: f32, most: f32| if v.is_finite() { v.clamp(0.0, most) } else { 0.0 };
+        let color = |c: [f32; 3]| Vec3::from_array(c.map(|v| tidy(v, 6e4)));
         // (A world with nothing but volumes takes everything else from the defaults.)
         let f = fog.copied().unwrap_or(LitFog { density: 0.0, ..LitFog::default() });
         let mut near: Vec<(f32, Volume)> = volumes
@@ -67,8 +68,8 @@ impl FogUniform {
                 let round = v.shape == FogShape::Round;
                 let volume = Volume {
                     into: [r.x_axis.into(), r.y_axis.into(), r.z_axis.into()],
-                    color: [v.color[0], v.color[1], v.color[2], v.density],
-                    glow: [v.glow[0], v.glow[1], v.glow[2], if round { -edge } else { edge }],
+                    color: color(v.color).extend(v.density.clamp(-100.0, 100.0)).into(),
+                    glow: color(v.glow).extend(if round { -edge } else { edge }).into(),
                 };
                 // How far the eye is outside it: 0 in it, so one the camera stands in always counts.
                 let nearest = at.transform_point3(into.transform_point3(eye).clamp(Vec3::NEG_ONE, Vec3::ONE) * half);
@@ -93,8 +94,13 @@ impl FogUniform {
             inv: Mat4::IDENTITY.to_cols_array_2d(),
             eye: eye.extend(near.len() as f32).into(),
             fwd: [0.0, 0.0, -1.0, tidy(f.reach, 1e4).max(1.0)],
-            color: [f.color[0], f.color[1], f.color[2], density],
-            shape: [f.base, tidy(f.falloff, 1e6), tidy(f.onward, 0.9), tidy(f.ambient, 100.0)],
+            color: color(f.color).extend(density).into(),
+            shape: [
+                if f.base.is_finite() { f.base } else { 0.0 },
+                tidy(f.falloff, 1e6),
+                tidy(f.onward, 0.9),
+                tidy(f.ambient, 100.0),
+            ],
             light: [tidy(f.sun, 100.0), tidy(f.lamps, 100.0), patches, breadth],
             // (The clouds are others by the time one has drifted about its own breadth.)
             drift: [x, z, x.hypot(z) / (breadth * 3.0), 0.0],
@@ -255,6 +261,11 @@ impl FogPass {
     /// Samples a pixel of the depth it reads.
     pub fn samples(&self) -> u32 {
         self.samples
+    }
+
+    /// The picture's depth is another image now, or there is no fog any more.
+    pub fn forget_targets(&mut self) {
+        self.sized = None;
     }
 
     /// Makes the first pass from the scene's shader with this one after it, unless it is there. `parts`
