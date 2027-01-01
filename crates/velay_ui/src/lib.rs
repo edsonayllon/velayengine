@@ -536,13 +536,14 @@ pub fn panel_of(world: &World, e: EntityId) -> Option<EntityId> {
 }
 
 /// Whether `world` has a scene to show apart from its screen UI: anything visible drawn in 3D (a
-/// mesh, or a world-space UI panel). A game made only of screen UI (cards, a board) has none: its
+/// mesh, water, or a world-space UI panel). A game made only of screen UI (cards, a board) has none: its
 /// UI *is* the game, so a picture of it must keep the UI. Hidden ones don't count: a game that
 /// opens on a full-screen menu and hides its 3D until play starts shows only the menu, and a
 /// picture that took the menu off would be empty.
 pub fn has_scene(world: &World) -> bool {
     world.entities().any(|e| {
         world.get::<velay_core::MeshRenderer>(e).is_some_and(|m| m.visible)
+            || world.get::<velay_core::WaterBody>(e).is_some_and(|w| w.visible)
             || world.get::<UiWorld>(e).is_some_and(|w| w.visible)
     })
 }

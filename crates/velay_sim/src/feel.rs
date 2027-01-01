@@ -4,7 +4,9 @@
 use crate::util::{find, sorted, world_pose};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use velay_core::{CameraShake, Component, Environment, HitStop, Parent, Sway, Time, Transform, World, held_still};
+use velay_core::{
+    CameraShake, Component, Environment, HitStop, Parent, Sway, Time, Transform, WaterBody, World, held_still,
+};
 
 /// Squash and stretch: the entity stretches as it leaps, flattens as it lands, and springs back,
 /// keeping its volume. Put it on what is drawn, as a child of the body that moves (it writes the
@@ -183,6 +185,21 @@ pub fn camera_shake(world: &mut World) {
         s.trauma = (trauma - s.decay.max(0.0) * dt).max(0.0);
         if force <= 0.0 {
             (s.turn_deg, s.offset) = ([0.0; 3], [0.0; 3]);
+        }
+    }
+}
+
+/// System: runs each body of water's clock (`WaterBody::clock`), which lives there as the wind's does.
+pub fn water(world: &mut World) {
+    if world.view::<WaterBody>().is_empty() {
+        return;
+    }
+    let dt = world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt) as f64;
+    let mut waters = world.view_mut::<WaterBody>();
+    for e in sorted(&waters) {
+        if waters.get(e).is_some_and(|w| w.visible && w.speed > 0.0) {
+            let w = waters.get_mut(e).unwrap();
+            w.clock += dt * w.speed as f64;
         }
     }
 }

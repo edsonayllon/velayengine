@@ -205,3 +205,29 @@ fn true_colours_come_out_as_painted_through_every_tone_curve() {
         }
     }
 }
+
+/// Splats leave no depth, and still water behind them doesn't cover them.
+#[test]
+fn a_cloud_before_water_stays_before_it() {
+    let Some(gpu) = gpu() else { return };
+    let ply = out_dir().join("water_cloud.ply");
+    write_ply(&ply, &cloud());
+    let mut r = Renderer::new(&gpu);
+    let view = View::look_at(Vec3::new(0.0, 4.0, 4.0), Vec3::new(0.0, 0.8, 0.0), 45.0);
+    let mut shot = |water: bool, splat: bool, y: f32| {
+        let w = world_of(json!([
+            {"op": "spawn", "components": {"Environment": {"bloom": 0}}},
+            {"op": "spawn", "components": {"Transform": {}, "WaterBody": {"size": [30, 30], "waves": {"height": 0}, "ripples": 0, "visible": water}}},
+            {"op": "spawn", "components": {"Transform": {"translation": [0, y, 0]}, "Splat": {"asset": ply.to_str().unwrap(), "opacity": if splat { 1.0 } else { 0.0 }}}},
+        ]));
+        r.capture(&gpu, &w, &view, 240, 160).unwrap()
+    };
+    // The middle ball, near enough solid: the same with water behind it as with none.
+    let mid = |img: &image::RgbaImage| {
+        let p = img.get_pixel(120, 80);
+        [p[0] as i32, p[1] as i32, p[2] as i32]
+    };
+    let (over, dry, bare) = (mid(&shot(true, true, 0.8)), mid(&shot(false, true, 0.8)), mid(&shot(true, false, 0.8)));
+    assert!((0..3).all(|c| (over[c] - dry[c]).abs() < 12), "{over:?} over water, {dry:?} over none");
+    assert!(over[0] > bare[0] + 60, "{over:?} against the bare water's {bare:?}");
+}

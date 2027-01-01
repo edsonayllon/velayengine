@@ -1535,7 +1535,7 @@ fn fs_main(i: VsOut) -> Gathered {
     g.weight = vec4f(fr * made.keep * mix(occlusion, 1.0, under_cover * 0.7) * traced.y, 1.0);
     if (made.coat > 0.5) {
         // Under varnish, the varnish's own reflection is the sharp one.
-        let cv = max(dot(made.coat_n, v), 1e-4);
+        let cv = clamp(dot(made.coat_n, v), 1e-4, 1.0);
         let coat_way = reflect(-v, made.coat_n);
         let f = (0.04 + 0.96 * pow(1.0 - cv, 5.0)) * made.coat;
         g.way = vec4f(coat_way, made.coat_rough);
@@ -1584,7 +1584,7 @@ fn fs_main(i: VsOut) -> Gathered {
         around = around * (1.0 - 0.157 * sheen_most) + made.sheen * diffuse_amb * clamp(turned, 0.0, 1.0);
     }
     if (made.coat > 0.0) {
-        let cnv = max(dot(made.coat_n, v), 1e-4);
+        let cnv = clamp(dot(made.coat_n, v), 1e-4, 1.0);
         let f = (0.04 + 0.96 * pow(1.0 - cnv, 5.0)) * made.coat;
         let coat_r = reflect(-v, made.coat_n);
         let sky_shine = textureSampleLevel(env_cube, env_sampler, coat_r, made.coat_rough * (ENV_LEVELS - 1.0)).rgb;
@@ -1797,7 +1797,7 @@ fn fs_water(i: VsOut) -> @location(0) vec4f {
     let refl = textureSampleLevel(base_tex, base_sampler, clamp(uv + ripple, vec2f(0.001), vec2f(0.999)), 0.0).rgb;
     let n = normalize(i.normal);
     let v = view_dir(i.world_pos);
-    let nv = abs(dot(n, v));
+    let nv = min(abs(dot(n, v)), 1.0);
     let fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
     // Painterly water: a floor of reflection even looking down, so the mirror reads at all.
     let a = frame.water.x * clamp(0.45 + fresnel, 0.0, 1.0);

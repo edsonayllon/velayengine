@@ -334,6 +334,8 @@ pub(crate) struct Splats {
     layout: wgpu::BindGroupLayout,
     /// Built with the first cloud drawn, for the targets it is drawn into (`into`).
     pipeline: Option<wgpu::RenderPipeline>,
+    /// The same for a target of one sample a pixel, for the clouds before water.
+    over_water: Option<wgpu::RenderPipeline>,
     into: (wgpu::TextureFormat, wgpu::TextureFormat, u32),
     pl: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
@@ -433,6 +435,7 @@ impl Splats {
             clouds: FxHashMap::default(),
             layout,
             pipeline: None,
+            over_water: None,
             into: (hdr, depth, msaa),
             pl,
             shader,
@@ -623,7 +626,22 @@ impl Splats {
 
     /// Draws the prepared clouds (inside the main pass, after opaque geometry and the sky).
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(pipeline) = self.pipeline.as_ref().filter(|_| !self.draws.is_empty()) else { return };
+        self.draw_with(self.pipeline.as_ref(), pass);
+    }
+
+    /// Makes ready for [`Splats::draw_over_water`].
+    pub fn prepare_over_water(&mut self, device: &wgpu::Device) {
+        let (hdr, depth, _) = self.into;
+        self.over_water.get_or_insert_with(|| Self::pipeline(device, &self.pl, &self.shader, hdr, depth, 1));
+    }
+
+    /// Draws them again into the lit scene, whose depth lets through only what stands before the water.
+    pub fn draw_over_water(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_with(self.over_water.as_ref(), pass);
+    }
+
+    fn draw_with(&self, pipeline: Option<&wgpu::RenderPipeline>, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(pipeline) = pipeline.filter(|_| !self.draws.is_empty()) else { return };
         pass.set_pipeline(pipeline);
         for d in &self.draws {
             let c = &self.clouds[&d.entity];

@@ -1,15 +1,15 @@
 # What the engine supports
 
 A checklist of rendering, animation, audio and world-building techniques, and where Velay stands on
-each. "New" came with the film, sky, light, surface and motion work of December 2026.
+each. "New" came with the film, sky, light, surface, motion and water work of December 2026.
 
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 103 |
-| **New** | Just added | 75 |
+| **New** | Just added | 84 |
 | Partly | Some of it works; the note says what doesn't | 31 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 121 |
+| Not yet | Not built | 112 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -237,18 +237,18 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| FFT Ocean | Not yet |  |
-| Gerstner Waves | Not yet |  |
-| Water Caustics | Not yet |  |
-| Underwater Fog | Not yet |  |
-| Refraction | Not yet |  |
-| Foam | Not yet |  |
-| Shoreline Waves | Not yet |  |
-| Flow Maps | Not yet |  |
-| Depth-Based Water Color | Not yet |  |
-| Water Reflections | Yes | `Reflection` on still water |
+| FFT Ocean | **New** | `WaterBody.waves.sea` |
+| Gerstner Waves | **New** | `WaterBody.waves` |
+| Water Caustics | **New** | `WaterBody.caustics` |
+| Underwater Fog | **New** | `WaterBody.clarity` and `color`, once the camera is in it |
+| Refraction | **New** | `WaterBody.refraction` |
+| Foam | **New** | `WaterBody.foam` |
+| Shoreline Waves | **New** | `WaterBody.shore`: lines of foam that roll in; the waves themselves don't steepen |
+| Flow Maps | **New** | `WaterBody.flow_map`, `flow` |
+| Depth-Based Water Color | **New** | `WaterBody.color`, `clarity` |
+| Water Reflections | Yes | `Reflection` on still water; `WaterBody` mirrors the sky and what is on the screen |
 | Wet Surfaces | **New** | `surface.wet` |
-| Ripples | Yes | `Reflection.ripple` |
+| Ripples | Yes | `Reflection.ripple`, `WaterBody.ripples` |
 
 ## Foliage & Nature
 

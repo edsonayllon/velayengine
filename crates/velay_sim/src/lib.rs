@@ -116,7 +116,7 @@ pub fn setup(world: &mut World) {
 ///    (then `store.test` answers the test store's purchase requests)
 /// 3. `sim.timers` — `Timer` events, `Lifetime` despawns
 ///    (then `sim.particles` advances each `ParticleEmitter`'s clock and `sim.sprites` shows
-///    each `SpriteAnimation`'s frame; `sim.wind` runs the wind's clock and `sim.sky` the
+///    each `SpriteAnimation`'s frame; `sim.wind` and `sim.water` run the wind's and the water's clocks and `sim.sky` the
 ///    day's, `TimeOfDay`)
 /// 4. `sim.animate` — `Spin`, `Bob`, `Waypoints` move transforms (kinematic bodies follow)
 /// 5. `physics.sync` — create/update/remove rapier bodies from components
@@ -141,6 +141,7 @@ pub fn add_systems(schedule: &mut Schedule) {
         .add("sim.timers", feel::unless_held(behaviours::timers))
         .add("sim.particles", feel::unless_held(particles::particles))
         .add("sim.wind", feel::unless_held(feel::wind))
+        .add("sim.water", feel::unless_held(feel::water))
         .add("sim.sky", feel::unless_held(sky::time_of_day))
         .add("sim.sprites", feel::unless_held(behaviours::sprite_animations))
         .add("sim.animate", feel::unless_held(behaviours::animate))
