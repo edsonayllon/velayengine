@@ -33,6 +33,7 @@ StableSR, FLUX.1-dev and MoGe's newer weights are non-commercial."""
 import os
 import pathlib
 import shutil
+import threading
 import time
 import uuid
 
@@ -143,11 +144,15 @@ def make(job, params):
         if time.time() - old.stat().st_mtime > KEEP:
             shutil.rmtree(old, ignore_errors=True)
             states.pop(old.name, None)
+            states.pop(f"{old.name}.call", None)
     results.commit()
 
 
 class Jobs:
     """What `api.app` needs, over Modal: the GPU function, a dictionary of states, a volume of files."""
+
+    def __init__(self):
+        self.reading = threading.Lock()
 
     def start(self, params):
         job = uuid.uuid4().hex
@@ -172,8 +177,9 @@ class Jobs:
         return state
 
     def read(self, job, name):
-        results.reload()
-        return pathlib.Path(JOBS, job, name).read_bytes()
+        with self.reading:  # a volume can't be reloaded while another call has a file of it open
+            results.reload()
+            return pathlib.Path(JOBS, job, name).read_bytes()
 
 
 @app.function(

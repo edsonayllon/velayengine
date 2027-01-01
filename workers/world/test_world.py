@@ -185,7 +185,10 @@ class Calls(unittest.TestCase):
     def call(self, method, path, body=b"", key="secret", jobs=None):
         sent = []
 
+        self.read = 0
+
         async def receive():
+            self.read += 1
             return {"type": "http.request", "body": body, "more_body": False}
 
         async def send(message):
@@ -202,20 +205,29 @@ class Calls(unittest.TestCase):
         for key in ("", "wrong"):
             self.assertEqual(self.call("POST", "/v1/worlds", body, key)[0], 401)
             self.assertEqual(self.jobs.started, [])
-        self.assertEqual(api.answer(FakeJobs(), "", "GET", "/", "", b"")[0], 401)  # a worker with no key set
+            self.assertEqual(self.read, 0)  # refused without reading what was sent
+        self.assertFalse(api.allowed("", ""))  # a worker with no key set
+
+    def test_a_body_too_large_is_refused_part_way(self):
+        most, api.MAX_BODY = api.MAX_BODY, 10
+        try:
+            self.assertEqual(self.call("POST", "/v1/worlds", b"x" * 11)[0], 413)
+        finally:
+            api.MAX_BODY = most
 
     def test_a_world_is_asked_for_followed_and_fetched(self):
-        picture = base64.b64encode(b"png").decode()
+        picture = base64.b64encode(b"\xff\xd8\xffphoto").decode()
         body = json.dumps({"prompt": " a garden ", "image_base64": picture, "seed": "7", "junk": 1}).encode()
         code, answer = self.call("POST", "/v1/worlds", body)
         self.assertEqual((code, json.loads(answer)), (200, {"job_id": "a" * 32}))
-        self.assertEqual(self.jobs.started, [{"prompt": "a garden", "panorama": False, "image": b"png", "seed": 7}])
+        self.assertEqual(self.jobs.started, [{"prompt": "a garden", "panorama": False, "image": b"\xff\xd8\xffphoto", "seed": 7}])
         self.assertEqual(json.loads(self.call("GET", "/v1/jobs/" + "a" * 32)[1])["status"], "done")
         self.assertEqual(self.call("GET", "/v1/jobs/" + "a" * 32 + "/world.spz"), (200, b"splats"))
 
     def test_bad_requests_say_why(self):
         for body, why in [({}, "needs a prompt"), ({"prompt": "x", "paths": 9}, "1..3"), ([], "object"),
-                          ({"prompt": "x", "panorama": True}, "no image"), ({"image_base64": "?"}, "base64")]:
+                          ({"prompt": "x", "panorama": True}, "no image"), ({"image_base64": "?"}, "base64"), ({"image_base64": "R0lGODlh"}, "PNG, JPEG"),
+                          ({"prompt": "x", "seed": float("inf")}, "must be a number")]:
             code, answer = self.call("POST", "/v1/worlds", json.dumps(body).encode())
             self.assertEqual(code, 400)
             self.assertIn(why, json.loads(answer)["error"])

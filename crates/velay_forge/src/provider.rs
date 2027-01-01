@@ -1,6 +1,6 @@
 //! Generation providers behind one trait: text/image → mesh (Meshy, Tripo), text → splat world
-//! (World Labs Marble, or our own GPU with `workers/world`), text → texture (Meshy), text → image (Google Gemini), text → sound
-//! effects, music and voice (ElevenLabs).
+//! (World Labs Marble, or our own worker), text → texture (Meshy), text → image (Google Gemini),
+//! text → sound effects, music and voice (ElevenLabs).
 //!
 //! Every provider call goes through [`Http`] (blocking `ureq` in production, a mock in tests)
 //! and a [`Meter`] (the platform crate charges credits; the default is free). Keys come from
@@ -224,7 +224,11 @@ impl Keys {
                 var("HF_TOKEN").or_else(|| stored("huggingface")).or_else(|| stored("HF_TOKEN")).or_else(own)
             }
             // Our workers usually share one key, so the object worker's serves for the world worker too.
-            "world" => own().or_else(|| var("VELAY_TRELLIS_KEY")).or_else(|| stored("trellis")),
+            // The local demo's key is a Hugging Face token, which no worker elsewhere should see.
+            "world" => own()
+                .or_else(|| var("VELAY_TRELLIS_KEY"))
+                .or_else(|| stored("trellis"))
+                .filter(|k| !k.starts_with("hf_")),
             _ => own(),
         })
     }
@@ -310,6 +314,10 @@ pub trait Provider: Send {
     /// The environment variable holding the key.
     fn key_env(&self) -> &'static str;
     fn kinds(&self) -> &'static [Kind];
+    /// Whether it can be picked without being named. A worker of ours has no address until it is deployed.
+    fn ready(&self) -> bool {
+        true
+    }
     /// Starts a job. Returns a provider job id, or the finished files for synchronous APIs.
     fn submit(&self, http: &dyn Http, key: &str, kind: Kind, req: &GenRequest) -> Result<Result<String, Vec<OutFile>>>;
     fn poll(&self, http: &dyn Http, key: &str, kind: Kind, job: &str) -> Result<JobState>;
@@ -986,6 +994,9 @@ impl Provider for World {
     fn kinds(&self) -> &'static [Kind] {
         &[Kind::TextToWorld]
     }
+    fn ready(&self) -> bool {
+        !self.base.is_empty()
+    }
     fn submit(
         &self,
         http: &dyn Http,
@@ -1022,6 +1033,9 @@ impl Provider for World {
     fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
         let at = format!("{}/v1/jobs/{job}", self.base);
         let res = http.request("GET", &at, &bearer(key), None)?;
+        if res.status == 404 {
+            return Ok(JobState::Failed("the world worker no longer has this world (it keeps them a week)".into()));
+        }
         check(&res, "the world worker")?;
         let v = res.json()?;
         match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
@@ -1046,10 +1060,10 @@ impl Provider for World {
                 bail!("the world worker returned a file with a bad name: {name:?}");
             }
             // Downloaded here because the worker guards its files with the key.
-            let url = format!("{at}/{name}");
-            let file = http.request("GET", &url, &bearer(key), None)?;
+            let file = http.request("GET", &format!("{at}/{name}"), &bearer(key), None)?;
             check(&file, "the world worker")?;
-            files.push(OutFile { ext: ext.into(), suffix: suffix.into(), url: Some(url), bytes: Some(file.body) });
+            // No url: it would be saved with the asset, and the worker's address is private.
+            files.push(OutFile { ext: ext.into(), suffix: suffix.into(), url: None, bytes: Some(file.body) });
         }
         Ok(JobState::Done(files))
     }
@@ -1286,6 +1300,7 @@ pub mod mock {
                 ),
                 MockHttp::json(200, json!({"status": "done", "files": ["world/../../x.sh"]})),
                 MockHttp::json(200, json!({"status": "failed", "error": "out of memory"})),
+                MockHttp::json(404, json!({"error": "no such job"})),
             ],
         );
         let w = World { base: "http://worker".into() };
@@ -1306,17 +1321,22 @@ pub mod mock {
         let names: Vec<String> = files.iter().map(|f| format!("{}.{}", f.suffix, f.ext)).collect();
         assert_eq!(names, [".spz", "_100k.spz", "_meta.json", "_collider.glb"]);
         assert!(files.iter().all(|f| f.bytes.as_deref() == Some(&b"file"[..])));
+        assert!(files.iter().all(|f| f.url.is_none()), "the worker's address stays out of the project");
         assert!(w.poll(&http, "k", kind, "j1").unwrap_err().to_string().contains("bad name"));
         assert_eq!(w.poll(&http, "k", kind, "j1").unwrap(), JobState::Failed("out of memory".into()));
+        let JobState::Failed(gone) = w.poll(&http, "k", kind, "j1").unwrap() else { panic!("not failed") };
+        assert!(gone.contains("a week"), "{gone}");
         assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer k")));
 
-        let nowhere = World { base: String::new() }.submit(&http, "k", kind, &req).unwrap_err().to_string();
-        assert!(nowhere.contains("VELAY_WORLD_URL"), "{nowhere}");
+        let nowhere = World { base: String::new() };
+        assert!(!nowhere.ready() && w.ready());
+        assert!(nowhere.submit(&http, "k", kind, &req).unwrap_err().to_string().contains("VELAY_WORLD_URL"));
         // One key usually guards both of our workers; the world's own comes first.
         let find = |file: Value| Keys::find("world", "VELAY_WORLD_KEY", |_| None, &file, false);
         assert_eq!(find(json!({"trellis": "t"})).as_deref(), Some("t"));
         assert_eq!(find(json!({"trellis": "t", "world": "w"})).as_deref(), Some("w"));
         assert_eq!(find(json!({"huggingface": "hf"})), None);
+        assert_eq!(find(json!({"trellis": "hf_abc"})), None, "the person's token goes to no worker of ours");
     }
 
     #[test]

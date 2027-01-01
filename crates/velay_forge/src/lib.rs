@@ -144,7 +144,8 @@ impl Forge {
         let wanted = params.get("provider").and_then(Value::as_str);
         let candidates: Vec<usize> = (0..self.providers.len())
             .filter(|&i| {
-                self.providers[i].kinds().contains(&kind) && wanted.is_none_or(|w| self.providers[i].name() == w)
+                let p = &self.providers[i];
+                p.kinds().contains(&kind) && wanted.map_or(p.ready(), |w| p.name() == w)
             })
             .collect();
         if candidates.is_empty() {

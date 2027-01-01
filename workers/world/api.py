@@ -17,6 +17,8 @@ import re
 
 MAX_BODY = 40 * 1024 * 1024
 TYPES = {"glb": "model/gltf-binary", "json": "application/json", "png": "image/png"}
+# How the picture files the painter can open begin. Checked here, before a GPU is paid for.
+PICTURES = re.compile(rb"\x89PNG\r\n|\xff\xd8\xff|RIFF....WEBP", re.DOTALL)
 # What a request may set: (type, lowest, highest).
 NUMBERS = {
     "seed": (int, 0, 2**31 - 1),
@@ -41,6 +43,8 @@ def check(p):
             out["image"] = base64.b64decode(p["image_base64"], validate=True)
         except (ValueError, TypeError) as e:
             raise Refused(f"image_base64 is not base64: {e}") from e
+        if not PICTURES.match(out["image"]):
+            raise Refused("the image is not a PNG, JPEG or WebP file")
     if not out["prompt"] and "image" not in out:
         raise Refused("a world needs a prompt, an image, or both")
     if out["panorama"] and "image" not in out:
@@ -50,7 +54,7 @@ def check(p):
             continue
         try:
             value = kind(p[name])
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, OverflowError) as e:
             raise Refused(f"{name} must be a number") from e
         if not low <= value <= high:
             raise Refused(f"{name} must be {low}..{high}, got {value}")
@@ -58,14 +62,16 @@ def check(p):
     return out
 
 
-def answer(jobs, key, method, path, token, body):
-    """One call: (status, content type, bytes)."""
+def reply(code, value):
+    return code, "application/json", json.dumps(value).encode()
 
-    def reply(code, value):
-        return code, "application/json", json.dumps(value).encode()
 
-    if not key or not hmac.compare_digest(token.encode(), key.encode()):
-        return reply(401, {"error": "wrong or missing key: send the worker's key as a bearer token"})
+def allowed(key, token):
+    return bool(key) and hmac.compare_digest(token.encode(), key.encode())
+
+
+def answer(jobs, method, path, body):
+    """One call, from someone with the key: (status, content type, bytes)."""
     parts = path.strip("/").split("/")
     if method == "POST" and parts == ["v1", "worlds"]:
         try:
@@ -88,19 +94,20 @@ def app(jobs, key):
     async def asgi(scope, receive, send):
         if scope["type"] != "http":
             return
-        body, more = bytearray(), True
-        while more:
+        auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
+        # Before the body is read, so a stranger can't fill the worker's memory with one.
+        known = allowed(key, auth[7:] if auth.startswith("Bearer ") else "")
+        body, more = bytearray(), known
+        while more and len(body) <= MAX_BODY:
             message = await receive()
             body += message.get("body", b"")
             more = message.get("more_body", False)
-            if len(body) > MAX_BODY:
-                break
-        if more:
-            result = 413, "application/json", b'{"error": "the image is too large (30 MB at most)"}'
+        if not known:
+            result = reply(401, {"error": "wrong or missing key: send the worker's key as a bearer token"})
+        elif len(body) > MAX_BODY:
+            result = reply(413, {"error": "the image is too large (30 MB at most)"})
         else:
-            auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
-            token = auth[7:] if auth.startswith("Bearer ") else ""
-            result = await asyncio.to_thread(answer, jobs, key, scope["method"], scope["path"], token, bytes(body))
+            result = await asyncio.to_thread(answer, jobs, scope["method"], scope["path"], bytes(body))
         code, kind, data = result
         headers = [(b"content-type", kind.encode()), (b"content-length", str(len(data)).encode())]
         await send({"type": "http.response.start", "status": code, "headers": headers})

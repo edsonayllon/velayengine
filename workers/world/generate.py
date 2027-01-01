@@ -23,7 +23,7 @@ import geometry as geo
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageOps
 
 FAR, SKY = 150.0, 300.0  # metres: where depth stops being believed, and where the sky is put
 FRAMES, FRAME_H, FRAME_W = 81, 704, 1408  # what Matrix-3D's 5B model was trained on
@@ -260,7 +260,7 @@ class Splats:
         return out[0, ..., :3], out[0, ..., 3], alpha[0, ..., 0]
 
     def fit(self, shots, steps, progress):
-        """`shots`: [{pano, position, dist?, weight}], the first being the panorama it began with."""
+        """`shots`: [{pano, position, dist?}], the first being the panorama it began with."""
         rates = {"move": 2e-4, "logs": 5e-3, "quats": 1e-3, "opacity": 3e-2, "color": 2.5e-3}
         opt = torch.optim.Adam([{"params": [getattr(self, k)], "lr": r} for k, r in rates.items()], eps=1e-15)
         fade = torch.optim.lr_scheduler.ExponentialLR(opt, 0.1 ** (1 / steps))
@@ -358,7 +358,7 @@ def run(p, models, out, say):
     if "image" in p:
         (out / "input").write_bytes(p["image"])
         image = Image.open(out / "input")
-        image.load()
+        image = ImageOps.exif_transpose(image)  # phones store a picture sideways and say so
     if p.get("panorama"):
         if abs(image.width / image.height - 2) > 0.02:
             raise ValueError(f"a panorama is twice as wide as high; this one is {image.width}x{image.height}")
