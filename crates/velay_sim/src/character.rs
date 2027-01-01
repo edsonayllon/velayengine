@@ -93,7 +93,17 @@ pub struct CharacterState {
     pub coyote: f32,
     /// Seconds left in which a jump already pressed still waits for the ground (`jump_buffer`).
     pub jump_wait: f32,
+    /// A velocity laid on the character for its next move only, in m/s: what its clip travels
+    /// (`RootMotion`). It collides as walking does. Upward, it lifts the character off the ground and
+    /// holds it against gravity for as long as it is given.
+    #[serde(skip_serializing_if = "is_still")]
+    pub carried: [f32; 3],
 }
+
+fn is_still(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
 impl Component for CharacterState {
     const NAME: &'static str = "CharacterState";
 }
@@ -209,6 +219,10 @@ fn ground_snap(
     }
 }
 
+/// Carried upward faster than this (m/s) a character leaves the ground; slower is the ground itself
+/// rising under a walk.
+const LIFTS: f32 = 0.05;
+
 /// While the world is held still ([`velay_core::HitStop`]) nothing moves, but a jump pressed then is
 /// kept for when it goes on.
 fn remember_jumps(world: &mut World) {
@@ -317,7 +331,12 @@ pub fn character_move(world: &mut World) {
 
             // What the world lays on top (wind, a current): it moves the character like its own
             // walking does, and collides the same way.
-            let pushed = Vec3::from_array(cc.external_velocity);
+            let carried = Vec3::from_array(std::mem::take(&mut state.carried));
+            let lifted = carried.y > LIFTS;
+            if lifted {
+                state.vertical_speed = 0.0;
+            }
+            let pushed = Vec3::from_array(cc.external_velocity) + carried;
             let desired = (horizontal + pushed + Vec3::Y * state.vertical_speed) * dt;
             let controller = KinematicCharacterController {
                 offset: CharacterLength::Absolute(SKIN),
@@ -362,7 +381,9 @@ pub fn character_move(world: &mut World) {
             // Keep a grounded (or landing) character exactly one skin above walkable ground:
             // snaps down steps and slopes, and lifts it back out when it has sunk into the skin.
             let qp = st.rapier.query_pipeline_with_filter(filter);
-            if state.vertical_speed <= 0.0
+            if lifted {
+                state.grounded = false;
+            } else if state.vertical_speed <= 0.0
                 && let Some(dy) = ground_snap(
                     &qp,
                     shape.as_ref(),

@@ -620,7 +620,7 @@ fn run_on<B: Backend>(world: &World, st: &mut AudioState<B>, dev: &mut Device<B>
     let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
     let events = world.resource::<Events>();
     let (fresh, seen) = match events {
-        Some(ev) => unheard_events(ev, st.last_event_tick, st.seen_on_last_tick, tick),
+        Some(ev) => ev.unheard(st.last_event_tick, st.seen_on_last_tick, tick),
         None => (Vec::new(), 0),
     };
     for e in sorted(&sources) {
@@ -1310,25 +1310,6 @@ fn load_sound(path: &std::path::Path) -> Result<StaticSoundData, String> {
     }
 }
 
-/// The events not yet heard: everything after `last_tick`, plus those added to `last_tick` after
-/// the first `seen` of it. Returns them and how many of `now`'s events have now been heard.
-fn unheard_events(ev: &Events, last_tick: u64, seen: usize, now: u64) -> (Vec<&crate::events::Event>, usize) {
-    let mut on_last = 0;
-    let fresh = ev
-        .since(last_tick)
-        .filter(|e| {
-            if e.tick == last_tick {
-                on_last += 1;
-                on_last > seen
-            } else {
-                true
-            }
-        })
-        .collect::<Vec<_>>();
-    let heard_now = ev.since(now).filter(|e| e.tick == now).count();
-    (fresh, heard_now)
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -1372,15 +1353,15 @@ mod event_tests {
         let mut ev = Events::default();
         ev.events.push_back(at(5, "early"));
         // Tick 5's audio hears `early`.
-        let (fresh, seen) = unheard_events(&ev, 4, 0, 5);
+        let (fresh, seen) = ev.unheard(4, 0, 5);
         assert_eq!(fresh.len(), 1);
         // A game system, later in tick 5, adds `late`; tick 6's audio hears only that.
         ev.events.push_back(at(5, "late"));
         ev.events.push_back(at(6, "next"));
-        let (fresh, seen) = unheard_events(&ev, 5, seen, 6);
+        let (fresh, seen) = ev.unheard(5, seen, 6);
         assert_eq!(fresh.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["late", "next"]);
         // Nothing new: nothing is heard twice.
-        let (fresh, _) = unheard_events(&ev, 6, seen, 7);
+        let (fresh, _) = ev.unheard(6, seen, 7);
         assert!(fresh.is_empty());
     }
 }

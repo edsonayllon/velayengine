@@ -62,7 +62,10 @@ pub use controls::{ControlAction, ControlDevice, ControlLabel, Controls, Control
 pub use debug::debug_report;
 pub use events::{Event, Events, drain_events, emit, emit_next};
 pub use feel::Squash;
-pub use physics::{BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity};
+pub use physics::{
+    BodyKind, Collider, ColliderShape, PhysicsSettings, PhysicsState, RigidBody, Trigger, Velocity, touch_push,
+    touch_ray,
+};
 pub use pick::{
     Hit, PanelHit, Ray, camera_ray, pick_screen, raycast, raycast_panels, screen_ray, screen_ray_ortho, sprite_at,
 };

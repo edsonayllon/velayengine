@@ -55,6 +55,28 @@ impl Events {
     }
 }
 
+impl Events {
+    /// The events a listener that runs once a tick has not heard yet: everything after `last`, the
+    /// tick it ran in before, and what was added to that tick after the first `seen` of it (by
+    /// systems that run later). Returns them, and how many of `now`'s events it has then heard.
+    pub fn unheard(&self, last: u64, seen: usize, now: u64) -> (Vec<&Event>, usize) {
+        let mut on_last = 0;
+        let fresh = self
+            .since(last)
+            .filter(|e| {
+                if e.tick == last {
+                    on_last += 1;
+                    on_last > seen
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>();
+        let heard_now = self.since(now).filter(|e| e.tick == now).count();
+        (fresh, heard_now)
+    }
+}
+
 /// Appends an event stamped with the current tick and the entity's name.
 pub fn emit(world: &mut World, kind: impl Into<String>, entity: Option<EntityId>, data: Value) {
     let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);

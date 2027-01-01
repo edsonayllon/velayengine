@@ -17,7 +17,10 @@
 //! [`MorphWeights`] for the renderer, the way it writes [`Pose`] for skinning.
 
 use crate::clip::{Clip, LocalPose};
+use crate::dangle::{BoneSprings, Ragdoll};
 use crate::glb::read_glb;
+use crate::layered::{self, AnimationLayers, BlendSpace, PoseCarry, RootMotion};
+use crate::limbs::{FootPlant, Reach, Touch};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,6 +67,16 @@ pub struct Animator {
     /// then to the standard forge humanoid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rig: Option<String>,
+    /// Another `.glb` whose clips this figure can play too, whatever skeleton they were made for:
+    /// a Mixamo download, another character. Bones are matched by name. The figure's own clip wins
+    /// where both have one of a name. Files from other tools don't say which clips loop: see
+    /// `looping`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clips: Option<String>,
+    /// Whether the clip starts again when it ends. Unset, as the clip itself says; one from another
+    /// tool says nothing and plays once, so set it for a walk or an idle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looping: Option<bool>,
     /// A second looping travel clip blended into the one playing at the same point of its stride,
     /// e.g. `clip` "walk" with `mix` "run" at `mix_weight` 0.4 for a jog. It applies to clips
     /// with a ground speed (walk, run); an idle being faded from or to plays as it is. Past half,
@@ -94,6 +107,8 @@ impl Default for Animator {
             blend_elapsed: 0.0,
             blend_clip_time: 0.0,
             rig: None,
+            clips: None,
+            looping: None,
             mix: None,
             mix_weight: 0.0,
             playing: true,
@@ -319,6 +334,14 @@ impl RigData {
     pub fn clip(&self, name: &str) -> Option<&Clip> {
         self.clips.iter().find(|c| c.name == name)
     }
+
+    /// The clip of that name, or an error that lists the ones there are.
+    pub(crate) fn named(&self, name: &str) -> Result<&Clip, String> {
+        self.clip(name).ok_or_else(|| {
+            let all: Vec<_> = self.clips.iter().map(|c| c.name.as_str()).collect();
+            format!("no clip {name:?}; this rig has {all:?}")
+        })
+    }
 }
 
 /// The standard humanoid's rig and clips (default proportions), built once.
@@ -350,6 +373,15 @@ pub struct AnimationLibrary {
     /// The project folder asset paths resolve against.
     pub asset_root: Option<PathBuf>,
     rigs: BTreeMap<String, Loaded>,
+    /// Rigs with another file's clips made to fit them, by both paths (the standard rig's is
+    /// empty), with the two they were made from.
+    fitted: BTreeMap<(String, String), Fitted>,
+}
+
+/// A rig with another's clips, and the two it was made from.
+struct Fitted {
+    from: [Arc<RigData>; 2],
+    data: Result<Arc<RigData>, String>,
 }
 
 impl AnimationLibrary {
@@ -382,6 +414,25 @@ impl AnimationLibrary {
         }
         self.rigs[path].data.clone()
     }
+
+    /// `rig` (loaded from `path`) able to play the clips of the file `clips` as well.
+    fn with_clips(
+        &mut self,
+        path: &str,
+        rig: Arc<RigData>,
+        clips: &str,
+        recheck: bool,
+    ) -> Result<Arc<RigData>, String> {
+        let other = self.rig(clips, recheck)?;
+        let key = (path.to_string(), clips.to_string());
+        let kept = self.fitted.get(&key).filter(|f| Arc::ptr_eq(&f.from[0], &rig) && Arc::ptr_eq(&f.from[1], &other));
+        if let Some(f) = kept {
+            return f.data.clone();
+        }
+        let data = crate::retarget::with_clips_of(&rig, &other).map(Arc::new);
+        self.fitted.insert(key, Fitted { from: [rig, other], data: data.clone() });
+        data
+    }
 }
 
 /// Registers the [`Animator`] component and the animation library. `asset_root` is the project
@@ -396,9 +447,22 @@ pub fn setup_with_assets(world: &mut World, asset_root: Option<PathBuf>) {
     world.register::<Expression>();
     world.register::<HeadLook>();
     world.register::<MorphWeights>();
+    register_moves(world);
     if world.resource::<AnimationLibrary>().is_none() || asset_root.is_some() {
         world.insert_resource(AnimationLibrary::new(asset_root));
     }
+}
+
+/// Registers what moves a figure beyond its clip.
+fn register_moves(world: &mut World) {
+    world.register::<AnimationLayers>();
+    world.register::<BlendSpace>();
+    world.register::<PoseCarry>();
+    world.register::<RootMotion>();
+    world.register::<FootPlant>();
+    world.register::<Reach>();
+    world.register::<BoneSprings>();
+    world.register::<Ragdoll>();
 }
 
 /// Adds the animation system (`forge.animate`) to a schedule. Run it after gameplay systems
@@ -407,12 +471,16 @@ pub fn add_systems(schedule: &mut Schedule) {
     schedule.add("forge.animate", animate);
 }
 
-fn sample(rig: &RigData, name: &str, t: f32) -> Result<(LocalPose, bool), String> {
-    let c = rig.clip(name).ok_or_else(|| {
-        format!("no clip {name:?}; this rig has {:?}", rig.clips.iter().map(|c| c.name.as_str()).collect::<Vec<_>>())
-    })?;
-    let done = !c.looping && t >= c.duration;
-    Ok((c.sample(&rig.skeleton, t), done))
+fn sample(rig: &RigData, name: &str, t: f32, looping: Option<bool>) -> Result<(LocalPose, bool), String> {
+    let c = rig.named(name)?;
+    let loops = c.loops(looping);
+    // (A clip that loops by itself wraps by itself.)
+    let at = if loops && !c.looping { c.moment(t, true) } else { t };
+    let mut pose = c.sample(&rig.skeleton, at);
+    if !loops && c.looping {
+        pose = c.sample(&rig.skeleton, c.moment(t, false).min(c.duration * (1.0 - 1e-6)));
+    }
+    Ok((pose, !loops && t >= c.duration))
 }
 
 /// A travel clip and the one mixed into it, when both loop and cover ground.
@@ -466,12 +534,24 @@ pub fn animate(world: &mut World) {
     if !world.is_registered(HeadLook::NAME) {
         world.register::<HeadLook>();
     }
+    if !world.is_registered(Ragdoll::NAME) {
+        register_moves(world);
+    }
     let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0);
     let tick = world.resource::<Time>().map(|t| t.tick).unwrap_or(0);
     let mut lib = world.take_resource::<AnimationLibrary>().unwrap_or_default();
     // Look for changed files about once a second, not every tick.
     let recheck = tick.is_multiple_of(60);
     let looks = look_points(world, &mut lib, recheck);
+    let touch = world.resource::<Touch>().copied();
+    // Where the figures that touch the world stand in it.
+    let (plants, reaches) = (world.view::<FootPlant>(), world.view::<Reach>());
+    let (springs, dolls) = (world.view::<BoneSprings>(), world.view::<Ragdoll>());
+    let figures = plants.entities().iter().chain(reaches.entities()).chain(springs.entities()).chain(dolls.entities());
+    let globals: BTreeMap<EntityId, Mat4> = figures.map(|e| (*e, velay_core::global_transform(world, *e))).collect();
+    drop((plants, reaches, springs, dolls));
+    let goals = reach_goals(world);
+    let mut used_up = Vec::new();
     {
         let mut anims = world.view_mut::<Animator>();
         let mut heads = world.view_mut::<HeadLook>();
@@ -479,7 +559,19 @@ pub fn animate(world: &mut World) {
         let mut poses = world.view_mut::<Pose>();
         let exprs = world.view::<Expression>();
         let mut morphs = world.view_mut::<MorphWeights>();
+        let mut layers = world.view_mut::<AnimationLayers>();
+        let mut spaces = world.view_mut::<BlendSpace>();
+        let mut carries = world.view_mut::<PoseCarry>();
+        let mut roots = world.view_mut::<RootMotion>();
+        let mut plants = world.view_mut::<FootPlant>();
+        let mut reaches = world.view_mut::<Reach>();
+        let mut springs = world.view_mut::<BoneSprings>();
+        let mut dolls = world.view_mut::<Ragdoll>();
         for (e, a) in anims.iter_mut() {
+            // Whatever keeps the figure from playing keeps it from travelling.
+            if let Some(r) = roots.get_mut(e) {
+                (r.velocity, r.ahead, r.left) = ([0.0; 3], [0.0; 3], None);
+            }
             let rig = match rig_of(a, meshes.get(e), &mut lib, recheck) {
                 Ok(r) => r,
                 Err(err) => {
@@ -490,6 +582,7 @@ pub fn animate(world: &mut World) {
             swap_gaits(&rig, a);
             let w = a.mix_weight.clamp(0.0, 1.0);
             let rate = |name: &str| gaits(&rig, name, a.mix.as_deref()).map_or(1.0, |(x, y)| mixed_rate(x, y, w));
+            let before = (a.time, a.blend_clip_time);
             if a.playing {
                 let clip_rate = rate(&a.clip);
                 let next_rate = a.blend_to.as_deref().map(rate);
@@ -499,9 +592,9 @@ pub fn animate(world: &mut World) {
                     a.blend_clip_time += dt * a.speed * r;
                 }
             }
-            let mix = a.mix.clone();
+            let (mix, looping) = (a.mix.clone(), a.looping);
             let sample = |rig: &RigData, name: &str, t: f32| -> Result<(LocalPose, bool), String> {
-                let (pose, done) = sample(rig, name, t)?;
+                let (pose, done) = sample(rig, name, t, looping)?;
                 Ok(match gaits(rig, name, mix.as_deref()) {
                     // The same point of the stride in both.
                     Some((x, y)) if w > 0.0 => {
@@ -519,11 +612,50 @@ pub fn animate(world: &mut World) {
             };
             a.finished = done;
             a.error = None;
+            // How far the clips themselves travelled this tick, in the shares they show in.
+            let root = roots.get_mut(e).filter(|r| r.enabled);
+            let went = |name: &str, from: f32, to: f32| match (&root, rig.clip(name)) {
+                (Some(_), Some(c)) => {
+                    let own = layered::travel(c, &rig.skeleton, from, to, c.loops(looping));
+                    match gaits(&rig, name, mix.as_deref()) {
+                        // Part of a stride of each, for a part of both strides.
+                        Some((x, y)) if w > 0.0 => {
+                            let k = y.duration / x.duration;
+                            own.lerp(layered::travel(y, &rig.skeleton, from * k, to * k, true), w)
+                        }
+                        _ => own,
+                    }
+                }
+                _ => Vec3::ZERO,
+            };
+            let mut travelled = went(&a.clip, before.0, a.time);
+            // Where a warp has to be, by the clock of the clip it belongs to.
+            let mut ahead = Vec3::ZERO;
+            let mut warp = None;
+            if let Some(r) = &root
+                && let Some(to) = &r.warp
+            {
+                let showing = a.blend_to.as_ref().unwrap_or(&a.clip);
+                let of = if to.clip.is_empty() { showing } else { &to.clip };
+                let clock = match (&a.blend_to, *of == a.clip) {
+                    (Some(b), _) if b == of => Some((before.1, a.blend_clip_time)),
+                    (_, true) => Some((before.0, a.time)),
+                    _ => None,
+                };
+                // Its moment past, or its clip gone, it is done with.
+                warp = clock.filter(|c| c.0 < to.by).map(|(_, now)| {
+                    ahead = went(of, now, to.by.max(now));
+                    let left = if a.playing && a.speed > 0.0 { Some((to.by - now).max(0.0) / a.speed) } else { None };
+                    (of.clone(), left)
+                });
+            }
             if let Some(next) = a.blend_to.clone() {
                 match sample(&rig, &next, a.blend_clip_time) {
                     Ok((to, _)) => {
                         let w = (a.blend_elapsed / a.blend_time.max(1e-3)).clamp(0.0, 1.0);
-                        pose = pose.blend(&to, w * w * (3.0 - 2.0 * w));
+                        let share = w * w * (3.0 - 2.0 * w);
+                        travelled = travelled.lerp(went(&next, before.1, a.blend_clip_time), share);
+                        pose = pose.blend(&to, share);
                         if w >= 1.0 {
                             a.clip = next;
                             a.time = a.blend_clip_time;
@@ -539,6 +671,27 @@ pub fn animate(world: &mut World) {
                     }
                 }
             }
+            if let Some(space) = spaces.get_mut(e).filter(|s| !s.clips.is_empty()) {
+                match space.play(&rig, if a.playing { dt } else { 0.0 }, a.speed) {
+                    Ok((p, gone)) => (pose, travelled) = (p, gone),
+                    Err(err) => a.error = Some(err),
+                }
+                ahead = Vec3::ZERO;
+            }
+            if let Some(root) = root {
+                match (warp, &mut root.warp) {
+                    (Some((clip, left)), Some(to)) => (to.clip, root.left) = (clip, left),
+                    _ => root.warp = None,
+                }
+                (root.velocity, root.ahead) = ((travelled / dt.max(1e-6)).to_array(), ahead.to_array());
+                // What the entity travels, the figure in it doesn't.
+                let hips = layered::root_bone(&rig.skeleton);
+                let rest = rig.skeleton.bones[hips].rest.translation;
+                pose.translations[hips] = pose.translations[hips].with_x(rest.x).with_z(rest.z);
+            }
+            if let Some(l) = layers.get_mut(e) {
+                l.play(&rig, &mut pose, if a.playing { dt } else { 0.0 });
+            }
             if let Some(look) = heads.get_mut(e) {
                 look.error = None;
                 let target = match looks.get(&e) {
@@ -551,6 +704,29 @@ pub fn animate(world: &mut World) {
                 };
                 turn_head(look, target, &rig.skeleton, &mut pose, dt);
             }
+            let own = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+            let skel = &rig.skeleton;
+            let push = |from: Vec3, at: Vec3, radius: f32| touch.and_then(|t| (t.push)(world, e, from, at, radius));
+            // What was on screen last tick, for what goes on from there.
+            let last = || poses.get(e).and_then(|p| layered::unskinned(p, skel));
+            let limp = dolls.get(e).is_some_and(|d| d.limp);
+            if let Some(r) = reaches.get_mut(e) {
+                r.reach(&mut pose, skel, goals.get(&e).unwrap_or(&BTreeMap::new()), dt);
+            }
+            if let (Some(f), Some(t)) = (plants.get_mut(e).filter(|_| !limp), touch) {
+                f.plant(&mut pose, skel, own, |at, dir, far| (t.ray)(world, e, at, dir, far), dt);
+            }
+            if let Some(c) = carries.get_mut(e)
+                && !c.carry(&mut pose, last(), dt)
+            {
+                used_up.push(e);
+            }
+            if let Some(s) = springs.get_mut(e) {
+                s.swing(&mut pose, skel, own, push, dt);
+            }
+            if let Some(d) = dolls.get_mut(e) {
+                d.fall(&mut pose, skel, own, last, push, dt);
+            }
             let joints: Vec<[f32; 16]> = pose.skin_matrices(&rig.skeleton).iter().map(Mat4::to_cols_array).collect();
             poses.insert(e, Pose { joints });
             if !rig.morph_targets.is_empty() {
@@ -560,7 +736,33 @@ pub fn animate(world: &mut World) {
             }
         }
     }
+    for e in used_up {
+        world.remove::<PoseCarry>(e);
+    }
     world.insert_resource(lib);
+}
+
+/// Where every limb of every [`Reach`] goes, in its own figure's space.
+fn reach_goals(world: &World) -> BTreeMap<EntityId, BTreeMap<String, Result<Option<Vec3>, String>>> {
+    let goal = |limb: &crate::limbs::ReachFor| {
+        if limb.target.is_empty() {
+            return Ok(limb.point.map(Vec3::from_array));
+        }
+        let e = world.find(&limb.target).ok_or_else(|| format!("no entity {:?} to reach for", limb.target))?;
+        if !world.has::<velay_core::Transform>(e) {
+            return Err(format!("{:?} has no Transform to reach for", limb.target));
+        }
+        Ok(Some(velay_core::global_transform(world, e).transform_point3(Vec3::from_array(limb.offset))))
+    };
+    let reaches = world.view::<Reach>();
+    reaches
+        .iter()
+        .map(|(e, r)| {
+            let back = velay_core::global_transform(world, e).inverse();
+            let own = |g: Result<Option<Vec3>, String>| g.map(|g| g.map(|g| back.transform_point3(g)));
+            (e, r.limbs.iter().map(|(name, limb)| (name.clone(), own(goal(limb)))).collect())
+        })
+        .collect()
 }
 
 /// The rig an [`Animator`] plays on: its own `rig`, its entity's `.glb`, or the standard one.
@@ -574,9 +776,13 @@ fn rig_of(
         Some(MeshSource::Asset { asset }) if asset.ends_with(".glb") => Some(asset.as_str()),
         _ => None,
     });
-    match path {
-        Some(p) => lib.rig(p, recheck),
-        None => Ok(standard_rig()),
+    let rig = match path {
+        Some(p) => lib.rig(p, recheck)?,
+        None => standard_rig(),
+    };
+    match &a.clips {
+        Some(c) => lib.with_clips(path.unwrap_or(""), rig, c, recheck),
+        None => Ok(rig),
     }
 }
 

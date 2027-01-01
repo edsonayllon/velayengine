@@ -503,6 +503,12 @@ pub struct LoadedGlb {
     pub morphs: Vec<Vec<Vec<[f32; 3]>>>,
 }
 
+/// The values at a channel's `n` key times. A cubic spline has three for each, of which the middle
+/// one is the value and the others say how it is passed.
+fn keys<T: Copy>(values: Vec<T>, n: usize) -> Vec<T> {
+    if n > 0 && values.len() == n * 3 { values.chunks(3).map(|v| v[1]).collect() } else { values }
+}
+
 /// Reads a `.glb` (from this forge or any glTF tool that uses one skin).
 pub fn read_glb(bytes: &[u8]) -> Result<LoadedGlb> {
     use velay_core::Transform;
@@ -512,6 +518,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<LoadedGlb> {
     let buffers = |b: gltf::Buffer| if b.index() == 0 { Some(&blob[..]) } else { None };
 
     let mut skeleton = None;
+    let mut overs: Vec<Mat4> = Vec::new();
     let mut node_to_bone = std::collections::HashMap::new();
     if let Some(skin) = g.skins().next() {
         let joints: Vec<gltf::Node> = skin.joints().collect();
@@ -529,8 +536,25 @@ pub fn read_glb(bytes: &[u8]) -> Result<LoadedGlb> {
         }
         let mut bones = Vec::new();
         for (i, j) in joints.iter().enumerate() {
-            let (t, r, s) = j.transform().decomposed();
-            let parent = parent_of.get(&j.index()).and_then(|p| node_to_bone.get(p)).map(|&p| p as u16);
+            // Nodes between this joint and the next one up (or the scene) are part of its place: an
+            // exporter's "Armature" that turns the figure upright and scales it.
+            let mut over = Mat4::IDENTITY;
+            let mut up = parent_of.get(&j.index()).copied();
+            // (Counted, in case a broken file has nodes in a ring.)
+            let mut left = g.nodes().len();
+            while let Some(p) = up.filter(|p| left > 0 && !node_to_bone.contains_key(p)) {
+                left -= 1;
+                over = Mat4::from_cols_array_2d(&g.nodes().nth(p).unwrap().transform().matrix()) * over;
+                up = parent_of.get(&p).copied();
+            }
+            let parent = up.and_then(|p| node_to_bone.get(&p)).map(|&p| p as u16);
+            let (mut t, mut r, mut s) = j.transform().decomposed();
+            if over != Mat4::IDENTITY {
+                let own = over * Mat4::from_cols_array_2d(&j.transform().matrix());
+                let (scale, rotation, translation) = own.to_scale_rotation_translation();
+                (t, r, s) = (translation.to_array(), rotation.normalize().to_array(), scale.to_array());
+            }
+            overs.push(over);
             if let Some(p) = parent
                 && p as usize >= i
             {
@@ -559,6 +583,8 @@ pub fn read_glb(bytes: &[u8]) -> Result<LoadedGlb> {
         let extras: Value =
             anim.extras().as_ref().and_then(|r| serde_json::from_str(r.get()).ok()).unwrap_or(Value::Null);
         let mut tracks: Vec<Track> = Vec::new();
+        // A bone's translations have key times of their own.
+        let mut moved: Vec<(usize, Vec<f32>)> = Vec::new();
         let mut duration: f32 = 0.0;
         for ch in anim.channels() {
             let node = ch.target().node().index();
@@ -567,28 +593,33 @@ pub fn read_glb(bytes: &[u8]) -> Result<LoadedGlb> {
             let reader = ch.reader(buffers);
             let times: Vec<f32> = reader.read_inputs().map(|r| r.collect()).unwrap_or_default();
             duration = duration.max(times.last().copied().unwrap_or(0.0));
-            let track = match tracks.iter().position(|t| t.bone == bone) {
-                Some(i) => &mut tracks[i],
-                None => {
-                    tracks.push(Track { bone, times: times.clone(), ..Default::default() });
-                    tracks.last_mut().unwrap()
-                }
-            };
+            let at = tracks.iter().position(|t| t.bone == bone).unwrap_or_else(|| {
+                tracks.push(Track { bone, ..Default::default() });
+                tracks.len() - 1
+            });
+            let track = &mut tracks[at];
+            let over = overs[bi];
+            let straight = over == Mat4::IDENTITY;
+            let turn = over.to_scale_rotation_translation().1;
             use gltf::animation::util::ReadOutputs;
             match reader.read_outputs() {
                 Some(ReadOutputs::Rotations(r)) => {
-                    track.rotations = r.into_f32().map(glam::Quat::from_array).collect();
+                    let r = r.into_f32().map(glam::Quat::from_array).map(|q| if straight { q } else { turn * q });
+                    track.rotations = keys(r.collect(), times.len());
                     track.times = times;
                 }
                 Some(ReadOutputs::Translations(t)) => {
-                    track.translations = t.map(Vec3::from_array).collect();
-                    if track.rotations.is_empty() {
-                        track.times = times;
-                    }
+                    let t = t.map(Vec3::from_array).map(|t| if straight { t } else { over.transform_point3(t) });
+                    track.translations = keys(t.collect(), times.len());
+                    moved.push((at, times));
                 }
                 _ => {}
             }
         }
+        for (i, times) in moved {
+            tracks[i].place(times);
+        }
+        tracks.retain(|t| !t.times.is_empty());
         clips.push(Clip {
             name: anim.name().unwrap_or("clip").to_string(),
             duration: extras.get("duration").and_then(Value::as_f64).map_or(duration, |d| d as f32),
@@ -726,6 +757,69 @@ mod tests {
         assert!(c.looping);
         assert_eq!(c.tracks[0].times, vec![0.0, 0.5, 1.0]);
         assert!(c.tracks[0].rotations[1].abs_diff_eq(Quat::from_rotation_z(0.5), 1e-6));
+    }
+
+    #[test]
+    fn nodes_above_the_bones_are_part_of_the_pose() {
+        let mut skel = Skeleton {
+            bones: ["hips", "chest"]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| velay_core::mesh::Bone {
+                    name: n.to_string(),
+                    parent: i.checked_sub(1).map(|p| p as u16),
+                    rest: velay_core::Transform { translation: Vec3::new(0.0, 0.0, 90.0), ..Default::default() },
+                    inverse_bind: Mat4::IDENTITY.to_cols_array(),
+                })
+                .collect(),
+        };
+        compute_inverse_binds(&mut skel);
+        let asset = Asset {
+            parts: vec![Part { mesh: cube(Vec3::ONE), ..Default::default() }],
+            skeleton: Some(skel.clone()),
+            clips: vec![Clip {
+                name: "nod".into(),
+                duration: 1.0,
+                looping: true,
+                tracks: vec![crate::clip::Track {
+                    bone: "hips".into(),
+                    times: vec![0.0, 1.0],
+                    rotations: vec![Quat::IDENTITY, Quat::from_rotation_z(1.0)],
+                    translations: vec![Vec3::Z * 90.0, Vec3::Z * 80.0],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = write_glb(&asset).unwrap();
+        // The way some tools export: made lying down in centimetres, and stood up by its armature.
+        let over = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.01),
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Vec3::X,
+        );
+        let long = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let mut doc: Value = serde_json::from_slice(&bytes[20..20 + long]).unwrap();
+        doc["nodes"].as_array_mut().unwrap().last_mut().unwrap()["matrix"] = json!(over.to_cols_array());
+        let mut head = serde_json::to_vec(&doc).unwrap();
+        head.resize(head.len().next_multiple_of(4), b' ');
+        let mut stood = bytes[..8].to_vec();
+        stood.extend(((20 + head.len() + bytes.len() - 20 - long) as u32).to_le_bytes());
+        stood.extend((head.len() as u32).to_le_bytes());
+        stood.extend(b"JSON");
+        stood.extend(&head);
+        stood.extend(&bytes[20 + long..]);
+
+        let back = read_glb(&stood).unwrap();
+        let s = back.skeleton.unwrap();
+        for t in [0.0, 0.5, 0.99] {
+            let plain = asset.clips[0].sample(&skel, t).model_matrices(&skel);
+            let read = back.clips[0].sample(&s, t).model_matrices(&s);
+            for (a, b) in plain.iter().zip(&read) {
+                assert!((over * *a).abs_diff_eq(*b, 1e-4), "{} is not {b}", over * *a);
+            }
+        }
+        assert!((rest_heads(&s)[1] - Vec3::new(1.0, 1.8, 0.0)).length() < 1e-4);
     }
 
     #[test]

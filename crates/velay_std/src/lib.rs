@@ -6,6 +6,10 @@
 //! animation (`velay_forge`'s `Animator`), with locomotion clips picked from how fast each
 //! animated entity actually moves (players, NPCs on waypoints, scripted walkers alike).
 
+mod states;
+
+pub use states::{AnimationState, AnimationStates, Condition, Transition};
+
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,6 +26,9 @@ pub fn setup(world: &mut World) {
     velay_sim::setup(world);
     world.keep_on_rollback::<LocomotionState>();
     world.register::<Locomotion>();
+    world.register::<AnimationStates>();
+    // Figures feel the same solid things that bodies and characters do.
+    world.insert_resource(velay_forge::Touch { ray: velay_sim::touch_ray, push: velay_sim::touch_push });
     let root = world.resource::<AssetRoot>().map(|r| r.0.clone());
     velay_forge::setup_with_assets(world, root);
 }
@@ -33,6 +40,7 @@ pub fn schedule() -> Schedule {
     s.add("velay.locomotion", locomotion);
     velay_lang::add_systems(&mut s);
     velay_forge::add_systems(&mut s);
+    s.add("velay.root_motion", root_motion);
     s
 }
 
@@ -99,6 +107,9 @@ pub fn locomotion(world: &mut World) {
     {
         let mut animators = world.view_mut::<velay_forge::Animator>();
         let configs = world.view::<Locomotion>();
+        let graphs = world.view::<AnimationStates>();
+        let roots = world.view::<velay_forge::RootMotion>();
+        let spaces = world.view::<velay_forge::BlendSpace>();
         let chars = world.view::<velay_sim::CharacterState>();
         let parents = world.view::<Parent>();
         let mut transforms = world.view_mut::<Transform>();
@@ -139,6 +150,14 @@ pub fn locomotion(world: &mut World) {
                     tm.rotation = tm.rotation.slerp(target, k).normalize();
                 }
             }
+            // A graph or a blend space picks its own clips, and where the clip moves the entity its
+            // speed can't pick the clip.
+            if graphs.contains(e)
+                || roots.get(e).is_some_and(|r| r.enabled)
+                || spaces.get(e).is_some_and(|s| !s.clips.is_empty())
+            {
+                continue;
+            }
             let a = animators.get_mut(e).expect("listed animator");
             let current = a.blend_to.as_deref().unwrap_or(&a.clip);
             if !matches!(current, "idle" | "walk" | "run") {
@@ -170,5 +189,45 @@ pub fn locomotion(world: &mut World) {
         }
         state.0 = seen;
     }
+    let speeds = state.0.iter().map(|(e, (_, v))| (*e, *v)).collect();
+    states::play_states(world, &speeds);
     world.insert_resource(state);
+}
+
+/// Moves every entity with a `RootMotion` as far as its clip travelled this tick. A
+/// `CharacterController` is carried so next tick, through its collisions (see
+/// `CharacterState::carried`); anything else is moved by its `Transform`.
+pub fn root_motion(world: &mut World) {
+    if world.view::<velay_forge::RootMotion>().is_empty() || velay_core::held_still(world) {
+        return;
+    }
+    let dt = world.resource::<Time>().map(|t| t.dt).unwrap_or(1.0 / 60.0);
+    let mut ids = world.view::<velay_forge::RootMotion>().entities().to_vec();
+    ids.sort_unstable();
+    for e in ids {
+        let Some(mut r) = world.get::<velay_forge::RootMotion>(e).filter(|r| r.enabled && world.has::<Transform>(e))
+        else {
+            continue;
+        };
+        let own = velay_core::global_transform(world, e);
+        let mut v = own.transform_vector3(Vec3::from_array(r.velocity));
+        if let (Some(w), Some(left)) = (&r.warp, r.left) {
+            // What the clip will not cover by itself is spread over the time that is left.
+            let ahead = own.transform_vector3(Vec3::from_array(r.ahead));
+            v += (Vec3::from_array(w.point) - own.w_axis.truncate() - ahead - v * dt) / (left + dt);
+            if left <= 0.0 {
+                r.warp = None;
+                world.insert(e, r);
+            }
+        }
+        if world.has::<velay_sim::CharacterController>(e) {
+            let mut c = world.get::<velay_sim::CharacterState>(e).unwrap_or_default();
+            c.carried = v.to_array();
+            world.insert(e, c);
+        } else if let Some(mut t) = world.get::<Transform>(e) {
+            let up = world.get::<Parent>(e).map(|p| velay_core::global_transform(world, p.entity));
+            t.translation += up.map_or(v, |p| p.inverse().transform_vector3(v)) * dt;
+            world.insert(e, t);
+        }
+    }
 }
