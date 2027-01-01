@@ -55,12 +55,18 @@ fn model_point(inst: Instance, p: vec3f) -> vec3f {
     return blown(inst, at);
 }
 
+// A positive half float's value, by hand: `unpack2x16float` isn't there on every driver.
+fn half(bits: u32) -> f32 {
+    return bitcast<f32>((bits << 13u) + 0x38000000u);
+}
+
 // Where the wind has moved a point that stands at `at`. Every pass comes through here, so a
 // plant, its shadow and what a tap on it finds agree.
 fn blown(inst: Instance, at: vec3f) -> vec3f {
     let lean = inst.wind.xy;
     let t = inst.wind.z;
-    let shape = unpack2x16float(bitcast<u32>(inst.wind.w));
+    let packed = bitcast<u32>(inst.wind.w);
+    let shape = vec2f(half(packed & 0xffffu), half(packed >> 16u));
     let up = at.y - inst.row1.w;
     // Bending like a rod held at one end: hardly at all near it, most at the tip.
     let k = min(abs(up) * shape.x, 1.5);
