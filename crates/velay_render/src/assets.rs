@@ -577,6 +577,44 @@ pub(crate) fn skin_point(skin: &[Mat4], p: Vec3, joints: [u16; 4], weights: [f32
     out
 }
 
+/// The model as it stands in a pose and with its blend shapes, its skin gone (for work off the GPU).
+pub(crate) fn posed(
+    mut model: ModelData,
+    pose: Option<&velay_core::Pose>,
+    weights: Option<&velay_core::MorphWeights>,
+) -> ModelData {
+    let skin = model.skeleton.as_ref().map(|skel| {
+        let mut skin = rest_skin_matrices(skel);
+        for (m, own) in skin.iter_mut().zip(pose.iter().flat_map(|p| &p.joints)) {
+            *m = Mat4::from_cols_array(own);
+        }
+        skin
+    });
+    for part in &mut model.parts {
+        let mesh = &mut part.mesh;
+        for (k, w) in weights.iter().flat_map(|w| w.weights.iter().enumerate()).filter(|(_, w)| **w != 0.0) {
+            for (to, by) in [(&mut mesh.positions, &part.morph_positions), (&mut mesh.normals, &part.morph_normals)] {
+                for (p, d) in to.iter_mut().zip(by.get(k).into_iter().flatten()) {
+                    *p = (Vec3::from(*p) + Vec3::from(*d) * *w).to_array();
+                }
+            }
+        }
+        if let Some(skin) = skin.as_ref().filter(|_| mesh.is_skinned()) {
+            for i in 0..mesh.positions.len() {
+                let (j, w) = (mesh.joints[i], mesh.weights[i]);
+                mesh.positions[i] = skin_point(skin, mesh.positions[i].into(), j, w).to_array();
+                if let Some(n) = mesh.normals.get_mut(i) {
+                    let turned = (0..4).filter(|k| w[*k] > 0.0).filter_map(|k| Some((skin.get(j[k] as usize)?, w[k])));
+                    let turned: Vec3 = turned.map(|(m, w)| m.transform_vector3(Vec3::from(*n)) * w).sum();
+                    *n = turned.normalize_or(Vec3::from(*n)).to_array();
+                }
+            }
+            (mesh.joints, mesh.weights) = (Vec::new(), Vec::new());
+        }
+    }
+    model
+}
+
 /// Per-bone bounding spheres of the vertices each bone moves, in bind (mesh) space. Posed
 /// bounds are then each sphere moved by its skin matrix, which is cheap per frame and exact
 /// enough for culling.

@@ -109,7 +109,7 @@ axis. Y is up, meters. \
 Many agents can work at once: each takes its own branch (world_branch), applies ops there \
 (world_apply_ops {branch}), checks it (view_capture {branch}), then world_merge; conflicts come \
 back as ops to redo. Running the game: sim_reset/sim_step run it headless (deterministic, much \
-faster than real time); view_capture {session:'play'} shows it; view_record shows motion as one \
+faster than real time); view_capture {session:'play'} shows it; view_trace shows how the light would really fall, beside the game's own picture; view_record shows motion as one \
 contact sheet. Testing: playtest_run runs scripted input with assertions from a fresh session and \
 returns pass/fail with actual values; view_compare checks a capture against a golden image in \
 tests/golden/. Game logic in Rust lives in the project's game/ crate: edit it, then code_reload \

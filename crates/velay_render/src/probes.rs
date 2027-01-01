@@ -19,8 +19,8 @@ use std::f32::consts::{PI, TAU};
 use std::path::Path;
 use std::sync::Arc;
 use velay_core::{
-    EntityId, Environment, Light, LightKind, LightProbes, Material, MeshGeometry, MeshRenderer, MeshSource, World,
-    global_transforms,
+    EntityId, Environment, Light, LightKind, LightProbes, Material, MeshGeometry, MeshRenderer, MeshSource,
+    MorphWeights, Pose, Viewer, World, global_transforms,
 };
 
 const MAGIC: &[u8; 8] = b"VPROBES1";
@@ -29,7 +29,7 @@ const MAX_PROBES: usize = 64 * 1024;
 const MAX_SIDE: u32 = 96;
 /// Brighter than this, a single bounced path counts as this much: a tiny lamp hit by one ray in a
 /// thousand would otherwise leave a bright speck.
-const FIREFLY: f32 = 12.0;
+pub(crate) const FIREFLY: f32 = 12.0;
 
 /// How a bake is run.
 #[derive(Clone, Copy, Debug)]
@@ -231,20 +231,22 @@ impl Bvh {
 }
 
 /// One part of a model: its triangles and what they look like.
-struct Part {
-    model: usize,
-    part: usize,
+pub(crate) struct Part {
+    pub model: usize,
+    pub part: usize,
+    /// Which of the scene's `images` are its model's.
+    images: usize,
     bvh: Bvh,
 }
 
 /// How a surface looks to a ray.
 #[derive(Clone, Copy)]
-struct Look {
-    color: Vec3,
+pub(crate) struct Look {
+    pub color: Vec3,
     alpha: f32,
     cutoff: f32,
-    emissive: Vec3,
-    unlit: bool,
+    pub emissive: Vec3,
+    pub unlit: bool,
     /// The base colour's picture: one of the model's own, or one of the scene's.
     picture: Picture,
 }
@@ -256,33 +258,61 @@ enum Picture {
     Scene(usize),
 }
 
-struct Instance {
-    part: usize,
+pub(crate) struct Instance {
+    pub part: usize,
+    pub to_world: Mat4,
     to_model: Mat4,
     normals: Mat3,
-    look: Look,
+    pub look: Look,
+    pub finish: Finish,
 }
 
-struct Lamp {
-    pos: Vec3,
-    dir: Vec3,
+/// What an eye sees of a surface beyond its colour (path.rs); the bake spreads all light alike.
+#[derive(Clone, Copy)]
+pub(crate) struct Finish {
+    pub entity: EntityId,
+    pub rough: f32,
+    pub metal: f32,
+    pub normal_scale: f32,
+    /// The model's pictures of its bumps, of its occlusion, roughness and metal, and of its glow.
+    pub normal: Option<usize>,
+    pub orm: Option<usize>,
+    pub glow: Option<usize>,
+    /// The part of its glow that picture says nothing of.
+    pub added: Vec3,
+    /// Clear glass, and how much of its tint each face of it gives: half, or all where there is only one.
+    pub glass: Option<velay_core::Glass>,
+    pub each: f32,
+    pub opacity: f32,
+    pub casts: bool,
+    /// It glows or isn't lit, and what a lamp must stand within to shine through it (`LampCaster::Glows`).
+    pub shell: Option<(Vec3, f32)>,
+}
+
+pub(crate) struct Lamp {
+    /// Its light: what it is a part of doesn't stand in its way.
+    pub entity: EntityId,
+    pub pos: Vec3,
+    pub dir: Vec3,
     /// Cosine of a spot's half-angle; below -1 for a point light.
-    cone: f32,
-    range: f32,
-    color: Vec3,
+    pub cone: f32,
+    pub range: f32,
+    pub color: Vec3,
     /// Added to the squared distance (`GpuLight::shape`).
-    ease: f32,
+    pub ease: f32,
     /// A piece of a glowing face, which shines less the more it is seen from the side.
-    face: bool,
+    pub face: bool,
+    /// How wide and high that piece is.
+    pub face_size: glam::Vec2,
     /// Its right, and what its files leave of it (`light_mask` in scene.wgsl).
-    right: Vec3,
+    pub right: Vec3,
     profile: Option<Arc<Mask>>,
     cookie: Option<Arc<Mask>>,
 }
 
 impl Lamp {
     /// What its profile and cookie leave of it on its way out along `out`.
-    fn mask(&self, out: Vec3) -> Vec3 {
+    pub fn mask(&self, out: Vec3) -> Vec3 {
         if self.profile.is_none() && self.cookie.is_none() {
             return Vec3::ONE;
         }
@@ -308,44 +338,62 @@ impl Lamp {
 }
 
 /// The sun's cookie, laid over the level ground (`sun_mask` in scene.wgsl).
-struct SunMask {
+pub(crate) struct SunMask {
     mask: Mask,
     size: f32,
     /// What it lets through on the whole, for one that drifts: baked light can't follow it.
     mean: Option<Vec3>,
+    /// How far it has drifted by now.
+    drifted: glam::Vec2,
 }
 
 impl SunMask {
-    fn at(&self, p: Vec3, dir: Vec3) -> Vec3 {
+    pub fn at(&self, p: Vec3, dir: Vec3) -> Vec3 {
         self.mean.unwrap_or_else(|| {
             let k = p.y / dir.y.min(-0.05);
-            self.mask.at((p.x - dir.x * k) / self.size, (p.z - dir.z * k) / self.size)
+            let at = (glam::Vec2::new(p.x - dir.x * k, p.z - dir.z * k) - self.drifted) / self.size;
+            self.mask.at(at.x, at.y)
         })
     }
 }
 
-struct Scene {
-    models: Vec<ModelData>,
+pub(crate) struct Scene {
+    /// (Without their pictures, which are in `images`: one figure in fifty poses has its pictures once.)
+    pub models: Vec<ModelData>,
+    images: Vec<Vec<assets::AssetImage>>,
     pictures: Vec<image::RgbaImage>,
-    parts: Vec<Part>,
-    instances: Vec<Instance>,
+    pub parts: Vec<Part>,
+    pub instances: Vec<Instance>,
     top: Bvh,
     bounds: Bounds,
-    sun: Option<(Vec3, Vec3)>,
-    sun_mask: Option<SunMask>,
-    lamps: Vec<Lamp>,
-    sky: Sky,
+    pub sun: Option<(Vec3, Vec3)>,
+    /// The tangent of half the sun's width.
+    pub sun_wide: f32,
+    pub sun_mask: Option<SunMask>,
+    /// The weather over it, for an eye.
+    pub clouds: Option<crate::weather::Now>,
+    pub lamps: Vec<Lamp>,
+    pub sky: Sky,
     ambient: Option<(Vec3, f32)>,
     ambient_intensity: f32,
+    /// Those whose material has more to it than a path sees.
+    pub simplified: Vec<EntityId>,
 }
 
-struct Hit {
-    t: f32,
-    instance: usize,
-    normal: Vec3,
+pub(crate) struct Hit {
+    pub t: f32,
+    pub instance: usize,
+    pub normal: Vec3,
     color: Vec3,
-    /// The ray came from behind the surface.
-    behind: bool,
+    /// The ray came from behind the surface, by the way it is smoothed.
+    pub behind: bool,
+    /// The triangle's own normal, on the side the ray came from, and whether that is its back.
+    pub face: Vec3,
+    pub back: bool,
+    /// Which triangle of its part, and where on it.
+    pub triangle: u32,
+    pub u: f32,
+    pub v: f32,
 }
 
 fn linear(c: u8) -> f32 {
@@ -354,22 +402,41 @@ fn linear(c: u8) -> f32 {
 }
 
 impl Scene {
+    /// The scene as the bake sees it: what stands still, and spreads light.
     fn new(world: &World, root: Option<&Path>, skip: &dyn Fn(EntityId) -> bool) -> Result<Scene> {
+        Scene::gather(world, root, skip, None)
+    }
+
+    /// The scene as `viewer` sees it, with all that moves where it is now.
+    pub fn for_eye(world: &World, root: Option<&Path>, viewer: Viewer) -> Result<Scene> {
+        Scene::gather(world, root, &|_| false, Some(viewer))
+    }
+
+    fn gather(
+        world: &World,
+        root: Option<&Path>,
+        skip: &dyn Fn(EntityId) -> bool,
+        viewer: Option<Viewer>,
+    ) -> Result<Scene> {
         let env = world.view::<Environment>().values().first().cloned().unwrap_or_default();
         let at = global_transforms(world);
         let mut s = Scene {
             models: Vec::new(),
+            images: Vec::new(),
             pictures: Vec::new(),
             parts: Vec::new(),
             instances: Vec::new(),
             top: Bvh::new(&[]),
             bounds: Bounds::NONE,
             sun: None,
+            sun_wide: 0.0,
             sun_mask: None,
+            clouds: None,
             lamps: Vec::new(),
             sky: Sky::Colors(crate::ibl::SkyColors::of(&env)),
             ambient: env.ambient_color.map(|c| (c.into(), env.ambient_sky_mix.clamp(0.0, 1.0))),
             ambient_intensity: env.ambient_intensity,
+            simplified: Vec::new(),
         };
         let mut to_sun = None;
         for (e, l) in world.view::<Light>().iter() {
@@ -398,17 +465,41 @@ impl Scene {
             match l.kind {
                 LightKind::Directional if s.sun.is_none() => {
                     s.sun = Some((dir, color));
+                    s.sun_wide = (l.width_deg.clamp(0.0, 30.0) * 0.5).to_radians().tan();
+                    let size = l.cookie_size.max(0.01);
+                    let seconds = world.resource::<velay_core::Time>().map_or(0.0, |t| t.elapsed);
+                    let drifted = l.cookie_drift.map(|v| (v as f64 * seconds).rem_euclid(size as f64) as f32);
                     s.sun_mask = mask(&l.cookie, false)?.map(|mask| SunMask {
-                        mean: (l.cookie_drift != [0.0; 2]).then(|| mask.mean()),
+                        mean: (viewer.is_none() && l.cookie_drift != [0.0; 2]).then(|| mask.mean()),
                         mask,
-                        size: l.cookie_size.max(0.01),
+                        size,
+                        drifted: drifted.into(),
                     });
                 }
                 LightKind::Rect if l.range > 0.0 => {
                     let profile = mask(&l.profile, true)?.map(Arc::new);
                     let [w, h] = l.size;
+                    if viewer.is_some() {
+                        // An eye's paths each go to a place of their own on it.
+                        s.lamps.push(Lamp {
+                            entity: e,
+                            pos,
+                            dir,
+                            cone: -2.0,
+                            range: l.range,
+                            color: color * (w * h),
+                            ease: 1e-3,
+                            face: true,
+                            face_size: l.size.into(),
+                            right,
+                            profile,
+                            cookie: None,
+                        });
+                        continue;
+                    }
                     for (x, y) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
                         s.lamps.push(Lamp {
+                            entity: e,
                             pos: pos + rot * Vec3::new(x * w, y * h, 0.0),
                             dir,
                             cone: -2.0,
@@ -416,6 +507,7 @@ impl Scene {
                             color: color * (w * h * 0.25),
                             ease: w * h * 0.25 / std::f32::consts::PI,
                             face: true,
+                            face_size: glam::Vec2::ZERO,
                             right,
                             profile: profile.clone(),
                             cookie: None,
@@ -423,6 +515,7 @@ impl Scene {
                     }
                 }
                 LightKind::Point | LightKind::Spot if l.range > 0.0 => s.lamps.push(Lamp {
+                    entity: e,
                     pos,
                     dir,
                     cone: if l.kind == LightKind::Spot { l.spot_angle_deg.to_radians().cos() } else { -2.0 },
@@ -430,6 +523,7 @@ impl Scene {
                     color,
                     ease: if l.unit == velay_core::LightUnit::Scene { 1.0 } else { 1e-4 },
                     face: false,
+                    face_size: glam::Vec2::ZERO,
                     right,
                     profile: mask(&l.profile, true)?.map(Arc::new),
                     cookie: mask(&l.cookie, false)?.map(Arc::new),
@@ -443,20 +537,29 @@ impl Scene {
         let geometry = world.view::<MeshGeometry>();
         let mut loaded: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut pictures: FxHashMap<String, usize> = FxHashMap::default();
+        // Models that are there in several poses, as their files have them, and where their pictures are.
+        let mut files: FxHashMap<String, (ModelData, usize)> = FxHashMap::default();
         let mut boxes = Vec::new();
         let bare = crate::land::without_renderer(world);
         let (ranges, parents) = (world.view::<velay_core::DrawDistance>(), world.view::<velay_core::Parent>());
         let billboards = world.view::<velay_core::Billboard>();
+        let scatters = world.view::<velay_core::Scatter>();
+        let mirrored = world.view::<velay_core::Reflection>();
+        let (poses, morphs) = (world.view::<Pose>(), world.view::<MorphWeights>());
+        let cards = world.view::<velay_core::Impostor>();
         for (e, r) in world.view::<MeshRenderer>().iter().chain(bare.iter().map(|(e, r)| (*e, r))) {
             let m = &r.material;
-            if !r.visible || m.shadow_catcher > 0.0 || m.silhouette.is_some() || m.opacity < 1.0 || skip(e) {
+            if !r.visible || m.shadow_catcher > 0.0 || m.silhouette.is_some() || skip(e) {
                 continue;
             }
             // Light goes through glass, as it does in the picture; of a thing's versions the one seen from
             // near by is the thing; and what turns to the camera stands no one way.
             let clear = m.surface.as_ref().and_then(|s| s.glass).is_some_and(|g| g.clear > 0.5 && !m.unlit);
             let stand_in = velay_core::draw_ranges(e, &ranges, &parents).any(|(range, _)| range.from > 0.0);
-            if clear || stand_in || billboards.contains(e) {
+            if viewer.is_none() && (clear || stand_in || billboards.contains(e) || m.opacity < 1.0)
+                || cards.contains(e)
+                || m.opacity <= 0.0
+            {
                 continue;
             }
             let own = geometry.get(e);
@@ -469,16 +572,24 @@ impl Scene {
                 (None, MeshSource::Primitive(p)) => (format!("{p:?}"), false),
             };
             let key = if from_land { format!("land {}", e.0) } else { key };
+            // What an eye sees of a figure is the pose it is in.
+            let posed = viewer.is_some() && !from_land && (poses.contains(e) || morphs.contains(e));
+            let file = key.clone();
+            let key = if posed { format!("posed {} {key}", e.0) } else { key };
             if !loaded.contains_key(&key) {
                 let one = || -> Result<ModelData> {
                     Ok(match (own, &r.mesh) {
-                        (Some(g), _) => ModelData::from_mesh(&velay_core::mesh::MeshData {
-                            positions: g.positions.clone(),
-                            normals: g.normals.clone(),
-                            uvs: g.uvs.clone(),
-                            indices: g.indices.clone(),
-                            ..Default::default()
-                        }),
+                        (Some(g), _) => {
+                            let mesh = velay_core::mesh::MeshData {
+                                positions: g.positions.clone(),
+                                normals: g.normals.clone(),
+                                uvs: g.uvs.clone(),
+                                indices: g.indices.clone(),
+                                ..Default::default()
+                            };
+                            // (Smoothed as the renderer has it.)
+                            ModelData::from_mesh(&if g.smooth_deg > 0.0 { mesh.shaded(g.smooth_deg) } else { mesh })
+                        }
                         (None, MeshSource::Asset { asset }) => {
                             assets::load_gltf(&velay_assets::resolve(root, asset))
                                 .with_context(|| format!("the bake can't read {asset}"))?
@@ -488,12 +599,24 @@ impl Scene {
                         }
                     })
                 };
-                let models = match land {
-                    Some(l) => l,
-                    None => vec![one()?],
+                let mut taken = |mut m: ModelData| {
+                    s.images.push(std::mem::take(&mut m.images));
+                    (m, s.images.len() - 1)
                 };
+                let models: Vec<(ModelData, usize)> = match land {
+                    Some(l) => l.into_iter().map(taken).collect(),
+                    None if posed => {
+                        if !files.contains_key(&file) {
+                            files.insert(file.clone(), taken(one()?));
+                        }
+                        vec![files[&file].clone()]
+                    }
+                    None => vec![taken(one()?)],
+                };
+                let pose =
+                    |(m, i)| (if viewer.is_some() { assets::posed(m, poses.get(e), morphs.get(e)) } else { m }, i);
                 let mut ids = Vec::new();
-                for model in models {
+                for (model, images) in models.into_iter().map(pose) {
                     let model_id = s.models.len();
                     for (pi, part) in model.parts.iter().enumerate() {
                         // A skinned part moves: it takes this light and doesn't shape it.
@@ -514,16 +637,37 @@ impl Scene {
                             continue;
                         }
                         ids.push(s.parts.len());
-                        s.parts.push(Part { model: model_id, part: pi, bvh: Bvh::new(&tris) });
+                        s.parts.push(Part { model: model_id, part: pi, images, bvh: Bvh::new(&tris) });
                     }
                     s.models.push(model);
                 }
                 loaded.insert(key.clone(), ids);
             }
+            let plain = |f: &velay_core::Surface| {
+                velay_core::Surface { glass: None, ..f.clone() } == velay_core::Surface::default()
+            };
+            if m.painted || m.veins.is_some() || m.surface.as_ref().is_some_and(|f| !plain(f)) {
+                s.simplified.push(e);
+            }
             let whole = at.get(&e).copied().unwrap_or(Mat4::IDENTITY);
             let places = velay_core::scattered(world, e);
             for place in places.as_ref().map_or(&[Mat4::IDENTITY][..], |p| &p[..]) {
-                let to_world = whole * *place;
+                let mut to_world = whole * *place;
+                if let Some(v) = &viewer {
+                    if let Some(b) = billboards.get(e) {
+                        let own = world.get::<velay_core::Transform>(e).unwrap_or_default().rotation;
+                        to_world = v.turned(to_world, own, b);
+                    }
+                    let far = |from: EntityId| {
+                        let at = if from == e { to_world } else { at.get(&from).copied().unwrap_or(to_world) };
+                        v.distance(at.w_axis.truncate())
+                    };
+                    let shown = velay_core::draw_ranges(e, &ranges, &parents);
+                    let reach = scatters.get(e).map_or(0.0, |s| s.reach);
+                    if !shown.into_iter().all(|(r, from)| r.at(far(from)).mostly()) || reach > 0.0 && far(e) > reach {
+                        continue;
+                    }
+                }
                 if to_world.determinant().abs() < 1e-12 {
                     continue;
                 }
@@ -544,7 +688,32 @@ impl Scene {
                     }
                     s.bounds = s.bounds.join(world_box);
                     boxes.push(world_box);
-                    s.instances.push(Instance { part: p, to_model, normals, look });
+                    let part = &s.models[s.parts[p].model].parts[s.parts[p].part].material;
+                    let (own, thin) =
+                        ((from_file || from_land) && m.keeps_asset_materials(), (b.hi - b.lo).min_element() <= 1e-5);
+                    let glows = look.unlit || look.emissive.max_element() > 0.0;
+                    let finish = Finish {
+                        shell: glows.then(|| {
+                            ((world_box.lo + world_box.hi) * 0.5, (world_box.hi - world_box.lo).length() * 0.5)
+                        }),
+                        entity: e,
+                        rough: match mirrored.get(e) {
+                            Some(r) if r.visible => 0.02,
+                            _ if own => part.roughness,
+                            _ => m.roughness,
+                        },
+                        metal: if own { part.metallic } else { m.metallic },
+                        normal_scale: part.normal_scale,
+                        normal: part.normal_texture,
+                        orm: part.orm_texture.filter(|_| own),
+                        glow: part.emissive_texture.filter(|_| own),
+                        added: if own { Vec3::from_array(m.emissive) } else { Vec3::ZERO },
+                        glass: m.surface.as_ref().and_then(|s| s.glass).filter(|g| g.clear > 0.0 && !m.unlit),
+                        each: if thin { 1.0 } else { 0.5 },
+                        opacity: m.opacity,
+                        casts: r.cast_shadows,
+                    };
+                    s.instances.push(Instance { part: p, to_world, to_model, normals, look, finish });
                 }
             }
         }
@@ -597,7 +766,7 @@ impl Scene {
     }
 
     /// The nearest surface a ray meets before `max`. Cut-out texels let it through.
-    fn hit(&self, o: Vec3, d: Vec3, max: f32) -> Option<Hit> {
+    pub fn hit(&self, o: Vec3, d: Vec3, max: f32) -> Option<Hit> {
         let mut best: Option<(f32, usize, u32, f32, f32)> = None;
         self.top.walk(o, d, max, |i, mut nearest| {
             let inst = &self.instances[i as usize];
@@ -646,17 +815,33 @@ impl Scene {
         if behind {
             normal = -normal;
         }
-        Some(Hit { t, instance: i, normal, color: self.texel(inst, mesh, tri, u, v).0, behind })
+        let mut face = (inst.normals * face).normalize_or(normal);
+        let back = face.dot(d) > 0.0;
+        if back {
+            face = -face;
+        }
+        let color = self.texel(inst, mesh, tri, u, v).0;
+        Some(Hit { face, back, t, instance: i, normal, color, behind, triangle: tri, u, v })
+    }
+
+    /// The picture of a surface's colour, if it has one.
+    pub fn picture(&self, inst: &Instance) -> Option<&image::RgbaImage> {
+        match inst.look.picture {
+            Picture::None => None,
+            Picture::Model(i) => Some(&self.images[self.parts[inst.part].images][i].pixels),
+            Picture::Scene(i) => Some(&self.pictures[i]),
+        }
+    }
+
+    /// One of the model's own pictures.
+    pub fn image(&self, part: &Part, i: usize) -> &image::RgbaImage {
+        &self.images[part.images][i].pixels
     }
 
     /// A surface's colour and alpha at a point of triangle `t`.
     fn texel(&self, inst: &Instance, mesh: &velay_core::mesh::MeshData, t: u32, u: f32, v: f32) -> (Vec3, f32) {
         let l = &inst.look;
-        let img = match l.picture {
-            Picture::None => return (l.color, l.alpha),
-            Picture::Model(i) => &self.models[self.parts[inst.part].model].images[i].pixels,
-            Picture::Scene(i) => &self.pictures[i],
-        };
+        let Some(img) = self.picture(inst) else { return (l.color, l.alpha) };
         let uv = |k: usize| mesh.uvs.get(mesh.indices[t as usize * 3 + k] as usize).copied().unwrap_or([0.0; 2]);
         let (a, b, c) = (uv(0), uv(1), uv(2));
         let at = |k: usize| a[k] * (1.0 - u - v) + b[k] * u + c[k] * v;
@@ -690,7 +875,7 @@ impl Scene {
     }
 
     /// The light of the open sky from direction `d`, as the scene shader's ambient has it.
-    fn open(&self, d: Vec3) -> Vec3 {
+    pub fn open(&self, d: Vec3) -> Vec3 {
         let sky = self.sky.at(d);
         let c = match self.ambient {
             Some((own, share)) => (own * (0.55 + 0.45 * (d.y * 0.5 + 0.5))).lerp(sky, share),
@@ -777,7 +962,7 @@ impl Scene {
 }
 
 /// The next of a fixed sequence of numbers in 0..1 (PCG).
-fn random(state: &mut u32) -> f32 {
+pub(crate) fn random(state: &mut u32) -> f32 {
     *state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
     let w = ((*state >> ((*state >> 28) + 4)) ^ *state).wrapping_mul(277_803_737);
     ((w >> 22) ^ w) as f32 / 4_294_967_296.0

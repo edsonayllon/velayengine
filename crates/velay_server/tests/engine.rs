@@ -229,6 +229,46 @@ fn light_bake_writes_the_light_and_points_the_volume_at_it() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `view.trace` returns the true picture and the game's own, and says what it couldn't trace.
+#[test]
+fn view_trace_shows_the_scene_as_light_would() {
+    let (e, dir) = engine("trace");
+    if velay_render::Gpu::headless().is_err() {
+        return;
+    }
+    let ball = json!({"mesh": {"shape": "sphere"}, "material": {"surface": {"cover": {"amount": 1}}}});
+    e.call(
+        "world.apply_ops",
+        json!({"ops": [
+            {"op": "spawn", "name": "floor", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "plane", "size": [9, 9]}}}},
+            {"op": "spawn", "name": "snowball", "components": {"Transform": {"translation": [0, 1, 0]}, "MeshRenderer": ball}}
+        ]}),
+    )
+    .unwrap();
+    let from = json!([{"eye": [0, 2, 6], "target": [0, 0.5, 0]}]);
+    let r = e.call("view.trace", json!({"cameras": from, "width": 64, "height": 48, "samples": 9})).unwrap();
+    assert_eq!((&r["samples"], &r["simplified"]), (&json!(9), &json!(["snowball"])));
+    let images = r["images"].as_array().unwrap();
+    assert_eq!((images.len(), &images[0]["what"]), (2, &json!("traced")));
+    assert!(r["differs_by"].as_f64().unwrap() < 0.3 && images[0]["brightness"].as_f64().unwrap() > 0.2, "{r}");
+    let long = json!({"cameras": from, "width": 200, "height": 100, "samples": 4096, "seconds": 0.01, "beside": false});
+    let r = e.call("view.trace", long).unwrap();
+    assert!(r["samples"].as_u64().unwrap() < 4096 && r["stopped_early"].is_string(), "{r}");
+    assert_eq!(r["images"].as_array().unwrap().len(), 1);
+    let none = e.call("view.trace", json!({"samples": 0})).unwrap_err();
+    assert!(format!("{none:#}").contains("samples is 0"), "{none:#}");
+    // A game on a device has no project, only the folder its files were unpacked in.
+    let bundle = dir.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 40, 40, 255])).save(bundle.join("red.png")).unwrap();
+    let e = Engine::with_assets(velay_core::Game::empty(), bundle).unwrap();
+    let wall = json!({"mesh": {"shape": "cube"}, "material": {"texture": "red.png"}});
+    e.call("world.apply_ops", json!({"ops": [{"op": "spawn", "components": {"Transform": {}, "MeshRenderer": wall}}]}))
+        .unwrap();
+    e.call("view.trace", json!({"cameras": from, "width": 32, "height": 24, "samples": 1, "beside": false})).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `reflection.bake` looks around from every probe, leaves out what moves, and points each at its file.
 #[test]
 fn reflection_bake_writes_what_each_probe_sees() {

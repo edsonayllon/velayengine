@@ -22,7 +22,9 @@ mod mirrors;
 mod mist;
 mod motion;
 mod near;
+mod over;
 mod particles;
+mod path;
 mod post;
 mod probes;
 mod renderer;
@@ -43,6 +45,7 @@ mod weather;
 
 pub use gpu::Gpu;
 pub use mirrors::MirrorCube;
+pub use path::{TraceSettings, Traced, trace};
 pub use probes::{BakeSettings, ProbeGrid, bake as bake_probes};
 pub use renderer::{DebugView, FrameStats, IdBuffer, PixelStats, Renderer};
 pub use timing::{GpuTimes, StageTime};

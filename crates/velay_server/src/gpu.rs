@@ -45,6 +45,8 @@ struct Job {
     then: Vec<(World, View)>,
     /// Bake this probe's reflections from this place, and draw nothing else.
     mirror: Option<(ReflectionProbe, Vec3)>,
+    /// A traced picture of the first view, to lay over it.
+    traced: Option<velay_render::Traced>,
     reply: mpsc::Sender<Result<Rendered>>,
 }
 
@@ -131,7 +133,14 @@ impl GpuWorker {
                             mirror: None,
                         });
                     }
-                    for (view, debug) in &job.views {
+                    if let (Some(traced), Some((view, _))) = (&job.traced, job.views.first()) {
+                        let t0 = std::time::Instant::now();
+                        let img = renderer.capture_over(&gpu, &job.world, view, job.width, job.height, traced)?;
+                        images.push((img, t0.elapsed().as_secs_f64() * 1000.0));
+                        gpu_times.push(None);
+                        renderer.cut();
+                    }
+                    for (view, debug) in job.views.iter().filter(|_| job.traced.is_none()) {
                         let t0 = std::time::Instant::now();
                         renderer.debug = *debug;
                         let img = renderer.capture(&gpu, &job.world, view, job.width, job.height);
@@ -167,6 +176,30 @@ impl GpuWorker {
         self.render_channels(world, views, Vec::new(), 1.0, width, height)
     }
 
+    /// Renders `world` from `view` with a traced picture of it in place of its surfaces. Blocks until the GPU
+    /// thread has done it.
+    pub fn over(&self, world: World, view: View, traced: velay_render::Traced) -> Result<image::RgbaImage> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Job {
+                world,
+                views: vec![(view, DebugView::Lit)],
+                refresh: Vec::new(),
+                scale: 1.0,
+                width: traced.width,
+                height: traced.height,
+                inspect: None,
+                bench: 0,
+                then: Vec::new(),
+                mirror: None,
+                traced: Some(traced),
+                reply,
+            })
+            .map_err(|_| anyhow!("the GPU thread has stopped"))?;
+        let done = rx.recv().map_err(|_| anyhow!("the GPU thread has stopped"))??;
+        done.images.into_iter().next().map(|(img, _)| img).context("the GPU thread drew no picture")
+    }
+
     /// Renders the frames of one run in order, each blurred by what moved since the one before it
     /// (`Environment::motion_blur`). Blocks until the GPU thread has done it.
     pub fn run(&self, frames: Vec<(World, View)>, width: u32, height: u32) -> Result<Rendered> {
@@ -187,6 +220,7 @@ impl GpuWorker {
                 bench: 0,
                 then,
                 mirror: None,
+                traced: None,
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
@@ -208,6 +242,7 @@ impl GpuWorker {
                 bench: 0,
                 then: Vec::new(),
                 mirror: Some((probe, at)),
+                traced: None,
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
@@ -240,6 +275,7 @@ impl GpuWorker {
                 bench: 0,
                 then: Vec::new(),
                 mirror: None,
+                traced: None,
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
@@ -271,6 +307,7 @@ impl GpuWorker {
                 bench: frames.max(1),
                 then: Vec::new(),
                 mirror: None,
+                traced: None,
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;
@@ -301,6 +338,7 @@ impl GpuWorker {
                 bench: 0,
                 then: Vec::new(),
                 mirror: None,
+                traced: None,
                 reply,
             })
             .map_err(|_| anyhow!("the GPU thread has stopped"))?;

@@ -262,6 +262,26 @@ fn builtin_json() -> Value {
             }))}
         },
         {
+            "name": "view.trace",
+            "description": "A slow, true picture of the scene, worked out path by path on the CPU: light bounces off everything, mirrors and \
+    glass show what is really there, lamps with a size and a sun with a width throw soft shadows. Use it to judge the game's own lighting \
+    (both pictures come back, each with its brightness 0..1, and differs_by 0..1), to see what baked or live light should add up to, or for a still \
+    to keep. The game itself never draws this way. The sky, particles, splats, water, weather, panels, the UI and the lens are the game's own. simplified lists \
+    things whose material has parts that aren't traced (all of surface but glass, veins, a painted look), and the weather where it has wet or snowed on the ground; decals and bending plants aren't either. \
+    About 10 s at the default size in a simple scene; the time goes with width x height x samples.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "cameras": cameras.clone(),
+                "width": {"type": "integer", "description": "Default 640"},
+                "height": {"type": "integer", "description": "Default 360"},
+                "samples": {"type": "integer", "description": "Paths a pixel, 1 to 4096 (default 64; four times as many halves the grain)"},
+                "bounces": {"type": "integer", "description": "Surfaces light may bounce off (default 6)"},
+                "clean": {"type": "boolean", "description": "Clean away the grain that is left (default true)"},
+                "seconds": {"type": "number", "description": "Stop after so long with the paths it has (default 45; 0 for no limit)"},
+                "beside": {"type": "boolean", "description": "Also return the picture the game draws (default true)"},
+                "ui": {"type": "boolean", "description": "Draw the screen UI (default true)"}
+            }))}
+        },
+        {
             "name": "view.inspect",
             "description": "What is on screen, as facts instead of a picture. For each entity: state (on_screen, partly_off_screen, \
     off_screen, behind_camera, not_drawn), pixels, pixels_alone (drawn with nothing in front), occluded_fraction and occluded_by, \
