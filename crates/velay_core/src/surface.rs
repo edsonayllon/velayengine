@@ -87,6 +87,11 @@ pub struct Surface {
     /// 0.3 for stones; 0 (default) is off. It goes by the first terrain in the world, and by none else.
     #[serde(skip_serializing_if = "is_zero")]
     pub into_ground: f32,
+    /// The colours at the mesh's vertices (a file's `COLOR_0`, or `MeshGeometry.colors`) don't colour it but say
+    /// where what lies on it goes, 0 to 1: red how much of `cover`, green of `wear` and `grime`, blue of `wet` and
+    /// `puddles`. Paint them in any modelling tool, or work them out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub corners_place: bool,
     /// Above 0, the maps are laid on from the three sides of the world instead of by the mesh's
     /// own texture coordinates, repeating every this many metres: rocks, cliffs, terrain and
     /// anything without good coordinates. The pattern stays put in the world, so leave it off
@@ -135,6 +140,7 @@ impl Default for Surface {
             micro_shadow: 0.0,
             eye: None,
             into_ground: 0.0,
+            corners_place: false,
             triplanar: 0.0,
             untile: false,
         }

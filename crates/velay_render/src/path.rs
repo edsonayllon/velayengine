@@ -198,12 +198,13 @@ impl Scene {
         if away < 0.02 {
             n = (n - d * (0.02 - away)).normalize_or(h.face);
         }
+        let tint = self.tint(inst, mesh, h.triangle, h.u, h.v);
         let base = match self.picture(inst) {
             Some(p) => {
                 let t = read(p, uv);
-                inst.look.color * Vec3::new(linear_of(t[0]), linear_of(t[1]), linear_of(t[2]))
+                inst.look.color * tint * Vec3::new(linear_of(t[0]), linear_of(t[1]), linear_of(t[2]))
             }
-            None => inst.look.color,
+            None => inst.look.color * tint,
         };
         Met {
             // (A lit thing can't send back more than it gets; one that isn't is as bright as it says.)
@@ -225,7 +226,7 @@ impl Scene {
             let inst = &self.instances[h.instance];
             let (l, f) = (&inst.look, &inst.finish);
             if let Some(g) = f.glass {
-                left *= l.color.max(Vec3::ZERO).powf(f.each) * g.clear.clamp(0.0, 1.0);
+                left *= (l.color * self.tint_at(&h)).max(Vec3::ZERO).powf(f.each) * g.clear.clamp(0.0, 1.0);
             } else if f.casts && f.opacity >= 1.0 {
                 let own = |l: &Lamp| l.entity == f.entity || f.shell.is_some_and(|(c, r)| l.pos.distance(c) < r);
                 if !lamp.is_some_and(own) {
@@ -383,10 +384,11 @@ impl Scene {
                 }
                 let bend = g.bend.clamp(1.0001, 4.0);
                 let a = (g.frost * g.frost).clamp(0.0, 1.0);
+                let color = inst.look.color * self.tint_at(&h);
                 // (What shows through frost has no edges to keep.)
                 if !told && g.frost > 0.15 {
                     told = true;
-                    (seen.base, seen.n) = ((through * inst.look.color).max(Vec3::splat(0.05)), m.n);
+                    (seen.base, seen.n) = ((through * color).max(Vec3::splat(0.05)), m.n);
                 }
                 // Lamps and the sun aren't there for a ray to meet: what the glass mirrors of them is worked out.
                 if !h.back {
@@ -412,7 +414,7 @@ impl Scene {
                     direct = false;
                     continue;
                 }
-                through *= inst.look.color.max(Vec3::ZERO).powf(f.each);
+                through *= color.max(Vec3::ZERO).powf(f.each);
                 if pane {
                     if a > 1e-4 {
                         let (t, b) = d.any_orthonormal_pair();
@@ -498,7 +500,7 @@ struct Seen {
 }
 
 /// A picture between its texels, as it is stored.
-fn read(img: &image::RgbaImage, uv: Vec2) -> [f32; 4] {
+pub(crate) fn read(img: &image::RgbaImage, uv: Vec2) -> [f32; 4] {
     let (w, h) = img.dimensions();
     let at = Vec2::new(uv.x.rem_euclid(1.0) * w as f32, uv.y.rem_euclid(1.0) * h as f32) - 0.5;
     let (low, f) = (at.floor(), at - at.floor());

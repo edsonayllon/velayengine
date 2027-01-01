@@ -247,6 +247,8 @@ pub(crate) struct Look {
     cutoff: f32,
     pub emissive: Vec3,
     pub unlit: bool,
+    /// The colours at its vertices count (`MeshData::colors`).
+    tinted: bool,
     /// The base colour's picture: one of the model's own, or one of the scene's.
     picture: Picture,
 }
@@ -564,16 +566,24 @@ impl Scene {
             }
             let own = geometry.get(e);
             // A terrain or a road is a model or several of its own.
-            let land = crate::land::models(world, e, root);
-            let from_land = land.is_some();
+            // (One mesh shaped alike by one height map is the same wherever it stands.)
+            let shaped = crate::land::shaped(world, e);
+            let alike = shaped.as_ref().map(|(d, m)| format!("raised {d:?} {m:?}"));
+            let land = match &alike {
+                Some(k) if loaded.contains_key(k) => Some(Vec::new()),
+                _ => crate::land::models(world, e, root),
+            };
+            // One that a renderer's plain shape was made into has no material of its own.
+            let plain = matches!(shaped, Some((_, MeshSource::Primitive(_))));
+            let (made, from_land) = (land.is_some(), land.is_some() && !plain);
             let (key, from_file) = match (&own, &r.mesh) {
                 (Some(_), _) => (format!("entity {}", e.0), false),
                 (None, MeshSource::Asset { asset }) => (asset.clone(), true),
                 (None, MeshSource::Primitive(p)) => (format!("{p:?}"), false),
             };
-            let key = if from_land { format!("land {}", e.0) } else { key };
+            let key = if made { alike.unwrap_or_else(|| format!("land {}", e.0)) } else { key };
             // What an eye sees of a figure is the pose it is in.
-            let posed = viewer.is_some() && !from_land && (poses.contains(e) || morphs.contains(e));
+            let posed = viewer.is_some() && !made && (poses.contains(e) || morphs.contains(e));
             let file = key.clone();
             let key = if posed { format!("posed {} {key}", e.0) } else { key };
             if !loaded.contains_key(&key) {
@@ -584,6 +594,7 @@ impl Scene {
                                 positions: g.positions.clone(),
                                 normals: g.normals.clone(),
                                 uvs: g.uvs.clone(),
+                                colors: if g.colors.len() == g.positions.len() { g.colors.clone() } else { Vec::new() },
                                 indices: g.indices.clone(),
                                 ..Default::default()
                             };
@@ -674,8 +685,11 @@ impl Scene {
                 let to_model = to_world.inverse();
                 let normals = Mat3::from_mat4(to_model).transpose();
                 for &p in &loaded[&key] {
-                    let look =
+                    let mut look =
                         s.look(m, (from_file || from_land) && m.keeps_asset_materials(), p, root, &mut pictures)?;
+                    // (A material put in place of a file's own brings its own colour, all over.)
+                    look.tinted = !(from_file || from_land) || m.keeps_asset_materials();
+                    look.tinted &= !m.surface.as_ref().is_some_and(|s| s.corners_place);
                     let b = s.parts[p].bvh.nodes[0].bounds;
                     let mut world_box = Bounds::NONE;
                     for k in 0..8 {
@@ -740,6 +754,7 @@ impl Scene {
                 cutoff: p.alpha_cutoff,
                 emissive: Vec3::from_array(p.emissive) + glow,
                 unlit: p.unlit,
+                tinted: false,
                 picture: p.texture.map_or(Picture::None, Picture::Model),
             });
         }
@@ -761,6 +776,7 @@ impl Scene {
             cutoff,
             emissive: glow,
             unlit: m.unlit,
+            tinted: false,
             picture,
         })
     }
@@ -833,6 +849,22 @@ impl Scene {
         }
     }
 
+    /// The colour its vertices give a point of triangle `t`.
+    pub fn tint(&self, inst: &Instance, mesh: &velay_core::mesh::MeshData, t: u32, u: f32, v: f32) -> Vec3 {
+        if !inst.look.tinted || mesh.colors.len() != mesh.positions.len() {
+            return Vec3::ONE;
+        }
+        let [a, b, c] = std::array::from_fn(|k| Vec3::from(mesh.colors[mesh.indices[t as usize * 3 + k] as usize]));
+        (a * (1.0 - u - v) + b * u + c * v).clamp(Vec3::ZERO, Vec3::ONE)
+    }
+
+    /// The colour its vertices give a surface where a ray met it.
+    pub fn tint_at(&self, h: &Hit) -> Vec3 {
+        let inst = &self.instances[h.instance];
+        let part = &self.parts[inst.part];
+        self.tint(inst, &self.models[part.model].parts[part.part].mesh, h.triangle, h.u, h.v)
+    }
+
     /// One of the model's own pictures.
     pub fn image(&self, part: &Part, i: usize) -> &image::RgbaImage {
         &self.images[part.images][i].pixels
@@ -841,14 +873,15 @@ impl Scene {
     /// A surface's colour and alpha at a point of triangle `t`.
     fn texel(&self, inst: &Instance, mesh: &velay_core::mesh::MeshData, t: u32, u: f32, v: f32) -> (Vec3, f32) {
         let l = &inst.look;
-        let Some(img) = self.picture(inst) else { return (l.color, l.alpha) };
+        let tinted = l.color * self.tint(inst, mesh, t, u, v);
+        let Some(img) = self.picture(inst) else { return (tinted, l.alpha) };
         let uv = |k: usize| mesh.uvs.get(mesh.indices[t as usize * 3 + k] as usize).copied().unwrap_or([0.0; 2]);
         let (a, b, c) = (uv(0), uv(1), uv(2));
         let at = |k: usize| a[k] * (1.0 - u - v) + b[k] * u + c[k] * v;
         let (w, h) = img.dimensions();
         let px = |t: f32, n: u32| ((t.rem_euclid(1.0) * n as f32) as u32).min(n - 1);
         let p = img.get_pixel(px(at(0), w), px(at(1), h)).0;
-        (l.color * Vec3::new(linear(p[0]), linear(p[1]), linear(p[2])), l.alpha * p[3] as f32 / 255.0)
+        (tinted * Vec3::new(linear(p[0]), linear(p[1]), linear(p[2])), l.alpha * p[3] as f32 / 255.0)
     }
 
     fn blocked(&self, o: Vec3, d: Vec3, max: f32) -> bool {

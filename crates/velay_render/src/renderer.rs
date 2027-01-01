@@ -320,6 +320,10 @@ struct Bucket {
     panel: bool,
     /// Decals, blended over the surfaces under them, in this order after everything else. 0: not one.
     laid: u32,
+    /// Its vertices have colours that count (`MeshData::colors`).
+    tinted: bool,
+    /// Those say where things lie on it, and don't colour it (`Surface::corners_place`).
+    placed: bool,
     /// Its surfaces are clear (`Surface::glass`), and drawn after the scene (glass.rs).
     glass: bool,
     /// Indices into the frame's instance list.
@@ -332,6 +336,7 @@ impl Bucket {
         (if self.surface { LeanKey::SURFACE } else { 0 })
             | (if self.glass { LeanKey::GLASS } else { 0 })
             | (if self.laid > 0 { LeanKey::LAID } else { 0 })
+            | (if self.tinted { LeanKey::TINTED } else { 0 })
     }
 }
 
@@ -414,6 +419,7 @@ impl Finer {
             micro,
         ]);
         last[13] = if f.into_ground.is_finite() { f.into_ground.max(0.0) } else { 0.0 };
+        last[14] = f.corners_place as u32 as f32;
         last[12] = f.eye.is_some() as u32 as f32;
         if let Some(g) = &f.glass {
             last[8..12].copy_from_slice(&[
@@ -992,6 +998,8 @@ impl LeanKey {
     const GLASS: u32 = 65536;
     /// It stands in fog that light shines in, which it reads (`FogPass::before`).
     const GLASS_FOG: u32 = 131072;
+    /// The bucket's meshes have colours at their vertices (`Bucket::tinted`).
+    const TINTED: u32 = 262144;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 45039, out: None };
 
@@ -1012,7 +1020,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 20] {
+    fn parts(self) -> [(&'static str, bool); 21] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -1033,6 +1041,7 @@ impl LeanKey {
             ("laid", self.frame & Self::LAID != 0),
             ("glass", self.frame & Self::GLASS != 0),
             ("glass_fog", self.frame & Self::GLASS_FOG != 0),
+            ("tinted", self.frame & Self::TINTED != 0),
             ("direct", self.frame & Self::DIRECT != 0),
         ]
     }
@@ -1100,7 +1109,7 @@ impl DepthPipelines {
         let vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+            attributes: &Vertex::ATTRIBUTES,
         };
         let skin = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SkinVertex>() as u64,
@@ -2301,7 +2310,8 @@ impl Renderer {
         let scatters = world.view::<velay_core::Scatter>();
         let any_land = !bare.is_empty()
             || !world.view::<velay_core::Terrain>().is_empty()
-            || !world.view::<velay_core::Road>().is_empty();
+            || !world.view::<velay_core::Road>().is_empty()
+            || !world.view::<velay_core::Displace>().is_empty();
 
         let ranges = world.view::<velay_core::DrawDistance>();
         let billboards = world.view::<velay_core::Billboard>();
@@ -2341,6 +2351,8 @@ impl Renderer {
             let pictured = if impostors.is_empty() { None } else { impostors.get(e) };
             // The pieces a terrain or a road is drawn in, and the places a scatter stands.
             let land = if any_land { s.lands.models_of(res, (&gpu.device, &gpu.queue), world, e) } else { None };
+            // (A mesh shaped by a height map comes the same way, and is a thing like any other.)
+            let on_land = land.is_some() && (world.has::<velay_core::Terrain>(e) || world.has::<velay_core::Road>(e));
             let scatter = if scatters.is_empty() { None } else { scatters.get(e) };
             let places = scatter.and_then(|_| velay_core::scattered(world, e));
             let mut nth = 0;
@@ -2387,6 +2399,7 @@ impl Renderer {
                                 positions: g.positions.clone(),
                                 normals: g.normals.clone(),
                                 uvs: g.uvs.clone(),
+                                colors: if g.colors.len() == g.positions.len() { g.colors.clone() } else { Vec::new() },
                                 indices: g.indices.clone(),
                                 ..Default::default()
                             };
@@ -2577,7 +2590,7 @@ impl Renderer {
                             continue;
                         }
                     }
-                    if let Some(b) = faces.filter(|_| land.is_none()) {
+                    if let Some(b) = faces.filter(|_| !on_land) {
                         let own = transforms.get(e).map_or(Quat::IDENTITY, |t| t.rotation);
                         world_m = viewer.turned(world_m, own, b);
                     }
@@ -2688,7 +2701,7 @@ impl Renderer {
                     };
                     let swaying = wind[0] != 0.0 || wind[1] != 0.0;
                     let mut stands = 0;
-                    if let Some(up) = finer.map(|f| f.into_ground).filter(|up| *up > 0.0 && land.is_none()) {
+                    if let Some(up) = finer.map(|f| f.into_ground).filter(|up| *up > 0.0 && !on_land) {
                         // Out where its foot is a few pixels it isn't worth the looking up.
                         let near = 60.0 + up * 100.0;
                         let share = 1.0 - ((viewer.distance(center) - radius) / near * 4.0 - 3.0).clamp(0.0, 1.0);
@@ -2877,7 +2890,16 @@ impl Renderer {
                             part.levels.iter().rev().find(|(_, error)| *error < unseen)
                         };
                         let drawn = level.map_or(pi as u16, |l| l.0);
-                        let key = (model_id, drawn, set, cut as u8 | ((surface > 0) as u8) << 1 | (glass as u8) << 3);
+                        // (A material put in place of a file's own brings its own colour, all over.)
+                        let tinted =
+                            pm.colored && (use_asset || !model.from_asset || finer.is_some_and(|f| f.corners_place));
+                        let placed = tinted && finer.is_some_and(|f| f.corners_place);
+                        let made = cut as u8
+                            | ((surface > 0) as u8) << 1
+                            | (glass as u8) << 3
+                            | (tinted as u8) << 4
+                            | (placed as u8) << 5;
+                        let key = (model_id, drawn, set, made);
                         let b = if last_bucket.0 == key {
                             last_bucket.1
                         } else if let Some(&b) = s.bucket_of.get(&key) {
@@ -2894,6 +2916,8 @@ impl Renderer {
                                 panel: false,
                                 laid: 0,
                                 glass,
+                                tinted,
+                                placed,
                                 items: Vec::new(),
                             });
                             let b = (s.buckets.len() - 1) as u32;
@@ -3043,6 +3067,8 @@ impl Renderer {
                         panel: true,
                         laid: 0,
                         glass: false,
+                        tinted: false,
+                        placed: false,
                         items: Vec::new(),
                     });
                     let b = (s.buckets.len() - 1) as u32;
@@ -3158,6 +3184,8 @@ impl Renderer {
                     panel: false,
                     laid: 0,
                     glass: false,
+                    tinted: false,
+                    placed: false,
                     items: Vec::new(),
                 });
                 (s.buckets.len() - 1) as u32
@@ -4727,9 +4755,10 @@ impl Renderer {
                     let (mut skinned, mut maps) = (None, None);
                     for d in &live_draws.1 {
                         let b = &s.buckets[d.bucket as usize];
-                        if skinned != Some(b.skinned) {
-                            pass.set_pipeline(&pipes[b.skinned as usize]);
-                            skinned = Some(b.skinned);
+                        let own = (b.skinned, b.tinted && !b.placed);
+                        if skinned != Some(own) {
+                            pass.set_pipeline(&pipes[own.0 as usize][own.1 as usize]);
+                            skinned = Some(own);
                         }
                         if maps != Some(b.set) {
                             pass.set_bind_group(1, res.set_bind_group(b.set), &[]);
@@ -6355,7 +6384,7 @@ fn water_pipeline(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> wgp
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        attributes: &Vertex::ATTRIBUTES,
     };
     let msaa = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
     let depth_stencil = Some(wgpu::DepthStencilState {
@@ -6437,7 +6466,7 @@ fn silhouette_pipelines(
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        attributes: &Vertex::ATTRIBUTES,
     };
     let msaa = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
     let make = |label: &str, write_depth: bool, blend: Option<wgpu::BlendState>, mask: wgpu::ColorWrites| {
@@ -6491,7 +6520,7 @@ fn catcher_pipeline(
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        attributes: &Vertex::ATTRIBUTES,
     };
     let msaa = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
     let depth = |write: bool, compare| {
@@ -6566,7 +6595,7 @@ fn lean_pipeline(
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        attributes: &Vertex::ATTRIBUTES,
     };
     let skin_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<SkinVertex>() as u64,
@@ -6635,7 +6664,7 @@ fn cover_pipeline(
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+        attributes: &Vertex::ATTRIBUTES,
     };
     let under = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::Zero,
@@ -6787,6 +6816,7 @@ fn geometry_print(g: &MeshGeometry) -> u64 {
         (g.positions.len(), bytemuck::cast_slice::<_, u8>(&g.positions)),
         (g.normals.len(), bytemuck::cast_slice(&g.normals)),
         (g.uvs.len(), bytemuck::cast_slice(&g.uvs)),
+        (g.colors.len(), bytemuck::cast_slice(&g.colors)),
         (g.indices.len(), bytemuck::cast_slice(&g.indices)),
     ] {
         h.write_usize(len);
@@ -6831,6 +6861,8 @@ fn empty_bucket() -> Bucket {
         surface: false,
         laid: 0,
         glass: false,
+        tinted: false,
+        placed: false,
         items: Vec::new(),
     }
 }

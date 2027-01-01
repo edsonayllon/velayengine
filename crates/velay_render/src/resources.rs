@@ -37,6 +37,18 @@ pub(crate) struct Vertex {
     pub uv: [f32; 2],
     /// xyz along +U, w handedness (see `MeshData::tangents`).
     pub tangent: [f32; 4],
+    /// Its colour (`MeshData::colors`): the root of each channel, 255 = 1, so that dark ones keep their steps.
+    pub color: [u8; 4],
+}
+
+impl Vertex {
+    pub const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4, 6 => Unorm8x4];
+
+    pub fn colored(c: [f32; 3]) -> [u8; 4] {
+        let [r, g, b] = c.map(|v| (v.clamp(0.0, 1.0).sqrt() * 255.0).round() as u8);
+        [r, g, b, 255]
+    }
 }
 
 /// Per-vertex skin attributes, in a second vertex buffer so static meshes don't pay for them.
@@ -65,6 +77,8 @@ pub(crate) struct PartMaterial {
     pub set: u32,
     /// Light scattered under the surface, 0..1 (skin).
     pub subsurface: f32,
+    /// Its vertices have colours of their own.
+    pub colored: bool,
 }
 
 /// The four maps a lit surface reads, by texture id: base colour, normal, ORM and emissive.
@@ -231,6 +245,8 @@ pub(crate) struct Resources {
     assets: FxHashMap<String, Slot>,
     /// The triangles of the meshes games registered (`keep_registered`).
     registered: FxHashMap<String, std::sync::Arc<MeshData>>,
+    /// The triangles of the last few meshes a height map shaped, for the decals on them.
+    pub raised: std::sync::Mutex<Vec<(String, std::sync::Arc<MeshData>)>>,
     texture_files: FxHashMap<String, Slot>,
     /// When each file texture nothing names was first found so (`free_unnamed`).
     unnamed_since: FxHashMap<String, Instant>,
@@ -390,6 +406,7 @@ impl Resources {
             prims: FxHashMap::default(),
             assets: FxHashMap::default(),
             registered: FxHashMap::default(),
+            raised: Default::default(),
             texture_files: FxHashMap::default(),
             unnamed_since: FxHashMap::default(),
             error_order: Vec::new(),
@@ -588,9 +605,28 @@ impl Resources {
     }
 
     /// Registers a model with materials and pictures of its own under `key`, as one from a file is.
-    pub fn register_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: &str, data: &ModelData) {
-        let id = self.insert_model(device, queue, data, true, None);
+    /// With the `file` its pictures are in they can be held in part. `own` says its materials count as a file's do.
+    pub fn register_model(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: &str,
+        data: &ModelData,
+        file: Option<&Path>,
+        own: bool,
+    ) {
+        let id = self.insert_model(device, queue, data, true, file);
+        if let Some(m) = &mut self.models[id as usize] {
+            m.from_asset = own;
+        }
         self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
+    }
+
+    /// Tells of `key`, which couldn't be made, among the asset errors until it is unregistered.
+    pub fn tell(&mut self, key: &str, error: String) {
+        self.assets
+            .insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: None, error: Some(error) });
+        self.set_error(false, key, true);
     }
 
     /// The triangles of the mesh a game registered under `key`.
@@ -624,8 +660,14 @@ impl Resources {
         }
     }
 
+    /// Whether there is a model under `key`, and not only word that it couldn't be made.
     pub fn has_asset(&self, key: &str) -> bool {
         self.assets.get(key).is_some_and(|s| s.id.is_some())
+    }
+
+    /// Whether there is a file `key`, now.
+    pub fn is_there(&self, key: &str) -> bool {
+        velay_assets::file_stamp(&self.resolve(key)).is_some()
     }
 
     /// Pixel size of an already loaded texture file.
@@ -901,6 +943,7 @@ impl Resources {
                     uv: m.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                     // Unused without a normal map (the shader skips it), but kept valid.
                     tangent: if has_tangents { m.tangents[i] } else { [1.0, 0.0, 0.0, 1.0] },
+                    color: m.colors.get(i).map_or([255; 4], |c| Vertex::colored(*c)),
                 });
                 if any_skinned {
                     skin_verts.push(if skinned {
@@ -940,6 +983,7 @@ impl Resources {
                     normal_scale: if normal == FLAT_NORMAL { 0.0 } else { a.normal_scale },
                     set,
                     subsurface: a.subsurface,
+                    colored: m.colors.len() == m.positions.len() && !m.colors.is_empty(),
                 },
                 levels: Vec::new(),
                 // (Of a skinned part, as it stands: its own points may be in any unit.)
@@ -987,7 +1031,13 @@ impl Resources {
         }
         // Empty buffers aren't allowed; a degenerate vertex keeps empty meshes valid.
         if verts.is_empty() {
-            verts.push(Vertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0] });
+            verts.push(Vertex {
+                pos: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0; 2],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                color: [255; 4],
+            });
         }
         if indices.is_empty() {
             indices.extend([0, 0, 0]);
@@ -1463,7 +1513,7 @@ fn morph_buffer(device: &wgpu::Device, data: &[[f32; 4]]) -> wgpu::Buffer {
     })
 }
 
-fn load_model_file(path: &Path) -> Result<ModelData> {
+pub(crate) fn load_model_file(path: &Path) -> Result<ModelData> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "glb" | "gltf" => assets::load_gltf(path),

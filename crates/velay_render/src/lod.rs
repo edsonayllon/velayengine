@@ -33,6 +33,15 @@ fn levels(m: &MeshData, fixed: &[bool]) -> Vec<Level> {
     // they are: they are where parts meet (a head and its neck).
     let normals: Vec<[f32; 3]> =
         (0..m.positions.len()).map(|i| m.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])).collect();
+    // So do colours at the vertices, by how different they look.
+    let colored = m.colors.len() == m.positions.len();
+    let (wide, weights) = (if colored { 6 } else { 3 }, [0.3, 0.3, 0.3, 0.6, 0.6, 0.6]);
+    let told: Vec<f32> = (normals.iter().enumerate())
+        .flat_map(|(i, n)| {
+            let c = if colored { m.colors[i].map(|v| v.clamp(0.0, 1.0).sqrt()) } else { [0.0; 3] };
+            [n[0], n[1], n[2], c[0], c[1], c[2]].into_iter().take(wide)
+        })
+        .collect();
     let fixed: Vec<bool> = (0..m.positions.len()).map(|i| fixed.get(i).copied().unwrap_or(false)).collect();
     let scale = meshopt::simplify_scale_decoder(&m.positions);
     let mut out: Vec<Level> = Vec::new();
@@ -42,9 +51,9 @@ fn levels(m: &MeshData, fixed: &[bool]) -> Vec<Level> {
         let indices = meshopt::simplify_with_attributes_and_locks_decoder(
             &m.indices,
             &m.positions,
-            bytemuck::cast_slice(&normals),
-            &[0.3; 3],
-            std::mem::size_of::<[f32; 3]>(),
+            &told,
+            &weights[..wide],
+            std::mem::size_of::<f32>() * wide,
             &fixed,
             (full as f32 * share) as usize * 3,
             1.0,
@@ -207,5 +216,42 @@ mod tests {
         assert_eq!(v.unseen(Vec3::NEG_Z * 0.5, 1.0), 0.0, "full detail with the eye inside it");
         let off = LodView { allowed: 0.0, ..v };
         assert_eq!(off.unseen(Vec3::NEG_Z * 500.0, 1.0), 0.0);
+    }
+
+    /// What is flat but painted in stripes keeps enough vertices to show them.
+    #[test]
+    fn levels_keep_the_colours_of_the_vertices() {
+        let n = 48u32;
+        let mut m = MeshData::default();
+        for i in 0..=n {
+            for j in 0..=n {
+                m.positions.push([i as f32 / n as f32, 0.0, j as f32 / n as f32]);
+                m.normals.push([0.0, 1.0, 0.0]);
+                m.colors.push(if i / 8 % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] });
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                let k = i * (n + 1) + j;
+                m.indices.extend([k, k + 1, k + n + 1, k + 1, k + n + 2, k + n + 1]);
+            }
+        }
+        let painted = levels(&m, &[]);
+        m.colors.clear();
+        let plain = levels(&m, &[]);
+        // How wide the widest triangle is whose corners differ, in columns: a stripe's edge smeared over that.
+        let smear = |l: &Level| {
+            let across = |t: &[u32; 3]| {
+                let col = t.map(|i| i / (n + 1));
+                let hue = col.map(|c| c / 8 % 2);
+                let wide = col.iter().max().unwrap() - col.iter().min().unwrap();
+                if hue == [hue[0]; 3] { 0 } else { wide }
+            };
+            l.indices.as_chunks::<3>().0.iter().map(across).max().unwrap()
+        };
+        let widest = |l: &[Level]| l.iter().map(smear).collect::<Vec<_>>();
+        assert!(painted.len() > 2 && painted.len() == plain.len());
+        assert!(widest(&painted)[..3].iter().all(|w| *w <= 3), "{:?}", widest(&painted));
+        assert!(widest(&plain).last() > widest(&painted).last(), "{:?}", widest(&plain));
     }
 }

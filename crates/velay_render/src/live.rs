@@ -139,7 +139,8 @@ struct Work {
 
 pub(crate) struct LivePass {
     fill_layout: wgpu::BindGroupLayout,
-    fill: [wgpu::RenderPipeline; 2],
+    /// By whether they are skinned and whether their vertices have colours.
+    fill: [[wgpu::RenderPipeline; 2]; 2],
     /// Nothing is drawn into it: a pass has to have something.
     canvas: Option<(u32, wgpu::TextureView)>,
     /// Of making solid, shining, tracing and filling the cells.
@@ -326,14 +327,14 @@ impl LivePass {
         let vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x4],
+            attributes: &Vertex::ATTRIBUTES,
         };
         let skin = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SkinVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
         };
-        let pipeline = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+        let pipeline = |entry: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], tinted: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pl),
@@ -354,7 +355,10 @@ impl LivePass {
                         blend: None,
                         write_mask: wgpu::ColorWrites::empty(),
                     })],
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("tinted", tinted as u32 as f64)],
+                        ..Default::default()
+                    },
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -362,8 +366,8 @@ impl LivePass {
         };
         LivePass {
             fill: [
-                pipeline("vs_fill", &[Some(vertex.clone())]),
-                pipeline("vs_fill_skinned", &[Some(vertex), Some(skin)]),
+                [false, true].map(|t| pipeline("vs_fill", &[Some(vertex.clone())], t)),
+                [false, true].map(|t| pipeline("vs_fill_skinned", &[Some(vertex.clone()), Some(skin.clone())], t)),
             ],
             fill_layout,
             canvas: None,
@@ -541,7 +545,7 @@ impl LivePass {
         (air, sky): (&wgpu::BindGroup, &wgpu::TextureView),
         scene: [&wgpu::Buffer; 4],
         timer: &GpuTimer,
-        draw: impl Fn(&mut wgpu::RenderPass<'_>, &[wgpu::RenderPipeline; 2]),
+        draw: impl Fn(&mut wgpu::RenderPass<'_>, &[[wgpu::RenderPipeline; 2]; 2]),
     ) {
         let work = std::mem::take(&mut self.work);
         let Some(held) = &mut self.held else { return };

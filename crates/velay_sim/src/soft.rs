@@ -189,6 +189,7 @@ fn refined(m: &MeshData, scale: Vec3, most: f32) -> MeshData {
         positions: m.positions.clone(),
         normals: m.normals.clone(),
         uvs: m.uvs.clone(),
+        colors: m.colors.clone(),
         indices: m.indices.clone(),
         ..Default::default()
     };
@@ -215,6 +216,10 @@ fn refined(m: &MeshData, scale: Vec3, most: f32) -> MeshData {
                     if m.uvs.len() == m.positions.len() - 1 {
                         let (p, q) = (m.uvs[a as usize], m.uvs[b as usize]);
                         m.uvs.push([(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5]);
+                    }
+                    if m.colors.len() == m.positions.len() - 1 {
+                        let c = mid(&m.colors).to_array();
+                        m.colors.push(c);
                     }
                     m.positions.len() as u32 - 1
                 })
@@ -604,8 +609,8 @@ pub fn soft_write(world: &mut World) {
                 }
             };
             let version = world.get::<MeshGeometry>(e).map_or(1, |g| g.version + 1);
-            let MeshData { positions, normals, uvs, indices, .. } = mesh;
-            world.insert(e, MeshGeometry { positions, normals, uvs, indices, version, smooth_deg: 0.0 });
+            let MeshData { positions, normals, uvs, colors, indices, .. } = mesh;
+            world.insert(e, MeshGeometry { positions, normals, uvs, colors, indices, version, smooth_deg: 0.0 });
             let (_, r, t) = place.to_scale_rotation_translation();
             let state = SoftState {
                 at: now.iter().map(|p| p.to_array()).collect(),
@@ -638,6 +643,7 @@ fn skinned(drawn: &MeshData, which: &[u32], skin: &[Vec3]) -> MeshData {
             .map(|(n, old)| n.try_normalize().map_or(*old, |n| n.to_array()))
             .collect(),
         uvs: drawn.uvs.clone(),
+        colors: drawn.colors.clone(),
         indices: drawn.indices.clone(),
         ..Default::default()
     }

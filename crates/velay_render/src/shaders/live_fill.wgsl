@@ -1,6 +1,9 @@
 // The scene drawn into its blocks, once along each axis: every surface is written in the pass that sees it
 // most squarely. (After common.wgsl and live_common.wgsl.)
 
+// Whether the vertices' colours count.
+override tinted: bool = false;
+
 struct Fill {
     live: Live,
     axis: vec4u,
@@ -18,16 +21,18 @@ struct FillOut {
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) inst: u32,
+    @location(4) color: vec3f,
 }
 
-fn filled(idx: u32, wp: vec3f, n: vec3f, uv: vec2f) -> FillOut {
+fn filled(idx: u32, wp: vec3f, n: vec3f, v: VsIn) -> FillOut {
     var o: FillOut;
     o.at = (wp - fill.live.origin.xyz) / fill.live.origin.w;
     let q = o.at / vec3f(fill.live.blocks.xyz);
     let turned = select(select(q.xyz, q.zxy, fill.axis.x == 1u), q.yzx, fill.axis.x == 0u);
     o.clip = vec4f(turned.xy * 2.0 - 1.0, turned.z, 1.0);
     o.normal = n;
-    o.uv = uv;
+    o.uv = v.uv;
+    o.color = v.color.rgb * v.color.rgb;
     o.inst = idx;
     return o;
 }
@@ -38,9 +43,9 @@ fn vs_fill(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid
     let inst = instances[idx];
     if (inst.params.z < 0.0) {
         let m = apply_morphs(u32(-inst.params.z), vid, v.pos, v.normal);
-        return filled(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v.uv);
+        return filled(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v);
     }
-    return filled(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v.uv);
+    return filled(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v);
 }
 
 @vertex
@@ -58,7 +63,7 @@ fn vs_fill_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builti
         normal = m.normal;
     }
     let sm = skin_matrix(s, base);
-    return filled(idx, model_point(inst, (sm * vec4f(pos, 1.0)).xyz), model_normal(inst, (sm * vec4f(normal, 0.0)).xyz), v.uv);
+    return filled(idx, model_point(inst, (sm * vec4f(pos, 1.0)).xyz), model_normal(inst, (sm * vec4f(normal, 0.0)).xyz), v);
 }
 
 @fragment
@@ -89,7 +94,7 @@ fn fs_fill(i: FillOut) {
     if (flat_n[axis] < 0.0) {
         at += fill.live.blocks.x * fill.live.blocks.y * fill.live.blocks.z;
     }
-    let color = inst.base_color.rgb * tex.rgb;
+    let color = inst.base_color.rgb * tex.rgb * select(vec3f(1.0), i.color, tinted);
     var glow = inst.emissive_metallic.rgb * glow_tex;
     if (u32(inst.params.y) % 4u == 1u) {
         glow += color;

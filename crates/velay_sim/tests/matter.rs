@@ -502,3 +502,24 @@ fn a_built_wall_breaks_in_its_own_shape_and_a_crushed_jelly_starts_over() {
     assert!(points(&w, jelly).iter().all(|p| p.is_finite()));
     assert!(at(&w, jelly).y < 1.0, "it falls again: {}", at(&w, jelly));
 }
+
+/// The pieces of a painted thing are painted as it was.
+#[test]
+fn pieces_keep_the_colours_of_the_vertices() {
+    let (mut w, mut s) = new_world();
+    let cube = velay_core::mesh::cube(Vec3::ONE);
+    let side = |x: f32| if x < 0.0 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let colors: Vec<_> = cube.positions.iter().map(|p| side(p[0])).collect();
+    let vase = spawn(
+        &mut w,
+        "vase",
+        json!({"Transform": {}, "Collider": {}, "MeshRenderer": {}, "Breakable": {"broken": true, "burst": 0, "pieces": 8},
+            "MeshGeometry": {"positions": cube.positions, "normals": cube.normals, "indices": cube.indices, "colors": colors, "version": 1}}),
+    );
+    run(&mut w, &mut s, 1);
+    let pieces: Vec<_> = w.view::<MeshGeometry>().iter().filter(|(e, _)| *e != vase).map(|(_, g)| g.clone()).collect();
+    assert!(pieces.len() > 3);
+    assert!(pieces.iter().all(|g| g.colors.len() == g.positions.len()));
+    let all: Vec<_> = pieces.iter().flat_map(|g| g.colors.iter().copied()).collect();
+    assert!(all.contains(&[1.0, 0.0, 0.0]) && all.contains(&[0.0, 0.0, 1.0]));
+}

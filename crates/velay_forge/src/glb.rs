@@ -215,6 +215,9 @@ pub fn write_glb(asset: &Asset) -> Result<Vec<u8>> {
         if !m.uvs.is_empty() {
             attrs.insert("TEXCOORD_0".into(), json!(b.floats(&m.uvs, "VEC2", Some(ARRAY_BUFFER), false)));
         }
+        if m.colors.len() == n {
+            attrs.insert("COLOR_0".into(), json!(b.floats(&m.colors, "VEC3", Some(ARRAY_BUFFER), false)));
+        }
         if !m.tangents.is_empty() {
             attrs.insert("TANGENT".into(), json!(b.floats(&m.tangents, "VEC4", Some(ARRAY_BUFFER), false)));
         }
@@ -653,11 +656,12 @@ pub fn read_glb(bytes: &[u8]) -> Result<LoadedGlb> {
             let indices: Vec<u32> = r.read_indices().map(|i| i.into_u32().collect()).unwrap_or_default();
             let joints: Vec<[u16; 4]> = r.read_joints(0).map(|j| j.into_u16().collect()).unwrap_or_default();
             let weights: Vec<[f32; 4]> = r.read_weights(0).map(|w| w.into_f32().collect()).unwrap_or_default();
+            let colors = r.read_colors(0).map(|c| c.into_rgb_f32().collect()).unwrap_or_default();
             let color = prim.material().pbr_metallic_roughness().base_color_factor();
             let name = prim.material().name().unwrap_or("part").to_string();
             parts.push((
                 name,
-                MeshData { positions, normals, uvs, indices, tangents, joints, weights, skeleton: None },
+                MeshData { positions, normals, uvs, indices, tangents, colors, joints, weights, skeleton: None },
                 color,
             ));
         }

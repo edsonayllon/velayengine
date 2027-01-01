@@ -163,16 +163,22 @@ struct VsOut {
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) inst: u32,
     @location(4) tangent: vec4f,
+    // <if tinted>
+    @location(5) color: vec3f,
+    // </if tinted>
 }
 
-fn vs_out(idx: u32, wp: vec3f, n: vec3f, uv: vec2f, t: vec4f) -> VsOut {
+fn vs_out(idx: u32, wp: vec3f, n: vec3f, v: VsIn, t: vec4f) -> VsOut {
     var o: VsOut;
     o.clip = frame.view_proj * vec4f(wp, 1.0);
     o.world_pos = wp;
     o.normal = n;
-    o.uv = uv;
+    o.uv = v.uv;
     o.inst = idx;
     o.tangent = t;
+    // <if tinted>
+    o.color = v.color.rgb * v.color.rgb;
+    // </if tinted>
     return o;
 }
 
@@ -182,9 +188,9 @@ fn vs_main(v: VsIn, @builtin(instance_index) ii: u32, @builtin(vertex_index) vid
     let inst = instances[idx];
     if (inst.params.z < 0.0) {
         let m = apply_morphs(u32(-inst.params.z), vid, v.pos, v.normal);
-        return vs_out(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v.uv, model_tangent(inst, v.tangent));
+        return vs_out(idx, model_point(inst, m.pos), model_normal(inst, m.normal), v, model_tangent(inst, v.tangent));
     }
-    return vs_out(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v.uv, model_tangent(inst, v.tangent));
+    return vs_out(idx, model_point(inst, v.pos), model_normal(inst, v.normal), v, model_tangent(inst, v.tangent));
 }
 
 @vertex
@@ -205,7 +211,7 @@ fn vs_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(ver
     let p = (sm * vec4f(pos, 1.0)).xyz;
     let n = (sm * vec4f(normal, 0.0)).xyz;
     let t = vec4f((sm * vec4f(v.tangent.xyz, 0.0)).xyz, v.tangent.w);
-    return vs_out(idx, model_point(inst, p), model_normal(inst, n), v.uv, model_tangent(inst, t));
+    return vs_out(idx, model_point(inst, p), model_normal(inst, n), v, model_tangent(inst, t));
 }
 
 // <if weather>
@@ -1537,7 +1543,20 @@ fn fs_main(i: VsOut) -> Gathered {
     }
     // </if debug>
 
+    // <if tinted>
+    // What the mesh's vertices say: its colour, or where things lie on it (`Surface::corners_place`).
+    // <if surface>
+    let place = select(vec3f(1.0), i.color, s2[3].z > 0.5);
+    let albedo = inst.base_color * tex * vec4f(select(i.color, vec3f(1.0), s2[3].z > 0.5), 1.0);
+    // </if surface>
+    // <unless surface>
+    let albedo = inst.base_color * tex * vec4f(i.color, 1.0);
+    // </unless surface>
+    // </if tinted>
+    // <unless tinted>
+    let place = vec3f(1.0);
     let albedo = inst.base_color * tex;
+    // </unless tinted>
     // <if cut>
     // Left out of the variants that draw surfaces which never leave a pixel out: a fragment
     // shader that can discard makes a tile-based GPU shade surfaces that end up hidden.
@@ -1654,8 +1673,8 @@ fn fs_main(i: VsOut) -> Gathered {
                 smooth_n = normalize(ex * bulge.x + ey * bulge.y + ez * bulge.z);
             }
         }
-        let wear = s1[2].w;
-        let grime = s1[1].w;
+        let wear = s1[2].w * place.g;
+        let grime = s1[1].w * place.g;
         if (wear > 0.0 || grime > 0.0) {
             let coarse = textureSampleLevel(vein_noise, vein_sampler, own * 0.9, 0.0);
             let fine = textureSampleLevel(vein_noise, vein_sampler, own * 4.3, 0.0);
@@ -1677,8 +1696,8 @@ fn fs_main(i: VsOut) -> Gathered {
         } else {
             made.coat = 1.0;
         }
-        let wet = s0[2].w;
-        let puddles = s0[3].w;
+        let wet = s0[2].w * place.b;
+        let puddles = s0[3].w * place.b;
         var pool = 0.0;
         if (puddles > 0.0) {
             // Shallow bowls in level ground, that join up as the water rises.
@@ -1701,7 +1720,7 @@ fn fs_main(i: VsOut) -> Gathered {
             metallic *= 1.0 - pool;
             base *= mix(1.0, 0.65, pool);
         }
-        let amount = s1[0].w;
+        let amount = s1[0].w * place.r;
         if (amount > 0.0) {
             let lies = smoothstep(-0.18, 0.18, n.y * 0.4 + smooth_n.y * 0.6 - (1.0 - s1[1].y));
             let field = textureSampleLevel(vein_noise, vein_sampler, i.world_pos / s1[1].z * 0.35, 0.0);
