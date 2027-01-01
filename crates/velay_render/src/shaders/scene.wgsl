@@ -98,6 +98,11 @@ struct Frame {
     // Water: where its middle is and how deep it goes (0 = to the bottom), its x axis on the ground and
     // half its size
     pools: array<vec4f, 8>,
+    // The sun's shadow in squares (pages.rs): from the world to metres on its plane and depth in the maps; x how
+    // many metres a pixel covers a metre off, y at any distance in a view without perspective, z levels coarser than
+    // that asks for, w how far from the eye it goes
+    pages_vp: mat4x4f,
+    pages: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1109,10 +1114,119 @@ fn wide_shadow(uv: vec2f, z: f32, layer: u32, n: vec3f, world_pos: vec3f) -> f32
     return sum / 32.0;
 }
 
+// <if pages>
+// Where each square of the sun's shadow is among the maps (pages.rs writes it: 1 in the highest bit, what its
+// place is beyond the book's 64 each way, its number), and the maps.
+@group(0) @binding(26) var page_book: texture_2d<u32>;
+@group(0) @binding(27) var page_maps: texture_depth_2d_array;
+const PAGE_LEVELS: i32 = 12;
+const PAGE_SIDE: i32 = 64;
+const PAGE_WIDE: f32 = 128.0;
+const PAGE_EDGE: f32 = 4.0;
+const PAGE_INNER: f32 = 120.0;
+const PAGE_ACROSS: u32 = 4u;
+const PAGE_FINEST: f32 = 0.0025;
+
+// Where the point `g` (in texels of its level) lies in the maps: xy in texels, z the layer; less than 0 if its
+// square isn't drawn.
+fn page_at(g: vec2f, level: i32) -> vec3f {
+    let page = vec2i(floor(g / PAGE_INNER));
+    let here = page & vec2i(PAGE_SIDE - 1);
+    let word = textureLoad(page_book, vec2i(here.x, here.y + level * PAGE_SIDE), 0).r;
+    let far = vec2u((page >> vec2u(6u)) & vec2i(511));
+    if ((word & 0x8ffffc00u) != (0x80000000u | (far.x << 19u) | (far.y << 10u))) {
+        return vec3f(-1.0);
+    }
+    let slot = word & 1023u;
+    let corner = vec2f(vec2u(slot % PAGE_ACROSS, slot / PAGE_ACROSS % PAGE_ACROSS)) * PAGE_WIDE + PAGE_EDGE;
+    return vec3f(corner + g - vec2f(page) * PAGE_INNER, f32(slot / (PAGE_ACROSS * PAGE_ACROSS)));
+}
+
+fn page_tap(at: vec2f, layer: u32, z: f32) -> f32 {
+    return textureSampleCompareLevel(page_maps, shadow_sampler, at / (PAGE_WIDE * f32(PAGE_ACROSS)), layer, z);
+}
+
+// The sun's shadow from the squares, or -1 where none is drawn.
+fn page_shadow(world_pos: vec3f, n: vec3f, nl: f32) -> f32 {
+    let off = dot(world_pos - frame.camera_pos.xyz, frame.camera_fwd.xyz);
+    if (frame.sun_color.w < 0.5 || off > frame.pages.w) {
+        return -1.0;
+    }
+    // The level whose texels are as large as a pixel is here.
+    var fine = log2(max(off * frame.pages.x + frame.pages.y, 1e-6) / PAGE_FINEST) + 0.5 + frame.pages.z;
+    let wide = frame.mist.z > 0.0 && frame.viewport.w <= 0.5;
+    if (wide) {
+        fine = max(fine, ceil(log2(frame.mist.z * 25.0 / (60.0 * PAGE_FINEST))));
+    }
+    for (var level = clamp(i32(floor(fine)), 0, PAGE_LEVELS - 1); level < PAGE_LEVELS; level++) {
+        let texel = PAGE_FINEST * exp2(f32(level));
+        // (As in `sample_cascade`.)
+        let p = (frame.pages_vp * vec4f(world_pos + n * texel * (1.5 + 2.0 * (1.0 - nl)), 1.0)).xyz;
+        let at = page_at(p.xy / texel, level);
+        if (at.z < 0.0) {
+            continue;
+        }
+        if (wide) {
+            return page_soft(p, level, texel, n, world_pos);
+        }
+        // (A tent three texels wide, which are about as many pixels.)
+        let layer = u32(at.z);
+        return 0.25 * (page_tap(at.xy + vec2f(-0.5, -0.5), layer, p.z) + page_tap(at.xy + vec2f(0.5, -0.5), layer, p.z)
+            + page_tap(at.xy + vec2f(-0.5, 0.5), layer, p.z) + page_tap(at.xy + vec2f(0.5, 0.5), layer, p.z));
+    }
+    return -1.0;
+}
+
+// That of a sun with a width, as `wide_shadow` has it, each tap in whichever square it falls in.
+fn page_soft(p: vec3f, level: i32, texel: f32, n: vec3f, world_pos: vec3f) -> f32 {
+    let m = frame.pages_vp;
+    let into = vec3f(m[0].z, m[1].z, m[2].z);
+    let to_z = length(into);
+    let ln = vec3f(dot(n, vec3f(m[0].x, m[1].x, m[2].x)), dot(n, vec3f(m[0].y, m[1].y, m[2].y)), dot(n, into) / to_z);
+    let lean = -ln.xy / min(ln.z, -0.2) * to_z;
+    let reach = clamp(frame.mist.z * 25.0, texel * 2.0, texel * 60.0);
+    let turn = 6.2831853 * fract(52.9829189 * fract(dot(world_pos.xz + world_pos.yy, vec2f(67.11056, 5.83715))));
+    var gap = 0.0;
+    var count = 0.0;
+    for (var i = 0; i < 16; i++) {
+        let a = f32(i) * 2.3999632 + turn;
+        let o = f32(i) / 15.0 * reach * vec2f(cos(a), sin(a));
+        let at = page_at((p.xy + o) / texel, level);
+        if (at.z < 0.0) {
+            continue;
+        }
+        let past = p.z + dot(o, lean) - textureLoad(page_maps, vec2i(at.xy), u32(at.z), 0);
+        if (past > texel * to_z) {
+            gap += past;
+            count += 1.0;
+        }
+    }
+    let soft = clamp(frame.mist.z * gap / (max(count, 1.0) * to_z), texel, reach);
+    var sum = 0.0;
+    var taps = 0.0;
+    for (var i = 0; i < 24; i++) {
+        let a = f32(i) * 2.3999632 + turn;
+        let o = sqrt((f32(i) + 0.5) / 24.0) * soft * vec2f(cos(a), sin(a));
+        let at = page_at((p.xy + o) / texel, level);
+        if (at.z >= 0.0) {
+            sum += page_tap(at.xy, u32(at.z), p.z + dot(o, lean));
+            taps += 1.0;
+        }
+    }
+    return sum / max(taps, 1.0);
+}
+// </if pages>
+
 // The sun's shadow at a point: the shadow maps times the traced share (`traced`: `rt_light().x`,
 // 1 where the frame doesn't trace). When shadows are traced the maps hold only what rays can't
 // hit: skinned, morphing and cut-out casters.
 fn sun_shadow(world_pos: vec3f, n: vec3f, nl: f32, traced: f32) -> f32 {
+    // <if pages>
+    let paged = page_shadow(world_pos, n, nl);
+    if (paged >= 0.0) {
+        return paged * traced;
+    }
+    // </if pages>
     if (soft_far(world_pos)) {
         return far_shadow(world_pos, n, nl) * traced;
     }

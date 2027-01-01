@@ -36,6 +36,7 @@ mod models;
 mod motion;
 mod near;
 mod over;
+mod pages;
 mod particles;
 mod path;
 mod plots;
