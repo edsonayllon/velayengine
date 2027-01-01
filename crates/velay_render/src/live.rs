@@ -72,7 +72,8 @@ impl Place {
                 eye + forward * (off + off.min(reach * 0.4))
             }
         };
-        let center = if center.is_finite() { center } else { Vec3::ZERO };
+        // (No farther out than the grid's whole numbers go.)
+        let center = if center.is_finite() { center.clamp(Vec3::splat(-1e7), Vec3::splat(1e7)) } else { Vec3::ZERO };
         let at = center / gap;
         let mut middle = at.round();
         // It stays where it lies until the camera is well past half-way to the next step, so that a head's sway
@@ -389,6 +390,12 @@ impl LivePass {
             lies: None,
             epoch: 0,
         }
+    }
+
+    /// Nothing asks for it any more: the grid's memory, tens of megabytes, goes.
+    pub fn rest(&mut self) {
+        (self.held, self.canvas, self.lies) = (None, None, None);
+        (self.place, self.building, self.shape, self.whole) = (None, None, None, None);
     }
 
     /// The light's textures, laid out as baked probes' are.

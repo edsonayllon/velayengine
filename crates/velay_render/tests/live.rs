@@ -447,3 +447,22 @@ fn the_light_is_of_what_stands_there_now() {
     let (a, b) = (near(&before, &v, at), near(&after, &v, at));
     (0..3).for_each(|k| assert!((a[k] - b[k]).abs() < 4.0, "{a:?} {b:?}"));
 }
+
+/// A box, a place to look from and lights no number can hold do no harm, and turned off and on again the
+/// light is as it was.
+#[test]
+fn live_light_comes_back_and_bears_any_number() {
+    let Some(gpu) = gpu() else { return };
+    let mut w = room();
+    let v = in_front();
+    let mut r = Renderer::new(&gpu);
+    set_live(&mut w, Some(LiveLight { center: Some([-1e30, 1e30, 0.0]), ..FINE }));
+    r.capture(&gpu, &w, &v, W, H).unwrap();
+    set_live(&mut w, Some(FINE));
+    let before = r.capture(&gpu, &w, &v, W, H).unwrap();
+    set_live(&mut w, None);
+    r.capture(&gpu, &w, &v, W, H).unwrap();
+    set_live(&mut w, Some(FINE));
+    let after = r.capture(&gpu, &w, &v, W, H).unwrap();
+    assert_eq!(before.as_raw(), after.as_raw());
+}

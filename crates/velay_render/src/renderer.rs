@@ -3798,6 +3798,7 @@ impl Renderer {
         // ----- light that goes about the scene -----
         let lively = env.live_light.filter(|l| {
             l.intensity > 0.0
+                && l.intensity.is_finite()
                 && self.live_works
                 && self.debug == DebugView::Lit
                 && !passthrough
@@ -3806,6 +3807,11 @@ impl Renderer {
         if self.lively != lively.is_some() {
             self.lively = lively.is_some();
             self.frame_bg = None;
+        }
+        if env.live_light.is_none()
+            && let Some(live) = &mut self.live
+        {
+            live.rest();
         }
         // What is drawn into its blocks this frame.
         let mut live_draws: (Vec<u32>, Vec<Draw>) = Default::default();
