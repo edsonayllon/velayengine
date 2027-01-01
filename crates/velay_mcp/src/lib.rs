@@ -79,7 +79,8 @@ FollowSpline {spline, speed, mode:loop|pingpong|once, beside} (carts, trains, ca
 Light close up: Environment {near_light:{}} (corners darken, colours bounce from one surface to the next, small things cast shadows where they stand). \
 Bounced light with nothing baked, that follows whatever moves: Environment {live_light:{reach 16, spacing 2, intensity, center}} (metres from the camera; put 1 for small rooms, 4 for phones and open ground; no LightProbes needed), \
 Rays as the game runs, where the GPU traces them (elsewhere nothing changes): Environment {ray_tracing:{bounce 0..1 (a red wall reddens the floor, glowing things light a room, closed rooms are dark), \
-lamps true (every lamp casts shadows, not only 24; soft ones from a rect light), reflections 0..1 (mirrors show what is off the picture too; with screen_reflections, figures as well), shadows, ao, resolution 0.25..1 (1 for sharp lamp shadows)}}, \
+lamps true (every lamp casts shadows, not only 24; soft ones from a rect light), reflections 0..1 (mirrors show what is off the picture too; with screen_reflections, figures as well), shadows, ao, resolution 0.25..1 (1 for sharp lamp shadows), \
+fields:without_rays|always (shadows and ao on any GPU, by distance fields)}}, \
 Light {width_deg:0.5 to 5} on the sun (shadows soften the further they fall), \
 Decal {size:[x,z], depth, material, shape:rect|round, soft 0..1, on (an entity's name), order} (a stain, crack, poster or road mark thrown along its -Y onto what it touches; turn it 90 degrees about X for a wall that faces +Z). \
 Fog that light shines in (shafts of sun, cones of spots, the glow round lamps): Environment {lit_fog:{density, color, base, falloff, ambient, patches, drift, reach}} everywhere, \

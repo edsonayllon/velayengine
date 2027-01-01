@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 209 |
+| **New** | Just added | 211 |
 | Partly | Some of it works; the note says what doesn't | 9 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 11 |
+| Not yet | Not built | 9 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -74,7 +74,7 @@ model files with colours at their vertices, which show them now, as the format s
 | PCSS (Percentage-Closer Soft Shadows) | **New** | For the sun with `Light.width_deg`, and for `rect` lights |
 | Contact Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
 | Screen-Space Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
-| Distance Field Shadows | Not yet |  |
+| Distance Field Shadows | **New** | `ray_tracing {shadows, fields}`: soft sun shadows on a GPU without ray queries (`without_rays`), or everywhere (`always`); figures, cut-outs, what sways and terrain stay in the shadow maps |
 | Capsule Shadows | **New** | `Environment.figure_shade {strength, reach}`: of the light from all round, by each bone of a skinned mesh |
 | Ray-Traced Shadows | Yes | The sun's, on GPUs with ray queries |
 | Cloud Shadows | **New** | `Weather`, or a drifting `cookie` on the sun |
@@ -84,7 +84,7 @@ model files with colours at their vertices, which show them now, as the format s
 | HBAO+ | **New** | `near_light` does the same by horizons |
 | GTAO | **New** | `Environment.near_light {occlusion, radius}`, darkening only the light from all round |
 | Ray-Traced AO (RTAO) | Yes |  |
-| Distance Field AO | Not yet |  |
+| Distance Field AO | **New** | `ray_tracing {ao, fields}`, by the same distances |
 | Baked AO | Yes | The forge bakes it into a model's maps |
 | Specular Occlusion | **New** | `surface.micro_shadow`: by the occlusion map, the roughness and the angle; in a `ReflectionProbe` room the open sky no longer shows at all |
 | Micro-Shadowing | **New** | `surface.micro_shadow`, by the occlusion map |

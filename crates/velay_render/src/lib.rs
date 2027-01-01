@@ -9,6 +9,7 @@ mod cast;
 mod cull;
 mod decals;
 mod dof;
+mod fields;
 mod film;
 mod fine_edges;
 mod flight;
