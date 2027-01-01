@@ -19,6 +19,8 @@ mod glass;
 mod gpu;
 mod hits;
 mod ibl;
+#[cfg_attr(target_arch = "wasm32", path = "kept_web.rs")]
+pub mod kept;
 mod ktx2;
 mod land;
 mod limbs;
@@ -33,6 +35,7 @@ mod near;
 mod over;
 mod particles;
 mod path;
+mod plots;
 mod post;
 mod probes;
 mod renderer;

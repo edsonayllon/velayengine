@@ -118,7 +118,7 @@ impl SkinPass {
                         compilation_options: Default::default(),
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: crate::kept::store(device).as_ref(),
                 })
             });
         SkinPass {

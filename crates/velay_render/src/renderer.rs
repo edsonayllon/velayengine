@@ -29,6 +29,8 @@ use velay_core::{
 
 mod crowd;
 mod ids;
+#[cfg_attr(target_arch = "wasm32", path = "renderer/warm_web.rs")]
+mod warm;
 pub use ids::{IdBuffer, PixelStats};
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -496,6 +498,9 @@ struct Scratch {
     catcher_parts: Vec<(u32, u16, u32)>,
     /// Silhouette parts (`Material::silhouette`) as (model, part, instance), drawn last.
     silhouette_parts: Vec<(u32, u16, u32)>,
+    /// Each planting's things and their plots (`None`: too few to sort), and those looked at now.
+    plots: FxHashMap<EntityId, (std::sync::Arc<Vec<Mat4>>, Option<crate::plots::Plots>)>,
+    picked: Vec<u32>,
     /// The current renderer's material set per part when its material replaces the asset's.
     part_sets: Vec<u32>,
     /// What this frame's rays are cast against, and the parts of what reflections show.
@@ -1204,7 +1209,7 @@ impl DepthPipelines {
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: None,
             multiview_mask: None,
-            cache: None,
+            cache: crate::kept::store(device).as_ref(),
         })
     }
 }
@@ -1271,7 +1276,10 @@ pub struct Renderer {
     capturing: bool,
     /// The world's clock at the last frame, which moving grain and exposure go by.
     film_at: f64,
-    kit: PipelineKit,
+    kit: std::sync::Arc<PipelineKit>,
+    /// Pipelines being made ahead of time, and the list for the next run to do so.
+    warming: Option<warm::Warming>,
+    drawn: Option<warm::Drawn>,
     /// Samples a pixel the scene is drawn with now: 1, 2 or 4.
     samples: u32,
     /// Whether this device can draw the scene's formats with 2 samples (1 and 4 always work).
@@ -1540,7 +1548,9 @@ fn make_vein_texels() -> Vec<u8> {
 impl Renderer {
     pub fn new(gpu: &Gpu) -> Renderer {
         velay_assets::read_heights_for_terrains();
-        Self::with_scene_shader(gpu, include_str!("shaders/scene.wgsl"))
+        let mut renderer = Self::with_scene_shader(gpu, include_str!("shaders/scene.wgsl"));
+        renderer.start_warm(gpu);
+        renderer
     }
 
     /// A renderer whose scene shader no device has compiled before, for timing a game's first
@@ -1878,7 +1888,9 @@ impl Renderer {
             slowest_panel: None,
             capturing: false,
             film_at: 0.0,
-            kit,
+            kit: std::sync::Arc::new(kit),
+            warming: None,
+            drawn: None,
             samples: DEFAULT_SAMPLES,
             two_samples,
             depth_pipes: DepthPipelines { shader: shadow_shader, layout: shadow_pl, built: Default::default() },
@@ -2040,7 +2052,7 @@ impl Renderer {
                 None => work.push((key.shader(), vec![key])),
             }
         }
-        let (kit, shaders) = (&self.kit, &self.lean_shaders);
+        let (kit, shaders): (&PipelineKit, _) = (&self.kit, &self.lean_shaders);
         let make = |(shader, keys): (LeanKey, Vec<LeanKey>)| {
             let module = shaders.get(&shader).cloned().unwrap_or_else(|| lean_shader(device, kit, shader));
             let pipes: Vec<_> = keys.into_iter().map(|k| (k, lean_pipeline(device, kit, &module, k))).collect();
@@ -2742,9 +2754,39 @@ impl Renderer {
                 let (one, whole) = ([Mat4::IDENTITY], world_m);
                 // How fine its pictures are seen where it is nearest: pixels to a metre, and to one of its own.
                 let (mut to_metre, mut to_own, mut in_view) = (0.0f32, 0.0f32, false);
-                for (which, place) in places.as_ref().map_or(&one[..], |p| &p[..]).iter().enumerate() {
+                let all = places.as_ref().map_or(&one[..], |p| &p[..]);
+                // Of a planting whose things are only drawn so near, or so far, the plots that hold any of those.
+                let (reach, range) =
+                    (scatter.map_or(0.0, |s| s.reach), scattered.filter(|r| r.to > 0.0 || r.from > 0.0));
+                let planted =
+                    places.as_ref().filter(|_| thrown.is_none() && !lod.ortho && (reach > 0.0 || range.is_some()));
+                let plots = planted.and_then(|p| {
+                    if s.plots.get(&e).is_none_or(|(of, _)| !std::sync::Arc::ptr_eq(of, p)) {
+                        s.plots.insert(e, (p.clone(), crate::plots::Plots::new(p)));
+                    }
+                    s.plots[&e].1.as_ref()
+                });
+                s.picked.clear();
+                match plots {
+                    Some(plots) => plots.within(
+                        &whole,
+                        lod.eye,
+                        |least, most| {
+                            reach > 0.0 && least >= reach
+                                || range
+                                    .is_some_and(|r| r.to > 0.0 && least >= r.to || most <= r.from - r.fade.max(0.0))
+                        },
+                        &mut s.picked,
+                    ),
+                    None => s.picked.extend(0..all.len() as u32),
+                }
+                let first = nth;
+                nth += (all.len() * model.full_parts) as u32;
+                for at in 0..s.picked.len() {
+                    let which = s.picked[at] as usize;
+                    let place = &all[which];
+                    let nth = first + (which * model.full_parts) as u32;
                     if *place == Mat4::ZERO {
-                        nth += model.full_parts as u32;
                         continue;
                     }
                     let mut world_m = if thrown.is_some() { *place } else { whole * *place };
@@ -2752,7 +2794,6 @@ impl Renderer {
                     if let Some(r) = scattered {
                         shown = shown.and(r.at(viewer.distance(world_m.w_axis.truncate())));
                         if shown == Shown::No {
-                            nth += model.full_parts as u32;
                             continue;
                         }
                     }
@@ -2782,7 +2823,6 @@ impl Renderer {
                                 world_m.w_axis.truncate().distance(lod.eye),
                             );
                         if left < 0.02 {
-                            nth += model.full_parts as u32;
                             continue;
                         }
                         world_m *= Mat4::from_scale(Vec3::splat(left));
@@ -3181,7 +3221,6 @@ impl Renderer {
                             s.mirror_parts.push((model_id, pi as u16, idx));
                         }
                     }
-                    nth += model.full_parts as u32;
                 }
                 if to_metre > 0.0 {
                     let tiles = tiles_of(finer);
@@ -3205,6 +3244,7 @@ impl Renderer {
             }
             s.geometry.retain(|_, seen| seen.1);
         }
+        s.plots.retain(|e, _| scatters.contains(*e));
 
         // World-space UI panels: a quad facing the entity's +Z, textured with the panel's UI (drawn
         // by `draw_panels` before the frame). Unlit, cut out where the UI is transparent.
@@ -4690,6 +4730,9 @@ impl Renderer {
                 let fogged =
                     (b.glass && glass_fogged).then_some(LeanKey { frame: key.frame | LeanKey::GLASS_FOG, ..key });
                 for key in fogged.into_iter().chain((fogged.is_none() || wet).then_some(key)) {
+                    if let Some(drawn) = &mut self.drawn {
+                        drawn.with(key);
+                    }
                     if !self.lean.contains_key(&key) && !unmade.contains(&key) {
                         unmade.push(key);
                     }
@@ -4697,7 +4740,9 @@ impl Renderer {
             }
         }
         let making = web_time::Instant::now();
+        self.take_warm(&mut unmade);
         let built = self.build_lean(device, unmade);
+        self.drawn.iter_mut().for_each(|d| d.write(false));
         let pipelines_ms = if built > 0 { making.elapsed().as_secs_f32() * 1000.0 } else { 0.0 };
         if direct && !self.scratch.catcher_parts.is_empty() {
             let kit = &self.kit;
@@ -6087,6 +6132,7 @@ impl Renderer {
             passthrough,
             over: backdrop,
             edge_filter: edge_filter_on,
+            grow: env.sharp_scale.map(|sharp| ((out_width, out_height), sharp.clamp(0.0, 1.0))),
             film: film.map(|f| {
                 let clock = crate::film::FilmClock {
                     elapsed: film_clock,
@@ -6861,7 +6907,7 @@ fn water_pipeline(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> wgp
             compilation_options: Default::default(),
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::kept::store(device).as_ref(),
     })
 }
 
@@ -6894,7 +6940,7 @@ fn sky_pipeline(device: &wgpu::Device, kit: &PipelineKit, samples: u32) -> wgpu:
             compilation_options: Default::default(),
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::kept::store(device).as_ref(),
     })
 }
 
@@ -6939,7 +6985,7 @@ fn silhouette_pipelines(
                 compilation_options: Default::default(),
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::kept::store(device).as_ref(),
         })
     };
     let over = wgpu::BlendComponent {
@@ -7015,7 +7061,7 @@ fn catcher_pipeline(
             compilation_options: Default::default(),
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::kept::store(device).as_ref(),
     })
 }
 
@@ -7095,7 +7141,7 @@ fn lean_pipeline(
             compilation_options: Default::default(),
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::kept::store(device).as_ref(),
     })
 }
 
@@ -7148,7 +7194,7 @@ fn cover_pipeline(
             compilation_options: Default::default(),
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::kept::store(device).as_ref(),
     })
 }
 

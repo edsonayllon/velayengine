@@ -86,10 +86,10 @@ impl Embedded {
         // SAFETY: the caller guarantees `layer` is a live CAMetalLayer.
         let surface = unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)) }
             .context("could not create a Metal surface on the host layer")?;
-        let mut screen = pollster::block_on(Screen::new(instance, surface, width, height))?;
+        let mut screen = pollster::block_on(Screen::new(game.name, instance, surface, width, height))?;
         let bundle = Bundle::load_dir(bundle_dir)?;
         if let Some(root) = &bundle.root {
-            screen.renderer.set_asset_root(root.clone());
+            screen.set_asset_root(root);
             // A page's or a skin's pictures go a minute after the player leaves it.
             screen.renderer.set_texture_keep(Some(std::time::Duration::from_secs(60)));
         }

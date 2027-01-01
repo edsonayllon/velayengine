@@ -22,6 +22,11 @@ pub const PROJECT_DIR: &str = "project";
 /// File list written into the bundled project.
 pub const MANIFEST: &str = "manifest.json";
 
+/// Where `velay play` keeps what it compiled, and the name of the list of pipelines there and in the bundle
+/// (`velay_render::kept`).
+const DRAWN: &str = ".velay/hot/compiled/pipelines.json";
+const PIPELINES: &str = "pipelines.json";
+
 /// Copies the shippable parts of the project at `root` into `dest` (which becomes the
 /// bundle's `project/`) and writes the manifest. Returns the relative file list.
 pub fn stage_project(root: &Path, dest: &Path) -> Result<Vec<String>> {
@@ -39,6 +44,12 @@ pub fn stage_project(root: &Path, dest: &Path) -> Result<Vec<String>> {
         for f in util::copy_tree(&root.join("assets"), &dest.join("assets"), &hidden)? {
             files.push(format!("assets/{f}"));
         }
+    }
+    // What the game was drawn with when it was last played here, so that a player's first start makes it ahead.
+    let drawn = root.join(DRAWN);
+    if drawn.exists() {
+        std::fs::copy(&drawn, dest.join(PIPELINES)).with_context(|| format!("copying {DRAWN}"))?;
+        files.push(PIPELINES.to_string());
     }
     // A content stamp, so players that unpack the project (Android) notice a new build.
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -154,6 +165,12 @@ mod tests {
         assert_eq!(files, vec!["velay.json", "world.json", "assets/sub/a.ogg"]);
         assert!(dest.join(MANIFEST).exists());
         assert!(!dest.join(".velay").exists());
+
+        std::fs::create_dir_all(root.join(".velay/hot/compiled")).unwrap();
+        std::fs::write(root.join(DRAWN), "{}").unwrap();
+        let files = stage_project(&root, &dest).unwrap();
+        assert_eq!(files.last().unwrap(), PIPELINES, "what it was drawn with goes along");
+        assert!(dest.join(PIPELINES).exists());
     }
 
     #[test]

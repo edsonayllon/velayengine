@@ -664,7 +664,7 @@ impl UiPass {
                         compilation_options: Default::default(),
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: crate::kept::store(device).as_ref(),
                 })
             })
             .clone()
@@ -2116,7 +2116,7 @@ impl Lens {
                 compilation_options: Default::default(),
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::kept::store(device).as_ref(),
         });
         let bind_group = bind(&texture.create_view(&Default::default()));
         Lens { size: (w, h), format, levels, halve, from, bind_group }

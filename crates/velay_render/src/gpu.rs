@@ -31,6 +31,7 @@ impl Gpu {
         let mut wanted = wgpu::Features::PRIMITIVE_INDEX
             | wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | wgpu::Features::PIPELINE_CACHE
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         // The usual limits, lowered to what this adapter has: a simulator's GPU offers less
         // than the defaults in places (15 inter-stage variables, not 16), and asking for more
@@ -56,6 +57,15 @@ impl Gpu {
         }))
         .context("could not open the GPU device")?;
         Ok(Gpu { instance, adapter, device, queue })
+    }
+
+    /// Keeps what is compiled for this device in `folder` from now on, and starts from what an earlier run left
+    /// there: a game's second start doesn't compile again, and doesn't stop to when something new comes into view.
+    /// Call it before [`Renderer::new`](crate::Renderer::new). Any folder will do that is the game's own; what
+    /// can't be read or written there is done without.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn keep_compiled(&self, folder: &std::path::Path) {
+        crate::kept::keep(self, folder);
     }
 
     /// What to ask a device on `adapter` for so it can trace rays (traced shadows and

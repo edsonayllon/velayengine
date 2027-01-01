@@ -185,7 +185,7 @@ impl HitBook {
                 module: &shader,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let shrink = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -207,7 +207,7 @@ impl HitBook {
                 compilation_options: Default::default(),
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::kept::store(device).as_ref(),
         });
         HitBook {
             vertices: compute("cs_vertices"),

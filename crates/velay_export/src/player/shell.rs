@@ -295,7 +295,7 @@ async fn start(game: Game, source: Source, window: Arc<Window>) -> Result<Runnin
     let surface = instance.create_surface(window.clone())?;
     let size = window.inner_size();
     let size = (size.width.max(1), size.height.max(1));
-    let mut screen = Screen::new(instance, surface, size.0, size.1).await?;
+    let mut screen = Screen::new(game.name, instance, surface, size.0, size.1).await?;
     let bundle = match source {
         Source::Dir(d) => Bundle::load_dir(&d)?,
         #[cfg(target_arch = "wasm32")]
@@ -304,7 +304,7 @@ async fn start(game: Game, source: Source, window: Arc<Window>) -> Result<Runnin
         Source::Http(base) => anyhow::bail!("loading a project over HTTP ({base}) is only supported on the web"),
     };
     if let Some(root) = &bundle.root {
-        screen.renderer.set_asset_root(root.clone());
+        screen.set_asset_root(root);
     }
     window.set_title(&bundle.name);
     let session = Session::new(game, &bundle)?;

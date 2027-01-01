@@ -318,3 +318,45 @@ fn a_stand_in_goes_by_the_thing_as_it_is() {
     assert_eq!(r["stand_ins_for_nothing"], json!(["booth_far"]));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Pictures spread evenly show it from straight above as well, and with `below` from underneath.
+#[test]
+fn a_grid_of_pictures_shows_it_from_every_way() {
+    let (e, dir) = engine("grid");
+    village(&e);
+    let err = e.call("impostor.bake", json!({"entity": "house", "below": true})).unwrap_err();
+    assert!(format!("{err:#}").contains("give `grid` too"), "{err:#}");
+    let r = match e.call("impostor.bake", json!({"entity": "house", "grid": 9, "below": true})) {
+        Err(err) if format!("{err:#}").contains("no GPU") => return,
+        r => r.unwrap(),
+    };
+    assert_eq!((r["asset"].as_str(), r["views"].as_u64()), (Some("assets/impostors/house-9x9-all.glb"), Some(81)));
+    // (Nothing under it, to look up from there.)
+    apply(&e, json!([{"op": "despawn", "entity": "ground"}]));
+    let only = |thing: f32, card: f32| {
+        let range = |from: f32, to: f32| json!({"from": from, "to": to, "fade": 0});
+        apply(
+            &e,
+            json!([
+                {"op": "set", "entity": "house", "component": "DrawDistance", "value": range(0.0, thing)},
+                {"op": "set", "entity": "house_far", "component": "DrawDistance", "value": range(card, 0.0)},
+            ]),
+        );
+    };
+    let at = [6.0f32, 2.0, -4.0];
+    for (k, way) in [[0.02f32, 1.0, 0.0], [0.5, 0.8, 0.3], [0.9, 0.1, -0.4], [0.5, -0.7, 0.5]].iter().enumerate() {
+        let far = 60.0 / way.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let eye = [0, 1, 2].map(|c| at[c] + way[c] * far);
+        only(1e6, 1e6);
+        let real = picture(&e, eye, at, 10.0);
+        only(0.01, 0.01);
+        let card = picture(&e, eye, at, 10.0);
+        only(0.01, 1e6);
+        let gone = picture(&e, eye, at, 10.0);
+        beside(&format!("impostor_grid_{k}"), &[&real, &card, &gone]);
+        let (off, all) = (apart(&real, &card), apart(&real, &gone));
+        println!("grid {way:?}: {off} of {all}");
+        assert!(off < all * 0.35, "from {way:?} the card is {off} off, and nothing at all {all}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

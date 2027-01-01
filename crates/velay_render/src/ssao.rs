@@ -150,7 +150,7 @@ impl Ssao {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let ao_pipeline = pipeline(&ao_layout, "fs_ao", AO_FORMAT.into());

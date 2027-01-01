@@ -317,6 +317,9 @@ impl Gfx {
             .ok_or_else(|| anyhow::anyhow!("surface is not supported by this GPU"))?;
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&gpu.device, &config);
+        if let Some(root) = asset_root {
+            gpu.keep_compiled(&root.join(".velay/hot/compiled"));
+        }
         let mut renderer = Renderer::new(&gpu);
         renderer.set_stream_in_background(true);
         if let Some(root) = asset_root {
