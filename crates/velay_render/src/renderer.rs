@@ -14,7 +14,7 @@ use crate::weather::WeatherUniform;
 use crate::{Gpu, View};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 use std::sync::OnceLock;
 use velay_core::mesh::MeshData;
@@ -306,6 +306,8 @@ struct Bucket {
     /// behind them (a label lying on a face would otherwise take the face's light a hair's
     /// breadth above it, and show as a patch).
     panel: bool,
+    /// Decals, blended over the surfaces under them, in this order after everything else. 0: not one.
+    laid: u32,
     /// Indices into the frame's instance list.
     items: Vec<u32>,
 }
@@ -313,7 +315,7 @@ struct Bucket {
 impl Bucket {
     /// The part of `LeanKey::frame` that is the bucket's own.
     fn made(&self) -> u16 {
-        if self.surface { LeanKey::SURFACE } else { 0 }
+        (if self.surface { LeanKey::SURFACE } else { 0 }) | (if self.laid > 0 { LeanKey::LAID } else { 0 })
     }
 }
 
@@ -446,6 +448,7 @@ struct Scratch {
     sheets: FxHashMap<EntityId, std::sync::Arc<MeshData>>,
     /// Terrains and roads as they are drawn.
     lands: crate::land::Lands,
+    decals: crate::decals::Decals,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
     /// fingerprint of its arrays). Entities whose arrays are the same share one uploaded model
     /// (so a thousand like cubes are one draw), kept while any of them uses it.
@@ -538,7 +541,7 @@ impl Wants {
         let weather = !world.view::<velay_core::Weather>().is_empty();
         Wants {
             // One sample a pixel: a calm frame lays the scene's depth back (`Still`).
-            depth: ssao || dof || shafts || particles || water || weather || samples == 1,
+            depth: ssao || env.near_light.is_some() || dof || shafts || particles || water || weather || samples == 1,
             ssao,
             screen_reflections: env.screen_reflections > 0.0,
             shafts,
@@ -792,6 +795,8 @@ impl LeanKey {
     const GATHER: u16 = 4096;
     /// The world has weather (`velay_core::Weather`): wet, snow, the shade of clouds.
     const WEATHER: u16 = 8192;
+    /// The bucket is a decal (`Bucket::laid`).
+    const LAID: u16 = 16384;
     /// Everything, for the passes that share the whole shader (sky, water, shadow catchers).
     const ALL: LeanKey = LeanKey { samples: 0, skinned: false, cut: true, maps: true, frame: 12271, out: None };
 
@@ -812,7 +817,7 @@ impl LeanKey {
     }
 
     /// The parts of the shader this variant keeps, by the names of their marks.
-    fn parts(self) -> [(&'static str, bool); 16] {
+    fn parts(self) -> [(&'static str, bool); 17] {
         [
             ("cut", self.cut),
             ("maps", self.maps),
@@ -829,6 +834,7 @@ impl LeanKey {
             ("sky", self.frame & Self::SKY != 0),
             ("gather", self.frame & Self::GATHER != 0),
             ("weather", self.frame & Self::WEATHER != 0),
+            ("laid", self.frame & Self::LAID != 0),
             ("direct", self.frame & Self::DIRECT != 0),
         ]
     }
@@ -1038,6 +1044,7 @@ pub struct Renderer {
     weather: Option<crate::weather::WeatherPass>,
     /// Water with a depth (`WaterBody`), made with the first frame that has any.
     water: Option<crate::water::WaterPass>,
+    near: Option<crate::near::NearPass>,
     /// Whether still frames are kept at all ([`Renderer::set_still_frames`]).
     still_on: bool,
     /// Lights the last gathered frame had no room for ([`FrameStats::lights_skipped`]).
@@ -1525,6 +1532,7 @@ impl Renderer {
             mist: None,
             weather: None,
             water: None,
+            near: None,
             still_on: true,
             lights_skipped: 0,
             shadow_array,
@@ -1579,6 +1587,7 @@ impl Renderer {
     /// Skinned meshes (with a skeleton) are drawn skinned.
     pub fn register_mesh(&mut self, gpu: &Gpu, key: &str, mesh: &MeshData) {
         self.res.register(&gpu.device, &gpu.queue, key, mesh);
+        self.res.keep_registered(key, mesh);
     }
 
     /// The folder that relative asset paths (`assets/tree.glb`) resolve against.
@@ -1743,6 +1752,10 @@ impl Renderer {
                 .iter()
                 .filter_map(|(_, m)| m.material.surface.as_ref()?.relief.as_ref().map(|r| r.map.clone())),
         );
+        for (_, d) in world.view::<velay_core::Decal>().iter() {
+            named.extend(d.material.texture.clone());
+            named.extend(d.material.surface.as_ref().and_then(|s| Some(s.relief.as_ref()?.map.clone())));
+        }
         named.extend(world.view::<velay_core::Sprite>().iter().map(|(_, s)| Resources::sprite_slot(&s.texture)));
         self.res.free_unnamed(keep, |key| named.contains(key));
     }
@@ -1866,6 +1879,9 @@ impl Renderer {
         if let Some(water) = &mut self.water {
             water.forget_targets();
         }
+        if let Some(near) = &mut self.near {
+            near.forget_targets();
+        }
         // New targets hold nothing: the depth a kept frame's particles read is gone with them.
         self.still.forget();
     }
@@ -1953,6 +1969,10 @@ impl Renderer {
         let any_land = !bare.is_empty()
             || !world.view::<velay_core::Terrain>().is_empty()
             || !world.view::<velay_core::Road>().is_empty();
+
+        let decals = !world.view::<velay_core::Decal>().is_empty();
+        // What they can lie on.
+        let mut met: Vec<crate::decals::Met> = Vec::new();
 
         let most = gpu.device.limits().max_storage_buffer_binding_size as usize / std::mem::size_of::<InstanceData>();
         let mut crowded = false;
@@ -2154,6 +2174,23 @@ impl Renderer {
                     }
                     _ => 0.0,
                 };
+                let solid = r.material.silhouette.is_none()
+                    && r.material.shadow_catcher <= 0.0
+                    && r.material.opacity >= 1.0
+                    && r.material.alpha_cutoff <= 0.0
+                    && model.parts[..model.full_parts].iter().all(|p| p.material.alpha_cutoff <= 0.0);
+                let stiff = model.skin.is_none() && morph_header == 0 && !cloths.contains(e) && !sways.contains(e);
+                if decals && solid && stiff && scatter.is_none() {
+                    let scale = Mat3::from_mat4(world_m);
+                    let scale = scale.x_axis.length().max(scale.y_axis.length()).max(scale.z_axis.length());
+                    met.push(crate::decals::Met {
+                        entity: e,
+                        piece: piece as u32,
+                        model: (model_id, model.made),
+                        place: world_m,
+                        sphere: world_m.transform_point3((llo + lhi) * 0.5).extend((lhi - llo).length() * 0.5 * scale),
+                    });
+                }
                 // Usually it stands in one place.
                 let (one, whole) = ([Mat4::IDENTITY], world_m);
                 for place in places.as_ref().map_or(&one[..], |p| &p[..]) {
@@ -2165,11 +2202,10 @@ impl Renderer {
                         // off it is, as a step of the buffer at a distance d is d² / near · 2⁻²⁴.
                         let from = world_m.inverse().transform_point3(lod.eye);
                         let off = world_m.transform_point3(from.clamp(llo, lhi)).distance(lod.eye);
-                        let nearer = (off / lod.near.max(1e-4) * 3e-7).clamp(0.001, 0.02);
-                        let eye = Mat4::from_translation(lod.eye);
                         // (One scaled to nothing has no such place.)
+                        let nearer = road_nearer(off, lod.near);
                         if nearer.is_finite() {
-                            world_m = eye * Mat4::from_scale(Vec3::splat(1.0 - nearer)) * eye.inverse() * world_m;
+                            world_m = brought_nearer(lod.eye, nearer) * world_m;
                         }
                     }
                     // Out at the end of a scatter's reach its things shrink away, and past it there are none.
@@ -2369,6 +2405,7 @@ impl Renderer {
                                 maps: res.set_has_maps(set),
                                 surface: surface > 0,
                                 panel: false,
+                                laid: 0,
                                 items: Vec::new(),
                             });
                             let b = (s.buckets.len() - 1) as u32;
@@ -2427,13 +2464,6 @@ impl Renderer {
             }
         }
         s.lands.sweep(res);
-        if crowded && !std::mem::replace(&mut s.crowded, crowded) {
-            log::warn!(
-                "more than {most} things to draw, and those past that are left out: give each Scatter a `reach`, \
-                 or a smaller `count`"
-            );
-        }
-        s.crowded = crowded;
 
         // Geometry whose entity is gone (or no longer drawn) is dropped.
         if s.geometry.values().any(|seen| !seen.1) {
@@ -2467,6 +2497,10 @@ impl Renderer {
             if !p.blend.is_empty() {
                 continue;
             }
+            if s.instances.len() >= most {
+                crowded = true;
+                break;
+            }
             let (pw, ph) = p.pixels();
             let tex = res.render_target(&gpu.device, e.0, pw, ph);
             let quad = MeshSource::Primitive(velay_core::Primitive::Plane { size: [1.0, 1.0] });
@@ -2499,6 +2533,7 @@ impl Renderer {
                         maps: false,
                         surface: false,
                         panel: true,
+                        laid: 0,
                         items: Vec::new(),
                     });
                     let b = (s.buckets.len() - 1) as u32;
@@ -2526,16 +2561,117 @@ impl Renderer {
             s.buckets[b as usize].items.push(idx);
         }
 
+        // Decals: each a mesh cut from what it lies on, drawn over it.
+        let laid = if decals {
+            let place_of = |e| global_matrix(e, &transforms, &parents, &mut s.parent_cache);
+            s.decals.lay(res, (&gpu.device, &gpu.queue), world, met, place_of)
+        } else {
+            s.decals.clear(res);
+            Vec::new()
+        };
+        for (i, l) in laid.iter().enumerate() {
+            let mesh = MeshSource::Asset { asset: l.key.clone() };
+            if s.instances.len() >= most {
+                crowded = true;
+                break;
+            }
+            let Some(model_id) = res.model_for(&gpu.device, &gpu.queue, &mesh) else { continue };
+            let (e, m) = (l.entity, &l.decal.material);
+            let picture = m.texture.as_deref().map_or(WHITE, |t| res.texture_for(&gpu.device, &gpu.queue, t));
+            let finer = m.surface.as_deref();
+            let surface = finer.map_or(0, |f| s.finer.place(&mut s.joints, f));
+            let height = match finer.and_then(|f| f.relief.as_ref()) {
+                Some(relief) if !relief.map.is_empty() => res.texture_for(&gpu.device, &gpu.queue, &relief.map),
+                _ => WHITE,
+            };
+            let set = res.material_set(&gpu.device, [picture, FLAT_NORMAL, WHITE, WHITE, height]);
+            let model = res.model(model_id);
+            let (llo, lhi) = model.bounds;
+            let scale = Mat3::from_mat4(l.place);
+            let scale = scale.x_axis.length().max(scale.y_axis.length()).max(scale.z_axis.length());
+            let center = l.place.transform_point3((llo + lhi) * 0.5);
+            let radius = (lhi - llo).length() * 0.5 * scale;
+            // Lifted off what it lies on by more than the depth buffer's steps there, and than a
+            // coarser level of it may stand out.
+            let off = if lod.ortho { 0.0 } else { (center.distance(lod.eye) - radius).max(0.0) };
+            let steps = off * (off / lod.near.max(1e-4) * 3e-7).clamp(0.0005, 0.01);
+            let lift = steps.max(lod.unseen(center, radius) * 1.2).max(0.0005);
+            let up = l.place.y_axis.truncate().normalize_or(Vec3::Y);
+            let mut world_m = Mat4::from_translation(up * lift) * l.place;
+            if l.road && !lod.ortho {
+                // As the road, and a little more.
+                let from = world_m.inverse().transform_point3(lod.eye);
+                let off = world_m.transform_point3(from.clamp(llo, lhi)).distance(lod.eye);
+                world_m = brought_nearer(lod.eye, road_nearer(off, lod.near) + 0.0003) * world_m;
+            }
+            let (veins, laid_in) = match &m.veins {
+                Some(v) if v.amount > 0.0 => (
+                    [v.color[0], v.color[1], v.color[2], v.amount.min(1.0)],
+                    [v.scale.max(1e-3), (pattern_space(e, &pattern_spaces, &parents) * 2 + v.patches as u32) as f32],
+                ),
+                _ => ([0.0; 4], [0.0; 2]),
+            };
+            let mut color: [f32; 4] = std::array::from_fn(|c| m.base_color[c] * m.tint[c]);
+            color[3] *= m.opacity.clamp(0.0, 1.0);
+            s.painted |= m.painted && !m.unlit;
+            let mode = if m.unlit { 1.0 } else { (m.painted as u32 * 2) as f32 };
+            // How it fades to its edge (`fs_main`): negative for a round one.
+            let soft = l.decal.soft.clamp(0.0, 1.0);
+            let edge = if l.decal.shape == velay_core::DecalShape::Round { -1.0 - soft } else { soft };
+            let key = (model_id, 0u16, set, 1 | ((surface > 0) as u8) << 1 | 4);
+            let b = *s.bucket_of.entry(key).or_insert_with(|| {
+                s.buckets.push(Bucket {
+                    model: model_id,
+                    part: 0,
+                    set,
+                    skinned: false,
+                    cut: true,
+                    maps: false,
+                    surface: surface > 0,
+                    panel: false,
+                    laid: 0,
+                    items: Vec::new(),
+                });
+                (s.buckets.len() - 1) as u32
+            });
+            s.buckets[b as usize].laid = i as u32 + 1;
+            let idx = s.instances.len() as u32;
+            s.instances.push(InstanceData {
+                rows: [world_m.row(0).to_array(), world_m.row(1).to_array(), world_m.row(2).to_array()],
+                base_color: color,
+                emissive_metallic: [m.emissive[0], m.emissive[1], m.emissive[2], m.metallic],
+                params: [m.roughness, mode + (surface * 4) as f32, 0.0, m.alpha_cutoff],
+                figure: [edge, 0.0, 0.0, ids::entity_bits(e)],
+                veins,
+                veins_shape: [laid_in[0], 0.0, 0.0, laid_in[1]],
+                wind: [0.0; 4],
+            });
+            s.spheres.push(center.extend(radius + lift));
+            s.casts.push(false);
+            s.nths.push(0);
+            s.lamp_casts.push(LampCaster::No);
+            s.buckets[b as usize].items.push(idx);
+        }
+
+        if crowded && !std::mem::replace(&mut s.crowded, crowded) {
+            log::warn!(
+                "more than {most} things to draw, and those past that are left out: give each Scatter a `reach`, \
+                 or a smaller `count`"
+            );
+        }
+        s.crowded = crowded;
+
         // Draw order: everything that leaves no pixel out before anything that can (a tile-based
         // GPU works out what is hidden among solid surfaces before it shades any of them, and a
         // surface that may discard, drawn in between, makes it shade what it has so far); then
-        // static before skinned (few pipeline switches), then by model and material maps.
+        // static before skinned (few pipeline switches), then by model and material maps. Decals
+        // last, over all of it.
         s.order.clear();
         s.order.extend((0..s.buckets.len() as u32).filter(|&b| !s.buckets[b as usize].items.is_empty()));
         let buckets = &s.buckets;
         s.order.sort_unstable_by_key(|&b| {
             let k = &buckets[b as usize];
-            (k.cut, k.skinned, k.model, k.part, k.set)
+            (k.laid, k.cut, k.skinned, k.model, k.part, k.set)
         });
         // Buckets for models or textures that went away stay empty; drop them now and then.
         if s.buckets.len() > 64 && s.order.len() * 4 < s.buckets.len() {
@@ -2544,7 +2680,8 @@ impl Renderer {
             s.buckets = keep;
             s.bucket_of.clear();
             for (i, b) in s.buckets.iter().enumerate() {
-                s.bucket_of.insert((b.model, b.part, b.set, b.cut as u8 | (b.surface as u8) << 1), i as u32);
+                let kind = b.cut as u8 | (b.surface as u8) << 1 | ((b.laid > 0) as u8) << 2;
+                s.bucket_of.insert((b.model, b.part, b.set, kind), i as u32);
             }
             s.order = (0..s.buckets.len() as u32).collect();
         }
@@ -2677,6 +2814,11 @@ impl Renderer {
         {
             pass.rest();
         }
+        if env.near_light.is_none()
+            && let Some(near) = &mut self.near
+        {
+            near.forget_targets();
+        }
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
         let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {
@@ -2741,12 +2883,9 @@ impl Renderer {
             Some(m) if asked.keep.is_some() => m.nudge(),
             _ => Vec2::ZERO,
         };
-        let view_proj = if nudge == Vec2::ZERO {
-            plain_view_proj
-        } else {
-            let by = Vec3::new(2.0 * nudge.x / width as f32, -2.0 * nudge.y / height as f32, 0.0);
-            Mat4::from_translation(by) * plain_view_proj
-        };
+        let by = Vec3::new(2.0 * nudge.x / width as f32, -2.0 * nudge.y / height as f32, 0.0);
+        let nudged = |m: Mat4| if nudge == Vec2::ZERO { m } else { Mat4::from_translation(by) * m };
+        let view_proj = nudged(plain_view_proj);
         let fwd = view.rotation * Vec3::NEG_Z;
         let mut frame = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
@@ -2893,6 +3032,7 @@ impl Renderer {
                         frame.sun_dir = dir.extend(1.0).into();
                         frame.sun_color = (color * strength).extend(if shadows { 1.0 } else { 0.0 }).into();
                         frame.sky_params[1] = l.disc.max(0.0);
+                        frame.mist[2] = (l.width_deg.clamp(0.0, 30.0) * 0.5).to_radians().tan();
                         let cookie = self.masks.ask(root, &l.cookie, false);
                         if cookie > 0.0 {
                             let size = l.cookie_size.max(0.01);
@@ -3300,6 +3440,10 @@ impl Renderer {
         // (Splats lie over the surfaces without being any: a ray would find what is behind them.)
         let glancing = env.screen_reflections > 0.0 && self.debug == DebugView::Lit && self.splats.is_empty();
         let wet = !waters.is_empty();
+        let near_light = env.near_light.filter(|n| {
+            let does = n.occlusion > 0.0 || n.bounce > 0.0 || n.contact > 0.0;
+            does && self.debug == DebugView::Lit && !passthrough && self.splats.is_empty()
+        });
         let direct = passthrough
             && !backdrop
             && self.debug == DebugView::Lit
@@ -3361,6 +3505,24 @@ impl Renderer {
             if !self.splats.is_empty() {
                 self.splats.prepare_over_water(device);
             }
+        }
+        // The parts of the scene's shader that say what light falls where.
+        let near_parts = features
+            & (LeanKey::LIGHTS
+                | LeanKey::LAMP_SHADOWS
+                | LeanKey::AREA
+                | LeanKey::MASKS
+                | LeanKey::PROBES
+                | LeanKey::SKY
+                | LeanKey::WEATHER);
+        if near_light.is_some() {
+            let samples = self.samples;
+            let pass = match self.near.take().filter(|p| p.samples() == samples) {
+                Some(p) => p,
+                None => crate::near::NearPass::new(device, HDR_FORMAT, samples),
+            };
+            let pass = self.near.insert(pass);
+            pass.prepare(device, near_parts, &self.frame_layout, |own| water_shader(&self.kit, near_parts, own));
         }
         // What the gathering pass has no use for: lights, and how the finished colour is written.
         let gathering = features
@@ -3496,7 +3658,7 @@ impl Renderer {
         // ----- the still scene: is this frame's the one kept? -----
         // Kept only for a lit, flat frame that draws through the HDR image, with every mesh
         // loaded, no splats (sorted per frame) and no world-space panel drawn again this frame.
-        let ssao_on = env.ssao > 0.0 && self.debug == DebugView::Lit && !view.is_ortho();
+        let ssao_on = env.ssao > 0.0 && near_light.is_none() && self.debug == DebugView::Lit && !view.is_ortho();
         // With the sun's shadow traced, the shadow maps lack what the rays see to.
         let shafts_on = env.light_shafts > 0.0
             && self.debug == DebugView::Lit
@@ -3539,7 +3701,7 @@ impl Renderer {
             if let Some(w) = &weather {
                 w.put(k);
             }
-            for v in [dof_on, ssao_on, shafts_on, tracing, mist.is_some()] {
+            for v in [dof_on, ssao_on, shafts_on, tracing, mist.is_some(), near_light.is_some()] {
                 put(k, &(v as u8));
             }
             put(k, &self.probes.epoch);
@@ -3587,6 +3749,7 @@ impl Renderer {
                 {
                     put(k, &v);
                 }
+                put(k, &b.laid);
             }
             for list in [&s.mirror_parts, &s.catcher_parts, &s.silhouette_parts] {
                 put(k, &(list.len() as u32));
@@ -3633,6 +3796,7 @@ impl Renderer {
             && self.samples == 1
             && !tracing
             && !ssao_on
+            && near_light.is_none()
             && !glancing
             && !wet
             && weather.is_none()
@@ -3783,7 +3947,7 @@ impl Renderer {
                 let mut skinned_bound: Option<bool> = None;
                 for d in &s.pass_draws[0] {
                     let b = &s.buckets[d.bucket as usize];
-                    if b.panel {
+                    if b.panel || b.laid > 0 {
                         continue;
                     }
                     if skinned_bound != Some(b.skinned) {
@@ -3996,6 +4160,7 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: if ssao_on
+                            || near_light.is_some()
                             || wet
                             || weather.is_some()
                             || shafts_on
@@ -4228,6 +4393,16 @@ impl Renderer {
                 },
                 &self.timer,
             );
+        }
+
+        // ----- light between near surfaces -----
+        if let Some(n) = near_light.filter(|_| !reuse)
+            && let Some(near) = &mut self.near
+        {
+            let uniform = crate::near::NearUniform::new(&n, view, nudged(view.proj_matrix(aspect)), height);
+            let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
+            let frame_bg = self.frame_bg.as_ref().unwrap();
+            near.run(device, &gpu.queue, &mut enc, near_parts, frame_bg, hdr, &targets.depth, &uniform, &self.timer);
         }
 
         // ----- the weather in the sky -----
@@ -4465,6 +4640,9 @@ impl Renderer {
                     let (mut bound, mut maps) = (usize::MAX, u32::MAX);
                     for d in &s.pass_draws[0] {
                         let b = &s.buckets[d.bucket as usize];
+                        if b.laid > 0 {
+                            continue;
+                        }
                         let which = b.skinned as usize + if b.cut { 2 } else { 0 };
                         if bound != which {
                             pass.set_pipeline(&pipes[which]);
@@ -5386,7 +5564,14 @@ fn lean_pipeline(
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &wgpu::vertex_attr_array![3 => Uint16x4, 4 => Float32x4],
     };
-    let picture = [Some(key.out.unwrap_or(HDR_FORMAT).into())];
+    // A decal is blended over what it lies on, whose depth stays: a step nearer, or the two would
+    // flicker through each other.
+    let laid = key.frame & LeanKey::LAID != 0;
+    let mut picture = wgpu::ColorTargetState::from(key.out.unwrap_or(HDR_FORMAT));
+    if laid {
+        picture.blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+    }
+    let picture = [Some(picture)];
     let gathered = crate::glance::GATHERED.map(|f| Some(f.into()));
     let (entry, buffers) = if key.skinned {
         ("vs_skinned", vec![Some(vertex_layout), Some(skin_layout)])
@@ -5405,10 +5590,14 @@ fn lean_pipeline(
         primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(!laid),
             depth_compare: Some(wgpu::CompareFunction::Less),
             stencil: Default::default(),
-            bias: Default::default(),
+            bias: if laid {
+                wgpu::DepthBiasState { constant: -2, slope_scale: -1.0, clamp: 0.0 }
+            } else {
+                Default::default()
+            },
         }),
         multisample: wgpu::MultisampleState { count: key.samples, mask: !0, alpha_to_coverage_enabled: false },
         fragment: Some(wgpu::FragmentState {
@@ -5491,7 +5680,7 @@ fn scene_variant(source: &str, key: LeanKey) -> String {
     text
 }
 
-/// The scene's shader with the parts in `frame`, and `own` (water.wgsl) after it.
+/// The scene's shader with the parts in `frame`, and `own` (water.wgsl, near.wgsl) after it.
 fn water_shader(kit: &PipelineKit, frame: u16, own: &str) -> String {
     let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
     format!("{}{}\n{}", kit.head, scene_variant(&format!("{}\n{own}", kit.scene_source), key), kit.rt_source)
@@ -5604,6 +5793,16 @@ fn release_geometry(res: &mut Resources, users: &mut FxHashMap<u64, u32>, print:
     }
 }
 
+/// How much nearer, as a share of its distance `off`, a road is drawn than it lies.
+fn road_nearer(off: f32, near: f32) -> f32 {
+    (off / near.max(1e-4) * 3e-7).clamp(0.001, 0.02)
+}
+
+/// Draws things in toward the eye by `share` of their distance, which leaves them looking the same.
+fn brought_nearer(eye: Vec3, share: f32) -> Mat4 {
+    Mat4::from_translation(eye) * Mat4::from_scale(Vec3::splat(1.0 - share)) * Mat4::from_translation(-eye)
+}
+
 fn empty_bucket() -> Bucket {
     Bucket {
         model: 0,
@@ -5614,6 +5813,7 @@ fn empty_bucket() -> Bucket {
         maps: false,
         panel: false,
         surface: false,
+        laid: 0,
         items: Vec::new(),
     }
 }
@@ -5821,6 +6021,13 @@ mod variant_tests {
                 format!("{}{}", include_str!("shaders/rt_core.wgsl"), include_str!("shaders/rt.wgsl")),
             ),
         ];
+        let valid = |text: &str, key: LeanKey| {
+            let module =
+                naga::front::wgsl::parse_str(text).unwrap_or_else(|e| panic!("{key:?}: {}", e.emit_to_string(text)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{key:?}: {e:?}"));
+        };
         let mut seen = 0;
         for (enable, tail) in &tails {
             // Every choice of the older parts, each with none of the newer ones and with some, which
@@ -5873,6 +6080,39 @@ mod variant_tests {
                     .validate(&module)
                     .unwrap_or_else(|e| panic!("{key:?}: {e:?}"));
             }
+        }
+        // Decals.
+        for (enable, tail) in &tails {
+            for bits in 0..128u16 {
+                let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
+                let frame = LeanKey::LAID
+                    | on(1, LeanKey::SURFACE)
+                    | on(2, LeanKey::DEBUG)
+                    | on(4, LeanKey::DIRECT)
+                    | on(8, LeanKey::PAINTED | LeanKey::FIGURES)
+                    | on(16, LeanKey::LIGHTS | LeanKey::PROBES)
+                    | on(32, LeanKey::SKY | LeanKey::WEATHER);
+                // (The pass that gathers knows no debug view, nor how a finished colour is written.)
+                let gathers = frame & !(LeanKey::DEBUG | LeanKey::DIRECT | LeanKey::LIGHTS) | LeanKey::GATHER;
+                let frame = if bits & 64 != 0 { gathers } else { frame };
+                let key = LeanKey { samples: 0, skinned: false, cut: true, maps: false, frame, out: None };
+                valid(&format!("{enable}{common}\n{}\n{tail}", scene_variant(scene, key)), key);
+            }
+        }
+        // The light between near surfaces, with every choice of what lights them.
+        let near = format!("{}\n{}", include_str!("shaders/near_common.wgsl"), include_str!("shaders/near.wgsl"));
+        for bits in 0..128u16 {
+            let on = |bit: u16, flag: u16| if bits & bit != 0 { flag } else { 0 };
+            let frame = on(1, LeanKey::LIGHTS)
+                | on(2, LeanKey::LAMP_SHADOWS)
+                | on(4, LeanKey::AREA)
+                | on(8, LeanKey::MASKS)
+                | on(16, LeanKey::PROBES)
+                | on(32, LeanKey::SKY)
+                | on(64, LeanKey::WEATHER);
+            let key = LeanKey { samples: 1, skinned: false, cut: false, maps: false, frame, out: None };
+            let tail = &tails[0].1;
+            valid(&format!("{common}\n{}\n{tail}", scene_variant(&format!("{scene}\n{near}"), key)), key);
         }
         // And the water's, which comes after the scene's.
         for (enable, tail) in &tails {

@@ -245,6 +245,7 @@ fn reflection_bake_writes_what_each_probe_sees() {
             {"op": "spawn", "name": "wall", "components": cube},
             {"op": "spawn", "name": "crate", "components": crate_},
             {"op": "spawn", "name": "curtain", "components": {"Transform": {}, "Cloth": {}}},
+            {"op": "spawn", "name": "mud", "components": {"Transform": {}, "Parent": {"entity": "crate"}, "Decal": {}}},
             {"op": "spawn", "name": "hall", "components": probe(0.0)},
             {"op": "spawn", "name": "attic", "components": probe(9.0)}
         ]}),
@@ -254,7 +255,7 @@ fn reflection_bake_writes_what_each_probe_sees() {
         Err(err) if format!("{err:#}").contains("no GPU") => return,
         r => r.unwrap(),
     };
-    assert_eq!(r["left_out"], json!(["crate", "curtain"]));
+    assert_eq!(r["left_out"], json!(["crate", "curtain", "mud"]));
     assert_eq!(r["baked"].as_array().unwrap().len(), 2, "{r}");
     let asset = |n: &str| {
         let w = &e.trunk().world;

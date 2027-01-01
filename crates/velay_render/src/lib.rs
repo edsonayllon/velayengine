@@ -4,6 +4,7 @@
 //! ([`Renderer::capture`]), so what an agent sees is exactly what ships.
 
 mod assets;
+mod decals;
 mod dof;
 mod film;
 mod glance;
@@ -16,6 +17,7 @@ mod masks;
 mod mirrors;
 mod mist;
 mod motion;
+mod near;
 mod particles;
 mod post;
 mod probes;

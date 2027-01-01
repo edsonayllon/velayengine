@@ -232,6 +232,7 @@ impl Renderer {
                 motion_blur: 0.0,
                 render_scale: 1.0,
                 ssao: 0.0,
+                near_light: None,
                 screen_reflections: 0.0,
                 light_shafts: 0.0,
                 passthrough: false,

@@ -106,6 +106,8 @@ pub(crate) struct SkinInfo {
 }
 
 pub(crate) struct GpuModel {
+    /// Told apart from whatever else had, or will have, the same id.
+    pub made: u64,
     pub vertices: wgpu::Buffer,
     pub skin_vertices: Option<wgpu::Buffer>,
     pub indices: wgpu::Buffer,
@@ -220,6 +222,8 @@ pub(crate) struct Resources {
     mip_sampler: wgpu::Sampler,
     prims: FxHashMap<PrimKey, u32>,
     assets: FxHashMap<String, Slot>,
+    /// The triangles of the meshes games registered (`keep_registered`).
+    registered: FxHashMap<String, std::sync::Arc<MeshData>>,
     texture_files: FxHashMap<String, Slot>,
     /// When each file texture nothing names was first found so (`free_unnamed`).
     unnamed_since: FxHashMap<String, Instant>,
@@ -372,6 +376,7 @@ impl Resources {
             mip_sampler,
             prims: FxHashMap::default(),
             assets: FxHashMap::default(),
+            registered: FxHashMap::default(),
             texture_files: FxHashMap::default(),
             unnamed_since: FxHashMap::default(),
             error_order: Vec::new(),
@@ -570,8 +575,19 @@ impl Resources {
         self.assets.insert(key.to_string(), Slot { path: None, stamp: None, checked: None, id: Some(id), error: None });
     }
 
+    /// The triangles of the mesh a game registered under `key`.
+    pub fn registered(&self, key: &str) -> Option<&std::sync::Arc<MeshData>> {
+        self.registered.get(key)
+    }
+
+    /// Keeps the triangles of a mesh a game registers, for what is worked out from them (decals).
+    pub fn keep_registered(&mut self, key: &str, mesh: &MeshData) {
+        self.registered.insert(key.to_string(), std::sync::Arc::new(mesh.clone()));
+    }
+
     /// Drops a mesh registered under `key` (see [`Resources::register`]) and frees what it held.
     pub fn unregister(&mut self, key: &str) {
+        self.registered.remove(key);
         let Some(id) = self.assets.remove(key).and_then(|s| s.id) else { return };
         self.model_epoch += 1;
         if let Some(old) = self.models[id as usize].take() {
@@ -914,6 +930,7 @@ impl Resources {
         });
         let (morph, block) = morph_block(data, &parts);
         let model = GpuModel {
+            made: self.model_epoch + 1,
             vertices,
             skin_vertices,
             indices: index_buf,
