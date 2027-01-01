@@ -28,7 +28,7 @@ agents (Claude via MCP, many at once) ──ops──▶ dev server ──▶ tr
 - **Assets made in the engine.** `forge.model` (SDF sculpting, lathe, loft, sweep),
   `forge.texture` (painterly materials), `forge.humanoid` (rigged, clothed characters with
   walk/run/gesture clips), and `forge.generate` (Meshy, Tripo, World Labs splat worlds,
-  ElevenLabs audio) — no Blender.
+  ElevenLabs audio, and pictures from an open model on your own GPU) — no Blender.
 - **Tests are playthroughs.** `playtest.run` replays scripted input from a fresh session and
   checks assertions; the same seed always gives the same world hash.
 

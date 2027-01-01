@@ -2,7 +2,7 @@
 """The Velay TRELLIS worker: image -> textured 3D model, over the small contract the engine's
 `trellis` provider speaks (crates/velay_forge/src/provider.rs).
 
-    POST /v1/image_to_3d   {image_base64, ext, resolution?, seed?, decimation_target?, texture_size?}
+    POST /v1/image_to_3d   {image_base64, ext, resolution?, seed?, decimation_target?, texture_size?, fov?}
                            -> {job_id}
     GET  /v1/jobs/<id>     -> {status: pending|done|failed, progress, error?}
     GET  /v1/jobs/<id>/model.glb
@@ -12,17 +12,20 @@ Two backends make the model:
 `--backend space` (the default) runs TRELLIS.2 on Microsoft's demo
 (huggingface.co/spaces/microsoft/TRELLIS.2), with the Hugging Face token the engine sends as its
 bearer key. It is for building and testing only: it is rate limited, and the demo's pipeline
-uses NVIDIA's nvdiffrast and nvdiffrec, whose licence is non-commercial.
+uses NVIDIA's nvdiffrast and nvdiffrec, and BRIA's RMBG-2.0 to cut out the background, whose
+licences are non-commercial.
 
 `--backend comfy` runs it on a GPU of our own, through a ComfyUI server (0.34 or later) on the
 same machine. TRELLIS.2's code and weights are MIT, and ComfyUI's built-in TRELLIS.2 nodes
-replace the NVIDIA libraries, so nothing in this path is non-commercial. `--workflow` is the
+replace the NVIDIA libraries. With the graph beside this file nothing in this path is
+non-commercial (`modal_app.py` lists each model's licence). `--workflow` is the
 image-to-3D graph saved from ComfyUI in API format (Workflow > Export (API)); the worker puts
 the uploaded image in its `LoadImage` node, sets any `seed`, `decimation_target` (ComfyUI's
-`target_face_count`) and `texture_size` inputs the request names, and returns the first .glb
-the graph saves. The request's `resolution` is left to the graph: there the name belongs to several unrelated inputs
-(voxel grid, remesh, bakes), each with its own range. On a
-rented GPU, bind it to the network and give it a key the engine must send:
+`target_face_count`), `texture_size` and `fov` inputs the request names, and returns the first
+.glb the graph saves. `fov` is how many degrees wide the lens sees across the object itself, once
+the picture is cropped to it (the space backend ignores it). The request's `resolution` is left to
+the graph: there the name belongs to several unrelated inputs (voxel grid, remesh, bakes), each with
+its own range. On a rented GPU, bind it to the network and give it a key the engine must send:
 
     VELAY_WORKER_KEY=... python3 workers/trellis/worker.py --backend comfy \\
         --workflow trellis2_api.json --bind 0.0.0.0
@@ -75,6 +78,7 @@ GRAPH_PARAMS = {
     "seed": ("seed",),
     "decimation_target": ("decimation_target", "target_face_count"),
     "texture_size": ("texture_size",),
+    "fov": ("camera_angle_x",),
 }
 
 

@@ -97,6 +97,7 @@ class Worker(unittest.TestCase):
             ({"prompt": "x", "aspect_ratio": "9:0"}, "aspect_ratio"),
             ({"prompt": "x", "aspect_ratio": "nan:1"}, "aspect_ratio"),
             ({"prompt": "x", "width": 9000}, "width"),
+            ({"prompt": "x", "width": 2048, "height": 2048, "reference_images": [{"data": "QQ=="}]}, "2 megapixels"),
             ({"prompt": "x", "seed": "7"}, "seed"),
             ({"prompt": "x", "reference_images": [{"data": "?"}]}, "reference_images"),
             ({"prompt": "x", "reference_images": [{}] * 5}, "at most 4"),
@@ -131,6 +132,16 @@ class Worker(unittest.TestCase):
         self.assertEqual(call(f"{self.url}/v1/jobs/{job}")[0], 401)
         self.assertEqual(call(f"{self.url}/v1/jobs/{job}/image.png")[0], 401)
         self.assertEqual(call(f"{self.url}/health")[0], 200)
+
+    def test_a_refused_upload_still_gets_its_answer(self):
+        worker.STATE["key"] = "secret"
+        for key, code in ((None, 401), ("secret", 413)):
+            size = 20 << 20 if code == 401 else worker.MAX_BODY + 1
+            headers = {"Authorization": f"Bearer {key}"}
+            request = urllib.request.Request(f"{self.url}/v1/text_to_image", data=b"x" * size, headers=headers)
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(request, timeout=10)
+            self.assertEqual(refused.exception.code, code)
 
     def test_old_pictures_are_forgotten(self):
         self.load()

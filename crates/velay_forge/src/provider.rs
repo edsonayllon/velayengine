@@ -1011,6 +1011,11 @@ impl Provider for ImageWorker {
         if !req.images.is_empty() || req.image_url.is_some() {
             bail!("text_to_image takes pictures as reference_images (project paths), not image_path or image_url");
         }
+        if let Some(model) = req.options.get("model") {
+            bail!(
+                "the image worker has one model, so it can't use {model}; name a provider that has it, such as \"google\""
+            );
+        }
         let body = with_options(json!({"prompt": req.prompt, "aspect_ratio": "3:4", "seed": 0}), &req.options);
         let res = http
             .request("POST", &format!("{}/v1/text_to_image", self.base), &bearer(key), Some(&body))
@@ -1032,13 +1037,13 @@ impl Provider for ImageWorker {
         Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
             "done" => {
                 // Downloaded here because the worker guards the file with its key.
-                let url = format!("{at}/image.png");
-                let png = http.request("GET", &url, &bearer(key), None)?;
+                let png = http.request("GET", &format!("{at}/image.png"), &bearer(key), None)?;
                 check(&png, "the image worker")?;
+                // No url: it would be saved with the asset, and the worker's address is private.
                 JobState::Done(vec![OutFile {
                     ext: "png".into(),
                     suffix: String::new(),
-                    url: Some(url),
+                    url: None,
                     bytes: Some(png.body),
                 }])
             }
@@ -1295,6 +1300,7 @@ pub mod mock {
         assert_eq!(w.poll(&http, "k", kind, "j1").unwrap(), JobState::Pending { progress: 0.5 });
         let JobState::Done(files) = w.poll(&http, "k", kind, "j1").unwrap() else { panic!("not done") };
         assert_eq!((files[0].ext.as_str(), files[0].bytes.as_deref()), ("png", Some(&b"png"[..])));
+        assert_eq!(files[0].url, None, "the worker's address stays out of the project");
         assert_eq!(w.poll(&http, "k", kind, "j1").unwrap(), JobState::Failed("out of memory".into()));
         let JobState::Failed(gone) = w.poll(&http, "k", kind, "j1").unwrap() else { panic!("not failed") };
         assert!(gone.contains("ask again"), "a worker that stopped has forgotten the job: {gone}");
@@ -1303,6 +1309,8 @@ pub mod mock {
         let calls = http.calls();
         let picture = GenRequest { images: vec![ImageInput::default()], ..req.clone() };
         assert!(w.submit(&http, "k", kind, &picture).unwrap_err().to_string().contains("reference_images"));
+        let gemini = GenRequest { options: json!({"model": "gemini-3.1-flash-image"}), ..req.clone() };
+        assert!(w.submit(&http, "k", kind, &gemini).unwrap_err().to_string().contains("google"));
         let nowhere = ImageWorker { base: String::new() };
         assert!(!nowhere.ready() && w.ready());
         assert!(nowhere.submit(&http, "k", kind, &req).unwrap_err().to_string().contains("VELAY_IMAGE_URL"));
