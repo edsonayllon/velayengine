@@ -122,6 +122,7 @@ struct Sized {
     cells: [u32; 2],
     add: wgpu::BindGroup,
     fill: wgpu::BindGroup,
+    before: wgpu::BindGroup,
     lay: wgpu::BindGroup,
 }
 
@@ -129,8 +130,8 @@ pub(crate) struct FogPass {
     samples: u32,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    /// Of filling, adding up and laying.
-    layouts: [wgpu::BindGroupLayout; 3],
+    /// Of filling, adding up and laying, and [`layout_before`].
+    layouts: [wgpu::BindGroupLayout; 4],
     /// Filling, for each choice of the scene shader's parts met.
     fill: Vec<(u32, wgpu::ComputePipeline)>,
     add: wgpu::ComputePipeline,
@@ -156,6 +157,35 @@ fn compute(
         entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
+    })
+}
+
+/// What a shader reads to know how much of the fog is before a point (clear things, which are drawn after
+/// the fog has been laid): scene.wgsl's `fog_before`.
+pub(crate) fn layout_before(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry =
+        |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("fog before"),
+        entries: &[
+            entry(
+                0,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ),
+            entry(
+                2,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+            ),
+            entry(4, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+        ],
     })
 }
 
@@ -192,6 +222,7 @@ impl FogPass {
                 entry(3, S::FRAGMENT, texture(T::Depth, D::D2, samples > 1)),
                 entry(4, S::FRAGMENT, sampler),
             ]),
+            layout_before(device),
         ];
         let text = format!("{}\n{}", include_str!("shaders/fog_common.wgsl"), include_str!("shaders/fog_lay.wgsl"))
             .replace("@group(1)", "@group(0)");
@@ -256,6 +287,11 @@ impl FogPass {
             fill: Vec::new(),
             sized: None,
         }
+    }
+
+    /// The fog last laid, for bind group 3 of a shader that asks what is before a point ([`layout_before`]).
+    pub fn before(&self) -> Option<&wgpu::BindGroup> {
+        self.sized.as_ref().map(|s| &s.before)
     }
 
     /// Samples a pixel of the depth it reads.
@@ -372,6 +408,7 @@ impl FogPass {
             cells,
             fill: group(0, &[uniform.clone(), view(1, &air)]),
             add: group(1, &[uniform.clone(), view(1, &sum), view(2, &air)]),
+            before: group(3, &[uniform.clone(), view(2, &sum), sampler.clone()]),
             lay: group(2, &[uniform, view(2, &sum), view(3, depth), sampler]),
         }
     }

@@ -75,7 +75,8 @@ fn fs_id(i: IdVsOut /*PRIM_ARG*/) -> IdOut {
     // Same test as fs_main: a cut-out texel (a leaf card's empty corner) picks what is behind it.
     let tex = textureSample(base_tex, base_sampler, i.uv);
     let inst = instances[i.inst];
-    if (inst.base_color.a * tex.a < inst.params.w) {
+    // (And of two meshes that melt into each other with distance, the one there is more of.)
+    if (inst.base_color.a * tex.a < inst.params.w || half_gone(inst.veins_shape.y)) {
         discard;
     }
     var o: IdOut;

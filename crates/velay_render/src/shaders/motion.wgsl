@@ -131,8 +131,7 @@ fn fs_motion_cut(i: Moved) -> @location(0) vec4f {
         laid.how = 2u;
     }
     let a = inst.base_color.a * laid_read(base_tex, laid).a;
-    let dither = fract(52.9829189 * fract(dot(floor(i.clip.xy), vec2f(0.06711056, 0.00583715))));
-    if (a < inst.params.w || dither < inst.veins_shape.y) {
+    if (a < inst.params.w || left_out(inst.veins_shape.y, i.clip.xy)) {
         discard;
     }
     return shift(i.now, i.was);

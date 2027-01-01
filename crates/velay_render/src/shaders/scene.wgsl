@@ -1252,6 +1252,87 @@ struct Gathered {
 }
 // </if gather>
 
+// A colour at a point as it arrives at the eye through the haze and the plain fog between.
+fn hazed(color: vec3f, p: vec3f) -> vec3f {
+    var seen = color;
+    // <if sky>
+    if (frame.sky_image.w > 0.0) {
+        seen = through_air(seen, p);
+    }
+    // </if sky>
+    let fog = frame.ground.w;
+    if (fog > 0.0) {
+        seen = mix(frame.fog_color.rgb, seen, exp(-fog * fog_to(p)));
+    }
+    return seen;
+}
+
+// <if glass_fog>
+// The fog that light shines in, added up from the eye outward (fog.rs, whose settings begin like this).
+struct AirSeen {
+    inv: mat4x4f,
+    eye: vec4f,
+    fwd: vec4f, // w how far it reaches
+}
+@group(3) @binding(0) var<uniform> air_seen: AirSeen;
+@group(3) @binding(2) var air_sum: texture_3d<f32>;
+@group(3) @binding(4) var air_sampler: sampler;
+
+// What it sends from before `p`, seen at `pixel`, and in w how much comes through it. (As `fs_lay` in
+// fog_lay.wgsl looks it up.)
+fn fog_before(p: vec3f, pixel: vec2f) -> vec4f {
+    let deep = f32(textureDimensions(air_sum).z);
+    let ahead = max(dot(p - air_seen.eye.xyz, air_seen.fwd.xyz), 0.0) / air_seen.fwd.w;
+    let at = clamp(log(1.0 + ahead * (exp(3.0) - 1.0)) / 3.0, 0.0, 1.0) * deep;
+    let w = (max(at, 1.0) - 0.5) / deep;
+    let sum = textureSampleLevel(air_sum, air_sampler, vec3f(pixel / frame.viewport.xy, w), 0.0);
+    return mix(vec4f(0.0, 0.0, 0.0, 1.0), sum, min(at, 1.0));
+}
+// </if glass_fog>
+
+// <if glass>
+// The scene without what is clear, each level half the last (glass.rs).
+@group(2) @binding(0) var behind_tex: texture_2d<f32>;
+@group(2) @binding(1) var behind_sampler: sampler;
+
+// (Brightness past what a half float holds is infinity, which would turn into black squares.)
+fn behind_at(uv: vec2f, level: f32) -> vec3f {
+    return clamp(textureSampleLevel(behind_tex, behind_sampler, uv, level).rgb, vec3f(0.0), vec3f(6e4));
+}
+
+// What of it a ray through clear stuff comes out in front of. `glass` holds y how it bends, z how far
+// through it goes and w how far it spreads colours.
+fn behind_glass(p: vec3f, n: vec3f, v: vec3f, rough: f32, glass: vec4f) -> vec3f {
+    let size = vec2f(textureDimensions(behind_tex));
+    // Frosted, it is seen as wide as the roughness throws it; what hardly bends light hardly blurs.
+    // (0.03 is as smooth as anything gets.)
+    let level = log2(size.y) * (rough - 0.03) * clamp(glass.y * 2.0 - 2.0, 0.0, 1.0);
+    var seen = vec3f(0.0);
+    let apart = select(1, 3, glass.w > 0.0);
+    for (var k = 0; k < apart; k++) {
+        let bend = max(glass.y + f32(k - apart / 2) * glass.w * 0.12, 1.0);
+        let c = frame.view_proj * vec4f(p + refract(-v, n, 1.0 / bend) * glass.z, 1.0);
+        let uv = vec2f(c.x, -c.y) / max(c.w, 1e-4) * 0.5 + 0.5;
+        var got = vec3f(0.0);
+        if (level < 0.05) {
+            got = behind_at(uv, 0.0);
+        } else {
+            // Four looks half a texel apart, or the coarse levels' squares would show.
+            let half_texel = 0.5 * exp2(level) / size;
+            for (var j = 0; j < 4; j++) {
+                let off = vec2f(f32(j & 1), f32(j >> 1u)) * 2.0 - 1.0;
+                got += behind_at(uv + off * half_texel, level) * 0.25;
+            }
+        }
+        if (apart == 1) {
+            return got;
+        }
+        seen[k] = got[k];
+    }
+    return seen;
+}
+// </if glass>
+
 @fragment
 // <unless gather>
 fn fs_main(i: VsOut) -> @location(0) vec4f {
@@ -1430,14 +1511,7 @@ fn fs_main(i: VsOut) -> Gathered {
     //
     // Below full opacity the surface is an even stipple: each pixel is kept or left out by a
     // fixed screen pattern, and multisampling blends the result.
-    let left_out = inst.veins_shape.y;
-    if (left_out > 0.0) {
-        let dither = fract(52.9829189 * fract(dot(floor(i.clip.xy), vec2f(0.06711056, 0.00583715))));
-        if (dither < left_out) {
-            discard;
-        }
-    }
-    if (albedo.a < inst.params.w || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
+    if (left_out(inst.veins_shape.y, i.clip.xy) || albedo.a < inst.params.w || dot(frame.clip_plane.xyz, i.world_pos) + frame.clip_plane.w < 0.0) {
         discard;
     }
     // </if cut>
@@ -1584,6 +1658,15 @@ fn fs_main(i: VsOut) -> Gathered {
         let back = sent_back(rough, max(dot(n, v), 1e-4));
         made.keep = 1.0 + mix(vec3f(0.04), base, metallic) * (1.0 / max(back.x + back.y, 0.1) - 1.0);
     }
+    // <if glass>
+    // As much of it as is clear throws no light back by itself. (What lies on it does.)
+    let glass = s2[2];
+    var clear = glass.x * (1.0 - under_cover) * (1.0 - metallic);
+    let tint = base;
+    base *= 1.0 - clear;
+    let mirrors = (glass.y - 1.0) / (glass.y + 1.0);
+    made.dielectric = mix(0.04, mirrors * mirrors, clear);
+    // </if glass>
     // </if surface>
     // <if weather>
     // What the weather has done to it: wet, in puddles, under snow. (Not to what glows or isn't lit,
@@ -1639,6 +1722,9 @@ fn fs_main(i: VsOut) -> Gathered {
         made.translucent *= 1.0 - under_snow;
         made.stretch *= 1.0 - under_snow;
         // </if surface>
+        // <if glass>
+        clear *= 1.0 - under_snow;
+        // </if glass>
     }
     // </if weather>
     // <if debug>
@@ -1666,7 +1752,13 @@ fn fs_main(i: VsOut) -> Gathered {
     let sss = inst.figure.x;
     // </unless laid>
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
+    // <unless glass>
     let traced = rt_light(i.world_pos, n, i.clip.xy);
+    // </unless glass>
+    // <if glass>
+    // (The traced picture is of what is behind it.)
+    let traced = vec2f(rt_sun_at(i.world_pos + n * 0.01, i.clip.xy), 1.0);
+    // </if glass>
     var color = vec3f(0.0);
     var sunlight = frame.sun_color.rgb;
     // <if masks>
@@ -1750,7 +1842,7 @@ fn fs_main(i: VsOut) -> Gathered {
     let f0 = mix(vec3f(0.04), base, metallic);
     // </unless surface>
     // <if surface>
-    let f0 = finer_f0(mix(vec3f(0.04), base, metallic), nv);
+    let f0 = finer_f0(mix(vec3f(made.dielectric), base, metallic), nv);
     // </if surface>
     let gz = 1.0 - nv;
     let gz2 = gz * gz;
@@ -1898,16 +1990,26 @@ fn fs_main(i: VsOut) -> Gathered {
     // </if surface>
     color += emissive;
 
-    // <if sky>
-    if (frame.sky_image.w > 0.0) {
-        color = through_air(color, i.world_pos);
-    }
-    // </if sky>
-    let fog = frame.ground.w;
-    if (fog > 0.0) {
-        color = mix(frame.fog_color.rgb, color, exp(-fog * fog_to(i.world_pos)));
-    }
+    color = hazed(color, i.world_pos);
+    // <if glass>
+    let lacquer = (0.04 + 0.96 * pow(1.0 - clamp(dot(made.coat_n, v), 1e-4, 1.0), 5.0)) * made.coat;
+    let through = tint * clear * (1.0 - fr) * (1.0 - lacquer);
+    // <if glass_fog>
+    let air = fog_before(i.world_pos, i.clip.xy);
+    color = color * air.w + air.rgb * (1.0 - through);
+    // </if glass_fog>
+    // <unless glass_fog>
+    let air = vec4f(0.0, 0.0, 0.0, 1.0);
+    // </unless glass_fog>
+    // What shows through has all the haze up to it in it already, so what is before the glass counts only
+    // as far as the glass hides it.
+    color -= hazed(vec3f(0.0), i.world_pos) * air.w * through;
+    color += behind_glass(i.world_pos, n, v, rough, glass) * through;
+    return vec4f(clamp(color, vec3f(0.0), vec3f(6e4)), 1.0);
+    // </if glass>
+    // <unless glass>
     return finish(vec4f(color, cover));
+    // </unless glass>
     // </unless gather>
 }
 

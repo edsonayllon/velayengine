@@ -49,6 +49,9 @@ pub struct Surface {
     /// paper, a lampshade, an ear. For thin things; both faces of a leaf card light up.
     #[serde(skip_serializing_if = "is_black")]
     pub translucent: [f32; 3],
+    /// Clear, so that what is behind it shows through, bent ([`Glass`]): `{}` is window glass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass: Option<Glass>,
     /// How wet it is, 0 to 1: darker and shinier.
     #[serde(skip_serializing_if = "is_zero")]
     pub wet: f32,
@@ -107,6 +110,7 @@ impl Default for Surface {
             film: 0.0,
             film_nm: FILM_NM,
             translucent: [0.0; 3],
+            glass: None,
             wet: 0.0,
             puddles: 0.0,
             cover: None,
@@ -117,6 +121,40 @@ impl Default for Surface {
             triplanar: 0.0,
             untile: false,
         }
+    }
+}
+
+/// Clear stuff ([`Surface::glass`]): window glass, a bottle, ice, a lens, a jelly. The material's
+/// `base_color` tints what is seen through it, `frost` blurs that, and it mirrors as any smooth thing
+/// does. (The material's `roughness` is that of what isn't clear of it.) With `coat` or `film` it is lacquered, or a soap
+/// bubble.
+///
+/// What shows through is looked up in the finished picture of everything that isn't clear, so a clear
+/// thing doesn't show another behind it, nor water in front of it, and near the picture's edge it can
+/// show only what the picture holds. It casts no shadow once it is more than half clear. Particles are
+/// drawn over it. Over passthrough it is a stipple instead, and a planar mirror leaves it out.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct Glass {
+    /// How clear it is, 0 to 1: the rest is a solid of its colour, as in milk glass.
+    pub clear: f32,
+    /// How strongly it bends light (its index of refraction): 1 not at all, 1.33 water, 1.5 (default)
+    /// glass, 2.4 diamond. The more, the more it mirrors too.
+    pub bend: f32,
+    /// How far light goes through it, in metres: how much what is behind it is shifted. Little for a
+    /// pane (0.01, the default) or a bubble (0), about its breadth for a solid ball.
+    pub thickness: f32,
+    /// How rough it is, 0 to 1: 0 (the default) polished, 0.3 a bathroom window, 0.6 thick ice.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub frost: f32,
+    /// How far it spreads colours apart, 0 to 1: crystal, a prism.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rainbow: f32,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Glass { clear: 1.0, bend: 1.5, thickness: 0.01, frost: 0.0, rainbow: 0.0 }
     }
 }
 

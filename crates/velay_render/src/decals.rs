@@ -86,6 +86,11 @@ fn touch(a: Vec4, b: Vec4) -> bool {
 }
 
 impl Decals {
+    /// What the decal `e` was last laid on.
+    pub fn under(&self, e: EntityId) -> impl Iterator<Item = EntityId> + '_ {
+        self.lying.get(&e).into_iter().flat_map(|l| l.under.iter().map(|u| u.entity))
+    }
+
     /// Nothing is drawn of any: for a world that has none.
     pub fn clear(&mut self, res: &mut Resources) {
         for (e, l) in self.lying.drain() {

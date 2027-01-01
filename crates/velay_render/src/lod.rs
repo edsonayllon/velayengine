@@ -88,6 +88,7 @@ pub(crate) fn levels_of(meshes: &[(&MeshData, &[bool])]) -> Vec<Vec<Level>> {
 #[derive(Clone, Copy)]
 pub(crate) struct LodView {
     pub eye: Vec3,
+    pub forward: Vec3,
     /// Pixels a unit covers at a distance of 1, or at any distance in an orthographic view.
     pub pixels: f32,
     pub ortho: bool,
@@ -103,11 +104,17 @@ impl LodView {
         let span = if ortho { view.ortho_height } else { 2.0 * (view.fov_y_deg.to_radians() * 0.5).tan() };
         LodView {
             eye: view.eye,
+            forward: view.rotation * Vec3::NEG_Z,
             pixels: height as f32 / span.max(1e-4),
             ortho,
             allowed: allowed.max(0.0),
             near: view.near,
         }
+    }
+
+    /// The same, for what goes by where the camera is.
+    pub fn viewer(&self) -> velay_core::Viewer {
+        velay_core::Viewer { eye: self.eye, forward: self.forward, ortho: self.ortho }
     }
 
     /// The largest error, in world units, that stays unseen anywhere in the sphere.

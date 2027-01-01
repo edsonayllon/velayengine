@@ -9,6 +9,7 @@ mod dof;
 mod film;
 mod fog;
 mod glance;
+mod glass;
 mod gpu;
 mod ibl;
 mod ktx2;

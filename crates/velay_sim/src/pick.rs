@@ -144,13 +144,25 @@ pub fn sprite_at(
 /// A hit so far: how far, what, which triangle, where, which way it faces, its uv, whether on a cube.
 type Best = (f32, EntityId, u32, Vec3, Vec3, Vec2, bool);
 
-/// The nearest visible mesh along `ray` within `max_distance`. Ties go to the lower entity id, so
+/// The nearest visible mesh along `ray` within `max_distance`. The ray's start is taken for the eye: what
+/// `DrawDistance` leaves out from there isn't hit, and a `Billboard` is hit as it is seen from there
+/// (unless the ray is one of an orthographic camera's, which all run its way). Ties go to the lower entity id, so
 /// the answer never depends on storage order.
 pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
     let globals = global_transforms(world);
     let root = world.resource::<velay_core::AssetRoot>().map(|r| r.0.clone());
     let renderers = world.view::<MeshRenderer>();
     let mut best: Option<Best> = None;
+    let (ranges, parents) = (world.view::<velay_core::DrawDistance>(), world.view::<velay_core::Parent>());
+    let (billboards, transforms) = (world.view::<velay_core::Billboard>(), world.view::<velay_core::Transform>());
+    let flat = (!ranges.is_empty() || !billboards.is_empty()) && {
+        let cams = world.view::<Camera>();
+        cams.iter().find(|(_, c)| c.active).filter(|(_, c)| c.ortho_height > 0.0).is_some_and(|(e, _)| {
+            let m = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+            m.transform_vector3(Vec3::NEG_Z).normalize_or_zero().dot(ray.dir) > 0.99999
+        })
+    };
+    let viewer = velay_core::Viewer { eye: ray.origin, forward: ray.dir, ortho: flat };
     // Ground and roads are there with or without a renderer.
     let own = |e: &EntityId| !renderers.contains(*e);
     let mut bare: Vec<EntityId> = world.view::<Terrain>().entities().iter().copied().filter(own).collect();
@@ -164,6 +176,15 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
             continue;
         }
         let whole = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
+        let range = velay_core::draw_range(e, &ranges, &parents);
+        // (A scatter's own range counts for each of its things.)
+        let each = range.filter(|(_, from)| *from == e && world.has::<velay_core::Scatter>(e)).map(|(r, _)| r);
+        if let Some((r, from)) = range.filter(|_| each.is_none()) {
+            let at = globals.get(&from).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+            if !r.at(viewer.distance(at)).mostly() {
+                continue;
+            }
+        }
         let better = |best: &Option<Best>, dist: f32| match best {
             None => true,
             Some(b) => dist < b.0 - 1e-6 || (dist <= b.0 + 1e-6 && e < b.1),
@@ -204,7 +225,13 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
         let (lo, hi) = mesh.bounds();
         let places = velay_core::scattered(world, e);
         for place in places.as_ref().map_or(&[Mat4::IDENTITY][..], |p| &p[..]) {
-            let m = whole * *place;
+            let mut m = whole * *place;
+            if each.is_some_and(|r| !r.at(viewer.distance(m.w_axis.truncate())).mostly()) {
+                continue;
+            }
+            if let Some(b) = billboards.get(e).filter(|_| road.is_none()) {
+                m = viewer.turned(m, transforms.get(e).map_or(Quat::IDENTITY, |t| t.rotation), b);
+            }
             // Broad phase: the mesh's bounding sphere in world space.
             let center = m.transform_point3((lo + hi) * 0.5);
             let scale =

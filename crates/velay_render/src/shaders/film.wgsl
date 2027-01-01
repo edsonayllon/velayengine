@@ -17,7 +17,8 @@ struct Film {
     adapts: f32,      // 1: the exposure is multiplied by what `fs_meter` keeps
     streak_color: vec4f,
     meter: vec4f,     // the least and most to multiply by, the brightness to aim for, how far to go
-    // x the camera's own exposure, which the meter sees through; y the blur's step in texels
+    // x the camera's own exposure, which the meter sees through; y the blur's step in texels; z how far
+    // each part of the picture is exposed for itself, and w the step its light is blurred by
     more: vec4f,
 }
 
@@ -25,6 +26,7 @@ struct Film {
 @group(1) @binding(1) var metered: texture_2d<f32>;
 @group(1) @binding(2) var lens_tex: texture_2d<f32>;
 @group(1) @binding(3) var lut: texture_3d<f32>;
+@group(1) @binding(4) var broad: texture_2d<f32>;
 
 // ----- exposure -----
 
@@ -48,6 +50,70 @@ fn fs_meter(i: Out) -> @location(0) vec4f {
     let want = log2(max(film.meter.z, 1e-4)) - sum / weight;
     let lo = log2(max(film.meter.x, 1e-6));
     return vec4f(clamp(want, lo, max(log2(max(film.meter.y, 1e-6)), lo)), 0.0, 0.0, film.meter.w);
+}
+
+// ----- exposing each part for itself -----
+//
+// The picture's light is split into broad light and shade and the detail in it, and only the first is
+// evened out. A plain blur for the broad part would leave bright rims round dark things, so it is a
+// guided filter (He, Sun and Tang): the broad part is a straight line of the pixel's own light, `a L + b`,
+// fitted over what lies around it, which follows a strong edge and smooths over a weak one. Light is in
+// powers of two here.
+
+fn stops(c: vec3f) -> f32 {
+    return clamp(log2(max(luma(c), 1e-9)), -12.0, 12.0);
+}
+
+// The light and its square, at an eighth of the size.
+@fragment
+fn fs_broad_from(i: Out) -> @location(0) vec4f {
+    let t = 2.0 / vec2f(textureDimensions(tex_a));
+    var sum = vec2f(0.0);
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            let l = stops(textureSampleLevel(tex_a, samp, i.uv + (vec2f(f32(x), f32(y)) - 1.5) * t, 0.0).rgb);
+            sum += vec2f(l, l * l);
+        }
+    }
+    return vec4f(sum / 16.0, 0.0, 1.0);
+}
+
+fn broad_blur(uv: vec2f, along: vec2f) -> vec4f {
+    let t = along * film.more.w / vec2f(textureDimensions(tex_a));
+    var sum = vec4f(0.0);
+    var weight = 0.0;
+    for (var k = -8; k <= 8; k++) {
+        let w = exp(-f32(k * k) / 32.0);
+        sum += textureSampleLevel(tex_a, samp, uv + f32(k) * t, 0.0) * w;
+        weight += w;
+    }
+    return sum / weight;
+}
+
+@fragment
+fn fs_broad_across(i: Out) -> @location(0) vec4f {
+    return broad_blur(i.uv, vec2f(1.0, 0.0));
+}
+
+@fragment
+fn fs_broad_down(i: Out) -> @location(0) vec4f {
+    return broad_blur(i.uv, vec2f(0.0, 1.0));
+}
+
+// The line that fits the light around each place: steep where it varies by more than a stop or so.
+@fragment
+fn fs_broad_fit(i: Out) -> @location(0) vec4f {
+    let m = textureSampleLevel(tex_a, samp, i.uv, 0.0).rg;
+    let varies = max(m.y - m.x * m.x, 0.0);
+    let a = varies / (varies + 1.0);
+    return vec4f(a, m.x * (1.0 - a), 0.0, 1.0);
+}
+
+// What to multiply a pixel by: half of the way from its broad light to middle grey at most.
+fn exposed_here(c: vec3f, uv: vec2f, exposure: f32) -> f32 {
+    let line = textureSampleLevel(broad, samp, uv, 0.0).rg;
+    let light = line.x * stops(c) + line.y + log2(max(exposure, 1e-6));
+    return exp2(clamp((log2(0.18) - light) * 0.5 * film.more.z, -4.0, 4.0));
 }
 
 // ----- flares -----
@@ -261,6 +327,9 @@ fn fs_composite_film(i: Out) -> @location(0) vec4f {
     var exposure = post.exposure;
     if (film.adapts > 0.5) {
         exposure *= exp2(textureLoad(metered, vec2i(0), 0).r);
+    }
+    if (film.more.z > 0.0) {
+        exposure *= exposed_here(c, uv, exposure);
     }
     var p = to_srgb(clamp(tone(c * exposure), vec3f(0.0), vec3f(1.0)));
     if (film.lut_amount > 0.0) {

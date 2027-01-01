@@ -3,6 +3,38 @@
 // Each pass draws `draw_indices[instance_index]`, so one instance buffer serves the camera and
 // every shadow cascade, each with its own culled list.
 
+// Whether a surface that leaves some of its pixels out (`Instance::veins_shape.y`) leaves out the one at
+// `at`: an even stipple, fixed on the screen. Up to 1 it is the share left out by a surface's opacity;
+// from 2, two more than the share by a mesh that goes with distance; from 4, four more than that by one
+// that comes, which has just the pixels that one going leaves free. From 8 it does both: eights count
+// 1024ths left out by the opacity. (`leaves_out` in renderer.rs.)
+fn left_out(how: f32, at: vec2f) -> bool {
+    if (how <= 0.0) {
+        return false;
+    }
+    let dither = fract(52.9829189 * fract(dot(floor(at), vec2f(0.06711056, 0.00583715))));
+    if (how < 2.0) {
+        return dither < how;
+    }
+    let eights = floor(how * 0.125);
+    let far = how - eights * 8.0;
+    // (Distance shares out the pixels that the opacity leaves.)
+    let kept = (dither - eights / 1024.0) / max(1.0 - eights / 1024.0, 1e-4);
+    return kept < 0.0 || select((kept < far - 2.0), (kept >= 5.0 - far), (far >= 4.0));
+}
+
+// Whether distance has left no more than half of it.
+fn half_gone(how: f32) -> bool {
+    let far = how - floor(how * 0.125) * 8.0;
+    return (far > 2.5 && far < 4.0) || far > 4.5;
+}
+
+// Whether it has no one depth to give a shadow map or the trace pass, and nothing to be clicked on. A mesh
+// that comes or goes with distance is there while more than half of it is.
+fn hardly_there(how: f32) -> bool {
+    return (how > 0.0 && how < 2.0) || how >= 8.0 || half_gone(how);
+}
+
 struct Instance {
     // Rows of the 3x4 affine model matrix.
     row0: vec4f,

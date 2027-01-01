@@ -445,9 +445,18 @@ impl Scene {
         let mut pictures: FxHashMap<String, usize> = FxHashMap::default();
         let mut boxes = Vec::new();
         let bare = crate::land::without_renderer(world);
+        let (ranges, parents) = (world.view::<velay_core::DrawDistance>(), world.view::<velay_core::Parent>());
+        let billboards = world.view::<velay_core::Billboard>();
         for (e, r) in world.view::<MeshRenderer>().iter().chain(bare.iter().map(|(e, r)| (*e, r))) {
             let m = &r.material;
             if !r.visible || m.shadow_catcher > 0.0 || m.silhouette.is_some() || m.opacity < 1.0 || skip(e) {
+                continue;
+            }
+            // Light goes through glass, as it does in the picture; of a thing's versions the one seen from
+            // near by is the thing; and what turns to the camera stands no one way.
+            let clear = m.surface.as_ref().and_then(|s| s.glass).is_some_and(|g| g.clear > 0.5 && !m.unlit);
+            let stand_in = velay_core::draw_range(e, &ranges, &parents).is_some_and(|(range, _)| range.from > 0.0);
+            if clear || stand_in || billboards.contains(e) {
                 continue;
             }
             let own = geometry.get(e);
