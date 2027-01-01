@@ -26,6 +26,16 @@ impl Dial {
     }
 }
 
+/// Silences what is no sound at all. A recording of fractions can hold infinities, and one of them
+/// would go round in a filter, or in the room's echo, for as long as the game runs.
+fn sane(frames: &mut [Frame]) {
+    for f in frames {
+        if !(f.left.is_finite() && f.right.is_finite()) {
+            *f = Frame::ZERO;
+        }
+    }
+}
+
 /// How much quieter a sound is behind a wall that blocks it whole, in decibels.
 pub(crate) const WALL_DB: f32 = 13.0;
 /// What is left of its brightness there, in hertz.
@@ -122,6 +132,7 @@ impl Way {
     }
 
     fn run(&mut self, frames: &mut [Frame]) {
+        sane(frames);
         let want = Vec3::new(self.dials.right.get(), self.dials.up.get(), self.dials.back.get());
         let muffle = self.dials.muffle.get();
         if !self.started {
@@ -417,6 +428,7 @@ impl Effect for Room {
     }
 
     fn process(&mut self, input: &mut [Frame], dt: f64, info: &Info) {
+        sane(input);
         let loud = |f: &[Frame]| f.iter().any(|f| f.left.abs() > NOTHING || f.right.abs() > NOTHING);
         if loud(input) {
             self.quiet = 0.0;
@@ -476,6 +488,17 @@ mod tests {
     fn a_recording_of_nothing_is_no_echo() {
         assert!(Recorded::new(&[Frame::ZERO; 100], 48_000, 48_000).is_none());
         assert!(Recorded::new(&[], 48_000, 48_000).is_none());
+    }
+
+    #[test]
+    fn a_broken_recording_doesnt_ring_on() {
+        let mut way = Way::new(Arc::new(WayDials::default()), true);
+        let mut f = vec![Frame::from_mono(f32::INFINITY), Frame::from_mono(f32::NAN), Frame::from_mono(0.5)];
+        way.run(&mut f);
+        f.extend([Frame::from_mono(0.5); 100]);
+        way.run(&mut f);
+        assert!(f.iter().all(|f| f.left.is_finite() && f.right.is_finite()));
+        assert!(f.iter().any(|f| f.left != 0.0), "and what comes after it is heard");
     }
 
     #[test]
