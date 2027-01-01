@@ -1149,7 +1149,7 @@ fn patched(base: vec3f, p: vec3f, veins: vec4f) -> vec3f {
 
 // A surface channel for lookdev sheets (`Renderer::debug`), written as display values that the
 // post pass passes through untouched. `curv` is the screen-space change of the normal per metre.
-fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, occlusion: f32, curv: f32) -> vec4f {
+fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, occlusion: f32, curv: f32, glow: vec3f, unlit: bool) -> vec4f {
     switch mode {
         case 1u: { return vec4f(pow(base, vec3f(1.0 / 2.2)), 1.0); }
         case 2u: {
@@ -1165,6 +1165,8 @@ fn debug_channel(mode: u32, base: vec3f, n: vec3f, rough: f32, metallic: f32, oc
         // the subject's size (`sky_params.w`) so a figure and a pebble read alike.
         case 5u: { return vec4f(vec3f(0.08 + 0.92 * (1.0 - exp(-curv * frame.sky_params.w / 40.0))), 1.0); }
         case 6u: { return vec4f(0.0, 0.0, 0.0, 1.0); }
+        case 8u: { return vec4f(pow(glow / (1.0 + glow), vec3f(1.0 / 2.2)), 1.0); }
+        case 9u: { return vec4f(vec3f(f32(unlit)), 1.0); }
         default: { return vec4f(vec3f(metallic), 1.0); }
     }
 }
@@ -1244,6 +1246,13 @@ fn tone_neutral(c_in: vec3f) -> vec3f {
     return mix(c, vec3f(new_peak), g);
 }
 // </if direct>
+
+// How far toward the sun a point of an impostor's card must be looked up to be clear of the card that casts
+// the thing's shadow (`gather`), in metres; 0 for anything else. (No plant's `wind` has a 1 there.)
+fn card_of(inst: u32) -> f32 {
+    let w = instances[inst].wind;
+    return select(0.0, w.z, w.w == 1.0 && w.x == 0.0 && w.y == 0.0);
+}
 
 // How an instance is shaded: 0 lit, 1 unlit, 2 painted, 3 a panel.
 fn mode_of(inst: u32) -> f32 {
@@ -1747,8 +1756,10 @@ fn fs_main(i: VsOut) -> Gathered {
     var under_snow = 0.0;
     if (max(frame.weather.x, frame.weather.y) > 0.0 && (mode_of(i.inst) < 0.5 || abs(mode_of(i.inst) - 2.0) < 0.5)
         && !in_pool(i.world_pos)) {
-        let flat_n = select(geo_n, -geo_n, dot(geo_n, v) < 0.0);
-        let open = open_to_sky(i.world_pos + flat_n * 0.05);
+        // (A card is as steep as what its picture shows, and doesn't shelter itself.)
+        let card = card_of(i.inst);
+        let flat_n = select(select(geo_n, -geo_n, dot(geo_n, v) < 0.0), n, card > 0.0);
+        let open = open_to_sky(i.world_pos + flat_n * 0.05 + vec3f(0.0, card, 0.0));
         let field = textureSampleLevel(vein_noise, vein_sampler, vec3f(i.world_pos.x, i.world_pos.y * 0.5, i.world_pos.z) * 0.13, 0.0);
         let wet = clamp(frame.weather.x * (0.75 + 0.5 * field.b), 0.0, 1.0) * open * smoothstep(-0.7, 0.4, flat_n.y);
         if (wet > 0.0) {
@@ -1802,7 +1813,7 @@ fn fs_main(i: VsOut) -> Gathered {
     // </if weather>
     // <if debug>
     if (debug > 0u) {
-        return vec4f(debug_channel(debug, base, n, rough, metallic, occlusion, curv).rgb, cover);
+        return vec4f(debug_channel(debug, base, n, rough, metallic, occlusion, curv, emissive, mode_of(i.inst) == 1.0).rgb, cover);
     }
     // </if debug>
     // Unlit (1) and panels (3) show their colour as it is.
@@ -1840,11 +1851,12 @@ fn fs_main(i: VsOut) -> Gathered {
     // <if weather>
     sunlight *= cloud_sun(i.world_pos);
     // </if weather>
+    let sunward = i.world_pos - frame.sun_dir.xyz * card_of(i.inst);
     // <if painted>
     if (frame.sun_dir.w > 0.5 && painted) {
         let l = -frame.sun_dir.xyz;
         let ndl = dot(n, l);
-        let t = max(ndl, 0.0) * select(0.0, sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x), ndl > 0.0);
+        let t = max(ndl, 0.0) * select(0.0, sun_shadow(sunward, n, max(ndl, 0.0), traced.x), ndl > 0.0);
         let tone = 0.5 * smoothstep(0.08, 0.12, t) + 0.42 * smoothstep(0.40, 0.44, t);
         color += base * sunlight * tone * (1.0 / PI) * 1.6;
     } else
@@ -1858,13 +1870,13 @@ fn fs_main(i: VsOut) -> Gathered {
             // Hollows too fine for the shadow map, as wide open as the occlusion map has them.
             lit *= mix(1.0, clamp(ndl + 2.0 * occlusion * occlusion - 1.0, 0.0, 1.0), made.micro);
             // </if surface>
-            color += lit * sunlight * sun_shadow(i.world_pos, n, max(ndl, 0.0), traced.x);
+            color += lit * sunlight * sun_shadow(sunward, n, max(ndl, 0.0), traced.x);
         }
         // <if surface>
         if (ndl < 0.0 && any(made.translucent > vec3f(0.0))) {
             // Through a thin leaf from behind. (Rays were cast from its other side.) The shadow is
             // looked up a little way out, or a leaf with two faces would shade itself.
-            color += made.translucent * -ndl / PI * sunlight * sun_shadow(i.world_pos - n * 0.04, -n, -ndl, 1.0);
+            color += made.translucent * -ndl / PI * sunlight * sun_shadow(sunward - n * 0.04, -n, -ndl, 1.0);
         }
         // </if surface>
     }

@@ -155,7 +155,8 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
     let mut best: Option<Best> = None;
     let (ranges, parents) = (world.view::<velay_core::DrawDistance>(), world.view::<velay_core::Parent>());
     let (billboards, transforms) = (world.view::<velay_core::Billboard>(), world.view::<velay_core::Transform>());
-    let flat = (!ranges.is_empty() || !billboards.is_empty()) && {
+    let impostors = world.view::<velay_core::Impostor>();
+    let flat = (!ranges.is_empty() || !billboards.is_empty() || !impostors.is_empty()) && {
         let cams = world.view::<Camera>();
         cams.iter().find(|(_, c)| c.active).filter(|(_, c)| c.ortho_height > 0.0).is_some_and(|(e, _)| {
             let m = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
@@ -176,14 +177,13 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
             continue;
         }
         let whole = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);
-        let range = velay_core::draw_range(e, &ranges, &parents);
         // (A scatter's own range counts for each of its things.)
-        let each = range.filter(|(_, from)| *from == e && world.has::<velay_core::Scatter>(e)).map(|(r, _)| r);
-        if let Some((r, from)) = range.filter(|_| each.is_none()) {
-            let at = globals.get(&from).map_or(Vec3::ZERO, |m| m.w_axis.truncate());
-            if !r.at(viewer.distance(at)).mostly() {
-                continue;
-            }
+        let each = ranges.get(e).copied().filter(|_| world.has::<velay_core::Scatter>(e));
+        let there = velay_core::draw_ranges(e, &ranges, &parents)
+            .filter(|(_, whose)| each.is_none() || *whose != e)
+            .map(|(r, whose)| r.at(viewer.distance(globals.get(&whose).map_or(Vec3::ZERO, |m| m.w_axis.truncate()))));
+        if !there.fold(velay_core::Shown::Whole, velay_core::Shown::and).mostly() {
+            continue;
         }
         let better = |best: &Option<Best>, dist: f32| match best {
             None => true,
@@ -247,6 +247,11 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
             let inv = m.inverse();
             let lo_o = inv.transform_point3(ray.origin);
             let lo_d = inv.transform_vector3(ray.dir);
+            // Of an impostor's cards only the one that is seen from there (they all face different ways).
+            let card = impostors.get(e).map(|p| {
+                let to = if viewer.ortho { -viewer.forward } else { viewer.eye - center };
+                p.direction(p.nearest(inv.transform_vector3(to)))
+            });
             let tris = mesh.indices.len() / 3;
             for t in 0..tris {
                 let [a, b, c] = [0, 1, 2].map(|k| mesh.indices[t * 3 + k] as usize);
@@ -256,6 +261,9 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
                     continue;
                 };
                 let (pa, pb, pc) = (Vec3::from(*pa), Vec3::from(*pb), Vec3::from(*pc));
+                if card.is_some_and(|way| (pb - pa).cross(pc - pa).normalize_or_zero().dot(way) < 0.9999) {
+                    continue;
+                }
                 let Some((s, u, v)) = intersect(lo_o, lo_d, pa, pb, pc) else { continue };
                 let local_hit = lo_o + lo_d * s;
                 let world_hit = m.transform_point3(local_hit);

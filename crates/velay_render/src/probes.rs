@@ -455,7 +455,7 @@ impl Scene {
             // Light goes through glass, as it does in the picture; of a thing's versions the one seen from
             // near by is the thing; and what turns to the camera stands no one way.
             let clear = m.surface.as_ref().and_then(|s| s.glass).is_some_and(|g| g.clear > 0.5 && !m.unlit);
-            let stand_in = velay_core::draw_range(e, &ranges, &parents).is_some_and(|(range, _)| range.from > 0.0);
+            let stand_in = velay_core::draw_ranges(e, &ranges, &parents).any(|(range, _)| range.from > 0.0);
             if clear || stand_in || billboards.contains(e) {
                 continue;
             }

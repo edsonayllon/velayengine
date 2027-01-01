@@ -166,6 +166,21 @@ fn builtin_json() -> Value {
             }))}
         },
         {
+            "name": "impostor.bake",
+            "description": "Give a thing a stand-in for far away: takes pictures of it, and of all that is under it, from all round, writes \
+    them as cards to assets/impostors/ and spawns <name>_far beside it, which takes over from the distance where the difference stops showing \
+    (DrawDistance on both). A tree, or a whole house of a hundred parts, then costs one card there, lit and shadowed as it would be. Works on \
+    a mesh, a parent of many, and a Scatter (every tree of a wood). Not for ground, nor for what must be seen to move far off. Bake again after \
+    changing the thing; the stand-in and its distances stay.",
+            "inputSchema": {"type": "object", "required": ["entity"], "properties": with_target(json!({
+                "entity": {"description": "The thing, by name or id"},
+                "from": {"type": "number", "description": "Metres from which the stand-in is shown (default: where a texel of it is a pixel of a 1080p screen, about 9 times the thing's size)"},
+                "size": {"type": "integer", "description": "Pixels a picture is wide and high (default 128; 256 to have it take over at half the distance)"},
+                "around": {"type": "integer", "description": "Pictures round it (default 12)"},
+                "above": {"type": "integer", "description": "Heights it is taken from, level upward (default 4: level, 11, 32 and 58 degrees; 1 for what is only seen from the ground)"}
+            }))}
+        },
+        {
             "name": "world.schema",
             "description": "List component types (built-in and game-defined); pass component to get one component's JSON schema, op_schema:true for the op schema.",
             "inputSchema": {"type": "object", "properties": {"component": {"type": "string"}, "op_schema": {"type": "boolean"}}}
