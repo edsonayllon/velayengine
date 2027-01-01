@@ -150,8 +150,9 @@ impl XrHand {
 ///   follows on a later tick.
 /// - `rumble {strength, seconds}`: buzzes the gamepad in use (`strength` 0...1). Nothing
 ///   happens without a pad or a motor.
-/// - `quit {}`: the game ends itself (a store refused this copy, a Quit button). A headset ends
-///   the session and the app; the play window and a phone, where a game doesn't close itself,
+/// - `quit {}`: the game ends itself (a store refused this copy, a Quit button). An exported
+///   game's window closes, a headset ends the session and the app, and an Android phone goes back
+///   to what was open before; the play window and an iPhone, where a game doesn't close itself,
 ///   carry on.
 ///
 /// A host also emits one event of its own: `open_link {url}`, when the player came by a link (an

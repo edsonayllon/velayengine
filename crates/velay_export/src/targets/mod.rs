@@ -3,6 +3,7 @@
 pub(crate) mod android;
 mod apple;
 mod desktop;
+mod play;
 mod web;
 mod xcode;
 

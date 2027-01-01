@@ -31,6 +31,8 @@ pub mod metal_eye;
 #[cfg(any(target_os = "ios", target_os = "visionos"))]
 mod metal_queue;
 pub mod pace;
+#[cfg(all(target_os = "android", not(feature = "xr")))]
+pub mod play;
 mod requests;
 #[cfg(not(target_os = "visionos"))]
 pub mod shell;
@@ -796,12 +798,20 @@ fn play_android(game: Game, app: AndroidApp, #[cfg(feature = "xr")] closing: Clo
     if let Some(files) = app.internal_data_path() {
         velay_net::set_data_dir(files);
     }
+    android::started(&app);
     if let Some(cfg) = std::fs::read_to_string(dir.join("velay.json"))
         .ok()
         .and_then(|c| crate::ExportConfig::from_project_json(&c).ok())
     {
         if !cfg.links.is_empty() {
-            android::watch_links(&app);
+            android::watch_links();
+        }
+        #[cfg(not(feature = "xr"))]
+        if cfg.play_billing {
+            match play::PlayStore::start(app.activity_as_ptr()) {
+                Ok(s) => store::provide(Box::new(s)),
+                Err(e) => log::error!("Google Play: {e}"),
+            }
         }
         // Google's sign-in, when the export turned it on (its Java half is in the APK then). A
         // headset has none of Google's services.

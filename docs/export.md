@@ -30,7 +30,7 @@ Verified on an M1 Pro, macOS, Xcode 27.2, Rust 1.99 (Nov 2026).
 | `ios` | **builds** | device `.app` builds unsigned; needs a team to sign and a device |
 | `visionos-sim` | **verified** (windowed) | nightly `-Zbuild-std` staticlib + `xcodebuild`; runs in a shared-space window in the Vision Pro simulator (screenshot checked). With `--dev`, an agent on the Mac queried and changed the running game. The immersive space hasn't been opened yet |
 | `visionos` | **builds** | device `.app` builds unsigned; immersive mode is a spike (below) |
-| `android` | **packaging verified, not linked** | `cargo check`/clippy clean for `aarch64-linux-android`; APK packaging (aapt2, zipalign, apksigner, manifest via `aapt2 dump badging`) verified with a placeholder `.so`. Needs the NDK to link |
+| `android` | **runs on an emulator** | Linked with NDK r27d, packaged and signed as an APK and a Play bundle (`bundletool build-apks` takes it; 16 KB pages checked). An x86-64 test build of a game started, drew, took touches, links and Back on an Android 12 emulator. Not yet run on a phone; Google Play's purchases and sign-in have met no real account |
 | `quest` | **runs on a Quest 3** | `velay export quest --dev` builds a signed APK that installs and runs on a Quest 3 (needs `ANDROID_HOME`, `ANDROID_NDK_HOME` and the Khronos loader, below): the session reaches FOCUSED, passthrough shows the room, world panels draw, each hand arrives whole (`Input::xr_hands`, haptics through `rumble {hand}`), and the runtime's controller models load (`XrHand::model`, textures decoded by the `ktx2` feature) |
 | `windows` | **type-checks** | `cargo clippy --target x86_64-pc-windows-msvc` clean (player, Steam, XR). Linking needs a Windows host or `cargo-xwin` |
 | `linux` | **untested here** | needs a Linux host (ALSA headers); the `export` workflow builds and smoke-tests it on ubuntu with lavapipe |
@@ -81,7 +81,9 @@ renders N frames offscreen and exits 0 (no window).
 | `google_client_id` | none | the game server's OAuth web client id, for Google on Android and the web |
 | `apple_services_id` | none | the site's Services ID, for Apple on the web |
 | `links` | none | web addresses (prefixes) that open the game: Associated Domains on Apple, app links on Android |
+| `play_billing` | `false` | Android: sell through Google Play. Ships Google's Play Billing library (see "Android") |
 | `network` | `false` | Android: ask for the network. Implied by `sign_in`, `links`, `play_billing` and a Quest build's `meta_app_id` |
+| `leave_out` | none | files and folders under `assets/` that no export ships (sources, art the game keeps but doesn't show) |
 | `web_head` | none | an HTML file whose text goes into the web page's `<head>` |
 | `min_os` | macOS 11, iOS 15, visionOS 1, Android API 29 | deployment targets |
 
@@ -92,7 +94,7 @@ The game sees one shape everywhere; the host does the platform's part.
 | | Sign-in (`Auth`) | Purchases (`Store.platform`) | `invite` | `share` |
 |---|---|---|---|---|
 | Apple | `apple`, `game_center` | `app_store` | share sheet | share sheet |
-| Android | `google` | | share sheet | share sheet |
+| Android | `google` | `google_play` | share sheet | share sheet |
 | Quest | `meta` | `meta` | the headset's invite panel | share sheet |
 | Steam | `steam` | `steam` | the overlay's friends list | clipboard |
 | Web | `apple`, `google` | none | the browser's share sheet | the browser's share sheet |
@@ -101,6 +103,12 @@ The game sees one shape everywhere; the host does the platform's part.
   `ISteamMicroTxn/InitTxn` (it needs the publisher key, which no game may hold). The game then
   appends `{"order": {"product", "order"}}` to `Store.requests`, Steam asks the player, and the
   answer is the usual `purchase` event with the order as its `receipt`, for the server to finalize.
+- **A Google Play purchase** hands the game's server the purchase's JSON as its `receipt` and its
+  token as the `transaction`. `{"finish": transaction}` uses it up so it can be bought again; until
+  then Play delivers it again at every launch and each time the game comes back to the front. What
+  isn't `consumable` is acknowledged at once and listed in `owned`. One paid in cash or waiting for
+  a parent is `pending` first and arrives when it's paid. Products are one-time ones; there are no
+  subscriptions.
 - **Invites.** `invite {text, url, connect, destination}` opens the platform's own list of friends
   and falls back to sharing. A friend who accepts gets `connect` in an `open_link {url}` event;
   so does anyone who opens the game by one of `export.links`, and on the web by an address with a
@@ -112,7 +120,7 @@ The game sees one shape everywhere; the host does the platform's part.
 ### Input
 
 The same `Input` on every device: keyboard (WASD/arrows, Space jump, E interact, Shift run,
-Enter confirm, R restart, Esc quit on desktop), touch (left half is a virtual stick, right half
+Enter confirm, R restart, Esc quit unless the game uses it, as Android's Back does), touch (left half is a virtual stick, right half
 jumps), Quest Touch controllers (left stick moves, A jumps, trigger interacts, grip runs, B
 confirms).
 
@@ -244,9 +252,18 @@ A release also writes `dist/<android|quest>/symbols/libvelay_game.so`, the same 
 tables; the APK's copy has only function names. Upload it with the build so the store's crash reports
 name lines (the Horizon Store: `ovr-platform-util upload-quest-build --debug-symbols-dir`). The two share
 a build ID, so symbols only fit the build they came from.
-The APK is a NativeActivity (`android:hasCode="false"`, unless `sign_in` has `google` or there are
-`links`, which need a little Java and so a JDK); the project ships as APK assets and is
+A phone's `--release` also writes `dist/android/<slug>.aab`, the same build as the app bundle Google
+Play takes, signed with the same key (your upload key). It's made with Google's `bundletool`, fetched
+for you; `VELAY_BUNDLETOOL=/path/bundletool.jar` uses your own. It needs a JDK.
+The APK is a NativeActivity (`android:hasCode="false"`, unless `sign_in` has `google`, or there are
+`links` or `play_billing`, which need a little Java and so a JDK); the project ships as APK assets and is
 copied to internal storage on first launch of each build.
+
+Google sign-in uses the system's Credential Manager on Android 14 and later, and Play services on an
+older phone; `play_billing` uses Google's Play Billing library. The libraries those two need are
+fetched from Google's and Maven Central's repositories, each checked against a pinned hash, and cached
+under `target/velay-export/cache/google`. They add about 3 MB. With `min_os.android_api` at 34 or more,
+sign-in brings none.
 
 ### Meta Quest
 Everything Android needs. The Khronos OpenXR loader is fetched for you: a pinned release from

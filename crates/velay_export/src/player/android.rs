@@ -10,7 +10,7 @@ use std::ffi::CString;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use velay_platform::java;
 use web_time::Instant;
 
@@ -22,13 +22,33 @@ fn read_asset(app: &AndroidApp, path: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// The running activity, as [`watch_links`] was given it (a global reference, kept as a number).
+/// The running activity, as [`started`] was given it (a global reference, kept as a number).
 static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
+/// Whether the game hears of links ([`watch_links`]).
+static LINKS: AtomicBool = AtomicBool::new(false);
+
+/// Remembers the activity the game runs in, for the calls that are made on it.
+pub fn started(app: &AndroidApp) {
+    ACTIVITY.store(app.activity_as_ptr() as usize, Ordering::Release);
+}
 
 /// Hands the game every link its activity is opened with from now on (`export.links`), the one it
 /// was launched with first.
-pub fn watch_links(app: &AndroidApp) {
-    ACTIVITY.store(app.activity_as_ptr() as usize, Ordering::Release);
+pub fn watch_links() {
+    LINKS.store(true, Ordering::Release);
+}
+
+/// Puts the game behind whatever was open before it, as the phone's own Back does at an app's
+/// first screen.
+pub fn step_aside() {
+    let activity = ACTIVITY.load(Ordering::Acquire) as jni_sys::jobject;
+    if activity.is_null() {
+        return;
+    }
+    let done = java::with(|j| j.ask(activity, "moveTaskToBack", "(Z)Z", &[jni_sys::jvalue { z: 1 }]));
+    if let Err(e) = done {
+        log::warn!("the game couldn't step aside: {e}");
+    }
 }
 
 /// Looks, at most twice a second, whether the activity was opened with a link, and queues it. A
@@ -37,7 +57,7 @@ pub fn poll_links() {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let activity = ACTIVITY.load(Ordering::Acquire) as jni_sys::jobject;
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if activity.is_null() || last.is_some_and(|t| t.elapsed().as_millis() < 500) {
+    if activity.is_null() || !LINKS.load(Ordering::Acquire) || last.is_some_and(|t| t.elapsed().as_millis() < 500) {
         return;
     }
     *last = Some(Instant::now());

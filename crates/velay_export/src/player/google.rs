@@ -1,5 +1,5 @@
-//! Google sign-in on Android 14+ (`velay_core::Auth`, provider `google`), through the framework's
-//! Credential Manager. The Java half (`dev.velay.VelayAuth`, compiled into the APK by
+//! Google sign-in on Android (`velay_core::Auth`, provider `google`), through the framework's
+//! Credential Manager, or Play services before Android 14. The Java half (`dev.velay.VelayAuth`, compiled into the APK by
 //! `velay export android` when `export.sign_in` has `google`) shows the account sheet and calls
 //! back into [`result`] with the ID token, which the game's server verifies for
 //! `export.google_client_id`.

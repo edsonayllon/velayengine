@@ -39,6 +39,14 @@ pub fn stage_project(root: &Path, dest: &Path) -> Result<Vec<String>> {
         for f in util::copy_tree(&root.join("assets"), &dest.join("assets"), &hidden)? {
             files.push(format!("assets/{f}"));
         }
+        for path in &ExportConfig::load(root)?.leave_out {
+            let path = path.trim_end_matches('/');
+            let named = |f: &String| f.strip_prefix(path).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+            let before = files.len();
+            files.retain(|f| !(path.starts_with("assets/") && named(f)));
+            anyhow::ensure!(files.len() < before, "export.leave_out names {path:?}, but assets/ has nothing there");
+            util::remove(&dest.join(path))?;
+        }
     }
     // A content stamp, so players that unpack the project (Android) notice a new build.
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -154,6 +162,25 @@ mod tests {
         assert_eq!(files, vec!["velay.json", "world.json", "assets/sub/a.ogg"]);
         assert!(dest.join(MANIFEST).exists());
         assert!(!dest.join(".velay").exists());
+    }
+
+    #[test]
+    fn what_a_game_leaves_out_stays_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        for f in ["art/a.png", "art2/b.png", "c.psd", "d.png"] {
+            util::write(&root.join("assets").join(f), "x").unwrap();
+        }
+        let config = |list: &str| format!(r#"{{"name": "t", "export": {{"leave_out": {list}}}}}"#);
+        std::fs::write(root.join("velay.json"), config(r#"["assets/art/", "assets/c.psd"]"#)).unwrap();
+        let dest = tmp.path().join("out");
+        assert_eq!(stage_project(&root, &dest).unwrap(), ["velay.json", "assets/art2/b.png", "assets/d.png"]);
+        assert!(!dest.join("assets/art").exists() && !dest.join("assets/c.psd").exists());
+        for wrong in [r#"["assets/gone"]"#, r#"["velay.json"]"#, r#"[""]"#] {
+            std::fs::write(root.join("velay.json"), config(wrong)).unwrap();
+            let error = stage_project(&root, &dest).unwrap_err().to_string();
+            assert!(error.contains("leave_out"), "{error}");
+        }
     }
 
     #[test]

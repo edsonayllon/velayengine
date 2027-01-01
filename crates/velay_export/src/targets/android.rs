@@ -3,6 +3,7 @@
 //! ```text
 //! dist/<android|quest>/
 //!   <slug>.apk                    signed with the debug key (or $VELAY_ANDROID_KEYSTORE)
+//!   <slug>.aab                    a phone's release: the same as the app bundle Google Play takes
 //!   apk/AndroidManifest.xml       generated
 //!   apk/assets/project/...        the game (extracted to internal storage on first launch)
 //!   apk/lib/arm64-v8a/libvelay_game.so   (+ libopenxr_loader.so for Quest)
@@ -14,6 +15,7 @@
 //! the runtime's Vulkan device instead of a window), the VR/immersive intent categories, the
 //! OpenXR permissions and runtime-broker queries, and the Khronos loader library.
 
+use super::play;
 use crate::bundle::{self, PROJECT_DIR};
 use crate::runner::{self, Build, Kind};
 use crate::util::{self, mins, xml_escape};
@@ -36,6 +38,11 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
         notes.push("Sideload with `adb install -r <apk>` (Quest in developer mode), or upload to the Horizon Store dashboard; store builds need a release keystore (VELAY_ANDROID_KEYSTORE).".into());
     } else {
         notes.push("Install with `adb install -r <apk>`.".into());
+        if for_play(ctx) {
+            notes.push(
+                "Google Play takes the `.aab` beside it, signed with your upload key (VELAY_ANDROID_KEYSTORE).".into(),
+            );
+        }
     }
     if ctx.opts.generate_only {
         return Ok(ExportReport { target: ctx.target, artifact: stage, notes });
@@ -89,10 +96,6 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
             std::fs::copy(&from, stage.join("assets").join(SPLASH_ASSET))
                 .with_context(|| format!("copying the Quest splash {}", from.display()))?;
         }
-    }
-    let java = java_sources(ctx);
-    if !java.is_empty() {
-        dex(ctx, &sdk, &stage, &java)?;
     }
     let apk = package(ctx, &sdk, &stage)?;
     Ok(ExportReport { target: ctx.target, artifact: apk, notes })
@@ -167,8 +170,10 @@ fn ndk_env(cmd: &mut Command, ndk: &Path, api: u32) -> Result<()> {
 }
 
 /// The C++ runtime (see `ndk_env`), and a build ID, which is how a crash report finds the symbols
-/// of the library it came from.
-const ANDROID_RUSTFLAGS: &str = "-C link-arg=-lc++_static -C link-arg=-lc++abi -C link-arg=-Wl,--build-id=sha1";
+/// of the library it came from. Newer phones have 16 KB memory pages, and Play takes no library laid
+/// out for 4 KB ones only.
+const ANDROID_RUSTFLAGS: &str = "-C link-arg=-lc++_static -C link-arg=-lc++abi -C link-arg=-Wl,--build-id=sha1 \
+     -C link-arg=-Wl,-z,max-page-size=16384";
 
 /// Keeps a release's library whole in `symbols/`, and returns the copy players download: the same
 /// one without its line tables. Function names stay in it, so a trace on the device has them too.
@@ -301,7 +306,7 @@ fn meta_platform_loader(ctx: &Ctx) -> Result<PathBuf> {
 }
 
 /// A file's SHA-256, by the system tool (`shasum` on macOS, `sha256sum` on Linux).
-fn sha256(file: &Path) -> Result<String> {
+pub(super) fn sha256(file: &Path) -> Result<String> {
     let out = util::output(Command::new("shasum").args(["-a", "256"]).arg(file), mins(1))
         .or_else(|_| util::output(Command::new("sha256sum").arg(file), mins(1)))
         .context("no shasum or sha256sum to check the download with")?;
@@ -313,12 +318,18 @@ fn sha256(file: &Path) -> Result<String> {
 pub const VELAY_AUTH_JAVA: &str = include_str!("VelayAuth.java");
 
 /// Whether this export signs in with Google (`export.sign_in` has `google`).
-fn google_sign_in(ctx: &Ctx) -> bool {
+pub(super) fn google_sign_in(ctx: &Ctx) -> bool {
     ctx.target == Target::Android && ctx.cfg.sign_in.iter().any(|p| p == "google")
 }
 
 /// The activity of a game that links open (`dev.velay.VelayActivity`), in place of the system's.
 pub const VELAY_ACTIVITY_JAVA: &str = include_str!("VelayActivity.java");
+
+/// Google sign-in before Android 14 (`dev.velay.VelaySignIn`).
+pub const VELAY_SIGN_IN_JAVA: &str = include_str!("VelaySignIn.java");
+
+/// The Java half of Google Play purchases (`dev.velay.VelayBilling`).
+pub const VELAY_BILLING_JAVA: &str = include_str!("VelayBilling.java");
 
 /// The Java this export needs, by class name: none for a game that uses none of it, which is then
 /// built without a JDK.
@@ -330,12 +341,24 @@ pub fn java_sources(ctx: &Ctx) -> Vec<(&'static str, &'static str)> {
     if !ctx.cfg.links.is_empty() {
         out.push(("VelayActivity", VELAY_ACTIVITY_JAVA));
     }
+    if play::signs_in_old_phones(ctx) {
+        out.push(("VelaySignIn", VELAY_SIGN_IN_JAVA));
+    }
+    if play::sells(ctx) {
+        out.push(("VelayBilling", VELAY_BILLING_JAVA));
+    }
     out
 }
 
-/// Compiles `java` (classes of `dev.velay`) against the newest platform's `android.jar` and dexes it to
-/// `stage/classes.dex`. Needs a JDK (`javac`).
-pub fn dex(ctx: &Ctx, sdk: &Path, stage: &Path, java: &[(&str, &str)]) -> Result<()> {
+/// Whether this export also makes the app bundle Google Play takes: a phone's release.
+fn for_play(ctx: &Ctx) -> bool {
+    ctx.target == Target::Android && ctx.opts.release && !ctx.opts.dev
+}
+
+/// Compiles `java` (classes of `dev.velay`) and the `R` classes under `generated` against the newest
+/// platform's `android.jar` and `jars`, and dexes the lot to `classes.dex` (and `classes2.dex`, ...)
+/// in `out`. Needs a JDK (`javac`).
+fn dex(ctx: &Ctx, sdk: &Path, out: &Path, java: &[(&str, &str)], generated: &Path, jars: &[PathBuf]) -> Result<()> {
     let tools = newest_child(&sdk.join("build-tools")).context("no Android build-tools")?;
     let platform = newest_child(&sdk.join("platforms")).context("no Android platform")?;
     let android_jar = platform.join("android.jar");
@@ -347,47 +370,57 @@ pub fn dex(ctx: &Ctx, sdk: &Path, stage: &Path, java: &[(&str, &str)]) -> Result
         util::write(&src, code)?;
         sources.push(src);
     }
+    files_named(generated, "java", &mut sources)?;
     let classes = work.join("classes");
+    let classpath = std::env::join_paths(std::iter::once(&android_jar).chain(jars))?;
     std::fs::create_dir_all(&classes)?;
     util::run(
         Command::new("javac")
             .args(["-source", "17", "-target", "17", "-Xlint:-options", "-classpath"])
-            .arg(&android_jar)
+            .arg(&classpath)
             .arg("-d")
             .arg(&classes)
             .args(&sources),
         mins(2),
     )
-    .context("Google sign-in and export.links need a JDK (javac) to build their Java half")?;
-    let compiled = class_files(&classes)?;
+    .context("Google sign-in, Google Play purchases and export.links need a JDK (javac) to build their Java half")?;
+    // As one file: the `R` classes are hundreds, too many to name on a command line.
+    let compiled = work.join("velay.jar");
+    util::run(Command::new("zip").args(["-q", "-r", "-0"]).arg(&compiled).arg(".").current_dir(&classes), mins(1))?;
+    std::fs::create_dir_all(out)?;
     util::run(
         Command::new(tools.join("d8"))
+            .arg(if ctx.opts.release { "--release" } else { "--debug" })
             .arg("--lib")
             .arg(&android_jar)
             .args(["--min-api", &ctx.cfg.min_os.android_api.to_string(), "--output"])
-            .arg(stage)
-            .args(&compiled),
+            .arg(out)
+            .arg(&compiled)
+            .args(jars),
         mins(2),
     )?;
     Ok(())
 }
 
-/// Every class under `dir`, in a fixed order (a source file may make several).
-fn class_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    let mut open = vec![dir.to_path_buf()];
+/// Adds every file under `dir` with this extension to `out`, in a fixed order. No `dir`, no files.
+fn files_named(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) -> Result<()> {
+    let from = out.len();
+    let mut open = Vec::new();
+    if dir.is_dir() {
+        open.push(dir.to_path_buf());
+    }
     while let Some(d) = open.pop() {
         for entry in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
             let path = entry?.path();
             if path.is_dir() {
                 open.push(path);
-            } else if path.extension().is_some_and(|e| e == "class") {
+            } else if path.extension().is_some_and(|e| e == extension) {
                 out.push(path);
             }
         }
     }
-    out.sort();
-    Ok(out)
+    out[from..].sort();
+    Ok(())
 }
 
 /// The activity's `<intent-filter>` for each of `export.links`: a verified app link, so a tap goes
@@ -419,7 +452,8 @@ fn online(ctx: &Ctx, quest: bool) -> bool {
     c.network || c.play_billing || !c.links.is_empty() || !c.sign_in.is_empty() || (quest && c.meta_app_id.is_some())
 }
 
-/// aapt2 (manifest + icon + assets) → zip in the native libs → zipalign → apksigner.
+/// aapt2 (manifest + icon + assets) → zip in the native libs and dex files → zipalign → apksigner,
+/// and for Google Play the same as an app bundle.
 fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
     let tools =
         newest_child(&sdk.join("build-tools")).context("no Android build-tools; install them with sdkmanager")?;
@@ -434,6 +468,9 @@ fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
         Command::new(tools.join("aapt2")).arg("compile").arg("--dir").arg(stage.join("res")).arg("-o").arg(&flat),
         mins(2),
     )?;
+    let libraries = play::libraries(ctx, &tools)?;
+    // Where aapt2 writes the `R` classes the libraries' code reads.
+    let generated = work.join("generated");
     let unsigned = work.join("unsigned.apk");
     let target_sdk = ctx.cfg.android_target_api.map(u64::from).unwrap_or_else(|| {
         version_key(&platform.file_name().unwrap_or_default().to_string_lossy()).first().copied().unwrap_or(35)
@@ -450,16 +487,33 @@ fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
             .args(["--min-sdk-version", &ctx.cfg.min_os.android_api.to_string()])
             .args(["--target-sdk-version", &target_sdk.to_string()])
             .args(["--version-code", &ctx.cfg.build.to_string(), "--version-name", &ctx.cfg.version])
+            .args(if libraries.packages.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    "--extra-packages".into(),
+                    libraries.packages.join(":"),
+                    "--java".into(),
+                    generated.display().to_string(),
+                ]
+            })
             .arg("-A")
             .arg(stage.join("assets"))
-            .arg(&flat),
+            .arg(&flat)
+            .args(&libraries.resources),
         mins(5),
     )?;
+    // The Java half of what the game turned on, when there is any.
+    let java = java_sources(ctx);
+    let code = work.join("dex");
+    if !java.is_empty() {
+        dex(ctx, sdk, &code, &java, &generated, &libraries.jars)?;
+    }
+    let aab = if for_play(ctx) { Some(play::bundle(ctx, &tools, &unsigned, &code, stage, &work)?) } else { None };
     // aapt2 doesn't take native libraries; add them uncompressed so they can load in place.
     util::run(Command::new("zip").args(["-q", "-r", "-0"]).arg(&unsigned).arg("lib").current_dir(stage), mins(5))?;
-    // The Java half of Google sign-in, when there is one.
-    if stage.join("classes.dex").exists() {
-        util::run(Command::new("zip").args(["-q"]).arg(&unsigned).arg("classes.dex").current_dir(stage), mins(1))?;
+    if code.is_dir() {
+        util::run(Command::new("zip").args(["-q", "-r"]).arg(&unsigned).arg(".").current_dir(&code), mins(1))?;
     }
     let aligned = work.join("aligned.apk");
     util::run(
@@ -492,6 +546,27 @@ fn package(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<PathBuf> {
             .arg(&aligned),
         mins(3),
     )?;
+    let signed = ctx.out.join(format!("{}.aab", ctx.cfg.slug()));
+    // One from an earlier export isn't this build's.
+    util::remove(&signed)?;
+    if let Some(aab) = aab {
+        // A bundle is signed as a jar is; Play checks it and signs what players download itself.
+        let (flag, pass) = match pass.split_once(':') {
+            Some(("env", name)) => ("-storepass:env", name),
+            _ => ("-storepass", "android"),
+        };
+        util::run(
+            Command::new("jarsigner")
+                .args(["-sigalg", "SHA256withRSA", "-digestalg", "SHA-256", "-keystore"])
+                .arg(&keystore)
+                .args([flag, pass, "-signedjar"])
+                .arg(&signed)
+                .arg(&aab)
+                .arg(&alias),
+            mins(3),
+        )
+        .context("signing the app bundle needs a JDK (jarsigner)")?;
+    }
     Ok(apk)
 }
 
@@ -599,6 +674,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     } else {
         (String::new(), String::new(), String::new())
     };
+    let (play_head, play_app) = play::manifest_parts(ctx);
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <!-- Generated by `velay export`. -->
@@ -609,7 +685,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
     android:installLocation="auto">
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
     <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true" />
-{dev_net}{vibrate}{xr_head}    <application
+{dev_net}{vibrate}{play_head}{xr_head}    <application
         android:label="{name}"
         android:icon="@mipmap/ic_launcher"
         android:hasCode="{has_code}"
@@ -617,7 +693,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
         android:allowBackup="true"
         android:appCategory="game"
         android:isGame="true">
-{xr_app}        <activity
+{xr_app}{play_app}        <activity
             android:name="{activity}"
             android:exported="true"
             android:launchMode="singleTask"
@@ -706,6 +782,28 @@ mod loader_tests {
     }
 
     #[test]
+    fn a_game_that_sells_through_play_brings_its_billing_library() {
+        let mut c = ctx(&[]);
+        assert!(!manifest(&c, false).contains("billing"));
+        c.cfg.play_billing = true;
+        let m = manifest(&c, false);
+        for name in ["com.android.vending.BILLING", "ProxyBillingActivityV2", "android.permission.INTERNET"] {
+            assert!(m.contains(name), "{name} in the manifest");
+        }
+        assert!(m.contains(r#"hasCode="true""#) && !m.contains("@BILLING@"));
+        c.target = Target::Quest;
+        assert!(!manifest(&c, true).contains("com.android.vending"), "a headset has no Google Play");
+        assert!(java_sources(&c).is_empty());
+    }
+
+    #[test]
+    fn a_phone_older_than_android_14_signs_in_through_play_services() {
+        let m = manifest(&ctx(&["google"]), false);
+        assert!(m.contains("dev.velay.VelaySignIn") && m.contains("com.google.android.gms.version"));
+        assert!(!m.contains("billing"), "signing in sells nothing");
+    }
+
+    #[test]
     fn a_quest_build_asks_for_passthrough_and_hands() {
         let quest = manifest(&ctx(&[]), true);
         for name in [
@@ -749,26 +847,63 @@ mod loader_tests {
         assert!(m.contains("android.permission.INTERNET"), "the Platform SDK talks to the store");
     }
 
+    /// The Android SDK, when this machine has one and a JDK.
+    fn installed() -> Option<PathBuf> {
+        let sdk = sdk_dir();
+        if sdk.is_none() || Command::new("javac").arg("-version").output().is_err() {
+            eprintln!("no Android SDK or no JDK: skipping");
+            return None;
+        }
+        sdk
+    }
+
     /// The Java half compiles against the real `android.jar` and dexes (when a JDK and the
-    /// Android SDK are installed).
+    /// Android SDK are installed): what needs none of Google's libraries.
     #[test]
     fn the_java_half_compiles_and_dexes() {
-        let Some(sdk) = sdk_dir() else {
-            eprintln!("no Android SDK: skipping");
-            return;
-        };
-        if Command::new("javac").arg("-version").output().is_err() {
-            eprintln!("no JDK: skipping");
-            return;
-        }
+        let Some(sdk) = installed() else { return };
         let mut c = ctx(&["google"]);
+        c.cfg.min_os.android_api = 34;
         c.cfg.links = vec!["https://example.com/join/".into()];
-        let stage = c.out.join("apk");
-        std::fs::create_dir_all(&stage).unwrap();
-        dex(&c, &sdk, &stage, &java_sources(&c)).unwrap();
-        let dex = std::fs::read(stage.join("classes.dex")).unwrap();
+        assert!(!manifest(&c, false).contains("gms"), "Android 14 signs in without Play services' library");
+        let out = c.out.join("dex");
+        dex(&c, &sdk, &out, &java_sources(&c), &c.out.join("none"), &[]).unwrap();
+        let dex = std::fs::read(out.join("classes.dex")).unwrap();
         assert!(dex.starts_with(b"dex\n"), "a dex file");
         assert!(dex.windows(10).any(|w| w == b"VelayAuth;"), "with dev.velay.VelayAuth in it");
+        std::fs::remove_dir_all(&c.project).ok();
+    }
+
+    /// A release that signs in and sells through Google, packaged for real around an empty library: an APK
+    /// Android's own tools read, and the app bundle. Skips itself without the SDK, a JDK, or the
+    /// libraries (which it downloads the first time).
+    #[test]
+    fn a_game_that_sells_is_packaged_for_play() {
+        let Some(sdk) = installed() else { return };
+        let mut c = ctx(&["google", "play"]);
+        c.cfg.play_billing = true;
+        c.opts.release = true;
+        let tools = newest_child(&sdk.join("build-tools")).unwrap();
+        if let Err(e) = play::libraries(&c, &tools) {
+            eprintln!("Google's libraries can't be had ({e:#}): skipping");
+            return;
+        }
+        let stage = c.out.join("apk");
+        util::write(&stage.join("AndroidManifest.xml"), manifest(&c, false)).unwrap();
+        util::write(&stage.join("assets/project/velay.json"), "{}").unwrap();
+        util::write(&stage.join("lib/arm64-v8a/libvelay_game.so"), "").unwrap();
+        bundle::write_icon(&c.project, &c.cfg, 192, &stage.join("res/mipmap-xxxhdpi/ic_launcher.png")).unwrap();
+        let apk = package(&c, &sdk, &stage).unwrap();
+        let names = util::output(Command::new("unzip").arg("-l").arg(&apk), mins(1)).unwrap();
+        assert!(names.contains("classes.dex") && names.contains("libvelay_game.so"), "{names}");
+        let about =
+            util::output(Command::new(tools.join("aapt2")).args(["dump", "badging"]).arg(&apk), mins(1)).unwrap();
+        assert!(about.contains("com.android.vending.BILLING"), "{about}");
+        let aab = apk.with_extension("aab");
+        let names = util::output(Command::new("unzip").arg("-l").arg(&aab), mins(1)).unwrap();
+        for name in ["base/manifest/AndroidManifest.xml", "base/dex/classes.dex", "base/resources.pb", "META-INF"] {
+            assert!(names.contains(name), "{name} in the bundle: {names}");
+        }
         std::fs::remove_dir_all(&c.project).ok();
     }
 

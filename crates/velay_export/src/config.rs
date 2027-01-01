@@ -160,6 +160,9 @@ pub struct ExportConfig {
     pub network: bool,
     /// Sell through Google Play on Android (`Store`): ships Google's Play Billing library.
     pub play_billing: bool,
+    /// Files and folders under `assets/` that stay out of every export: sources, and art the game
+    /// keeps but doesn't show.
+    pub leave_out: Vec<String>,
     /// An HTML file, relative to the project, whose text goes into the web page's `<head>` (the
     /// site's own scripts, its preview card).
     pub web_head: Option<String>,
@@ -273,6 +276,7 @@ impl Default for ExportConfig {
             links: Vec::new(),
             network: false,
             play_billing: false,
+            leave_out: Vec::new(),
             web_head: None,
             android_target_api: None,
             quest: QuestConfig::default(),

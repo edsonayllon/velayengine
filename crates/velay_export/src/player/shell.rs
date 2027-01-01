@@ -61,6 +61,8 @@ struct App {
     fingers: Fingers,
     /// Whether the left mouse button is held while looking around, and where it last was.
     look_drag: Option<(f32, f32)>,
+    /// The game asked to end (`quit`).
+    quit: bool,
     /// Whether the game is at rest (nothing pressed or moved, nothing on screen moving), the
     /// frames a second it is shown at while it is, and when the last frame was drawn: at rest
     /// the loop waits between frames instead of drawing at the screen's rate.
@@ -86,6 +88,7 @@ impl App {
             look: None,
             fingers: Fingers::default(),
             look_drag: None,
+            quit: false,
             rest: RestWatch::default(),
             rest_hz: None,
             clock: Instant::now(),
@@ -106,10 +109,24 @@ impl App {
         }
     }
 
-    /// Whether the game waits for the player to press the key an action should have.
+    /// Whether the game has its own use for Escape and Android's Back button just now.
     #[cfg(not(target_arch = "wasm32"))]
-    fn choosing_a_key(&self) -> bool {
-        self.running.borrow().as_ref().is_some_and(|r| velay_sim::controls::listening(&r.session.world))
+    fn hears_escape(&self) -> bool {
+        self.running.borrow().as_ref().is_some_and(|r| velay_sim::controls::hears_escape(&r.session.world))
+    }
+
+    /// Leaves the game: a window closes, and a phone shows what was open before, with the game
+    /// kept in the background (Android starts a closed one again in the same process, where a
+    /// second event loop can't be made).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn leave(&self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = el;
+            super::android::step_aside();
+        }
+        #[cfg(not(target_os = "android"))]
+        el.exit();
     }
 
     /// Moves the free camera with `turn`, starting it from the game's own view on first use.
@@ -192,6 +209,7 @@ impl App {
                     Some(HostRequest::Fullscreen(on)) if window.fullscreen().is_some() != on => {
                         window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
                     }
+                    Some(HostRequest::Quit) => self.quit = true,
                     _ => {}
                 }
             }
@@ -328,10 +346,25 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::RedrawRequested => {
+                self.frame();
+                // A page is the browser's to close.
+                if std::mem::take(&mut self.quit) {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.leave(el);
+                }
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else { return };
+                let code = match event.physical_key {
+                    PhysicalKey::Code(code) => code,
+                    // Android's Back, a button or a swipe from the edge, is Escape to the game.
+                    #[cfg(target_os = "android")]
+                    _ if event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack) => {
+                        KeyCode::Escape
+                    }
+                    _ => return,
+                };
                 let down = event.state == ElementState::Pressed;
                 if let Some(k) = key_from_winit(code) {
                     self.input.key(k, down);
@@ -353,11 +386,8 @@ impl ApplicationHandler for App {
                 }
                 if down && !event.repeat {
                     match code {
-                        // While the player chooses a key, Escape is the game's: it cancels.
                         #[cfg(not(target_arch = "wasm32"))]
-                        KeyCode::Escape if self.choosing_a_key() => {}
-                        #[cfg(not(target_arch = "wasm32"))]
-                        KeyCode::Escape => el.exit(),
+                        KeyCode::Escape if !self.hears_escape() => self.leave(el),
                         // Restart is for developing (R alone belongs to the game).
                         #[cfg(feature = "dev")]
                         KeyCode::KeyR if self.mods.super_key() || self.mods.control_key() => {

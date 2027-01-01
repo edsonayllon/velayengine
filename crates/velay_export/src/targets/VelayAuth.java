@@ -1,10 +1,11 @@
 // Generated into Android exports that turn on Google sign-in (`velay.json` `export.sign_in`
-// includes "google"). Asks Android's Credential Manager (in the framework since Android 14, so
-// no libraries ship with the game) for a Google ID token, and hands the result to the Rust
-// player through one native method, which it registers when it first signs in.
+// includes "google"). Asks Android's Credential Manager (in the framework since Android 14; an
+// older phone asks Play services, through VelaySignIn) for a Google ID token, and hands the result
+// to the Rust player through one native method, which it registers when it first signs in.
 package dev.velay;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.credentials.Credential;
 import android.credentials.CredentialManager;
 import android.credentials.CredentialOption;
@@ -27,7 +28,8 @@ public final class VelayAuth implements OutcomeReceiver<GetCredentialResponse, G
     /** Shows Android's account sheet; `serverClientId` is the game server's OAuth web client id. */
     public static void signIn(Activity activity, String serverClientId) {
         if (Build.VERSION.SDK_INT < 34) {
-            result(false, null, "Google sign-in needs Android 14 or later");
+            // By name: a build for Android 14 and later leaves it out, with its libraries.
+            activity.startActivity(new Intent().setClassName(activity, "dev.velay.VelaySignIn").putExtra("client", serverClientId));
             return;
         }
         try {

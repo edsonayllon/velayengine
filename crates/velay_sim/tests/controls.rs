@@ -562,3 +562,16 @@ fn escape_cancels_the_wait_for_another_device() {
         press(&mut w, &mut s, &[]);
     }
 }
+
+/// A host leaves the game on Escape only while no action has it.
+#[test]
+fn escape_is_the_games_once_an_action_has_it() {
+    use velay_sim::controls::hears_escape;
+    let (w, _, _) = game_with(json!({}));
+    assert!(!hears_escape(&w), "the engine's own actions leave it alone");
+    let (mut w, mut s, e) = game_with(json!({"actions": [{"name": "back", "bind": ["key_escape", "pad_b"]}]}));
+    assert!(hears_escape(&w));
+    assert!(press(&mut w, &mut s, &["key_escape"]).held("back"));
+    edit(&mut w, e, |c| drop(c.bind("back", 0, "key_q").unwrap()));
+    assert!(!hears_escape(&w), "the player moved it to another key");
+}

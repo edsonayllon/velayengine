@@ -40,6 +40,10 @@ and sizes are fields, and `devices: ["keys", "pad", "xr"]` chooses the columns.
 - The game reads `dash` in `Input.held`, as it reads `jump`.
 - A name ending in `+` or `-` is half of an axis in `Input.axes`, so each direction is bound on
   its own. A stick or trigger bound to it stays analog.
+- Escape leaves an exported game, and so does Android's Back button, unless an action is bound
+  to `key_escape`: then both are that action's, on every press. Bind one
+  (`{"name": "back", "bind": ["key_escape", "pad_b"]}`) to close a menu or open the pause screen,
+  and emit `quit {}` where there is nothing left to go back from.
 - The engine's own actions need no `bind` or `label`.
 - Only listed actions change. The rest, such as the `ui_*` ones that move around menus, keep
   their fixed keys, so a player can't lock themselves out of the settings screen.

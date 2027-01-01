@@ -653,6 +653,18 @@ pub fn listening(world: &World) -> bool {
     world.view::<Controls>().values().iter().any(|c| c.listening.is_some() || !c.settling.is_empty())
 }
 
+/// Whether Escape (and a phone's Back button, which hosts give the game as Escape) is the game's
+/// just now: an action is bound to `key_escape`, or the player is choosing a key. Otherwise a
+/// host leaves the game on it.
+pub fn hears_escape(world: &World) -> bool {
+    listening(world)
+        || world
+            .view::<Controls>()
+            .values()
+            .iter()
+            .any(|c| c.actions().iter().any(|a| c.bindings(&a.name).iter().any(|b| b == "key_escape")))
+}
+
 /// System: `controls.map`, first in the tick. Reads the save, hears the press an action waits
 /// for, and maps the tick's input.
 pub fn map_controls(world: &mut World) {

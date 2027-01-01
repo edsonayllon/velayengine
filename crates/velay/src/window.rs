@@ -789,8 +789,7 @@ impl ApplicationHandler for App {
                                 self.typed.push_str(t);
                             }
                             match code {
-                                // While the player chooses a key, Escape is the game's: it cancels.
-                                KeyCode::Escape if velay_sim::controls::listening(&self.world) => {}
+                                KeyCode::Escape if velay_sim::controls::hears_escape(&self.world) => {}
                                 KeyCode::Escape => el.exit(),
                                 KeyCode::KeyC => self.orbit = None,
                                 // Restart is Cmd/Ctrl+R: R alone belongs to the game.

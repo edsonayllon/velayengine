@@ -2739,8 +2739,8 @@ pub struct StorePending {
 }
 
 /// In-app purchases, as data. Put it on one entity (named `store` by convention). The game
-/// appends to `requests`; the platform's store (StoreKit 2 on Apple, the Meta Platform SDK on
-/// Quest, Steam) answers them, fills `products` and `owned`, and emits `purchase` and
+/// appends to `requests`; the platform's store (StoreKit 2 on Apple, Google Play on
+/// Android, the Meta Platform SDK on Quest, Steam) answers them, fills `products` and `owned`, and emits `purchase` and
 /// `restored` events. With `test: true` a deterministic store answers inside the simulation,
 /// so playtests cover buying and restoring exactly as players do.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

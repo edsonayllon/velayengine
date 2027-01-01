@@ -49,9 +49,34 @@ fn c(s: &str) -> Result<CString> {
 }
 
 impl Java {
+    /// A callback's way in, on the thread and with the env Java called it with.
+    ///
+    /// # Safety
+    /// `env` is the calling thread's live env, and the value isn't kept past the callback.
+    pub unsafe fn from_env(env: *mut JNIEnv) -> Java {
+        Java { env }
+    }
+
     fn f(&self) -> &jni_sys::JNINativeInterface_ {
         // SAFETY: a live env points at its function table.
         unsafe { &**self.env }
+    }
+
+    /// Calls a method that answers yes or no.
+    pub fn ask(&self, on: jobject, name: &str, sig: &str, args: &[jvalue]) -> Result<bool> {
+        if on.is_null() {
+            return Err(format!("nothing to call {name} on"));
+        }
+        let (n, s) = (c(name)?, c(sig)?);
+        // SAFETY: as in `new`.
+        unsafe {
+            let class = (self.f().GetObjectClass.unwrap())(self.env, on);
+            let id = (self.f().GetMethodID.unwrap())(self.env, class, n.as_ptr(), s.as_ptr());
+            self.check(name)?;
+            let yes = (self.f().CallBooleanMethodA.unwrap())(self.env, on, id, args.as_ptr());
+            self.check(name)?;
+            Ok(yes != 0)
+        }
     }
 
     /// The raw env, for a caller that registers natives.

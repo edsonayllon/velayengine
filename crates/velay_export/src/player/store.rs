@@ -73,6 +73,9 @@ pub enum StoreResult {
 pub trait StoreHost {
     /// The game asked for something; `products` are the ids the game sells.
     fn submit(&mut self, request: &StoreRequest, products: &[String]);
+    /// The game's list, before its products are asked about: a store that treats an unlock and a
+    /// consumable differently learns here which is which.
+    fn selling(&mut self, _products: &[StoreProduct]) {}
     /// What came back since the last call.
     fn poll(&mut self) -> Vec<StoreResult>;
     /// Whose store this is ([`Store::platform`]): `meta`, `app_store`,
@@ -299,6 +302,7 @@ pub fn pump(world: &mut World, host: &mut dyn StoreHost, st: &mut Services) -> (
         // Localized prices come from the store: at start, and whenever the game's list changes.
         if st.asked_products.as_ref() != Some(&ids) {
             st.asked_products = Some(ids.clone());
+            host.selling(&s.products);
             host.submit(&StoreRequest::Products, &ids);
         }
         if !s.requests.is_empty() {
