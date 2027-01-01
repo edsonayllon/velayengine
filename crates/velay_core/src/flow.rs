@@ -197,8 +197,12 @@ impl SmokeState {
 
     /// Whether there is as much in it as its cells need.
     pub fn is_whole(&self) -> bool {
+        // (It may have been written by hand: no row longer than `Smoke::cells` makes them.)
+        if self.cells.iter().any(|n| *n == 0 || *n > 512) {
+            return false;
+        }
         let n = self.cells.iter().map(|n| *n as usize).product::<usize>();
-        n > 0 && n <= Smoke::MOST as usize && self.air.0.len() == n * Self::WIDE
+        n <= Smoke::MOST as usize && self.air.0.len() == n * Self::WIDE
     }
 }
 
@@ -361,6 +365,7 @@ mod tests {
             ..Default::default()
         };
         assert!(s.is_whole());
+        assert!(!SmokeState { cells: [u32::MAX; 3], ..s.clone() }.is_whole());
         let back: SmokeState = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(s, back);
         let l = LiquidState { at: Packed(Arc::new(vec![0.1, -2.5, f32::MIN_POSITIVE])), ..Default::default() };

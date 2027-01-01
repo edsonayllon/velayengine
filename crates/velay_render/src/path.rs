@@ -1029,6 +1029,16 @@ mod tests {
         assert!(middle.x > 0.2 && (edge.x / middle.x - 1.0).abs() < 0.05, "{middle} {edge}");
     }
 
+    /// A flag in a world that hasn't run hangs as it was cut, whatever mesh its renderer names.
+    #[test]
+    fn a_cloth_that_has_not_run_is_traced_as_it_was_cut() {
+        let cloth = json!([{"op": "spawn", "components": {"Transform": {"translation": [0, 3, 0]}, "Cloth": {"size": [2, 2]}, "MeshRenderer": {"mesh": {"shape": "cube", "size": [20, 20, 0.1]}, "material": {"unlit": true, "base_color": [0, 0, 1, 1]}}}}]);
+        let view = View::look_at(Vec3::new(0.0, 2.0, 8.0), Vec3::new(0.0, 2.0, 0.0), 60.0);
+        let t = quick(&floor(night(), cloth), &view, (21, 21));
+        let blue = t.light.iter().filter(|c| c[2] > 0.9 && c[0] < 0.1).count();
+        assert!((4..120).contains(&blue), "{blue} of 441");
+    }
+
     /// The leaves' shade that drifts over the ground stands where it is by now.
     #[test]
     fn a_drifting_cookie_is_where_it_has_drifted_to() {

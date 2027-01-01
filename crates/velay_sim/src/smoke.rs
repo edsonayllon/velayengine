@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use velay_core::flow::{Packed, Smoke, SmokeSource, SmokeState};
 use velay_core::noise::noise;
-use velay_core::{EntityId, Environment, Parent, Time, Transform, Weather, World};
+use velay_core::{EntityId, Environment, Parent, Time, Transform, Weather, World, exact};
 
 /// Metres in a tick past which a box was put elsewhere, and not moved there through the air.
 const JUMP: f32 = 2.0;
@@ -345,8 +345,9 @@ impl Air {
 fn wind(world: &World) -> Vec3 {
     let air = world.view::<Environment>().values().first().map(|v| v.wind.clone()).unwrap_or_default();
     let gusts = world.view::<Weather>().values().first().map_or(0.0, |w| w.now.gusts.max(0.0));
-    let (z, x) = air.heading_deg.to_radians().sin_cos();
-    Vec3::new(x, 0.0, z) * air.strength.max(0.0) * (1.0 + gusts) * 0.3
+    let heading = air.heading_deg.to_radians();
+    let blows = Vec3::new(exact::cos(heading), 0.0, exact::sin(heading)) * air.strength.max(0.0) * (1.0 + gusts) * 0.3;
+    if blows.is_finite() { blows } else { Vec3::ZERO }
 }
 
 /// System: moves the smoke in every [`Smoke`].
@@ -468,7 +469,7 @@ fn tick(world: &mut World, st: &PhysicsState, ways: &mut InTheWay, blows: Vec3, 
 
 /// What the cells taken up depend on.
 pub(crate) fn way_key(stand: Stand, cell: Vec3, all: &[(ColliderHandle, &Collider)]) -> Vec<[u32; 7]> {
-    let mut key = Vec::with_capacity(all.len() + 2);
+    let mut key = Vec::with_capacity(all.len() * 2 + 2);
     let (a, t) = (stand.at.to_array().map(f32::to_bits), stand.turn.to_array().map(f32::to_bits));
     key.push([a[0], a[1], a[2], t[0], t[1], t[2], t[3]]);
     let c = cell.to_array().map(f32::to_bits);
@@ -487,6 +488,10 @@ pub(crate) fn way_key(stand: Stand, cell: Vec3, all: &[(ColliderHandle, &Collide
             t.1[0] ^ t.1[1].rotate_left(11),
             t.1[2] ^ t.1[3].rotate_left(11),
         ]);
+        // (A match that goes back a few ticks may put another shape in the same place under the same handle.)
+        let b = c.compute_aabb();
+        let (lo, hi) = (gv(b.mins).to_array().map(f32::to_bits), gv(b.maxs).to_array().map(f32::to_bits));
+        key.push([c.shape().shape_type() as u32, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
     }
     key
 }

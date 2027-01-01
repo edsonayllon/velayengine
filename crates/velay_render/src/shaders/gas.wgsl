@@ -170,5 +170,6 @@ fn fs_main(i: Out) -> @location(0) vec4f {
         let clear = exp(-u.fog.w * fog_between(u.eye.y, at.y, distance(u.eye.xyz, at), u.fog_shape.x, u.fog_shape.y));
         light = mix(u.fog.rgb * alpha, light, clear);
     }
-    return vec4f(light, alpha);
+    // (No more than half a float holds: what is over that would spread as black squares.)
+    return vec4f(min(light, vec3f(6e4)), alpha);
 }

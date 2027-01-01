@@ -2216,7 +2216,7 @@ impl Engine {
 /// Everything that will move, or hangs on something that does, or is tagged `no_bake`: what a bake
 /// leaves out.
 fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
-    const MOVERS: [&str; 12] = [
+    const MOVERS: [&str; 13] = [
         "CharacterController",
         "NavAgent",
         "Waypoints",

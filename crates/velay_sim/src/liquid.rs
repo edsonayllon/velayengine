@@ -227,7 +227,7 @@ fn tick(world: &mut World, st: &PhysicsState, rest: &mut AtRest, e: EntityId, l:
     let dt = world.resource::<Time>().map_or(1.0 / 60.0, |t| t.dt);
     let pose = world_pose(&world.view::<Transform>(), &world.view::<Parent>(), e);
     let size = Vec3::from_array(l.size.map(|s| if s.is_finite() { s.clamp(0.01, 1000.0) } else { 1.0 }));
-    let size = size * pose.scale.abs().max(Vec3::splat(1e-3));
+    let size = (size * pose.scale.abs().max(Vec3::splat(1e-3))).min(Vec3::splat(1000.0));
     if !(dt > 0.0 && size.is_finite() && pose.translation.is_finite() && pose.rotation.is_finite()) {
         return;
     }
@@ -235,7 +235,11 @@ fn tick(world: &mut World, st: &PhysicsState, rest: &mut AtRest, e: EntityId, l:
     let (apart, most) = Liquid { size: size.to_array(), ..l.clone() }.drops();
     let stand = Stand { at: pose.translation, turn: pose.rotation };
     let kept = world.get::<LiquidState>(e).filter(|k| {
-        (k.apart - apart).abs() < apart * 0.01 && k.at.0.len() == k.going.0.len() && k.at.0.len().is_multiple_of(3)
+        // (They may have been written by hand.)
+        let sound = k.at.0.iter().all(|v| v.abs() < 1e7) && k.going.0.iter().all(|v| v.is_finite());
+        let many = k.at.0.len();
+        let whole = many == k.going.0.len() && many.is_multiple_of(3) && many / 3 <= Liquid::MOST as usize;
+        (k.apart - apart).abs() < apart * 0.01 && whole && sound
     });
     let gravity = Vec3::from_array(settings(world).gravity) * l.gravity_scale;
     let room = if l.walls { 0.0 } else { apart * 4.0 };
@@ -432,20 +436,18 @@ fn begin(l: &Liquid, stand: Stand, size: Vec3, apart: f32, most: usize) -> Liqui
     let fill = if l.fill.is_finite() { l.fill.clamp(0.0, 1.0) } else { 0.0 };
     let n = (size / apart + 0.01).floor().as_ivec3().max(IVec3::ONE);
     let many = ((size.x * size.y * size.z * fill / (apart * apart * apart)).round() as usize).min(most);
-    let layer = (n.x * n.z) as usize;
+    let (many, layer) = (many as u64, n.x as u64 * n.z as u64);
     let mut at = Vec::new();
     for y in 0..many.div_ceil(layer) {
-        // (The topmost layer is spread evenly over the rest.)
+        // (The topmost layer is spread evenly over the rest. A wide floor with little on it isn't gone over place by
+        // place.)
         let has = (many - y * layer).min(layer);
-        for z in 0..n.z {
-            for x in 0..n.x {
-                let k = (x + z * n.x) as usize;
-                if (k + 1) * has / layer > k * has / layer {
-                    let p = (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * apart;
-                    let p = p - Vec3::new(n.x as f32, 0.0, n.z as f32) * apart * 0.5;
-                    at.extend((stand.at + stand.turn * p).to_array());
-                }
-            }
+        for nth in 1..=has {
+            let k = (nth * layer).div_ceil(has) - 1;
+            let (x, z) = (k % n.x as u64, k / n.x as u64);
+            let p = (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * apart;
+            let p = p - Vec3::new(n.x as f32, 0.0, n.z as f32) * apart * 0.5;
+            at.extend((stand.at + stand.turn * p).to_array());
         }
     }
     let going = vec![0.0; at.len()];

@@ -2,6 +2,7 @@
 
 use glam::Vec3;
 use serde_json::{Value, json};
+use velay_core::flow::Packed;
 use velay_core::{
     EntityId, Input, Liquid, LiquidState, MeshGeometry, Schedule, Smoke, SmokeState, Time, Transform, World,
 };
@@ -221,6 +222,30 @@ fn odd_numbers_do_no_harm() {
 }
 
 /// Half the size, what comes out does so at half the height.
+#[test]
+fn what_was_written_by_hand_does_no_harm() {
+    let (mut w, mut s) = new_world();
+    let pool = spawn(&mut w, json!({"Transform": {}, "Liquid": {}}));
+    run(&mut w, &mut s, 1);
+    let many = drops(&w, pool).len();
+    let mut k = w.get::<LiquidState>(pool).unwrap();
+    k.at = Packed(std::sync::Arc::new(vec![1e30; k.at.0.len()]));
+    w.insert(pool, k);
+    w.insert(pool, MeshGeometry::default());
+    run(&mut w, &mut s, 1);
+    assert_eq!(drops(&w, pool).len(), many, "it begins anew");
+    assert!(drops(&w, pool).iter().all(|p| p.length() < 2.0));
+    // A wide, empty floor; a box scaled past all bounds; and a hint of water on a wide floor.
+    let wide = json!({"Transform": {}, "Liquid": {"size": [1000, 1, 1000], "fill": 0, "detail": 0.001}});
+    let vast = json!({"Transform": {"scale": [1e6, 1e6, 1e6]}, "Liquid": {}});
+    let thin = json!({"Transform": {}, "Liquid": {"size": [1000, 1, 1000], "fill": 1e-6, "detail": 0.01}});
+    let all = [wide, vast, thin].map(|c| spawn(&mut w, c));
+    let start = std::time::Instant::now();
+    run(&mut w, &mut s, 1);
+    assert!(start.elapsed().as_secs_f32() < 20.0);
+    assert!(all.iter().all(|e| drops(&w, *e).iter().all(|p| p.is_finite())));
+}
+
 #[test]
 fn sources_are_scaled_with_their_box() {
     let (mut w, mut s) = new_world();
