@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 176 |
+| **New** | Just added | 181 |
 | Partly | Some of it works; the note says what doesn't | 26 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 27 |
+| Not yet | Not built | 22 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -75,7 +75,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Contact Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
 | Screen-Space Shadows | **New** | `near_light {contact, contact_length}`, for the sun |
 | Distance Field Shadows | Not yet |  |
-| Capsule Shadows | Not yet |  |
+| Capsule Shadows | **New** | `Environment.figure_shade {strength, reach}`: of the light from all round, by each bone of a skinned mesh |
 | Ray-Traced Shadows | Yes | The sun's, on GPUs with ray queries |
 | Cloud Shadows | **New** | `Weather`, or a drifting `cookie` on the sun |
 | Shadow Bias / Slope Bias | Yes | Set by the engine |
@@ -95,14 +95,14 @@ model files with colours at their vertices, which show them now, as the format s
 | Technique | Support | How |
 |---|---|---|
 | Screen-Space Reflections (SSR) | **New** | `Environment.screen_reflections` |
-| Hi-Z SSR | Not yet | Rays take even steps, then close in by halves |
+| Hi-Z SSR | **New** | How `scattered_reflections` follows its rays; the plain ones take even steps |
 | Reflection Probes | **New** | `ReflectionProbe {size}`, then `reflection.bake` |
 | Reflection Captures | **New** | The same: `reflection.bake` looks around from the probe |
 | Box-Projected / Parallax-Corrected Cubemaps | **New** | Every `ReflectionProbe`, by its `size` |
 | Planar Reflections | Yes | `Reflection` |
 | Ray-Traced Reflections | Partly | In `view.trace` stills; a running game has `screen_reflections` and baked rooms |
 | Hybrid Reflections (SSR + RT Fallback) | Partly | Screen reflections fall back to the baked room, then the sky; no traced ones |
-| Stochastic SSR | Not yet |  |
+| Stochastic SSR | **New** | `Environment.scattered_reflections`, with `screen_reflections`; `temporal` takes the last grain out |
 | Glossy Reflections | **New** | Of the sky, `rect` lights, baked rooms and what is on the screen |
 | Fresnel | Yes |  |
 | Specular Highlights | Yes |  |
@@ -153,7 +153,7 @@ model files with colours at their vertices, which show them now, as the format s
 | Sheen | **New** | `surface.sheen` |
 | Thin-Film Iridescence | **New** | `surface.film` |
 | Subsurface Scattering (SSS) | Yes | Skin, worked out in the material |
-| Screen-Space Subsurface Scattering | Not yet |  |
+| Screen-Space Subsurface Scattering | **New** | `Environment.skin_scatter`, in metres |
 | Translucency | **New** | `surface.translucent` |
 | Two-Sided Foliage Shading | **New** | `surface.translucent` |
 | Transmission | **New** | `surface.glass`: clear glass that bends, tints, frosts and splits what is behind it, and `surface.translucent` |
@@ -315,7 +315,7 @@ model files with colours at their vertices, which show them now, as the format s
 | XeSS | Not from the cloud | Intel's SDK, on Windows |
 | MSAA | Yes |  |
 | FXAA | Yes | A filter of its kind |
-| SMAA | Not yet |  |
+| SMAA | **New** | `Environment.fine_edges`, with `edge_samples` 1; without the search for diagonals |
 | Temporal Reprojection | **New** | In `temporal` |
 | Jitter | **New** | In `temporal` |
 | Motion Vectors | **New** | For meshes, limbs, blend shapes, wind and the camera; not particles or splats |

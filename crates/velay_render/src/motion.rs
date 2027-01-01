@@ -455,6 +455,11 @@ impl Motion {
         ((8.0 * finer).ceil() as u32).clamp(8, 64)
     }
 
+    /// Frames laid over each other so far.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
     /// How far this frame is nudged within a pixel, in pixels (y down).
     pub fn nudge(&self) -> Vec2 {
         let around = match &self.sized {

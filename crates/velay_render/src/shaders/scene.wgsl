@@ -91,7 +91,8 @@ struct Frame {
     cloud_drift: vec4f,
     cloud_shade: vec4f, // x how high clouds are, y how dark their shade, z how closed the sky, w lightning
     // x the weather's clock, y how many pools there are, z where the ground under things that blend into it is
-    // found (`land::Settled`): the first of the matrices of `joints` that tell each instance's (0 = none)
+    // found (`land::Settled`): the first of the matrices of `joints` that tell each instance's (0 = none),
+    // w likewise the figures that shade what is near them (limbs.rs)
     rainfall: vec4f,
     // Water: where its middle is and how deep it goes (0 = to the bottom), its x axis on the ground and
     // half its size
@@ -654,6 +655,12 @@ fn into_relief(uv: vec2f, way: vec2f, dx: vec2f, dy: vec2f, steep: f32) -> vec2f
 // </if surface>
 
 fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {
+    // <if skin>
+    // What goes into it, without what it mirrors.
+    let into = 1.0 - f_schlick(vec3f(0.04), max(dot(v, normalize(v + l)), 0.0));
+    return into * (1.0 - metallic) * base / PI * max(dot(n, l), 0.0);
+    // </if skin>
+    // <unless skin>
     // <if surface>
     return finer_brdf(n, v, l, base, metallic, rough);
     // </if surface>
@@ -673,6 +680,7 @@ fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) ->
     let kd = (1.0 - f) * (1.0 - metallic);
     return (kd * base / PI + spec) * nl;
     // </unless surface>
+    // </unless skin>
 }
 
 // What a point or spot light adds to a surface at `world_pos`: nothing beyond its range.
@@ -831,6 +839,9 @@ fn area_light(lt: Light, p: vec3f, n: vec3f, v: vec3f, base: vec3f, metallic: f3
         spec += made.coat * (0.04 * cb.x + 0.96 * cb.y) * lobe_share(clobe, c0, c1, c2, c3);
     }
     // </if surface>
+    // <if skin>
+    spec = vec3f(0.0);
+    // </if skin>
     let diffuse = base * (1.0 - metallic) * lobe_share(even, c0, c1, c2, c3);
     var light = lt.color_intensity.rgb * lt.color_intensity.w * fade;
     // <if masks>
@@ -944,6 +955,40 @@ fn lamp_shadow(lt: Light, world_pos: vec3f, n: vec3f, nl: f32, out: vec3f) -> f3
     return sum / 16.0;
 }
 // </if lamp_shadows>
+
+// <if limbs>
+// What figures near `p` leave of the light from all round on a surface facing `n` (limbs.rs): each limb is a
+// capsule, which hides as much as the ball on its line nearest the point does (after Inigo Quilez). `own` is where
+// the joints of the figure it is itself part of begin (below 0: its morph header), whose occlusion is baked.
+fn limb_shade(p: vec3f, n: vec3f, own: f32) -> f32 {
+    let table = u32(frame.rainfall.w);
+    let head = joints[table][0];
+    var me = own;
+    if (own < 0.0) {
+        me = joints[u32(-own)][0].x;
+    }
+    var open = 1.0;
+    for (var k = 1u; k <= u32(head.x); k++) {
+        let ball = joints[table + k][0];
+        let of_it = joints[table + k][1];
+        if (distance(p, ball.xyz) > ball.w + head.z || of_it.z == me) {
+            continue;
+        }
+        for (var l = 0u; l < u32(of_it.y); l++) {
+            let two = joints[table + u32(of_it.x) + l / 2u];
+            let a = two[(l % 2u) * 2u];
+            let line = two[(l % 2u) * 2u + 1u].xyz - a.xyz;
+            let t = clamp(dot(p - a.xyz, line) / max(dot(line, line), 1e-8), 0.0, 1.0);
+            let to = a.xyz + line * t - p;
+            let far = max(length(to), a.w);
+            let share = a.w / far;
+            let fade = 1.0 - smoothstep(0.5, 1.0, (far - a.w) / head.z);
+            open *= 1.0 - clamp(dot(to, n) / far * share * share, 0.0, 1.0) * fade;
+        }
+    }
+    return mix(1.0, open, head.y);
+}
+// </if limbs>
 
 // Skin: wrapped diffuse minus Lambert, the light that travels under the skin past the
 // terminator. Reddened, because blood scatters red farthest; this is what keeps a shadowed
@@ -1903,14 +1948,25 @@ fn fs_main(i: VsOut) -> Gathered {
     // <unless laid>
     let sss = inst.figure.x;
     // </unless laid>
+    // <if skin>
+    if (sss <= 0.0) {
+        discard;
+    }
+    // The light alone is spread, so that freckles stay sharp.
+    let skin_colour = base;
+    base = vec3f(1.0);
+    // </if skin>
     // x the sun's visible share, y the ambient light's (both 1 unless the frame traces them).
     // <unless glass>
-    let traced = rt_light(i.world_pos, n, i.clip.xy);
+    var traced = rt_light(i.world_pos, n, i.clip.xy);
     // </unless glass>
     // <if glass>
     // (The traced picture is of what is behind it.)
-    let traced = vec2f(rt_sun_at(i.world_pos + n * 0.01, i.clip.xy), 1.0);
+    var traced = vec2f(rt_sun_at(i.world_pos + n * 0.01, i.clip.xy), 1.0);
     // </if glass>
+    // <if limbs>
+    traced.y *= limb_shade(i.world_pos, n, inst.params.z);
+    // </if limbs>
     var color = vec3f(0.0);
     var sunlight = frame.sun_color.rgb;
     // <if masks>
@@ -2079,6 +2135,12 @@ fn fs_main(i: VsOut) -> Gathered {
         spec_amb *= mouth;
     }
     // </if surface>
+    // <if skin>
+    color += (1.0 - fr) * (1.0 - metallic) * diffuse_amb * occlusion * traced.y;
+    let air = hazed(vec3f(1.0), i.world_pos) - hazed(vec3f(0.0), i.world_pos);
+    return Gathered(vec4f(min(color, vec3f(6e4)), 1.0), vec4f(skin_colour * air, sss), vec4f(0.0));
+    // </if skin>
+    // <unless skin>
     // <if gather>
     var g = Gathered(vec4f(r, rough), vec4f(fr * occlusion * traced.y, 1.0), vec4f(spec_amb, 1.0));
     // <if surface>
@@ -2185,6 +2247,7 @@ fn fs_main(i: VsOut) -> Gathered {
     return finish(vec4f(color, cover));
     // </unless glass>
     // </unless gather>
+    // </unless skin>
 }
 
 // ----- sky -----

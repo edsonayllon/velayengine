@@ -38,7 +38,8 @@ pub(crate) struct WeatherUniform {
     pub cloud_drift: [f32; 4],
     /// x how high clouds are, y how dark their shade, z how closed the sky, w lightning
     pub cloud_shade: [f32; 4],
-    /// x the weather's clock, y how many `pools` there are
+    /// x the weather's clock, y how many `pools` there are, z and w where in `joints` the ground under things and
+    /// the figures that shade it are told of (the renderer's)
     pub rainfall: [f32; 4],
     /// The water in the world (`WaterPass::footprints`), whose bottom nothing falls on.
     pools: [[[f32; 4]; 2]; crate::water::MAX_BODIES],

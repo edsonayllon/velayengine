@@ -1108,6 +1108,11 @@ pub struct Environment {
     /// it on, in place of `ssao`. None (default): off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub near_light: Option<NearLight>,
+    /// The soft shade figures throw on what is near them, where no lamp or sun does it ([`FigureShade`]): a
+    /// walker in an overcast street, or in the shadow of a house, stands on the ground instead of floating over
+    /// it. `{}` turns it on. None (default): off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub figure_shade: Option<FigureShade>,
     /// Light that goes from surface to surface as the game runs, with nothing baked ([`LiveLight`]):
     /// a sunlit floor lights the ceiling, a red wall its corner, a shut door darkens the room. `{}`
     /// turns it on. None (default): off.
@@ -1161,6 +1166,13 @@ pub struct Environment {
     /// its own. Off, a one-sample frame keeps its hard edges. No effect with 2 or 4 samples.
     #[serde(skip_serializing_if = "is_true")]
     pub edge_filter: bool,
+    /// Smooth those edges by their shape instead (off by default): each jagged edge is followed to where it turns,
+    /// and its pixels get the share of both sides that the slanting line it stands for would have given them. Long,
+    /// nearly level edges come out straight where `edge_filter` leaves steps, and lettering and patterns stay
+    /// sharper. Three passes of its own. Where `edge_filter` has no effect this has none either: with 2 or 4
+    /// samples, and under `temporal`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fine_edges: bool,
     /// A frame that would draw the same scene from the same place as the frame before copies the
     /// one it drew instead, and draws only what lies over it: particles, sprites and the UI.
     /// The picture is the same to the pixel, and a still view costs the GPU a fraction (on a
@@ -1209,6 +1221,20 @@ pub struct Environment {
     /// splats, and a mesh with a [`Reflection`] of its own.
     #[serde(skip_serializing_if = "is_nothing")]
     pub screen_reflections: f32,
+    /// Those reflections as a surface really gathers them (off by default): each pixel looks a way of its own,
+    /// drawn from all the ways a surface as rough as it is mirrors, and neighbours share what they find. Rough floors
+    /// (up to 0.9, where the plain ones end at 0.6) show what stands on them drawn out and sharp where it touches,
+    /// and rays miss nothing thin and go as far as the picture does. A fine grain is left on rough surfaces, which
+    /// `temporal` smooths away. Costs more than the plain ones. No effect without `screen_reflections`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scattered_reflections: bool,
+    /// How far light travels under skin before it comes out again, in metres: a person's is about 0.012. 0 (the
+    /// default) is off. The light on everything whose material says it is skin (`extras.subsurface` in a model file,
+    /// which the humanoids made here have) is spread by this much, red the farthest: shadows end in red, and pores and
+    /// wrinkles are soft where the shine on them stays sharp. Costs drawing the skin once more and two passes over
+    /// it. Seen from so far that it is under a pixel, nothing changes.
+    #[serde(skip_serializing_if = "is_nothing")]
+    pub skin_scatter: f32,
     /// Frames laid over the ones before them, for smooth edges and a steady picture, and for
     /// drawing a small scene large ([`Temporal`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1278,6 +1304,24 @@ pub struct NearLight {
 impl Default for NearLight {
     fn default() -> Self {
         NearLight { occlusion: 1.0, radius: 1.5, bounce: 1.0, contact: 1.0, contact_length: 0.25 }
+    }
+}
+
+/// How figures shade what is near them ([`Environment::figure_shade`]). Every skinned mesh is taken for a capsule to a
+/// bone, and covers that much of what the ground, a wall or another figure gets its light from all round
+/// from, seen or not. Direct light keeps its own shadows. The 16 figures nearest the camera throw it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct FigureShade {
+    /// How dark it is, 0 to 1 (as it is).
+    pub strength: f32,
+    /// How far from a figure it reaches, in metres.
+    pub reach: f32,
+}
+
+impl Default for FigureShade {
+    fn default() -> Self {
+        FigureShade { strength: 1.0, reach: 1.5 }
     }
 }
 
@@ -1742,6 +1786,7 @@ impl Default for Environment {
             ssao: 0.0,
             ssao_radius: 0.5,
             near_light: None,
+            figure_shade: None,
             live_light: None,
             lit_fog: None,
             passthrough: false,
@@ -1756,10 +1801,13 @@ impl Default for Environment {
             texture_memory_mb: 0.0,
             lod_pixels: DEFAULT_LOD_PIXELS,
             edge_filter: true,
+            fine_edges: false,
             room_blur: None,
             atmosphere: None,
             hdri: None,
             screen_reflections: 0.0,
+            scattered_reflections: false,
+            skin_scatter: 0.0,
             temporal: None,
             motion_blur: 0.0,
             film: crate::Film::default(),

@@ -291,3 +291,55 @@ fn light_too_bright_to_store_is_mirrored_as_bright_and_nothing_worse() {
         assert!(far[2] > far[0] && far[2] < 240, "{rough}: {far:?}");
     }
 }
+
+/// Each pixel looks a way of its own: a mirror shows what it did, a rough floor shows it too, drawn out away from
+/// where it touches and not there, and frames laid over each other leave no grain of it.
+#[test]
+fn scattered_rays_show_it_on_rough_floors_too() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let v = view();
+    let shot = |r: &mut Renderer, rough: f32, on: f32, scattered: bool, temporal: bool| {
+        let mut w = floor(on, steel(rough));
+        let e = w.find("env").unwrap();
+        let mut n = w.get::<Environment>(e).unwrap();
+        n.scattered_reflections = scattered;
+        if temporal {
+            (n.temporal, n.edge_samples) = (Some(Default::default()), 1);
+        }
+        w.insert(e, n);
+        let img = r.capture(&gpu, &w, &v, W, H).unwrap();
+        img.save(out_dir().join(format!("scattered_{rough}_{scattered}_{temporal}.png"))).unwrap();
+        img
+    };
+    let (plain, mirror) = (shot(&mut r, 0.03, 1.0, false, false), shot(&mut r, 0.03, 1.0, true, false));
+    let off_by: u64 = plain.as_raw().iter().zip(mirror.as_raw()).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+    assert!((off_by as f64) / (plain.as_raw().len() as f64) < 0.6, "{off_by}");
+    for temporal in [false, true] {
+        let (off, rough) = (shot(&mut r, 0.7, 0.0, true, temporal), shot(&mut r, 0.7, 1.0, true, temporal));
+        // The mean of a small patch, redder than without.
+        let gained = |x: f32, y: f32| {
+            let (px, py) = mirrored(&v, Vec3::new(x, y, -0.5));
+            let of = |img: &RgbaImage| {
+                let m = mean(img, [px - 3, py - 1, px + 4, py + 2]);
+                m[0] - m[2]
+            };
+            of(&rough) - of(&off)
+        };
+        let (touching, high, aside) = (gained(0.0, 0.05), gained(0.0, 0.8), gained(1.4, 0.3));
+        println!("{temporal}: {touching} {high} {aside}");
+        assert!(touching > high && high > aside && touching > 10.0, "{temporal}: {touching} {high} {aside}");
+    }
+    // Smoother where frames are laid over each other.
+    let grain = |img: &RgbaImage| -> f32 {
+        let (px, py) = mirrored(&v, Vec3::new(0.0, 0.3, -0.5));
+        (px - 20..px + 20).map(|x| (red(img, x, py) - red(img, x + 1, py)).abs() as f32).sum::<f32>() / 40.0
+    };
+    let (still, laid) = (shot(&mut r, 0.4, 1.0, true, false), shot(&mut r, 0.4, 1.0, true, true));
+    assert!(
+        grain(&laid) <= grain(&still) && grain(&still) < 30.0 && grain(&laid) < 8.0,
+        "{} {}",
+        grain(&laid),
+        grain(&still)
+    );
+}
