@@ -13,15 +13,22 @@ Then give the engine the URL and the key:
 
 `trellis2_api.json` beside this file is the graph the worker runs: ComfyUI's
 `3d_pixal3d_trellis2_image_to_model` template (templates 0.11.105, ComfyUI v0.45.0) saved in API
-format (Workflow > Export (API)), unchanged.
+format (Workflow > Export (API)), with one change: the template measures the picture's camera angle
+with MoGe, whose weights are non-commercial, and this graph has a number in its place
+(`camera_angle_x`, which a request sets with `fov`). Take MoGe out again after exporting a newer
+template. Depth Anything 3 Base (Apache-2.0) can't stand in for it: given one picture, it answered
+about 39 degrees whatever the lens.
 To make or change it, `modal serve workers/trellis/modal_app.py::ui_app` opens ComfyUI itself at
 a temporary address for as long as the command runs. Nothing guards that address, so stop the
 command when the graph is saved.
 
-The model files are MIT (Comfy-Org's TRELLIS.2, Pixal3D, BiRefNet and MoGe repositories on
-Hugging Face), except `dino_v3_L_naf_fp32`: its DINOv3 half is under Meta's DINOv3 License and
-its NAF half under Apache-2.0. Read the DINOv3 License before shipping with it:
-https://ai.meta.com/resources/models-and-libraries/dinov3-license/
+Every model file may be used commercially (checked 2027-01-01 on the makers' own pages, since a
+repackaged copy can name the wrong licence). Check again before adding one:
+- TRELLIS.2 (Microsoft), Pixal3D (Tencent) and BiRefNet: MIT.
+- `dino_v3_L_naf_fp32`: NAF is Apache-2.0. DINOv3 is under Meta's DINOv3 License, which allows
+  commercial use but not military, weapons, nuclear or espionage use, and asks anyone who passes the
+  model itself on to include the licence:
+  https://ai.meta.com/resources/models-and-libraries/dinov3-license/
 """
 
 import os
@@ -51,7 +58,6 @@ FILES = [
     ("Comfy-Org/Pixal3D", "vae/trellis_2_shape_vae_bf16.safetensors"),
     ("Comfy-Org/Pixal3D", "vae/trellis_2_texture_vae_bf16.safetensors"),
     ("Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors"),
-    ("Comfy-Org/MoGe", "geometry_estimation/moge_2_vitl_normal_fp16.safetensors"),
 ]
 
 image = (
