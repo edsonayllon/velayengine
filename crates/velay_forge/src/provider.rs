@@ -1,6 +1,6 @@
 //! Generation providers behind one trait: text/image → mesh (Meshy, Tripo), text → splat world
-//! (World Labs Marble, or our own worker), text → texture (Meshy), text → image (Google Gemini),
-//! text → sound effects, music and voice (ElevenLabs).
+//! (World Labs Marble), text → texture (Meshy), text → image (Google Gemini), text → sound
+//! effects, music and voice (ElevenLabs).
 //!
 //! Every provider call goes through [`Http`] (blocking `ureq` in production, a mock in tests)
 //! and a [`Meter`] (the platform crate charges credits; the default is free). Keys come from
@@ -217,31 +217,31 @@ impl Keys {
         var(env).or_else(|| match provider {
             // The platform calls World Labs "worldlabs"; the forge's adapter is "marble".
             "marble" => stored("marble").or_else(|| stored("worldlabs")).or_else(|| stored(env)),
-            // A worker on this machine is usually the Hugging Face demo's, which passes the key on
-            // as the token: so the token goes first, and a rented worker's stored key isn't sent
-            // to Hugging Face. A worker elsewhere is never sent the person's token.
-            "trellis" if local_worker => {
-                var("HF_TOKEN").or_else(|| stored("huggingface")).or_else(|| stored("HF_TOKEN")).or_else(own)
-            }
             // Our workers usually share one key, so the object worker's serves for the world worker too.
             // The local demo's key is a Hugging Face token, which no worker elsewhere should see.
             "world" => own()
                 .or_else(|| var("VELAY_TRELLIS_KEY"))
                 .or_else(|| stored("trellis"))
                 .filter(|k| !k.starts_with("hf_")),
+            // A worker on this machine is usually the Hugging Face demo's, which passes the key on
+            // as the token: so the token goes first, and a rented worker's stored key isn't sent
+            // to Hugging Face. A worker elsewhere is never sent the person's token.
+            "trellis" if local_worker => {
+                var("HF_TOKEN").or_else(|| stored("huggingface")).or_else(|| stored("HF_TOKEN")).or_else(own)
+            }
             _ => own(),
         })
     }
 }
 
-/// The TRELLIS worker's address: `VELAY_TRELLIS_URL`, or the local demo worker.
-fn trellis_base() -> String {
-    std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into())
-}
-
 /// The world worker's address: `VELAY_WORLD_URL`, or empty when there is none.
 fn world_base() -> String {
     std::env::var("VELAY_WORLD_URL").unwrap_or_default()
+}
+
+/// The TRELLIS worker's address: `VELAY_TRELLIS_URL`, or the local demo worker.
+fn trellis_base() -> String {
+    std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into())
 }
 
 /// Whether a URL's host is this machine.
@@ -882,92 +882,6 @@ impl Provider for Google {
     }
 }
 
-/// TRELLIS.2 (Microsoft, open weights) through a Velay GPU worker: image -> textured mesh.
-///
-/// The worker speaks a small contract Velay owns, so the engine never depends on where the
-/// model runs: `POST /v1/image_to_3d {image_base64, ext, resolution, seed}` -> `{job_id}`,
-/// `GET /v1/jobs/{id}` -> `{status: pending|done|failed, progress, error}`, and
-/// `GET /v1/jobs/{id}/model.glb`. `workers/trellis/worker.py` implements it today by calling
-/// Microsoft's TRELLIS.2 demo with your Hugging Face token, or by running the model on a GPU we
-/// rent (`workers/trellis/modal_app.py`). The key is the worker's own (`VELAY_TRELLIS_KEY`, or
-/// `trellis` in `keys.json`); a worker on this machine is sent the Hugging Face token first.
-pub struct Trellis {
-    pub base: String,
-}
-
-impl Default for Trellis {
-    fn default() -> Self {
-        Trellis { base: trellis_base().trim_end_matches('/').to_string() }
-    }
-}
-
-impl Provider for Trellis {
-    fn name(&self) -> &'static str {
-        "trellis"
-    }
-    fn key_env(&self) -> &'static str {
-        "VELAY_TRELLIS_KEY"
-    }
-    fn kinds(&self) -> &'static [Kind] {
-        &[Kind::ImageToMesh]
-    }
-    fn submit(
-        &self,
-        http: &dyn Http,
-        key: &str,
-        _kind: Kind,
-        req: &GenRequest,
-    ) -> Result<Result<String, Vec<OutFile>>> {
-        use base64::Engine as _;
-        let [image] = req.images.as_slice() else {
-            bail!("the TRELLIS worker takes one image (image_path); got {}", req.images.len())
-        };
-        let body = with_options(
-            json!({
-                "image_base64": base64::engine::general_purpose::STANDARD.encode(&image.bytes),
-                "ext": image.ext,
-                "resolution": 1024,
-                "seed": 0,
-            }),
-            &req.options,
-        );
-        let res = http
-            .request("POST", &format!("{}/v1/image_to_3d", self.base), &bearer(key), Some(&body))
-            .with_context(|| {
-                format!(
-                    "no TRELLIS worker at {}: start one with `python3 workers/trellis/worker.py` (or set VELAY_TRELLIS_URL)",
-                    self.base
-                )
-            })?;
-        check(&res, "TRELLIS worker")?;
-        let v = res.json()?;
-        let id = v.get("job_id").and_then(Value::as_str).context("the TRELLIS worker returned no job_id")?;
-        Ok(Ok(id.to_string()))
-    }
-    fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
-        let res = http.request("GET", &format!("{}/v1/jobs/{job}", self.base), &bearer(key), None)?;
-        check(&res, "TRELLIS worker")?;
-        let v = res.json()?;
-        Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
-            "done" => {
-                // Downloaded here because the worker guards the file with its key, and the forge
-                // downloads a `url` without one (the other providers' links are already signed).
-                let url = format!("{}/v1/jobs/{job}/model.glb", self.base);
-                let glb = http.request("GET", &url, &bearer(key), None)?;
-                check(&glb, "TRELLIS worker")?;
-                JobState::Done(vec![OutFile {
-                    ext: "glb".into(),
-                    suffix: String::new(),
-                    url: Some(url),
-                    bytes: Some(glb.body),
-                }])
-            }
-            "failed" => JobState::Failed(v.get("error").and_then(Value::as_str).unwrap_or("failed").to_string()),
-            _ => JobState::Pending { progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 },
-        })
-    }
-}
-
 /// Our own world generator (open models, `workers/world`) on a rented GPU: words or a picture ->
 /// a Gaussian-splat world with a collider, in the same files as Marble's.
 ///
@@ -1069,16 +983,102 @@ impl Provider for World {
     }
 }
 
+/// TRELLIS.2 (Microsoft, open weights) through a Velay GPU worker: image -> textured mesh.
+///
+/// The worker speaks a small contract Velay owns, so the engine never depends on where the
+/// model runs: `POST /v1/image_to_3d {image_base64, ext, resolution, seed}` -> `{job_id}`,
+/// `GET /v1/jobs/{id}` -> `{status: pending|done|failed, progress, error}`, and
+/// `GET /v1/jobs/{id}/model.glb`. `workers/trellis/worker.py` implements it today by calling
+/// Microsoft's TRELLIS.2 demo with your Hugging Face token, or by running the model on a GPU we
+/// rent (`workers/trellis/modal_app.py`). The key is the worker's own (`VELAY_TRELLIS_KEY`, or
+/// `trellis` in `keys.json`); a worker on this machine is sent the Hugging Face token first.
+pub struct Trellis {
+    pub base: String,
+}
+
+impl Default for Trellis {
+    fn default() -> Self {
+        Trellis { base: trellis_base().trim_end_matches('/').to_string() }
+    }
+}
+
+impl Provider for Trellis {
+    fn name(&self) -> &'static str {
+        "trellis"
+    }
+    fn key_env(&self) -> &'static str {
+        "VELAY_TRELLIS_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::ImageToMesh]
+    }
+    fn submit(
+        &self,
+        http: &dyn Http,
+        key: &str,
+        _kind: Kind,
+        req: &GenRequest,
+    ) -> Result<Result<String, Vec<OutFile>>> {
+        use base64::Engine as _;
+        let [image] = req.images.as_slice() else {
+            bail!("the TRELLIS worker takes one image (image_path); got {}", req.images.len())
+        };
+        let body = with_options(
+            json!({
+                "image_base64": base64::engine::general_purpose::STANDARD.encode(&image.bytes),
+                "ext": image.ext,
+                "resolution": 1024,
+                "seed": 0,
+            }),
+            &req.options,
+        );
+        let res = http
+            .request("POST", &format!("{}/v1/image_to_3d", self.base), &bearer(key), Some(&body))
+            .with_context(|| {
+                format!(
+                    "no TRELLIS worker at {}: start one with `python3 workers/trellis/worker.py` (or set VELAY_TRELLIS_URL)",
+                    self.base
+                )
+            })?;
+        check(&res, "TRELLIS worker")?;
+        let v = res.json()?;
+        let id = v.get("job_id").and_then(Value::as_str).context("the TRELLIS worker returned no job_id")?;
+        Ok(Ok(id.to_string()))
+    }
+    fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
+        let res = http.request("GET", &format!("{}/v1/jobs/{job}", self.base), &bearer(key), None)?;
+        check(&res, "TRELLIS worker")?;
+        let v = res.json()?;
+        Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
+            "done" => {
+                // Downloaded here because the worker guards the file with its key, and the forge
+                // downloads a `url` without one (the other providers' links are already signed).
+                let url = format!("{}/v1/jobs/{job}/model.glb", self.base);
+                let glb = http.request("GET", &url, &bearer(key), None)?;
+                check(&glb, "TRELLIS worker")?;
+                JobState::Done(vec![OutFile {
+                    ext: "glb".into(),
+                    suffix: String::new(),
+                    url: Some(url),
+                    bytes: Some(glb.body),
+                }])
+            }
+            "failed" => JobState::Failed(v.get("error").and_then(Value::as_str).unwrap_or("failed").to_string()),
+            _ => JobState::Pending { progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 },
+        })
+    }
+}
+
 /// The built-in providers, in preference order per kind.
 pub fn builtin() -> Vec<Box<dyn Provider>> {
     vec![
         Box::new(Meshy::default()),
         Box::new(Tripo::default()),
         Box::new(Marble::default()),
+        Box::new(World::default()),
         Box::new(ElevenLabs::default()),
         Box::new(Google::default()),
         Box::new(Trellis::default()),
-        Box::new(World::default()),
     ]
 }
 
@@ -1255,36 +1255,6 @@ pub mod mock {
     }
 
     #[test]
-    fn trellis_worker_contract() {
-        let http = MockHttp::default();
-        http.on("GET", "/v1/jobs/j1/model.glb", vec![MockHttp::bytes("model/gltf-binary", b"glTF")]);
-        http.on("POST", "/v1/image_to_3d", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
-        http.on(
-            "GET",
-            "/v1/jobs/j1",
-            vec![
-                MockHttp::json(200, json!({"status": "pending", "progress": 0.4})),
-                MockHttp::json(200, json!({"status": "done"})),
-            ],
-        );
-        let t = Trellis { base: "http://worker".into() };
-        let req =
-            GenRequest { images: vec![ImageInput { ext: "png".into(), bytes: vec![1, 2, 3] }], ..Default::default() };
-        assert_eq!(t.submit(&http, "hf", Kind::ImageToMesh, &req).unwrap().unwrap(), "j1");
-        assert_eq!(t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap(), JobState::Pending { progress: 0.4 });
-        let JobState::Done(files) = t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap() else { panic!("not done") };
-        assert_eq!(files[0].url.as_deref(), Some("http://worker/v1/jobs/j1/model.glb"));
-        assert_eq!(files[0].bytes.as_deref(), Some(&b"glTF"[..]));
-        // The worker refuses any call without its key, the download included.
-        assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer hf")));
-        let log = http.log.lock().unwrap();
-        assert_eq!(log[0].2.as_ref().unwrap()["image_base64"], "AQID");
-        drop(log);
-        let none = GenRequest::default();
-        assert!(t.submit(&http, "hf", Kind::ImageToMesh, &none).unwrap_err().to_string().contains("one image"));
-    }
-
-    #[test]
     fn world_worker_contract() {
         let http = MockHttp::default();
         http.on("GET", "/v1/jobs/j1/", vec![MockHttp::bytes("application/octet-stream", b"file")]);
@@ -1337,6 +1307,36 @@ pub mod mock {
         assert_eq!(find(json!({"trellis": "t", "world": "w"})).as_deref(), Some("w"));
         assert_eq!(find(json!({"huggingface": "hf"})), None);
         assert_eq!(find(json!({"trellis": "hf_abc"})), None, "the person's token goes to no worker of ours");
+    }
+
+    #[test]
+    fn trellis_worker_contract() {
+        let http = MockHttp::default();
+        http.on("GET", "/v1/jobs/j1/model.glb", vec![MockHttp::bytes("model/gltf-binary", b"glTF")]);
+        http.on("POST", "/v1/image_to_3d", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
+        http.on(
+            "GET",
+            "/v1/jobs/j1",
+            vec![
+                MockHttp::json(200, json!({"status": "pending", "progress": 0.4})),
+                MockHttp::json(200, json!({"status": "done"})),
+            ],
+        );
+        let t = Trellis { base: "http://worker".into() };
+        let req =
+            GenRequest { images: vec![ImageInput { ext: "png".into(), bytes: vec![1, 2, 3] }], ..Default::default() };
+        assert_eq!(t.submit(&http, "hf", Kind::ImageToMesh, &req).unwrap().unwrap(), "j1");
+        assert_eq!(t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap(), JobState::Pending { progress: 0.4 });
+        let JobState::Done(files) = t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap() else { panic!("not done") };
+        assert_eq!(files[0].url.as_deref(), Some("http://worker/v1/jobs/j1/model.glb"));
+        assert_eq!(files[0].bytes.as_deref(), Some(&b"glTF"[..]));
+        // The worker refuses any call without its key, the download included.
+        assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer hf")));
+        let log = http.log.lock().unwrap();
+        assert_eq!(log[0].2.as_ref().unwrap()["image_base64"], "AQID");
+        drop(log);
+        let none = GenRequest::default();
+        assert!(t.submit(&http, "hf", Kind::ImageToMesh, &none).unwrap_err().to_string().contains("one image"));
     }
 
     #[test]
