@@ -549,6 +549,11 @@ pub struct MeshGeometry {
     pub indices: Vec<u32>,
     /// Changes whenever the geometry does.
     pub version: u64,
+    /// Above 0 the normals are worked out from the faces, and `normals` isn't read: faces that meet at less
+    /// than this many degrees make a round surface, sharper edges stay edges, and broad faces count for more than
+    /// narrow ones, so a bevelled block is flat with soft edges. 40 is right for most things.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smooth_deg: f32,
 }
 component!(MeshGeometry, "MeshGeometry");
 

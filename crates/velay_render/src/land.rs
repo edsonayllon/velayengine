@@ -3,7 +3,7 @@
 
 use crate::assets::{AssetImage, AssetMaterial, ModelData, ModelPart, load_image};
 use crate::resources::Resources;
-use glam::Vec2;
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use image::{Rgba, RgbaImage};
 use rustc_hash::{FxHashMap, FxHasher};
 use std::hash::Hasher;
@@ -229,6 +229,205 @@ impl Of {
     }
 }
 
+/// The ground under things that are blended into it (`Surface::into_ground`): for each place one stands at, its
+/// heights and colours at the points of a square, as `ground_node` in scene.wgsl reads them.
+///
+/// They go into the joint buffer after everything else, a table of which instance stands on which first. They
+/// change with every step of the camera, so nothing that asks what the scene is made of should look at them.
+#[derive(Default)]
+pub(crate) struct Settled {
+    /// This frame's ground, looked up when first asked for.
+    now: Option<Option<Lies>>,
+    /// The last one asked for, which `under` was made for.
+    was: Option<Lies>,
+    colors: Colors,
+    /// What each entity's things stood at, in the order they are drawn, and what is under them there.
+    under: FxHashMap<EntityId, (bool, Vec<Under>)>,
+    /// This frame's squares, and the instances that stand on each, by its place in `blocks` + 1.
+    blocks: Vec<[f32; 16]>,
+    pub stands: Vec<(u32, u32)>,
+}
+
+/// Where a thing stood, and what is under it there: nothing past the ground's edge.
+type Under = (Vec4, Option<Box<[[f32; 16]]>>);
+
+/// The mean colour of each of a ground's covers.
+#[derive(Default)]
+struct Colors {
+    of: Vec<Paint>,
+    /// When their pictures were last written, and when that was last looked at.
+    pictures: Vec<Option<SystemTime>>,
+    looked: Option<Instant>,
+    colors: Arc<[Vec3]>,
+}
+
+impl Colors {
+    fn get(&mut self, covers: &[Paint], root: &std::path::Path) -> Arc<[Vec3]> {
+        let same = self.looked.is_some() && self.of == covers;
+        if same && self.looked.is_some_and(|l| l.elapsed() < LOOK) {
+            return self.colors.clone();
+        }
+        self.looked = Some(Instant::now());
+        let pictures: Vec<_> = (covers.iter().filter(|c| !c.texture.is_empty()))
+            .map(|c| velay_assets::file_stamp(&velay_assets::resolve(Some(root), &c.texture)))
+            .collect();
+        if !same || self.pictures != pictures {
+            let mean = |t: &[[f32; 3]]| t.iter().map(|t| Vec3::from(*t)).sum::<Vec3>() / t.len() as f32;
+            self.colors = (Pictures::of(covers, Some(root)).0.iter())
+                .map(|(paint, picture)| {
+                    let picture = picture.as_ref().filter(|p| !p.texels.is_empty());
+                    Vec3::from(paint.color) * picture.map_or(Vec3::ONE, |p| mean(&p.texels))
+                })
+                .collect();
+            (self.of, self.pictures) = (covers.to_vec(), pictures);
+        }
+        self.colors.clone()
+    }
+}
+
+struct Lies {
+    ground: Arc<Ground>,
+    place: Mat4,
+    /// Metres between the points its heights are known at.
+    fine: f32,
+    colors: Arc<[Vec3]>,
+    tint: Vec3,
+}
+
+impl Lies {
+    fn find(world: &World, root: &std::path::Path, colors: &mut Colors) -> Option<Lies> {
+        let t = velay_core::terrain_named(world, "")?;
+        let ground = velay_core::ground(world, t)?;
+        let tint = world.get::<MeshRenderer>(t).map_or(Vec3::ONE, |r| {
+            let own = !r.material.keeps_asset_materials();
+            Vec3::from_slice(&r.material.tint) * if own { Vec3::from_slice(&r.material.base_color) } else { Vec3::ONE }
+        });
+        let place = velay_core::place_of(world, t);
+        // (Scaled away to nothing there is no way back into its own space.)
+        if !place.inverse().is_finite() {
+            return None;
+        }
+        let fine = world.get::<Terrain>(t)?.spacing * place.x_axis.truncate().length();
+        let colors = colors.get(&ground.covers, root);
+        Some(Lies { ground, place, fine: if fine > 0.05 { fine } else { 0.05 }, colors, tint })
+    }
+
+    fn same(&self, other: &Lies) -> bool {
+        Arc::ptr_eq(&self.ground, &other.ground)
+            && Arc::ptr_eq(&self.colors, &other.colors)
+            && (self.place, self.fine, self.tint) == (other.place, other.fine, other.tint)
+    }
+
+    /// What lies under a thing in the ball `at`, in the world: x and z of the square's corner, points in a metre and
+    /// points along a side; then the points, two to a vector, each a height and a colour.
+    fn under(&self, at: Vec4) -> Option<Box<[[f32; 16]]>> {
+        let (g, into) = (&self.ground, self.place.inverse());
+        let half = Vec2::from(g.size) * 0.5;
+        let own = |p: Vec3| into.transform_point3(p);
+        let middle = own(at.truncate());
+        if middle.x.abs() > half.x || middle.z.abs() > half.y {
+            return None;
+        }
+        // As close together as the ground's own points are, or a long wall would leave the ground between two;
+        // but no more of them than 33 by 33.
+        let r = at.w.max(0.05);
+        let along = (2.0 * r / self.fine).ceil().clamp(2.0, 32.0) as usize + 1;
+        let step = 2.0 * r / (along - 1) as f32;
+        let mut shares = Vec::new();
+        let mut out = vec![[0.0f32; 16]; (along * along + 2).div_ceil(8)].into_boxed_slice();
+        let flat: &mut [[f32; 2]] = bytemuck::cast_slice_mut(&mut out);
+        flat[0] = [at.x - r, at.z - r];
+        flat[1] = [1.0 / step, along as f32];
+        for (k, node) in flat[2..].iter_mut().take(along * along).enumerate() {
+            let q = Vec3::new((k % along) as f32, 0.0, (k / along) as f32) * step - Vec3::new(r, 0.0, r);
+            let q = own(at.truncate() + q);
+            let (x, z) = (q.x.clamp(-half.x, half.x), q.z.clamp(-half.y, half.y));
+            let height = self.place.transform_point3(Vec3::new(x, g.height(x, z)?, z)).y;
+            g.covered(x, z, &mut shares);
+            let seed = |k: usize| (k as u32 * 7).wrapping_add(g.seed());
+            let c: Vec3 = (shares.iter().zip(self.colors.iter()).enumerate())
+                .map(|(k, (s, c))| *c * *s * broad(seed(k), Vec2::new(x, z)))
+                .sum();
+            // (Its square root, which goes round in steps too small to see, in one whole number.)
+            let c = ((c * self.tint).clamp(Vec3::ZERO, Vec3::ONE).powf(0.5) * 255.0).round();
+            *node = [height, c.x * 65536.0 + c.y * 256.0 + c.z];
+        }
+        Some(out)
+    }
+}
+
+impl Settled {
+    /// The most matrices a frame's squares take (8 MB): what comes after isn't blended.
+    const MOST: usize = 1 << 17;
+
+    /// Call before a frame's entities are gone through, and [`Settled::finish`] after.
+    pub fn begin(&mut self) {
+        self.now = None;
+        self.blocks.clear();
+        self.stands.clear();
+        for u in self.under.values_mut() {
+            u.0 = false;
+        }
+    }
+
+    /// The square under the `nth` thing of `e`, which fills the ball `at`: what goes into `stands` for each of its
+    /// instances, or 0 where nothing is under it. It takes on `share` (0 to 1) as much of it as it would close by.
+    pub fn under(
+        &mut self,
+        world: &World,
+        root: impl FnOnce() -> std::path::PathBuf,
+        (e, nth): (EntityId, usize),
+        at: Vec4,
+        share: f32,
+    ) -> u32 {
+        if self.now.is_none() {
+            let now = Lies::find(world, &root(), &mut self.colors);
+            if !matches!((&now, &self.was), (Some(a), Some(b)) if a.same(b)) {
+                self.under.clear();
+            }
+            self.now = Some(now);
+        }
+        let Some(lies) = self.now.as_ref().unwrap() else { return 0 };
+        let (seen, all) = self.under.entry(e).or_default();
+        *seen = true;
+        if all.len() <= nth {
+            all.resize(nth + 1, (Vec4::NAN, None));
+        }
+        if all[nth].0 != at {
+            all[nth] = (at, lies.under(at));
+        }
+        let Some(square) = all[nth].1.as_ref().filter(|s| self.blocks.len() + s.len() <= Self::MOST) else { return 0 };
+        let first = self.blocks.len();
+        self.blocks.extend_from_slice(square);
+        // (With the points along a side: a whole number and half of this.)
+        self.blocks[first][3] += share.clamp(0.0, 1.0) * 0.499;
+        first as u32 + 1
+    }
+
+    /// Puts this frame's squares after `joints`, for so many instances: where the table is, 0 for none.
+    pub fn finish(&mut self, joints: &mut Vec<[f32; 16]>, instances: usize) -> usize {
+        self.under.retain(|_, u| u.0);
+        if let Some(now) = self.now.take() {
+            self.was = now;
+        }
+        if self.stands.is_empty() {
+            return 0;
+        }
+        let (table, rows) = (joints.len(), instances.div_ceil(16));
+        joints.resize(table + rows, [0.0; 16]);
+        for (instance, square) in &self.stands {
+            joints[table + *instance as usize / 16][*instance as usize % 16] = (rows as u32 + square - 1) as f32;
+        }
+        joints.extend_from_slice(&self.blocks);
+        table
+    }
+}
+
+/// How the light and dark of a cover go over the ground from afar.
+fn broad(seed: u32, p: Vec2) -> f32 {
+    1.0 + 0.16 * noise(seed ^ 0x11, p.x / 9.0, p.y / 9.0)
+}
+
 /// Does `work` for each of `items`, several at a time.
 #[cfg(not(target_arch = "wasm32"))]
 fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -382,8 +581,7 @@ fn piece(g: &Ground, at: &[Range<usize>; 2], texels: usize, pictures: &Pictures)
             // No ground is one even colour, near or from afar.
             let grain = if picture.is_some() { 0.1 } else { 0.3 };
             let k = (k as u32 * 7).wrapping_add(seed);
-            let light = 1.0
-                + 0.16 * noise(k ^ 0x11, p.x / 9.0, p.y / 9.0)
+            let light = broad(k, p)
                 + grain * noise(k ^ 0x12, p.x * 1.3, p.y * 1.3)
                 + if fine < 0.12 { grain * noise(k ^ 0x13, p.x * 4.1, p.y * 4.1) } else { 0.0 };
             (0..3).for_each(|i| c[i] += s * paint.color[i] * own[i] * light);
@@ -442,4 +640,44 @@ fn road(laid: &Laid, own: &Road, root: Option<&std::path::Path>) -> ModelData {
     });
     let fixed = vec![true; mesh.positions.len()];
     model(mesh, fixed, picture, 0.88)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velay_core::Transform;
+
+    #[test]
+    fn the_ground_under_a_long_wall_is_known_all_along_it() {
+        let mut w = World::new();
+        let (t, wall) = (w.spawn(), w.spawn());
+        let hills = vec![velay_core::Hills { height: 6.0, breadth: 12.0, ..Default::default() }];
+        w.insert(t, Terrain { size: [80.0; 2], hills, ..Default::default() });
+        w.insert(t, Transform { translation: Vec3::new(3.0, 5.0, 0.0), ..Default::default() });
+        let g = velay_core::ground(&w, t).unwrap();
+        let mut s = Settled::default();
+        s.begin();
+        let under = |s: &mut Settled, at: Vec4| s.under(&w, std::path::PathBuf::new, (wall, 0), at, 0.5);
+        let first = under(&mut s, Vec4::new(-4.0, 6.0, 2.0, 12.0));
+        assert_eq!((first, under(&mut s, Vec4::new(90.0, 6.0, 2.0, 12.0))), (1, 0), "past the edge there is none");
+        let flat: &[[f32; 2]] = bytemuck::cast_slice(&s.blocks);
+        let ([x, z], [fine, along]) = (flat[0], flat[1]);
+        assert_eq!((x, z, along.floor()), (-16.0, -10.0, 25.0));
+        assert!((along.fract() * 2.0 - 0.5).abs() < 0.01 && (1.0 / fine - 1.0).abs() < 1e-4);
+        // A pace and a half from any point of it the ground is what the points round it say.
+        for k in 0..23 {
+            let node = |k: usize| flat[2 + 12 * 25 + k][0];
+            let real = g.height(x + k as f32 + 0.5 - 3.0, 2.0).unwrap() + 5.0;
+            assert!(((node(k) + node(k + 1)) * 0.5 - real).abs() < 0.15, "{k}");
+        }
+        // They come after the joints: which instance stands on which, then the squares.
+        s.stands.push((17, first));
+        let mut joints = vec![[1.0; 16]; 5];
+        assert_eq!(s.finish(&mut joints, 20), 5);
+        assert_eq!((joints[5][1], joints[6][1], joints[7]), (0.0, 2.0, s.blocks[0]));
+        // Nothing near it for a frame, and it is still known what the covers look like.
+        s.begin();
+        assert_eq!(s.finish(&mut Vec::new(), 20), 0);
+        assert!(s.was.is_some() && !s.colors.colors.is_empty());
+    }
 }

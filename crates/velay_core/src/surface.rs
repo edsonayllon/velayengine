@@ -75,12 +75,18 @@ pub struct Surface {
     pub relief: Option<Relief>,
     /// How far the sun's light is kept out of the hollows too fine for its shadow map, 0 to 1: pores,
     /// pebbles, the weave of a cloth. They come from the material's occlusion map, and the lower the sun the
-    /// more they hold.
+    /// more they hold. What they mirror goes by the same map: a polished hollow still gleams looked straight
+    /// into, and is dark seen from the side.
     #[serde(skip_serializing_if = "is_zero")]
     pub micro_shadow: f32,
     /// Makes a ball an eye that looks along its own +z ([`Eye`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eye: Option<Eye>,
+    /// Metres up from the `Terrain` it stands on over which it takes on the ground's colour and lie, with a ragged
+    /// edge: a boulder, a root or an old wall then grows out of the land and doesn't just stand on it. About
+    /// 0.3 for stones; 0 (default) is off. It goes by the first terrain in the world, and by none else.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub into_ground: f32,
     /// Above 0, the maps are laid on from the three sides of the world instead of by the mesh's
     /// own texture coordinates, repeating every this many metres: rocks, cliffs, terrain and
     /// anything without good coordinates. The pattern stays put in the world, so leave it off
@@ -128,6 +134,7 @@ impl Default for Surface {
             relief: None,
             micro_shadow: 0.0,
             eye: None,
+            into_ground: 0.0,
             triplanar: 0.0,
             untile: false,
         }

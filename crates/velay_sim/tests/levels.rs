@@ -219,17 +219,20 @@ fn what_names_or_holds_another_means_its_own_in_a_level() {
     let body = spawn(&mut w, "body", json!({"Transform": {}}));
     let skin = spawn(&mut w, "skin", json!({"Transform": {}, "Squash": {"of": "body"}}));
     let mist = spawn(&mut w, "mist", json!({"Transform": {}, "Mist": {"space": body.0}}));
-    let level = velay_sim::levels::Level::of(&w, &[body, skin, mist], Vec3::ZERO);
+    let moss =
+        spawn(&mut w, "moss", json!({"Transform": {}, "Scatter": {"near": [{"scatter": "body", "metres": [0, 3]}]}}));
+    let level = velay_sim::levels::Level::of(&w, &[body, skin, mist, moss], Vec3::ZERO);
     write(&root, "hero.json", serde_json::to_value(&level).unwrap());
     let outside = velay_sim::levels::id_in("Mist", &w.components_json(mist)["Mist"]);
     assert_eq!(outside, Some(body));
-    for e in [body, skin, mist] {
+    for e in [body, skin, mist, moss] {
         w.despawn(e);
     }
     spawn(&mut w, "hero", json!({"Transform": {}, "LevelInstance": {"level": "assets/hero.json"}}));
     s.step(&mut w);
     let own = |n: &str, c: &str| w.components_json(w.find(n).unwrap())[c].clone();
     assert_eq!(own("hero/skin", "Squash")["of"], "hero/body");
+    assert_eq!(own("hero/moss", "Scatter")["near"][0]["scatter"], "hero/body");
     assert_eq!(own("hero/mist", "Mist")["space"], json!(w.find("hero/body").unwrap()));
 }
 

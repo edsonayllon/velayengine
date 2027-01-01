@@ -109,6 +109,53 @@ impl MeshData {
         self.normals = n.into_iter().map(|v| v.normalize_or(Vec3::Y).to_array()).collect();
     }
 
+    /// Normals worked out from the faces: across an edge where they meet at less than `smooth_deg` the surface
+    /// is round, across a sharper one it is a corner, and its points there become two or more. Each face counts by
+    /// its angle at the point and by its size, so the flat side of a bevelled block stays flat and its bevel takes
+    /// up the turn. Points in the same place count as one, whatever their texture coordinates. Tangents are left to
+    /// be made anew.
+    pub fn shaded(&self, smooth_deg: f32) -> MeshData {
+        let at = |i: u32| self.positions.get(i as usize).map(|p| Vec3::from_array(*p));
+        // Each face's own normal, and its corners by the place they are in.
+        let mut faces: Vec<([u32; 3], Vec3, f32)> = Vec::with_capacity(self.indices.len() / 3);
+        let mut round: std::collections::HashMap<[u32; 3], Vec<(usize, f32)>> = Default::default();
+        let place = |p: Vec3| (p + 0.0).to_array().map(f32::to_bits);
+        for t in self.indices.as_chunks::<3>().0 {
+            let [Some(a), Some(b), Some(c)] = t.map(at) else { continue };
+            let n = (b - a).cross(c - a);
+            for (p, q, r) in [(a, b, c), (b, c, a), (c, a, b)] {
+                let turn = (q - p).angle_between(r - p);
+                round.entry(place(p)).or_default().push((faces.len(), if turn.is_finite() { turn } else { 0.0 }));
+            }
+            faces.push((*t, n.normalize_or_zero(), n.length()));
+        }
+        let least = smooth_deg.clamp(0.0, 180.0).to_radians().cos() - 1e-4;
+        let mut out = MeshData { skeleton: self.skeleton.clone(), ..Default::default() };
+        let mut made: std::collections::HashMap<(u32, [i32; 3]), u32> = Default::default();
+        for (corners, own, _) in &faces {
+            for &i in corners {
+                let p = at(i).expect("looked up above");
+                let sum: Vec3 = (round[&place(p)].iter())
+                    .filter(|(f, _)| *own == Vec3::ZERO || faces[*f].1.dot(*own) >= least)
+                    .map(|(f, turn)| faces[*f].1 * (faces[*f].2 * turn))
+                    .sum();
+                let n = sum.normalize_or(if *own == Vec3::ZERO { Vec3::Y } else { *own });
+                let key = (i, (n * 4096.0).round().as_ivec3().to_array());
+                let k = *made.entry(key).or_insert_with(|| {
+                    let i = i as usize;
+                    out.positions.push(self.positions[i]);
+                    out.normals.push(n.to_array());
+                    out.uvs.push(self.uvs.get(i).copied().unwrap_or_default());
+                    out.joints.extend(self.joints.get(i));
+                    out.weights.extend(self.weights.get(i));
+                    out.positions.len() as u32 - 1
+                });
+                out.indices.push(k);
+            }
+        }
+        out
+    }
+
     pub fn from_primitive(p: &Primitive) -> MeshData {
         match *p {
             Primitive::Cube { size } => cube(Vec3::from_array(size)),
@@ -261,5 +308,72 @@ fn grid_indices(m: &mut MeshData, segments: u32, rows: u32, base: u32) {
             let b = a + stride;
             m.indices.extend([a, b, a + 1, a + 1, b, b + 1]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cube of 2 m whose points are shared, with one corner of its texture elsewhere.
+    fn block() -> MeshData {
+        let mut m = MeshData::default();
+        for i in 0..8 {
+            m.positions.push([1, 2, 4].map(|b| if i & b == 0 { -1.0 } else { 1.0 }));
+            m.uvs.push([i as f32, 0.0]);
+        }
+        for q in [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
+            m.indices.extend([q[0], q[1], q[2], q[0], q[2], q[3]]);
+        }
+        m
+    }
+
+    fn facing(m: &MeshData, t: &[u32]) -> Vec3 {
+        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(m.positions[t[k] as usize]));
+        (b - a).cross(c - a).normalize()
+    }
+
+    #[test]
+    fn sharp_edges_stay_edges_and_blunt_ones_are_round() {
+        let hard = block().shaded(40.0);
+        assert_eq!((hard.positions.len(), hard.indices.len()), (24, 36));
+        for t in hard.indices.chunks(3) {
+            let f = facing(&hard, t);
+            assert!(t.iter().all(|i| Vec3::from(hard.normals[*i as usize]).distance(f) < 1e-3));
+        }
+        let round = block().shaded(100.0);
+        assert_eq!(round.positions.len(), 8);
+        assert!((0..8).all(|i| {
+            let (n, p) = (Vec3::from(round.normals[i]), Vec3::from(round.positions[i]).normalize());
+            n.distance(p) < 1e-3
+                && round.uvs[i][0]
+                    == block().uvs[(0..8).find(|k| block().positions[*k] == round.positions[i]).unwrap()][0]
+        }));
+        // A point used by two that differ in texture only still turns smoothly.
+        let mut seam = block();
+        seam.positions.push(seam.positions[0]);
+        seam.uvs.push([9.0, 9.0]);
+        seam.indices[0] = 8;
+        let s = seam.shaded(100.0);
+        let at: Vec<usize> = (0..s.positions.len()).filter(|i| s.positions[*i] == seam.positions[0]).collect();
+        assert_eq!(at.len(), 2);
+        assert_eq!(s.normals[at[0]], s.normals[at[1]]);
+    }
+
+    #[test]
+    fn a_broad_face_stays_flat_beside_a_narrow_bevel() {
+        // A floor a metre deep whose last 2 cm turn down at 45 degrees.
+        let mut m = MeshData::default();
+        for (z, y) in [(0.0, 0.0), (1.0, 0.0), (1.02, -0.02)] {
+            m.positions.extend([[0.0, y, z], [1.0, y, z]]);
+        }
+        m.indices = vec![0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3];
+        let s = m.shaded(60.0);
+        let edge = (0..s.positions.len()).filter(|i| s.positions[*i][2] == 1.0);
+        assert!(edge.clone().count() >= 2 && edge.into_iter().all(|i| s.normals[i][1] > 0.999));
+        // Nothing in it, or a triangle of no size, does no harm.
+        assert!(MeshData::default().shaded(40.0).positions.is_empty());
+        m.indices = vec![0, 0, 1, 0, 2, 99];
+        assert!(m.shaded(40.0).normals.iter().all(|n| Vec3::from(*n).is_normalized()));
     }
 }

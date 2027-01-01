@@ -134,12 +134,18 @@ fn a_picture_that_comes_late_is_laid_on_the_ground() {
     r.set_asset_root(dir.clone());
     r.set_watch_files(true);
     let w = world(json!([{"op": "spawn", "name": "land", "components": {"Transform": {},
-        "Terrain": {"size": [40, 40], "seed": 4294967295u32, "hills": [], "paint": [{"color": [1, 1, 1], "texture": "clay.png"}, {"slope_deg": [80, 90]}]}}}]));
+        "Terrain": {"size": [40, 40], "seed": 4294967295u32, "hills": [], "paint": [{"color": [1, 1, 1], "texture": "clay.png"}, {"slope_deg": [80, 90]}]}}},
+        {"op": "spawn", "name": "stone", "components": {"Transform": {}, "MeshRenderer": {"mesh": {"shape": "cylinder", "radius": 3, "height": 0.4},
+            "material": {"base_color": [0.4, 0.4, 0.4, 1], "surface": {"into_ground": 5}}}}}]));
     let red = |[r, g, b]: [i32; 3]| r > g + 40 && r > b + 40;
     assert_eq!(count(&draw(&mut r, &gpu, &w), red), 0);
     image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 20, 20, 255])).save(dir.join("clay.png")).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(count(&draw(&mut r, &gpu, &w), red) > 40_000);
+    let late = draw(&mut r, &gpu, &w);
+    assert!(count(&late, red) > 40_000);
+    // And so does what blends into it.
+    let stone = late.get_pixel(160, 160).0.map(i32::from);
+    assert!(red([stone[0], stone[1], stone[2]]), "{stone:?}");
 }
 
 #[test]
@@ -167,6 +173,7 @@ fn a_cloth_is_seen_from_both_sides_before_and_while_it_runs() {
         uvs: m.uvs,
         indices: m.indices,
         version: 1,
+        smooth_deg: 0.0,
     };
     w.insert(banner, own);
     let small = from(&w, 10.0);
@@ -179,4 +186,77 @@ fn a_cloth_is_seen_from_both_sides_before_and_while_it_runs() {
     w.remove::<velay_core::Cloth>(banner);
     let without = r.capture(&gpu, &w, &v, 320, 320).unwrap();
     assert!(with.pixels().zip(without.pixels()).filter(|(a, b)| a != b).count() > 12_000);
+}
+
+/// A stone with `into_ground` takes on the grass where it meets it, wherever and however the land lies, and
+/// keeps its own look above.
+#[test]
+fn a_stone_grows_out_of_the_ground_it_stands_on() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut w = world(json!([
+        {"op": "spawn", "name": "land", "components": {"Transform": {"translation": [3, 2, 0], "rotation": [0, 30, 0]},
+            "Terrain": {"size": [80, 80], "paint": [{"color": [0.05, 0.2, 0.02]}], "hills": [{"height": 6, "breadth": 30}]}}},
+        {"op": "spawn", "name": "stones", "components": {"Transform": {}, "Scatter": {"area": [5, 5], "count": 6, "spacing": 1.8, "seed": 2, "scale": [1, 1]},
+            "MeshRenderer": {"mesh": {"shape": "cylinder", "radius": 0.5, "height": 2.4}, "material": {"base_color": [0.5, 0.42, 0.4, 1], "roughness": 0.8}}}},
+    ]));
+    let land = w.find("land").unwrap();
+    let up = velay_core::ground(&w, land).unwrap().height(0.0, 0.0).unwrap() + 2.0;
+    let view = View::look_at(glam::Vec3::new(0.0, up + 2.5, 9.0), glam::Vec3::new(0.0, up, 0.0), 45.0);
+    let mut shot = |w: &World, name: &str| {
+        let img = r.capture(&gpu, w, &view, 480, 320).unwrap();
+        img.save(out_dir().join(format!("{name}.png"))).unwrap();
+        img
+    };
+    let plain = shot(&w, "into_ground_off");
+    let stones = w.find("stones").unwrap();
+    let mut look = w.get_json(stones, "MeshRenderer").unwrap();
+    look["material"]["surface"] = json!({"into_ground": 0.5});
+    w.set_json(stones, "MeshRenderer", look.clone()).unwrap();
+    let grown = shot(&w, "into_ground");
+    // Where they differ it is stone that has gone green, and it is the foot of each: a third of it or so.
+    let stone = |p: &image::Rgba<u8>| !green([p[0] as i32, p[1] as i32, p[2] as i32]);
+    let below = |img: &image::RgbaImage| img.enumerate_pixels().filter(|(_, y, p)| *y > 60 && stone(p)).count();
+    let (before, after) = (below(&plain), below(&grown));
+    assert!((before / 2..before * 9 / 10).contains(&after), "{after} of {before} pixels of stone are left");
+    let moved = plain.pixels().zip(grown.pixels()).filter(|(a, b)| !stone(a) && stone(b)).count();
+    assert!(moved < 60, "{moved} pixels of ground have turned to stone");
+    // Without a terrain there is nothing to grow out of.
+    w.despawn(land);
+    let bare = shot(&w, "into_ground_no_land");
+    look["material"]["surface"] = json!({"into_ground": 0.0, "micro_shadow": 0.0001});
+    w.set_json(stones, "MeshRenderer", look).unwrap();
+    let off = shot(&w, "into_ground_no_land_off");
+    assert!(bare.pixels().zip(off.pixels()).all(|(a, b)| (0..3).all(|c| a[c].abs_diff(b[c]) <= 1)));
+}
+
+/// What a game builds with its points shared is drawn with crisp edges where it asks for them.
+#[test]
+fn built_geometry_gets_its_normals_worked_out() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let mut points = Vec::new();
+    for i in 0..8 {
+        points.push([1, 2, 4].map(|b| if i & b == 0 { -1.0 } else { 1.0 }));
+    }
+    let faces = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+    let indices: Vec<i32> = faces.iter().flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]]).collect();
+    let mut w = world(json!([{"op": "spawn", "name": "block", "components": {"Transform": {}, "MeshRenderer": {},
+        "MeshGeometry": {"positions": points, "indices": indices, "smooth_deg": 40}}}]));
+    let view = View::look_at(glam::Vec3::new(3.0, 3.0, 5.0), glam::Vec3::ZERO, 40.0);
+    // How many shades the front has: one, if it is flat.
+    let mut shades = |w: &World| {
+        let img = r.capture(&gpu, w, &view, 240, 240).unwrap();
+        let mut seen: Vec<u8> =
+            (110..130).flat_map(|x| (130..150).map(move |y| (x, y))).map(|(x, y)| img.get_pixel(x, y)[1]).collect();
+        seen.sort_unstable();
+        seen[seen.len() - 1] - seen[0]
+    };
+    let crisp = shades(&w);
+    let block = w.find("block").unwrap();
+    let mut g = w.get_json(block, "MeshGeometry").unwrap();
+    g["smooth_deg"] = json!(120);
+    w.set_json(block, "MeshGeometry", g).unwrap();
+    let round = shades(&w);
+    assert!(crisp <= 3 && round > crisp + 3, "{crisp} shades on a flat face, {round} on a round one");
 }

@@ -26,6 +26,7 @@ fn square(half: f32, version: u64) -> MeshGeometry {
         uvs: vec![],
         indices: vec![0, 1, 2, 0, 2, 3],
         version,
+        smooth_deg: 0.0,
     }
 }
 

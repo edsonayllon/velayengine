@@ -413,6 +413,7 @@ impl Finer {
             cover.hollows.clamp(-1.0, 1.0),
             micro,
         ]);
+        last[13] = if f.into_ground.is_finite() { f.into_ground.max(0.0) } else { 0.0 };
         last[12] = f.eye.is_some() as u32 as f32;
         if let Some(g) = &f.glass {
             last[8..12].copy_from_slice(&[
@@ -493,11 +494,14 @@ struct Scratch {
     sheets: FxHashMap<EntityId, std::sync::Arc<MeshData>>,
     /// Terrains and roads as they are drawn.
     lands: crate::land::Lands,
+    settled: crate::land::Settled,
+    /// Where the ground under things begins in `joints` ([`crate::land::Settled::finish`]; 0: there is none).
+    grounds: usize,
     decals: crate::decals::Decals,
     /// Game-built geometry (`MeshGeometry`) in use: entity -> (version, seen this frame, the
     /// fingerprint of its arrays). Entities whose arrays are the same share one uploaded model
     /// (so a thousand like cubes are one draw), kept while any of them uses it.
-    geometry: FxHashMap<EntityId, (u64, bool, u64)>,
+    geometry: FxHashMap<EntityId, ((u64, u32), bool, u64)>,
     /// Something gathered this frame has a painted material (`LeanKey::PAINTED`).
     painted: bool,
     /// Clear things are drawn as such this frame, and, if not, whether that is because the room shows
@@ -2279,6 +2283,7 @@ impl Renderer {
         // A terrain and a road are drawn whether or not they have a renderer.
         let bare = crate::land::without_renderer(world);
         s.lands.begin();
+        s.settled.begin();
         let scatters = world.view::<velay_core::Scatter>();
         let any_land = !bare.is_empty()
             || !world.view::<velay_core::Terrain>().is_empty()
@@ -2350,9 +2355,10 @@ impl Renderer {
                     _ if own_geometry.is_some() => {
                         let g = own_geometry.unwrap();
                         // The arrays are fingerprinted only when the version changes.
+                        let made = (g.version, g.smooth_deg.to_bits());
                         let known = s.geometry.get(&e).copied();
                         let print = match known {
-                            Some((version, _, print)) if version == g.version => print,
+                            Some((version, _, print)) if version == made => print,
                             _ => geometry_print(g),
                         };
                         if known.is_none_or(|k| k.2 != print) {
@@ -2370,9 +2376,10 @@ impl Renderer {
                                 indices: g.indices.clone(),
                                 ..Default::default()
                             };
+                            let mesh = if g.smooth_deg > 0.0 { mesh.shaded(g.smooth_deg) } else { mesh };
                             res.register(&gpu.device, &gpu.queue, &key, &mesh);
                         }
-                        s.geometry.insert(e, (g.version, true, print));
+                        s.geometry.insert(e, (made, true, print));
                         res.model_for(&gpu.device, &gpu.queue, &MeshSource::Asset { asset: key })
                     }
                     Some((src, id)) if *src == r.mesh => id,
@@ -2546,7 +2553,7 @@ impl Renderer {
                 let (one, whole) = ([Mat4::IDENTITY], world_m);
                 // How fine its pictures are seen where it is nearest: pixels to a metre, and to one of its own.
                 let (mut to_metre, mut to_own, mut in_view) = (0.0f32, 0.0f32, false);
-                for place in places.as_ref().map_or(&one[..], |p| &p[..]) {
+                for (which, place) in places.as_ref().map_or(&one[..], |p| &p[..]).iter().enumerate() {
                     let mut world_m = whole * *place;
                     let mut shown = shown;
                     if let Some(r) = scattered {
@@ -2666,6 +2673,16 @@ impl Renderer {
                         _ => [0.0; 4],
                     };
                     let swaying = wind[0] != 0.0 || wind[1] != 0.0;
+                    let mut stands = 0;
+                    if let Some(up) = finer.map(|f| f.into_ground).filter(|up| *up > 0.0 && land.is_none()) {
+                        // Out where its foot is a few pixels it isn't worth the looking up.
+                        let near = 60.0 + up * 100.0;
+                        let share = 1.0 - ((viewer.distance(center) - radius) / near * 4.0 - 3.0).clamp(0.0, 1.0);
+                        if share > 0.0 {
+                            let root = || res.resolve("");
+                            stands = s.settled.under(world, root, (e, which), center.extend(radius), share);
+                        }
+                    }
                     let silhouette = r.material.silhouette.clone();
                     // A silhouette, like a catcher, is no solid surface: no shadow, no rays.
                     let catcher = r.material.shadow_catcher > 0.0 || silhouette.is_some();
@@ -2900,6 +2917,9 @@ impl Renderer {
                             veins_shape,
                             wind,
                         });
+                        if stands > 0 {
+                            s.settled.stands.push((idx, stands));
+                        }
                         s.spheres.push(sphere);
                         // A part the sun's rays hit needs no place in the shadow maps.
                         let casts = r.cast_shadows && clear <= 0.5;
@@ -3179,6 +3199,7 @@ impl Renderer {
             }
             s.order = (0..s.buckets.len() as u32).collect();
         }
+        s.grounds = s.settled.finish(&mut s.joints, s.instances.len());
         (lo, hi, missing)
     }
 
@@ -3818,6 +3839,7 @@ impl Renderer {
             }
             None => overhead,
         };
+        frame.weather.rainfall[2] = self.scratch.grounds as f32;
         // How much of the sun the air is lit by.
         let sun_left = weather.as_ref().map_or(1.0, |w| w.sun_left());
         for (slot, f) in self.scratch.figures.iter().enumerate() {
@@ -4096,7 +4118,9 @@ impl Renderer {
                     i.veins_shape[2] = 0.0;
                     shape.write(bytemuck::bytes_of(&i));
                 }
-                shape.write(bytemuck::cast_slice(&s.joints));
+                // (All but the ground under things, which comes and goes with the camera.)
+                let own = if s.grounds > 0 { s.grounds } else { s.joints.len() };
+                shape.write(bytemuck::cast_slice(&s.joints[..own]));
                 for b in s.buckets.iter().filter(|b| !b.items.is_empty()) {
                     shape.write(bytemuck::cast_slice(&[b.model, b.part as u32, b.set]));
                     shape.write(bytemuck::cast_slice(&b.items));
@@ -6707,6 +6731,9 @@ fn geometry_print(g: &MeshGeometry) -> u64 {
     ] {
         h.write_usize(len);
         h.write(bytes);
+    }
+    if g.smooth_deg > 0.0 {
+        h.write_u32(g.smooth_deg.to_bits());
     }
     h.finish()
 }
