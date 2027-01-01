@@ -217,6 +217,14 @@ impl GpuTimer {
         self.0.as_ref()?.latest.as_ref().map(|(_, g)| g)
     }
 
+    /// Puts back what [`GpuTimer::latest`] was, for a picture drawn in parts that is measured by
+    /// one of them.
+    pub fn restore(&mut self, times: Option<GpuTimes>) {
+        if let Some(t) = &mut self.0 {
+            t.latest = times.map(|g| (t.next_frame, g));
+        }
+    }
+
     /// The most recent frame's times if they arrived since the last call: each frame once.
     pub fn take(&mut self) -> Option<GpuTimes> {
         let t = self.0.as_mut()?;

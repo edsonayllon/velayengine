@@ -65,8 +65,16 @@ COMMANDS
                               Watch the game live as agents build it: by default it follows the
                               agent (the session or branch it works in); you can click and type in
                               a running session (the agent runs one with sim.run)
-  play [--scenario NAME]      Play the game in a window; --scenario starts it in a named state
-                              its setup code knows (a late level, the result screen)
+  play [--scenario NAME] [--host [PORT] [--players N] | --join ADDRESS] [--delay TICKS]
+                              Play the game in a window; --scenario starts it in a named state
+                              its setup code knows (a late level, the result screen). --host
+                              waits for players (2 in all unless --players says more, on UDP port
+                              7777) and plays with them; --join plays on another machine's match
+  netplay [json]              Try the game with several players over a pretend bad network, without
+                              a window, and print as JSON whether they stayed in step, which
+                              component they first differed in, and what it costs. Params:
+                              {players, ticks, delay, seed, network: {latency_ms, jitter_ms, loss,
+                              twice}}, e.g. '{\"network\": {\"latency_ms\": 100, \"loss\": 10}}'
   replay <trace.json> [--out DIR] [--every 0.5] [--fps 30] [--width W] [--height H]
                               Play a recorded trace of mouse and keyboard events through a fresh
                               session, tick by tick (no window, no GPU speed needed), saving a frame
@@ -102,6 +110,33 @@ struct Args {
     cmd: String,
     positional: Vec<String>,
     flags: Vec<(String, Option<String>)>,
+}
+
+/// The project's own game code, or `stock` when it has none.
+fn load_project_game_or(root: &Path, project: &Project, stock: Game) -> Result<Game> {
+    Ok(velay_server::load_project_game(root, &project.game_crate_dir())?.unwrap_or(stock))
+}
+
+/// The match `velay play` was asked to host or join.
+fn meet(args: &Args) -> Result<Option<window::Meet>> {
+    if !args.has("host") && !args.has("join") {
+        return Ok(None);
+    }
+    fn number<T: std::str::FromStr>(args: &Args, name: &str, usual: T) -> Result<T> {
+        let Some(v) = args.flag(name) else { return Ok(usual) };
+        v.parse().ok().with_context(|| format!("--{name} {v:?} is not a number it can be"))
+    }
+    let usual = velay_netplay::Rules::default();
+    let rules = velay_netplay::Rules {
+        seats: number(args, "players", usual.seats)?,
+        delay: number(args, "delay", usual.delay)?.min(10),
+        ..usual
+    };
+    let join = match args.has("join") {
+        true => Some(args.flag("join").context("--join needs the host's address, such as 192.168.1.20")?.to_string()),
+        false => None,
+    };
+    Ok(Some(window::Meet { join, port: number(args, "host", velay_netplay::PORT)?, rules }))
 }
 
 /// `--scale S`: the pixels per point a capture of Velay's own screens is drawn at (default 1; 2
@@ -422,10 +457,7 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
             let project = Project::open(&root)?;
             // The project's own game code, as it is on disk now, never the game this binary was
             // built with (the engine's stock game, or an old copy of this one).
-            let game = match velay_server::load_project_game(&root, &project.game_crate_dir())? {
-                Some(g) => g,
-                None => game,
-            };
+            let game = load_project_game_or(&root, &project, game)?;
             let mut saved = World::new();
             saved.insert_resource(velay_core::AssetRoot(root.clone()));
             (game.setup)(&mut saved);
@@ -434,8 +466,30 @@ fn run_cli(game: Game, args: Args) -> Result<()> {
                 saved.insert_resource(velay_core::Scenario(s.to_string()));
             }
             let world = window::start_world(game, &saved, Some(&root));
-            let mode = window::Mode::Play { schedule: (game.schedule)(), initial: Box::new(saved) };
+            let meet = meet(&args)?;
+            let mode = window::Mode::Play { schedule: (game.schedule)(), initial: Box::new(saved), meet };
             window::run(game, project.config.name.clone(), Some(root), world, mode)
+        }
+        "netplay" => {
+            let trial = match args.positional.first() {
+                Some(text) => serde_json::from_str(text).context("the params aren't right")?,
+                None => velay_netplay::trial::Trial::default(),
+            };
+            let root = args.project_root()?;
+            let project = Project::open(&root)?;
+            let game = load_project_game_or(&root, &project, game)?;
+            let mut saved = World::new();
+            saved.insert_resource(velay_core::AssetRoot(root.clone()));
+            (game.setup)(&mut saved);
+            let saved = project.load(saved)?.world;
+            let world = window::start_world(game, &saved, Some(&root));
+            let press = velay_netplay::trial::wander(trial.seed);
+            let report = velay_netplay::trial::run(game, &world, &trial, press).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.in_sync || report.stopped.is_some() {
+                bail!("the players didn't stay in step");
+            }
+            Ok(())
         }
         "replay" => {
             let path = args.positional.first().context("usage: velay replay <trace.json> [--out DIR]")?;

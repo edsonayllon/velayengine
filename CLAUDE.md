@@ -42,7 +42,7 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   status table from those records.
 - `velay export <target> --dev` embeds the engine server in the game (port 7878): agents use
   `session: "device"` to query, inspect, tune and record the running game.
-- `cargo test -p velay_export --features dev --test dev` is the dev-build endpoint test (CI runs it).
+- `cargo test -p velay_export --features dev --test dev` is the dev-build endpoint test.
 
 ## Architecture (crate = owner boundary)
 
@@ -51,11 +51,14 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
 | `velay_core` | `World`, components (typed + dynamic JSON), `Op`, `OpLog`, branches/merge, `Schedule`, `Time`, `Input`, `Game`, CPU `MeshData` |
 | `velay_render` | wgpu renderer. `Renderer::render` (window), `Renderer::capture` (offscreen → image) and `capture_ids` (the ID buffer) |
 | `velay_ui` | screen-space UI layout without a GPU, hit testing and the layout checks (shared by render, sim and inspect) |
+| `velay_lang` | a game's words in every language: files, plurals and numbers, the translating system, the translation check |
 | `velay_voice` | speech to text on the device: endpointer, Whisper (candle), pinned model download, microphone (feature `mic`) |
 | `velay_sim` | physics, character controller, animation, audio, UI systems (registered through `Game`) |
+| `velay_netplay` | multiplayer: prediction and rollback, the UDP session, `velay netplay` trials (`docs/multiplayer.md`) |
 | `velay_forge` | asset creation: procedural modeling, humanoid, provider adapters, content cache |
 | `velay_assets` | GLB → `MeshData` loading without a GPU (mesh colliders, tools) |
-| `velay_std` | the standard game (sim + forge animation + locomotion) used by `velay` and exported players |
+| `velay_ai` | character AI: navigation mesh and paths, crowds, senses, behavior trees, `ai.map` |
+| `velay_std` | the standard game (sim + AI + forge animation + locomotion) used by `velay` and exported players |
 | `velay_server` | `Engine` (JSON methods), project files, TCP server and `Client` |
 | `velay_mcp` | MCP stdio adapter: tool list → `Engine` methods |
 | `velay_pad` | gamepads (gilrs) into a tick's `Input`, and rumble; shared by `velay` and exported players |
@@ -75,7 +78,8 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   as `images: [{png_base64, ...}]`.
 - **Determinism**: simulation runs only in `Schedule::step` on a fixed `Time::dt`. No wall-clock
   reads, no unordered-map iteration that affects results, no thread-order dependence.
-  `World::hash()` must match across runs.
+  `World::hash()` must match across runs, and across machines in a match: use `velay_core::exact` for
+  sines and powers, and `World::keep_on_rollback` for a resource that carries state between ticks.
 - **Rendering**: `Renderer::render(gpu, world, view, target, format, w, h)` and `capture(...)`.
   The renderer reads components; it never mutates the world.
 
@@ -90,4 +94,14 @@ watch and play. The maintainer's private notes (roadmap, design, platform, provi
   its own. Render each state (`velay hub --capture`, `velay studio --capture`) and look at it
   before calling a screen done.
 - Commit to `main`; no feature branches. Use semantic commit messages (`feat(render): ...`).
-- CI is one Linux workflow on PRs, with timeouts. Heavy builds run only by hand (`workflow_dispatch`).
+- Nothing runs on GitHub by itself. The export builds run only by hand (`workflow_dispatch`).
+
+## GitHub Actions, tests and releases
+
+- GitHub Actions minutes are kept for semantic release and the deploy that ships with it. Never add or start a
+  workflow that tests, lints, checks or takes screenshots, on any branch.
+- Before any push or pull request, check what it would start: read `on:` in `.github/workflows` on the branch being
+  pushed and on the pull request's base. If it would start anything but a release Edson asked for, don't.
+- Tests run on our own machines, never on GitHub. Everything: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo test -p velay_export --features dev`.
+- While reviewing or fixing, run only the tests that cover the code that changed. Run the full suite once, after the
+  last review's fixes.

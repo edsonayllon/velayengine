@@ -1,15 +1,15 @@
 # What the engine supports
 
 A checklist of rendering, animation, audio and world-building techniques, and where Velay stands on
-each. "New" came with the film, sky, light and surface work of December 2026.
+each. "New" came with the film, sky, light, surface, motion and water work of December 2026.
 
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 103 |
-| **New** | Just added | 63 |
+| **New** | Just added | 84 |
 | Partly | Some of it works; the note says what doesn't | 31 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 133 |
+| Not yet | Not built | 112 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before.
@@ -36,7 +36,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Skylight Occlusion | Yes | From the probes, and close up from ambient occlusion |
 | Bent Normals | Not yet |  |
 | Spherical Harmonics (SH) Lighting | **New** | The light of a physical or photographed sky |
-| Image-Based Lighting (IBL) | Yes | Reflections of the sky, blurred by roughness |
+| Image-Based Lighting (IBL) | Yes | Reflections of the sky or of the room (`ReflectionProbe`), blurred by roughness |
 | HDRI Environment Lighting | **New** | `Environment.hdri` (.hdr files) |
 | Physical Sun & Sky | **New** | `Environment.atmosphere` |
 | Directional Light | Yes | `Light {kind: directional}` |
@@ -85,7 +85,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Ray-Traced AO (RTAO) | Yes |  |
 | Distance Field AO | Not yet |  |
 | Baked AO | Yes | The forge bakes it into a model's maps |
-| Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light |
+| Specular Occlusion | Partly | Occlusion darkens reflections as much as it does soft light; in a `ReflectionProbe` room the open sky no longer shows at all |
 | Micro-Shadowing | Not yet |  |
 | Horizon-Based Occlusion | Not yet |  |
 
@@ -93,16 +93,16 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| Screen-Space Reflections (SSR) | Not yet |  |
-| Hi-Z SSR | Not yet |  |
-| Reflection Probes | Not yet | Surfaces reflect the sky, not the room |
-| Reflection Captures | Not yet |  |
-| Box-Projected / Parallax-Corrected Cubemaps | Not yet |  |
+| Screen-Space Reflections (SSR) | **New** | `Environment.screen_reflections` |
+| Hi-Z SSR | Not yet | Rays take even steps, then close in by halves |
+| Reflection Probes | **New** | `ReflectionProbe {size}`, then `reflection.bake` |
+| Reflection Captures | **New** | The same: `reflection.bake` looks around from the probe |
+| Box-Projected / Parallax-Corrected Cubemaps | **New** | Every `ReflectionProbe`, by its `size` |
 | Planar Reflections | Yes | `Reflection` |
 | Ray-Traced Reflections | Not yet |  |
-| Hybrid Reflections (SSR + RT Fallback) | Not yet |  |
+| Hybrid Reflections (SSR + RT Fallback) | Partly | Screen reflections fall back to the baked room, then the sky; no traced ones |
 | Stochastic SSR | Not yet |  |
-| Glossy Reflections | Partly | Of the sky and of `rect` lights |
+| Glossy Reflections | **New** | Of the sky, `rect` lights, baked rooms and what is on the screen |
 | Fresnel | Yes |  |
 | Specular Highlights | Yes |  |
 | Specular Anti-Aliasing | **New** | On any material with a `surface` |
@@ -122,7 +122,7 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | RT Caustics | Not yet |  |
 | Path Tracing | Not yet |  |
 | Denoising | Yes | A spatial filter over ray-traced shadow and occlusion |
-| SVGF / Temporal Denoiser | Not yet | Needs motion vectors |
+| SVGF / Temporal Denoiser | Not yet |  |
 | NRD-style Denoising | Not yet |  |
 | Importance Sampling | Yes | In the sky's blurred reflections |
 | Blue Noise Sampling | Partly | Interleaved gradient noise, a close stand-in |
@@ -237,18 +237,18 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| FFT Ocean | Not yet |  |
-| Gerstner Waves | Not yet |  |
-| Water Caustics | Not yet |  |
-| Underwater Fog | Not yet |  |
-| Refraction | Not yet |  |
-| Foam | Not yet |  |
-| Shoreline Waves | Not yet |  |
-| Flow Maps | Not yet |  |
-| Depth-Based Water Color | Not yet |  |
-| Water Reflections | Yes | `Reflection` on still water |
+| FFT Ocean | **New** | `WaterBody.waves.sea` |
+| Gerstner Waves | **New** | `WaterBody.waves` |
+| Water Caustics | **New** | `WaterBody.caustics` |
+| Underwater Fog | **New** | `WaterBody.clarity` and `color`, once the camera is in it |
+| Refraction | **New** | `WaterBody.refraction` |
+| Foam | **New** | `WaterBody.foam` |
+| Shoreline Waves | **New** | `WaterBody.shore`: lines of foam that roll in; the waves themselves don't steepen |
+| Flow Maps | **New** | `WaterBody.flow_map`, `flow` |
+| Depth-Based Water Color | **New** | `WaterBody.color`, `clarity` |
+| Water Reflections | Yes | `Reflection` on still water; `WaterBody` mirrors the sky and what is on the screen |
 | Wet Surfaces | **New** | `surface.wet` |
-| Ripples | Yes | `Reflection.ripple` |
+| Ripples | Yes | `Reflection.ripple`, `WaterBody.ripples` |
 
 ## Foliage & Nature
 
@@ -290,14 +290,14 @@ Everything new is off until it is set: a game that names none of it draws the sa
 | Anamorphic Flare | **New** | `film.streak` |
 | Depth of Field (DoF) | Yes | `Camera.depth_of_field`, or `cine` |
 | Bokeh | Yes |  |
-| Motion Blur | Not yet | Needs motion vectors |
-| Per-Object Motion Blur | Not yet | Needs motion vectors |
+| Motion Blur | **New** | `Environment.motion_blur` |
+| Per-Object Motion Blur | **New** | `Environment.motion_blur`, characters' limbs included |
 | Chromatic Aberration | **New** | `film.fringe` |
 | Vignette | Yes |  |
 | Film Grain | **New** | `film.grain` |
 | Lens Distortion | **New** | `film.distortion` |
 | Sharpening | **New** | `film.sharpen` |
-| Physical Camera (Aperture, Shutter, ISO) | **New** | `Camera.cine`. The shutter sets exposure; it doesn't blur motion yet |
+| Physical Camera (Aperture, Shutter, ISO) | **New** | `Camera.cine`. The shutter sets exposure; `motion_blur` sets the smear |
 | Cine Camera | **New** | `Camera.cine` |
 | Focal Length / Sensor Size | **New** | `cine.focal_mm`, `cine.sensor_mm` |
 | Camera Shake | Yes | `CameraShake` |
@@ -307,17 +307,17 @@ Everything new is off until it is set: a game that names none of it draws the sa
 
 | Technique | Support | How |
 |---|---|---|
-| TAA (Temporal Anti-Aliasing) | Not yet | Needs motion vectors |
-| TSR (Temporal Super Resolution) | Not yet | Needs motion vectors |
+| TAA (Temporal Anti-Aliasing) | **New** | `Environment.temporal` |
+| TSR (Temporal Super Resolution) | **New** | Velay's own: `temporal` with a `render_scale` below 1 |
 | DLSS | Not from the cloud | NVIDIA's SDK and an RTX card to test on |
-| FSR | Not yet | Its shaders are open; the temporal versions need motion vectors first |
+| FSR | Not yet | `temporal` with `render_scale` does its job |
 | XeSS | Not from the cloud | Intel's SDK, on Windows |
 | MSAA | Yes |  |
 | FXAA | Yes | A filter of its kind |
 | SMAA | Not yet |  |
-| Temporal Reprojection | Not yet |  |
-| Jitter | Not yet |  |
-| Motion Vectors | Not yet | The next foundation: TAA, upscaling and motion blur stand on it |
+| Temporal Reprojection | **New** | In `temporal` |
+| Jitter | **New** | In `temporal` |
+| Motion Vectors | **New** | For meshes, limbs, blend shapes, wind and the camera; not particles or splats |
 | Dynamic Resolution | Partly | `render_scale` is set by the game, not by load |
 | Frame Generation | Not from the cloud | Vendor SDKs and their cards |
 

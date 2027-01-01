@@ -77,7 +77,7 @@ pub unsafe fn render_into(
         )
     };
     let target = tex.create_view(&Default::default());
-    renderer.render(gpu, world, view, &target, format, width, height);
+    renderer.render_eye(gpu, world, view, &target, format, width, height);
     gpu.device
         .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(5)) })?;
     Ok(tex)

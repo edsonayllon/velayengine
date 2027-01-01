@@ -111,12 +111,22 @@ impl Schedule {
 
     /// Advances time by one fixed tick and runs every system.
     pub fn step(&mut self, world: &mut World) {
+        self.step_without(world, &[]);
+    }
+
+    /// [`Schedule::step`] without the systems named in `skip`. A tick that is run again to
+    /// correct it (rollback) must not be heard again, so it leaves out the sound.
+    pub fn step_without(&mut self, world: &mut World, skip: &[&str]) {
         let t = world.resource_or_default::<Time>();
         t.tick += 1;
         t.elapsed += t.dt as f64;
         self.times.clear();
         self.spans.clear();
         for (i, s) in self.systems.iter_mut().chain(&mut self.last).enumerate() {
+            if skip.contains(&s.name.as_str()) {
+                self.times.push(0.0);
+                continue;
+            }
             SPANS.with(|sp| sp.borrow_mut().clear());
             let started = web_time::Instant::now();
             (s.run)(world);
@@ -124,6 +134,14 @@ impl Schedule {
             SPANS.with(|sp| self.spans.extend(sp.borrow_mut().drain(..).map(|(n, ms)| (i, n, ms))));
         }
         world.bump_version();
+    }
+
+    /// Runs only the systems named, once, without moving time on: what [`Schedule::step_without`]
+    /// left out.
+    pub fn run_only(&mut self, world: &mut World, names: &[&str]) {
+        for s in self.systems.iter_mut().chain(&mut self.last).filter(|s| names.contains(&s.name.as_str())) {
+            (s.run)(world);
+        }
     }
 
     /// The last tick's slowest systems, slowest first: name and milliseconds. For a host's

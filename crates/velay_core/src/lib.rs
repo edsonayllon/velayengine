@@ -12,6 +12,7 @@ pub mod approve;
 pub mod builtin;
 pub mod component;
 pub mod entity;
+pub mod exact;
 pub mod ext;
 pub mod film;
 pub mod game;
@@ -25,7 +26,10 @@ pub mod sky;
 pub mod storage;
 pub mod surface;
 pub mod time;
+pub mod water;
 pub mod world;
+
+pub mod language;
 
 pub use approve::{Approved, ApprovedLock, LockViolation, Override};
 pub use builtin::*;
@@ -44,7 +48,10 @@ pub use schedule::{Schedule, Span, System, span};
 pub use sky::{Air, Atmosphere, Daylight, Hdri, TimeOfDay};
 pub use surface::{Cover, Relief, Surface, Wear};
 pub use time::Time;
+pub use water::{WaterBody, Waves};
 pub use world::{World, WorldSnapshot, stderr_line};
+
+pub use language::{Language, LanguageTag, UiTranslate};
 
 pub use glam;
 pub use schemars;

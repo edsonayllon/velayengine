@@ -122,6 +122,17 @@ fn builtin_json() -> Value {
             }))}
         },
         {
+            "name": "reflection.bake",
+            "description": "Give a room its own reflections: looks around from a ReflectionProbe, writes what it sees to \
+    assets/reflections/ and points the probe at it. Polished floors, metal, glass and wet things in its box then mirror the room \
+    in place of the open sky. Spawn {Transform (the middle of the room, about eye height), ReflectionProbe: {size: [width, height, \
+    depth]}} first. What moves is left out (as light.bake does) and listed as left_out. Bake again after changing the room or its light; \
+    bake light first, reflections after.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "entity": {"description": "The ReflectionProbe entity, by name or id (default: every one in the world)"}
+            }))}
+        },
+        {
             "name": "world.schema",
             "description": "List component types (built-in and game-defined); pass component to get one component's JSON schema, op_schema:true for the op schema.",
             "inputSchema": {"type": "object", "properties": {"component": {"type": "string"}, "op_schema": {"type": "boolean"}}}
@@ -154,6 +165,18 @@ fn builtin_json() -> Value {
             "name": "world.branches",
             "description": "List open branches.",
             "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "lang.check",
+            "description": "Check a game's translations. For each language file (assets/lang/<tag>.json): missing and extra keys, messages that \
+    can't be read or drop a {value} or a plural the language needs, characters no font has (and which font to add), and screen: the layout \
+    problems the world's UI has in that language and not in the source's (text out of its button, overlaps). Also the screen with words a \
+    third longer, keys no file has, and texts with no UiTranslate. Languages are set by a Language entity and shown by UiTranslate {key}. \
+    Check a session to see the screen it is on.",
+            "inputSchema": {"type": "object", "properties": with_target(json!({
+                "languages": {"type": "array", "items": {"type": "string"}, "description": "Only these tags (default all)"},
+                "width": {"type": "integer"}, "height": {"type": "integer", "description": "Default 1280x720: use the device's"}
+            }))}
         },
         {
             "name": "world.snapshot",

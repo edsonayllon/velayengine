@@ -202,6 +202,23 @@ fn the_wind_keeps_time_only_when_something_sways() {
 }
 
 #[test]
+fn water_keeps_its_own_time_and_a_new_speed_changes_only_what_comes() {
+    use velay_core::WaterBody;
+    let (mut w, mut s) = new_world();
+    let e = spawn(&mut w, json!({"Transform": {}, "WaterBody": {}}));
+    let clock = |w: &World| w.get::<WaterBody>(e).unwrap().clock;
+    s.run_ticks(&mut w, 60);
+    assert!((clock(&w) - 1.0).abs() < 1e-3);
+    // Copies of the world (captures, recordings) have it too.
+    assert_eq!(clock(&w.clone()), clock(&w));
+    let mut water = w.get::<WaterBody>(e).unwrap();
+    water.speed = 0.0;
+    w.insert(e, water);
+    s.run_ticks(&mut w, 60);
+    assert!((clock(&w) - 1.0).abs() < 1e-3, "held still where it was");
+}
+
+#[test]
 fn every_ease_starts_at_the_start_and_lands_on_the_end() {
     use velay_sim::Ease::*;
     for e in [Linear, In, Out, InOut, BackOut, BackIn, BackInOut, Sine, ExpoOut, ElasticOut, BounceOut] {

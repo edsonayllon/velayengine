@@ -89,7 +89,7 @@ impl SkyColors {
 }
 
 /// The direction through texel (x, y) of cube face `face` (wgpu's +X, -X, +Y, -Y, +Z, -Z order).
-fn face_dir(face: u32, x: u32, y: u32, size: u32) -> Vec3 {
+pub(crate) fn face_dir(face: u32, x: u32, y: u32, size: u32) -> Vec3 {
     let u = 2.0 * (x as f32 + 0.5) / size as f32 - 1.0;
     let v = 2.0 * (y as f32 + 0.5) / size as f32 - 1.0;
     match face {
@@ -112,12 +112,18 @@ fn prefilter(sky: &Sky, n: Vec3, roughness: f32) -> Vec3 {
     if roughness <= 0.0 {
         return sky.at(n);
     }
+    let samples = if matches!(sky, Sky::Image(_)) { PICTURE_SAMPLES } else { SAMPLES };
+    lobe(n, roughness, samples, &|l, share| sky.around(l, share))
+}
+
+/// The mean of the light `around` gives, about `n`, weighed by a GGX lobe of `roughness` (above
+/// 0). `around` is asked for the light from a direction over a part of the sphere (steradians).
+pub(crate) fn lobe(n: Vec3, roughness: f32, samples: u32, around: &dyn Fn(Vec3, f32) -> Vec3) -> Vec3 {
     let a = roughness * roughness;
     let up = if n.y.abs() < 0.999 { Vec3::Y } else { Vec3::X };
     let tx = up.cross(n).normalize();
     let ty = n.cross(tx);
     let (mut sum, mut w) = (Vec3::ZERO, 0.0);
-    let samples = if matches!(sky, Sky::Image(_)) { PICTURE_SAMPLES } else { SAMPLES };
     for i in 0..samples {
         let xi = hammersley(i, samples);
         let phi = std::f32::consts::TAU * xi.x;
@@ -130,11 +136,11 @@ fn prefilter(sky: &Sky, n: Vec3, roughness: f32) -> Vec3 {
             // The part of the sky this sample stands for, from how densely the lobe is sampled.
             let d = cos_t * cos_t * (a * a - 1.0) + 1.0;
             let share = 16.0 * std::f32::consts::PI * d * d / (samples as f32 * a * a);
-            sum += sky.around(l, share) * nl;
+            sum += around(l, share) * nl;
             w += nl;
         }
     }
-    if w > 0.0 { sum / w } else { sky.at(n) }
+    if w > 0.0 { sum / w } else { around(n, 0.0) }
 }
 
 /// Every mip of every face, as RGBA half floats: `[level][face]` texel rows.

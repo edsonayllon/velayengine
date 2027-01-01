@@ -87,6 +87,9 @@ fn replay_gives_same_hash() {
     w2.load_snapshot(&log.world.snapshot()).unwrap();
     assert_eq!(w2.hash(), log.world.hash());
     let globals = global_transforms(&log.world);
+    for (e, m) in &globals {
+        assert_eq!(velay_core::global_transform(&log.world, *e), *m);
+    }
     let b = log.world.find("b").unwrap();
     assert_eq!(globals[&b].w_axis.truncate(), glam::Vec3::new(1.0, 2.0, 3.0));
 }

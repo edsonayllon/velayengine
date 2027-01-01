@@ -83,6 +83,15 @@ fn rt_light(world_pos: vec3f, n: vec3f, pixel: vec2f) -> vec2f {
     return vec2f(select(1.0, open.x, shadows), 1.0 - strength * (1.0 - open.y));
 }
 
+// The sun's visible share at a place that isn't on a surface the trace pass saw: water, and what
+// lies under it.
+fn rt_sun_at(p: vec3f, pixel: vec2f) -> f32 {
+    if (frame.rt.x < 0.5) {
+        return 1.0;
+    }
+    return rt_sun_here(p, vec3f(0.0, 1.0, 0.0), pixel);
+}
+
 // The sun's visible share alone, for shadow catchers: they need no ambient light.
 fn rt_sun_only(world_pos: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     if (frame.rt.x < 0.5) {
