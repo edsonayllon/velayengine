@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 102 |
-| **New** | Just added | 170 |
+| **New** | Just added | 172 |
 | Partly | Some of it works; the note says what doesn't | 26 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 32 |
+| Not yet | Not built | 30 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -360,8 +360,8 @@ model files with colours at their vertices, which show them now, as the format s
 | Niagara-style VFX | Not yet |  |
 | Flipbook Textures | Yes | `SpriteAnimation`, for sprites |
 | Soft Particles | Yes |  |
-| Fluid Simulation | Not yet |  |
-| Smoke / Fire Simulation | Not yet | Particles can look the part |
+| Fluid Simulation | **New** | `Liquid`: water, honey or lava in drops that pour, splash, settle and run round colliders; nothing floats in it yet |
+| Smoke / Fire Simulation | **New** | `Smoke`: gas in a grid that rises, curls, blows with the wind and parts round what is in its way, lit by sun and sky; `fire` makes it burn |
 | Destruction | **New** | `Breakable`: goes to pieces when it is hit hard enough, or when told to |
 | Fracture | **New** | `Breakable {pieces, inside}`: cut as the game runs, finer where it was hit |
 | Rigid Body Physics | Yes | `RigidBody` |

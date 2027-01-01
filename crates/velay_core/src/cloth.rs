@@ -2,6 +2,7 @@
 
 use crate::component::Component;
 use crate::entity::EntityId;
+use crate::flow::Liquid;
 use crate::kept::Kept;
 use crate::mesh::MeshData;
 use crate::world::World;
@@ -167,9 +168,14 @@ impl Cloth {
     }
 }
 
-/// The mesh of cloth entity `e` as it was cut, for a world in which it hasn't hung yet.
-pub fn cloth_laid_out(world: &World, e: EntityId) -> Option<Arc<MeshData>> {
+/// What is drawn of entity `e`, a `Cloth` or a `Liquid`, in a world that hasn't run: the cloth as it was cut, the
+/// box as far as it is filled.
+pub fn laid_out_at_first(world: &World, e: EntityId) -> Option<Arc<MeshData>> {
     static SHEETS: Kept<Cloth, MeshData> = Kept::new();
+    static POOLS: Kept<Liquid, MeshData> = Kept::new();
+    if let Some(l) = world.get::<Liquid>(e) {
+        return Some(POOLS.get_alike(world, e, l, Liquid::laid_out));
+    }
     let c = world.get::<Cloth>(e)?;
     Some(SHEETS.get_alike(world, e, c, |c| c.sheet(&c.laid_out())))
 }

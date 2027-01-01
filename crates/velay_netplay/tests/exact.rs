@@ -84,6 +84,36 @@ fn a_restored_world_carries_on_to_the_last_bit() {
     back_and_on(|| heap(40), 400);
 }
 
+/// Smoke and water with something that swings through both.
+fn flowing() -> World {
+    let mut w = heap(4);
+    let spawn = |w: &mut World, parts: serde_json::Value| {
+        let e = w.spawn();
+        parts.as_object().unwrap().iter().for_each(|(c, v)| w.set_json(e, c, v.clone()).unwrap());
+        e
+    };
+    spawn(&mut w, serde_json::json!({"Transform": {"translation": [20, 0, 0]}, "Smoke": {"fire": 1, "detail": 0.25}}));
+    spawn(
+        &mut w,
+        serde_json::json!({"Transform": {"translation": [20, 0, 4]}, "MeshRenderer": {},
+            "Liquid": {"fill": 0.3, "detail": 0.12, "pours": [{}], "most": 400}}),
+    );
+    for z in [0.0, 4.0] {
+        spawn(
+            &mut w,
+            serde_json::json!({"Transform": {"translation": [20, 3, z]}, "Collider": {"shape": {"type": "sphere", "radius": 0.25}},
+                "RigidBody": {"kind": "dynamic"}}),
+        );
+    }
+    w
+}
+
+#[test]
+fn what_flows_is_restored_too() {
+    let w = back_and_on(flowing, 130);
+    assert!(!w.view::<velay_core::SmokeState>().is_empty() && !w.view::<velay_core::LiquidState>().is_empty());
+}
+
 #[test]
 fn what_bends_drives_and_breaks_is_restored_too() {
     let w = back_and_on(yard, 260);

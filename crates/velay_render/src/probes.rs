@@ -565,6 +565,8 @@ impl Scene {
                 continue;
             }
             let own = geometry.get(e);
+            // (A cloth or a liquid in a world that hasn't run.)
+            let first = if own.is_none() { velay_core::laid_out_at_first(world, e) } else { None };
             // A terrain or a road is a model or several of its own.
             // (One mesh shaped alike by one height map is the same wherever it stands.)
             let shaped = crate::land::shaped(world, e);
@@ -577,6 +579,7 @@ impl Scene {
             let plain = matches!(shaped, Some((_, MeshSource::Primitive(_))));
             let (made, from_land) = (land.is_some(), land.is_some() && !plain);
             let (key, from_file) = match (&own, &r.mesh) {
+                _ if first.is_some() => (format!("entity {}", e.0), false),
                 (Some(_), _) => (format!("entity {}", e.0), false),
                 (None, MeshSource::Asset { asset }) => (asset.clone(), true),
                 (None, MeshSource::Primitive(p)) => (format!("{p:?}"), false),
@@ -589,6 +592,7 @@ impl Scene {
             if !loaded.contains_key(&key) {
                 let one = || -> Result<ModelData> {
                     Ok(match (own, &r.mesh) {
+                        _ if first.is_some() => ModelData::from_mesh(first.as_deref().unwrap()),
                         (Some(g), _) => {
                             let mesh = velay_core::mesh::MeshData {
                                 positions: g.positions.clone(),

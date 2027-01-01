@@ -218,7 +218,7 @@ pub fn raycast(world: &World, ray: Ray, max_distance: f32) -> Option<Hit> {
                 .map(|g| {
                     Arc::new(MeshData { positions: g.positions, uvs: g.uvs, indices: g.indices, ..Default::default() })
                 })
-                .or_else(|| velay_core::cloth_laid_out(world, e))
+                .or_else(|| velay_core::laid_out_at_first(world, e))
                 .or_else(|| mesh_for(&r.mesh, root.as_deref())),
         };
         let Some(mesh) = road.as_ref().map(|r| &r.mesh).or(of_file.as_deref()) else { continue };
@@ -333,6 +333,7 @@ fn intersect(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f
 /// Whether the simulation makes its `MeshGeometry` (a game's own is the game's to test).
 fn worked_out(world: &World, e: EntityId) -> bool {
     crate::soft::is_soft(world, e)
+        || world.has::<velay_core::Liquid>(e)
         || world.get::<crate::Collider>(e).is_some_and(|c| matches!(c.shape, crate::ColliderShape::Hull { .. }))
 }
 

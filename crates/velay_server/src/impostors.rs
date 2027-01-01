@@ -322,13 +322,17 @@ fn extent(world: &World, root: Option<&std::path::Path>) -> Option<(Vec3, Vec3)>
         }
     };
     for e in world.view::<velay_core::Cloth>().entities() {
-        if let Some(sheet) = velay_core::cloth_laid_out(world, *e) {
+        if let Some(sheet) = velay_core::laid_out_at_first(world, *e) {
             take(*e, &sheet.positions);
         }
     }
     for (e, r) in world.view::<MeshRenderer>().iter().filter(|(_, r)| r.visible) {
         if let Some(g) = world.get::<MeshGeometry>(e).filter(|g| !g.positions.is_empty()) {
             take(e, &g.positions);
+            continue;
+        }
+        if let Some(m) = velay_core::laid_out_at_first(world, e) {
+            take(e, &m.positions);
             continue;
         }
         match &r.mesh {

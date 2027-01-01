@@ -144,6 +144,8 @@ pub(crate) struct Recording {
     pub full: bool,
 }
 
+/// The longest a component may be, as text, for `world.query` to show it without being asked for it by name.
+const LONG: usize = 32 * 1024;
 /// The most ticks a live session records.
 const MAX_RECORDED_TICKS: usize = 60 * 60 * 60;
 
@@ -1078,6 +1080,15 @@ impl Engine {
                     let mut comps = w.components_json(e);
                     if let Some(only) = &only {
                         comps.retain(|k, _| only.contains(k));
+                    }
+                    // (Smoke, water and cloth keep all their cells and points in the world: nothing to read by eye.)
+                    if only.is_none() {
+                        for v in comps.values_mut() {
+                            let long = serde_json::to_string(v).map_or(0, |s| s.len());
+                            if long > LONG {
+                                *v = json!(format!("{long} bytes, left out; name it in `components` to get it"));
+                            }
+                        }
                     }
                     json!({"id": e, "name": w.name(e), "components": comps})
                 })
@@ -2205,7 +2216,7 @@ impl Engine {
 /// Everything that will move, or hangs on something that does, or is tagged `no_bake`: what a bake
 /// leaves out.
 fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
-    const MOVERS: [&str; 12] = [
+    const MOVERS: [&str; 13] = [
         "CharacterController",
         "NavAgent",
         "Waypoints",
@@ -2218,6 +2229,7 @@ fn movers(world: &World) -> std::collections::HashSet<velay_core::EntityId> {
         "Animator",
         "Cloth",
         "SoftBody",
+        "Liquid",
     ];
     let parents = world.view::<velay_core::Parent>();
     let moves = |e: velay_core::EntityId| {

@@ -585,7 +585,7 @@ struct Wants {
     screen_reflections: bool,
     shafts: bool,
     dof: bool,
-    /// The world holds an emitter, seen yet or not, or has ground mist, which is laid in the same
+    /// The world holds an emitter or smoke, seen yet or not, or has ground mist, which is laid in the same
     /// pass.
     particles: bool,
     water: bool,
@@ -599,7 +599,9 @@ impl Wants {
     fn of(world: &World, env: &Environment, view: &View, samples: u32) -> Wants {
         let (ssao, dof) = (env.ssao > 0.0, !view.depth_of_field.is_off());
         let shafts = env.light_shafts > 0.0;
-        let particles = env.mist.is_some() || !world.view::<velay_core::ParticleEmitter>().is_empty();
+        let particles = env.mist.is_some()
+            || !world.view::<velay_core::ParticleEmitter>().is_empty()
+            || !world.view::<velay_core::Smoke>().is_empty();
         let water = !world.view::<velay_core::WaterBody>().is_empty();
         let clear = |r: &MeshRenderer| r.material.surface.as_ref().is_some_and(|f| f.glass.is_some());
         let glass = world.view::<MeshRenderer>().values().iter().any(clear);
@@ -1312,6 +1314,7 @@ pub struct Renderer {
     /// Which part of a captured picture is being drawn (`Environment::temporal`).
     part: u32,
     particles: Option<crate::particles::Particles>,
+    gas: Option<crate::gas::GasPass>,
     /// The ray-traced scene, on devices with ray queries.
     rt: Option<SceneTlas>,
     /// Traces a frame's light (with `rt`).
@@ -1855,6 +1858,7 @@ impl Renderer {
             headset: false,
             part: 0,
             particles: None,
+            gas: None,
             rt: ray_tracing.then(|| SceneTlas::new(device, 256)),
             trace: ray_tracing.then(|| TracePass::new(device)),
             ids: None,
@@ -2278,6 +2282,7 @@ impl Renderer {
             })
             .collect();
         let cloths = world.view::<velay_core::Cloth>();
+        let liquids = world.view::<velay_core::Liquid>();
         // (Once it runs, or is gone, it is drawn by its geometry.)
         let ended: Vec<EntityId> =
             s.sheets.keys().copied().filter(|e| !cloths.contains(*e) || geometry.contains(*e)).collect();
@@ -2360,9 +2365,9 @@ impl Renderer {
                 // Geometry the game built stands in for the renderer's mesh: uploaded under a key of
                 // its own when it is new or its version has changed.
                 let own_geometry = (land.is_none() && !geometry.is_empty()).then(|| geometry.get(e)).flatten();
-                // A cloth in a world that hasn't run hangs as it was cut.
-                let hanging = (!cloths.is_empty() && own_geometry.is_none() && cloths.contains(e))
-                    .then(|| velay_core::cloth_laid_out(world, e))
+                // A cloth in a world that hasn't run hangs as it was cut, and a box is as full as it was filled.
+                let hanging = (own_geometry.is_none() && (cloths.contains(e) || liquids.contains(e)))
+                    .then(|| velay_core::laid_out_at_first(world, e))
                     .flatten();
                 let model_id = match last_mesh {
                     _ if land.is_some() => {
@@ -3455,7 +3460,9 @@ impl Renderer {
         }
         // Traced light, where the world asks for it and the device can (channel views show the
         // surface, not the light).
-        let rt = &env.ray_tracing;
+        let mut rt = env.ray_tracing.clone();
+        // (Smoke finds its shade in the shadow maps, which lack what the rays see to.)
+        rt.shadows &= world.view::<velay_core::Smoke>().is_empty();
         let tracing = self.rt.is_some() && rt.active() && self.debug == DebugView::Lit;
         // The light is traced in its own pass, at this size, and the scene pass looks it up:
         // rays cast from inside the multisampled scene pass cost several times as much.
@@ -3987,6 +3994,47 @@ impl Renderer {
         } else {
             0
         };
+        // ----- smoke and fire, drawn with them -----
+        let gas_count = if self.debug == DebugView::Lit && !world.view::<velay_core::Smoke>().is_empty() {
+            let transforms = world.view::<Transform>();
+            let parents = world.view::<Parent>();
+            let kept = world.view::<velay_core::SmokeState>();
+            let all: Vec<_> = world
+                .view::<velay_core::Smoke>()
+                .iter()
+                .filter_map(|(e, g)| {
+                    let at = global_matrix(e, &transforms, &parents, &mut self.scratch.parent_cache);
+                    Some((e, at, g.clone(), kept.get(e)?.clone()))
+                })
+                .collect();
+            let gas = match self.gas.take().filter(|g| g.multisampled() == (self.samples > 1)) {
+                Some(g) => g,
+                None => crate::gas::GasPass::new(device, HDR_FORMAT, self.samples > 1),
+            };
+            let of = |v: [f32; 4]| Vec3::new(v[0], v[1], v[2]);
+            self.gas.insert(gas).prepare(
+                device,
+                &gpu.queue,
+                &crate::gas::GasFrame {
+                    view_proj: view_proj.to_cols_array_2d(),
+                    inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+                    cascade_vp: frame.cascade_vp,
+                    cascade_splits: frame.cascade_splits,
+                    eye: view.eye.extend(cascades.as_ref().map_or(0.0, |c| c.count as f32)).into(),
+                    forward: of(frame.camera_fwd),
+                    sun_dir: of(frame.sun_dir),
+                    sun_color: of(frame.sun_color) * sun_left,
+                    ambient: overhead * env.ambient_intensity,
+                    fog: [env.fog_color[0], env.fog_color[1], env.fog_color[2], env.fog_density.max(0.0)],
+                    mist: [env.fog_base, env.fog_falloff.max(0.0)],
+                },
+                &all,
+            )
+        } else {
+            self.gas = None;
+            0
+        };
+        let clouds = particle_count + gas_count;
 
         // ----- planar reflection: the scene mirrored across the reflecting surface -----
         // The mirrored view is the main view of the reflected world (`view_proj * R`), so the
@@ -4124,7 +4172,7 @@ impl Renderer {
             && !wet
             && weather.is_none()
             && !asked.any()
-            && particle_count == 0
+            && clouds == 0
             && mirror_frame.is_none()
             && self.splats.is_empty();
         self.direct = direct;
@@ -4495,7 +4543,7 @@ impl Renderer {
         let still = if comparable {
             let k = &mut self.still.next;
             k.clear();
-            for v in [width, height, self.samples, mirror_samples, features, particle_count.min(1)] {
+            for v in [width, height, self.samples, mirror_samples, features, clouds.min(1)] {
                 put(k, &v);
             }
             put(k, &(if glancing { env.screen_reflections } else { 0.0 }));
@@ -4589,7 +4637,7 @@ impl Renderer {
         let still = match &mut self.motion {
             Some(m) if asked.keep.is_some() => {
                 self.still.kept = false;
-                let done = m.settle(same_scene && particle_count == 0 && !mist_moves);
+                let done = m.settle(same_scene && clouds == 0 && !mist_moves);
                 if done && keepable { StillStep::Reuse } else { StillStep::Draw }
             }
             _ => still,
@@ -5075,7 +5123,7 @@ impl Renderer {
                             || weather.is_some()
                             || shafts_on
                             || dof_on
-                            || particle_count > 0
+                            || clouds > 0
                             || mist.is_some()
                             || keep_calm
                         {
@@ -5464,7 +5512,7 @@ impl Renderer {
         // ----- the background out of focus, before the particles (each spread by its own blur) -----
         // A scene about to be kept needs its blur in it; otherwise it is laid in the particles' pass.
         let blur_later =
-            dof_on && still == StillStep::Draw && (particle_count > 0 || mist.is_some()) && self.particles.is_some();
+            dof_on && still == StillStep::Draw && (clouds > 0 || mist.is_some()) && self.particles.is_some();
         if dof_on
             && !reuse
             && let Some(dof) = &self.dof
@@ -5561,12 +5609,17 @@ impl Renderer {
         }
 
         // ----- particles over the lit frame, before it is exposed and bloomed -----
-        if (particle_count > 0 || mist.is_some())
+        if (clouds > 0 || mist.is_some())
             && let Some(particles) = &self.particles
         {
             let mist = self.mist.as_ref().filter(|_| mist.is_some());
             let blurred = self.dof.as_ref().filter(|_| blur_later);
-            particles.draw(&mut enc, &targets.hdr_resolve, blurred, mist, &self.timer);
+            let gas = self
+                .gas
+                .as_ref()
+                .filter(|_| gas_count > 0)
+                .map(|g| (g, g.group(device, &targets.depth, (&self.shadow_array, &self.shadow_sampler))));
+            particles.draw(&mut enc, &targets.hdr_resolve, blurred, mist, gas, &self.timer);
         }
 
         let film_clock = world.resource::<Time>().map_or(0.0, |t| t.elapsed);
@@ -5770,13 +5823,8 @@ impl Renderer {
         stats.textures_waiting = pictures_wait;
         // (A host that rests on a still picture would never see its finer levels in.)
         stats.settled &= pictures_wait == 0;
-        stats.scene_unchanged = same_scene
-            && pictures_wait == 0
-            && !finishing
-            && !mist_moves
-            && !film_moves
-            && particle_count == 0
-            && sprites == 0;
+        stats.scene_unchanged =
+            same_scene && pictures_wait == 0 && !finishing && !mist_moves && !film_moves && clouds == 0 && sprites == 0;
         stats.unchanged = stats.scene_unchanged && ui_same;
         stats.ui_layouts = self.ui.take_layouts();
         stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
@@ -7009,8 +7057,11 @@ pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
         });
         let (mlo, mhi) = match &mesh {
             _ if own.is_some() => own.unwrap(),
-            _ if cloths.contains(e) => {
-                velay_core::cloth_laid_out(world, e).map_or_else(Default::default, |m| m.bounds())
+            _ if cloths.contains(e) || world.has::<velay_core::Liquid>(e) => {
+                match velay_core::laid_out_at_first(world, e) {
+                    Some(m) if !m.positions.is_empty() => m.bounds(),
+                    _ => Default::default(),
+                }
             }
             MeshSource::Primitive(p) => MeshData::from_primitive(p).bounds(),
             MeshSource::Asset { .. } => (Vec3::splat(-0.5), Vec3::splat(0.5)),
@@ -7018,6 +7069,13 @@ pub(crate) fn world_bounds(world: &World) -> (Vec3, Vec3) {
         let (a, b) = transform_aabb(globals.get(&e).copied().unwrap_or(Mat4::IDENTITY), mlo, mhi);
         lo = lo.min(a);
         hi = hi.max(b);
+    }
+    for (e, g) in world.view::<velay_core::Smoke>().iter().filter(|(_, g)| g.visible) {
+        let (half, top) = (Vec3::new(g.size[0] * 0.5, 0.0, g.size[2] * 0.5), Vec3::Y * g.size[1]);
+        let (a, b) = transform_aabb(globals.get(&e).copied().unwrap_or(Mat4::IDENTITY), -half, half + top);
+        if a.is_finite() && b.is_finite() {
+            (lo, hi) = (lo.min(a), hi.max(b));
+        }
     }
     for (e, t) in world.view::<velay_core::Terrain>().iter().filter(|(_, t)| t.visible) {
         let place = globals.get(&e).copied().unwrap_or(Mat4::IDENTITY);

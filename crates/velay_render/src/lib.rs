@@ -9,6 +9,7 @@ mod decals;
 mod dof;
 mod film;
 mod fog;
+mod gas;
 mod glance;
 mod glass;
 mod gpu;
