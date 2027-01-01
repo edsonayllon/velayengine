@@ -224,7 +224,11 @@ impl Keys {
                 var("HF_TOKEN").or_else(|| stored("huggingface")).or_else(|| stored("HF_TOKEN")).or_else(own)
             }
             // Our workers usually share one key, so the object worker's serves for the image worker too.
-            "image" => own().or_else(|| var("VELAY_TRELLIS_KEY")).or_else(|| stored("trellis")),
+            // The local demo's key is a Hugging Face token, which no worker elsewhere should see.
+            "image" => {
+                let ours = |k: &String| !k.starts_with("hf_");
+                own().or_else(|| var("VELAY_TRELLIS_KEY").filter(ours)).or_else(|| stored("trellis").filter(ours))
+            }
             _ => own(),
         })
     }
@@ -1320,6 +1324,10 @@ pub mod mock {
         assert_eq!(find(json!({"trellis": "t"})).as_deref(), Some("t"));
         assert_eq!(find(json!({"trellis": "t", "image": "i"})).as_deref(), Some("i"));
         assert_eq!(find(json!({"huggingface": "hf"})), None);
+        assert_eq!(find(json!({"trellis": "hf_abc"})), None, "the person's token goes to no worker of ours");
+        let token = |n: &str| (n == "VELAY_TRELLIS_KEY").then(|| "hf_abc".to_string());
+        let stored = Keys::find("image", "VELAY_IMAGE_KEY", token, &json!({"trellis": "t"}), false);
+        assert_eq!(stored.as_deref(), Some("t"), "a token in the environment doesn't hide the worker's key");
     }
 
     #[test]
