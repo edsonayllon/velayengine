@@ -643,6 +643,31 @@ fn laid_read(t: texture_2d<f32>, at: Laid) -> vec4f {
     return textureSampleGrad(t, base_sampler, at.uv, at.dx, at.dy);
 }
 
+// The relief's height at `uv` (in its own repeats).
+fn relief_at(uv: vec2f, dx: vec2f, dy: vec2f) -> f32 {
+    return pow(textureSampleGrad(height_tex, base_sampler, uv, dx, dy).r, 1.0 / 2.2);
+}
+
+// Where the eye's way into the surface meets the relief, as a shift of the texture coordinates:
+// `way` is that way across the texture for the whole depth of it.
+fn into_relief(uv: vec2f, way: vec2f, dx: vec2f, dy: vec2f, steep: f32) -> vec2f {
+    let steps = mix(28.0, 10.0, steep);
+    let step = 1.0 / steps;
+    var depth = 0.0;
+    var under = 1.0 - relief_at(uv, dx, dy);
+    var before = under;
+    for (var i = 0; i < 28; i++) {
+        if (depth >= under) {
+            break;
+        }
+        before = under - depth;
+        depth += step;
+        under = 1.0 - relief_at(uv + way * depth, dx, dy);
+    }
+    let past = depth - under;
+    return way * (depth - step * past / max(past + before, 1e-4));
+}
+
 // <if mosaic>
 // Pictures too large to hold whole (mosaic.rs): a texel for every square of every level of them, which says where it is
 // held + 1 (0: it isn't); those held; and a bit for each that is asked for.
@@ -706,31 +731,6 @@ fn mosaic_read(large: mat4x4f, at: Laid, overview: vec4f, pixel: vec2i) -> vec4f
     return mix(near, mosaic_level(large, level + 1, at.uv, long, taps, overview, asks), fract(fine));
 }
 // </if mosaic>
-
-// The relief's height at `uv` (in its own repeats).
-fn relief_at(uv: vec2f, dx: vec2f, dy: vec2f) -> f32 {
-    return pow(textureSampleGrad(height_tex, base_sampler, uv, dx, dy).r, 1.0 / 2.2);
-}
-
-// Where the eye's way into the surface meets the relief, as a shift of the texture coordinates:
-// `way` is that way across the texture for the whole depth of it.
-fn into_relief(uv: vec2f, way: vec2f, dx: vec2f, dy: vec2f, steep: f32) -> vec2f {
-    let steps = mix(28.0, 10.0, steep);
-    let step = 1.0 / steps;
-    var depth = 0.0;
-    var under = 1.0 - relief_at(uv, dx, dy);
-    var before = under;
-    for (var i = 0; i < 28; i++) {
-        if (depth >= under) {
-            break;
-        }
-        before = under - depth;
-        depth += step;
-        under = 1.0 - relief_at(uv + way * depth, dx, dy);
-    }
-    let past = depth - under;
-    return way * (depth - step * past / max(past + before, 1e-4));
-}
 // </if surface>
 
 fn brdf(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metallic: f32, rough: f32) -> vec3f {

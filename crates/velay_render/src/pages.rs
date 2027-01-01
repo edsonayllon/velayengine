@@ -549,8 +549,8 @@ impl Pages {
             due.truncate(A_FRAME);
         }
         // Whatever isn't as things are now, and that nobody has asked for, is let go.
-        for slot in 0..SLOTS {
-            if self.slots[slot].as_ref().is_some_and(|p| p.print != Some(prints[slot]) && now - p.seen >= KEPT) {
+        for (slot, print) in prints.iter().enumerate() {
+            if self.slots[slot].as_ref().is_some_and(|p| p.print != Some(*print) && now - p.seen >= KEPT) {
                 self.drop_page(slot as u16);
             }
         }
