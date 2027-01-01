@@ -3009,6 +3009,11 @@ impl Renderer {
         if !foggy && let Some(fog) = &mut self.fog {
             fog.forget_targets();
         }
+        if !env.hide_covered
+            && let Some(covered) = &mut self.covered
+        {
+            covered.rest();
+        }
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
         let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {

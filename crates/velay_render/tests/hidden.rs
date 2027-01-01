@@ -171,7 +171,8 @@ fn what_shows_through_a_hairline_crack_is_drawn() {
         let dark = [0.02, 0.02, 0.02];
         let mut lamp = thing([0.0, 0.0, -9.0], json!({"shape": "sphere", "radius": 0.8}), [1.0; 3]);
         lamp["components"]["MeshRenderer"]["material"]["emissive"] = json!([30, 30, 30]);
-        let all = [thing([at - 5.0, 0.0, -5.0], slab.clone(), dark), thing([at + 5.0 + gap, 0.0, -5.0], slab, dark), lamp];
+        let all =
+            [thing([at - 5.0, 0.0, -5.0], slab.clone(), dark), thing([at + 5.0 + gap, 0.0, -5.0], slab, dark), lamp];
         let view = View::look_at(Vec3::ZERO, Vec3::NEG_Z, 60.0);
         let shoot = |hide| {
             let w = world(with(json!({}), hide), &all);

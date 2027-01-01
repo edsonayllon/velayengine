@@ -271,6 +271,11 @@ impl CullPass {
         }
     }
 
+    /// Nothing asks for it any more: its pictures, as large as the screen, go.
+    pub fn rest(&mut self) {
+        self.sized = None;
+    }
+
     /// The indirect arguments of the camera's draws, [`ARGS`] bytes each.
     pub fn args(&self) -> &wgpu::Buffer {
         &self.args.buf
