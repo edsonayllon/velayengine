@@ -17,8 +17,8 @@ pub fn copy_text(text: &str) {
     system::copy(text);
 }
 
-/// Offers `text` and `url` to whatever the player shares with: the browser's share sheet where it
-/// has one. A desktop has none, so both go on the clipboard, ready to paste into a message.
+/// Offers `text` and `url` to whatever the player shares with: Android's share sheet, or the
+/// browser's where it has one. A desktop has none, so both go on the clipboard, ready to paste into a message.
 pub fn share(text: &str, url: &str) {
     system::share(text, url);
 }
@@ -75,7 +75,98 @@ mod system {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "android")]
+mod system {
+    use crate::java::{self, Java, Result};
+    use jni_sys::{jobject, jvalue};
+
+    /// `Intent.FLAG_ACTIVITY_NEW_TASK`, which an activity started from no other one needs.
+    const NEW_TASK: i32 = 0x1000_0000;
+
+    fn said(what: &str, r: Result<()>) {
+        if let Err(e) = r {
+            log::warn!("{what}: {e}");
+        }
+    }
+
+    /// Starts the activity an intent asks for.
+    fn start(j: &Java, intent: jobject) -> Result<()> {
+        j.call(intent, "addFlags", "(I)Landroid/content/Intent;", &[jvalue { i: NEW_TASK }])?;
+        j.run(java::context(), "startActivity", "(Landroid/content/Intent;)V", &[jvalue { l: intent }])
+    }
+
+    pub fn open(url: &str) {
+        said(
+            "open_url",
+            java::with(|j| {
+                let uri = j.call_static(
+                    j.class("android/net/Uri")?,
+                    "parse",
+                    "(Ljava/lang/String;)Landroid/net/Uri;",
+                    &[jvalue { l: j.string(url)? }],
+                )?;
+                let intent = j.new(
+                    j.class("android/content/Intent")?,
+                    "(Ljava/lang/String;Landroid/net/Uri;)V",
+                    &[jvalue { l: j.string("android.intent.action.VIEW")? }, jvalue { l: uri }],
+                )?;
+                start(j, intent)
+            }),
+        );
+    }
+
+    pub fn copy(text: &str) {
+        said(
+            "copy_text",
+            java::with(|j| {
+                let board = j.call(
+                    java::context(),
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[jvalue { l: j.string("clipboard")? }],
+                )?;
+                let clip = j.call_static(
+                    j.class("android/content/ClipData")?,
+                    "newPlainText",
+                    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+                    &[jvalue { l: j.string("")? }, jvalue { l: j.string(text)? }],
+                )?;
+                j.run(board, "setPrimaryClip", "(Landroid/content/ClipData;)V", &[jvalue { l: clip }])
+            }),
+        );
+    }
+
+    pub fn share(text: &str, url: &str) {
+        said(
+            "share",
+            java::with(|j| {
+                let class = j.class("android/content/Intent")?;
+                let send =
+                    j.new(class, "(Ljava/lang/String;)V", &[jvalue { l: j.string("android.intent.action.SEND")? }])?;
+                let (ty, s) = ("(Ljava/lang/String;)Landroid/content/Intent;", "text/plain");
+                j.call(send, "setType", ty, &[jvalue { l: j.string(s)? }])?;
+                j.call(
+                    send,
+                    "putExtra",
+                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                    &[
+                        jvalue { l: j.string("android.intent.extra.TEXT")? },
+                        jvalue { l: j.string(&super::message(text, url))? },
+                    ],
+                )?;
+                let sheet = j.call_static(
+                    class,
+                    "createChooser",
+                    "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",
+                    &[jvalue { l: send }, jvalue { l: std::ptr::null_mut() }],
+                )?;
+                start(j, sheet)
+            }),
+        );
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod system {
     pub fn open(url: &str) {
         // The address is one argument to the system's opener, never a shell's command line.
@@ -83,13 +174,9 @@ mod system {
         let opener = Some(("open", vec![url]));
         #[cfg(target_os = "windows")]
         let opener = Some(("rundll32", vec!["url.dll,FileProtocolHandler", url]));
-        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        #[cfg(all(unix, not(target_vendor = "apple")))]
         let opener = Some(("xdg-open", vec![url]));
-        #[cfg(any(
-            all(target_vendor = "apple", not(target_os = "macos")),
-            target_os = "android",
-            not(any(unix, target_os = "windows"))
-        ))]
+        #[cfg(any(all(target_vendor = "apple", not(target_os = "macos")), not(any(unix, target_os = "windows"))))]
         let opener: Option<(&str, Vec<&str>)> = None;
         let Some((program, args)) = opener else {
             log::warn!("open_url: this platform has no browser to open {url:?} in");

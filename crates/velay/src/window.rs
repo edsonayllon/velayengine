@@ -106,7 +106,11 @@ pub(crate) fn answer(request: HostRequest, window: Option<&Window>) {
     match request {
         HostRequest::OpenUrl(url) => velay_platform::handoff::open_url(&url),
         HostRequest::CopyText(text) => velay_platform::handoff::copy_text(&text),
-        HostRequest::Share { text, url } => velay_platform::handoff::share(&text, &url),
+        HostRequest::Share { text, url } | HostRequest::Invite { text, url, .. } => {
+            velay_platform::handoff::share(&text, &url);
+        }
+        // The play window is no web page.
+        HostRequest::PageCall { .. } => {}
         HostRequest::Fullscreen(on) => {
             if let Some(w) = window {
                 set_fullscreen(w, on);

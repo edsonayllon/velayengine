@@ -2717,6 +2717,10 @@ pub enum StoreRequest {
     /// receipt and granted it. Until then the store keeps re-delivering it (a consumable's
     /// Gems aren't lost if the app quits between paying and crediting).
     Finish(String),
+    /// Steam: the game's server has opened an order for `product` with Steam (`InitTxn`), and
+    /// Steam is asking the player. Their answer arrives as the product's `purchase` event, with
+    /// the order as its `transaction` and `receipt`; the server then finalizes it.
+    Order { product: String, order: String },
 }
 
 /// A purchase the game hasn't finished: what its server needs to check it.
@@ -2727,9 +2731,10 @@ pub struct StorePending {
     pub transaction: String,
     pub product: String,
     /// What a server verifies: StoreKit 2's signed transaction (JWS) on Apple, the purchase id
-    /// on Quest, `test:<product>:<transaction>` from the test store.
+    /// on Quest, the purchase's JSON on Google Play, the order on Steam,
+    /// `test:<product>:<transaction>` from the test store.
     pub receipt: String,
-    /// Which store: `app_store`, `meta`, `test`.
+    /// Which store: `app_store`, `meta`, `google_play`, `steam`, `test`.
     pub store: String,
 }
 
@@ -2763,7 +2768,8 @@ pub struct Store {
     /// owned (never bought, or refunded).
     pub listed: bool,
     /// Whose store the platform has (written by the store, a test one included): `meta` on a
-    /// Quest, `app_store` on Apple devices; empty where there is none. A game whose products
+    /// Quest, `app_store` on Apple devices, `google_play` on Android, `steam` under Steam (whose
+    /// orders the game's server opens, see [`StoreRequest::Order`]); empty where there is none. A game whose products
     /// go by other ids in each store lists the ones this store sells.
     pub platform: String,
     /// The player's id in the platform's store, as that store scopes it to this app (Meta's
@@ -2783,13 +2789,15 @@ impl Store {
 
 /// Platform sign-in, as data. Put it on one entity (named `auth` by convention). The host lists
 /// what this device can sign in with (`providers`: `apple` and `game_center` on Apple devices,
-/// `steam` under Steam); the game appends a provider to `requests` (a "Sign in with Apple"
+/// `apple` and `google` in a browser, `google` on Android, `steam` under Steam, `meta` on a Quest); the game appends a provider to `requests` (a "Sign in with Apple"
 /// button); the host runs the platform's sign-in and emits `signed_in`
 /// `{provider, ok, credential, error}`. The credential is what the game's server checks: Apple's
 /// identity token `{token, user, code}` (`code` is the one-time authorization code a server trades
 /// for the token that revokes the sign-in when the account is deleted), Game Center's identity signature `{player_id, game_player_id,
-/// bundle_id, public_key_url, signature, salt, timestamp}`, Steam's session ticket `{token}`
-/// (hex). It is only in the event, never kept in the world. With `test: true` a deterministic
+/// bundle_id, public_key_url, signature, salt, timestamp}`, Steam's web API ticket `{token}`
+/// (hex), Google's identity token `{token}` (or in a browser a one-time `{code}` the server trades
+/// for one), Meta's user proof `{nonce, user}`. Apple's from a browser also has `web: true` and the
+/// `redirect` address its `code` was made for. It is only in the event, never kept in the world. With `test: true` a deterministic
 /// provider answers inside the simulation (`{token: "test:<provider>"}`), so playtests cover it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]

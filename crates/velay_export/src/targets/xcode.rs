@@ -48,6 +48,8 @@ pub struct Spec<'a> {
     pub team_id: Option<&'a str>,
     /// Sign-in providers turned on (`apple`, `game_center`): entitlements and `Auth.providers`.
     pub sign_in: Vec<String>,
+    /// Web addresses that open the game (`export.links`): the Associated Domains entitlement.
+    pub links: Vec<String>,
     /// The game's `CloudSave` syncs through iCloud: the key-value store entitlement.
     pub cloud_save: bool,
     /// The StoreKit configuration file beside the host sources (`Host/<name>`), if the project
@@ -135,8 +137,18 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
+        // The link the app was opened by, if one did.
+        for activity in connectionOptions.userActivities { velayOpened(activity) }
+        for context in connectionOptions.urlContexts { velayLinks.append(context.url.absoluteString) }
         guard let windowScene = scene as? UIWindowScene else { return }
         open(windowScene)
+    }
+
+    // A link tapped while the app is there already.
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) { velayOpened(userActivity) }
+
+    func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+        for context in contexts { velayLinks.append(context.url.absoluteString) }
     }
 
     func open(_ windowScene: UIWindowScene) {
@@ -753,6 +765,16 @@ final class VelayAppleSignIn: NSObject, ASAuthorizationControllerDelegate, ASAut
     }
 }
 
+/// Links the player opened the app by (an invite, `export.links`), until the game has them.
+@MainActor var velayLinks: [String] = []
+
+/// A web address the system handed to the app in place of a browser.
+@MainActor func velayOpened(_ activity: NSUserActivity) {
+    if activity.activityType == NSUserActivityTypeBrowsingWeb, let url = activity.webpageURL {
+        velayLinks.append(url.absoluteString)
+    }
+}
+
 /// The sign-in providers this build offers (`velay.json` `export.sign_in`; set by `velay export`).
 let velaySignIn: [String] = []
 
@@ -819,6 +841,8 @@ final class VelayServices {
            let requests = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             for r in requests { handle(r) }
         }
+        for url in velayLinks { results.append(["type": "link", "url": url]) }
+        velayLinks.removeAll()
         guard !results.isEmpty,
               let data = try? JSONSerialization.data(withJSONObject: results),
               let json = String(data: data, encoding: .utf8) else { return }
@@ -1230,7 +1254,11 @@ struct VelayApp: App {
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
-        WindowGroup { GameWindow() }
+        WindowGroup {
+            GameWindow()
+                .onOpenURL { velayLinks.append($0.absoluteString) }
+                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { velayOpened($0) }
+        }
             .onChange(of: phase) { _, now in VelayGame.shared.view?.setActive(now != .background) }
         ImmersiveSpace(id: "game") {
             CompositorLayer(configuration: VelayLayerConfiguration()) { layerRenderer in
@@ -1553,9 +1581,10 @@ pub fn with_status_bar(swift: String, bar: StatusBar) -> String {
     )
 }
 
-/// `App.entitlements` for the sign-in providers turned on and for iCloud saves, or `None`
+/// `App.entitlements` for the sign-in providers turned on, iCloud saves and the sites whose links
+/// open the app, or `None`
 /// when the app needs none.
-pub fn entitlements(sign_in: &[String], cloud_save: bool) -> Option<String> {
+pub fn entitlements(sign_in: &[String], cloud_save: bool, links: &[String]) -> Option<String> {
     let mut keys = String::new();
     if cloud_save {
         keys.push_str(
@@ -1568,6 +1597,13 @@ pub fn entitlements(sign_in: &[String], cloud_save: bool) -> Option<String> {
     if sign_in.iter().any(|p| p == "game_center") {
         keys.push_str("\t<key>com.apple.developer.game-center</key>\n\t<true/>\n");
     }
+    let mut hosts: Vec<&str> =
+        links.iter().filter_map(|l| l.split_once("://")?.1.split('/').next()).filter(|h| !h.is_empty()).collect();
+    hosts.dedup();
+    if !hosts.is_empty() {
+        let list: String = hosts.iter().map(|h| format!("<string>applinks:{}</string>", xml_escape(h))).collect();
+        keys.push_str(&format!("\t<key>com.apple.developer.associated-domains</key>\n\t<array>{list}</array>\n"));
+    }
     (!keys.is_empty()).then(|| {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n{keys}</dict>\n</plist>\n"
@@ -1579,8 +1615,8 @@ pub fn entitlements(sign_in: &[String], cloud_save: bool) -> Option<String> {
 /// also be called on, for its engine server.
 /// Every game may call out, as it may on an iPhone: its own networking needs that in the sandbox,
 /// and Apple doesn't say whether StoreKit does.
-pub fn mac_entitlements(sign_in: &[String], cloud_save: bool, dev: bool) -> String {
-    let own = entitlements(sign_in, cloud_save).unwrap_or_else(|| {
+pub fn mac_entitlements(sign_in: &[String], cloud_save: bool, links: &[String], dev: bool) -> String {
+    let own = entitlements(sign_in, cloud_save, links).unwrap_or_else(|| {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n</dict>\n</plist>\n".into()
     });
     let server = if dev { "\t<key>com.apple.security.network.server</key>\n\t<true/>\n" } else { "" };
@@ -2089,7 +2125,7 @@ pub fn pbxproj(s: &Spec) -> String {
             team = s.team_id.map(|t| format!("\n\t\t\t\tDEVELOPMENT_TEAM = {t};")).unwrap_or_default(),
             entitlements = [
                 (
-                    entitlements(&s.sign_in, s.cloud_save).is_some(),
+                    entitlements(&s.sign_in, s.cloud_save, &s.links).is_some(),
                     format!("\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = \"{}Host/App.entitlements\";", s.dir)
                 ),
                 (
@@ -2521,6 +2557,7 @@ print("same")
             tablet_orientation: Orientation::Landscape,
             team_id: None,
             sign_in: Vec::new(),
+            links: Vec::new(),
             cloud_save: false,
             storekit: None,
             max_fps: 60,
@@ -2542,11 +2579,14 @@ print("same")
         assert!(!p.contains("CODE_SIGN_ENTITLEMENTS"), "no sign-in, no entitlements to provision");
         let signed = Spec { sign_in: vec!["apple".into(), "game_center".into()], ..spec.clone() };
         assert!(pbxproj(&signed).contains("CODE_SIGN_ENTITLEMENTS = \"Host/App.entitlements\";"));
-        let e = entitlements(&signed.sign_in, false).unwrap();
+        let e = entitlements(&signed.sign_in, false, &[]).unwrap();
         // iCloud saves are an entitlement of their own, with or without sign-in.
         let cloud = Spec { cloud_save: true, ..spec.clone() };
         assert!(pbxproj(&cloud).contains("CODE_SIGN_ENTITLEMENTS = \"Host/App.entitlements\";"));
-        assert!(entitlements(&[], true).unwrap().contains("com.apple.developer.ubiquity-kvstore-identifier"));
+        let linked = Spec { links: vec!["https://example.com/join/".into()], ..spec.clone() };
+        assert!(pbxproj(&linked).contains("CODE_SIGN_ENTITLEMENTS = \"Host/App.entitlements\";"));
+        assert!(entitlements(&[], false, &linked.links).unwrap().contains("<string>applinks:example.com</string>"));
+        assert!(entitlements(&[], true, &[]).unwrap().contains("com.apple.developer.ubiquity-kvstore-identifier"));
         // Its first phase finds the game's library, or makes it.
         assert!(p.find("/* Game library */,").unwrap() < p.find("/* Sources */,").unwrap());
         assert!(p.contains("ENABLE_USER_SCRIPT_SANDBOXING = NO;") && p.contains(r#"[ \"$VELAY_LIB\" -nt"#));
@@ -2581,10 +2621,10 @@ print("same")
         );
         assert!(mac.contains("CODE_SIGN_ENTITLEMENTS = \"Host/App.entitlements\";"));
         assert!(mac.contains("\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = \"Host/Mac.entitlements\";"));
-        let m = mac_entitlements(&[], true, false);
+        let m = mac_entitlements(&[], true, &[], false);
         assert!(m.contains("app-sandbox") && m.contains("ubiquity-kvstore") && m.contains("network.client"));
         assert!(!m.contains("network.server"), "only a dev build is called on");
-        assert!(mac_entitlements(&[], false, true).contains("network.server"));
+        assert!(mac_entitlements(&[], false, &[], true).contains("network.server"));
         // Quitting always reaches the game, which has a save to write.
         let info = info_plist(&Spec { mac_catalyst: true, ..spec.clone() });
         for key in ["NSSupportsSuddenTermination", "NSSupportsAutomaticTermination"] {

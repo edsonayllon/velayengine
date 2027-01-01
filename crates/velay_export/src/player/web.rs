@@ -64,8 +64,41 @@ pub async fn fetch_bundle(base: &str) -> Result<Bundle> {
     let cfg = fetch_text(&format!("{base}velay.json"))
         .await?
         .ok_or_else(|| anyhow!("{base}velay.json is missing; serve the exported folder, not the project"))?;
+    // Sign-in with Apple and Google in the browser, when the export turned either on.
+    if let Ok(export) = crate::ExportConfig::from_project_json(&cfg)
+        && let Some(host) = super::web_auth::WebAuth::new(&export)
+    {
+        super::auth::provide(Box::new(host));
+    }
+    push_page_link();
     let world = fetch_text(&format!("{base}world.json")).await?;
     Bundle::from_json(&cfg, world.as_deref(), None)
+}
+
+/// Queues the page's own address for the game (`open_link`) when it says something: an invite's
+/// page opens the game with what it was for in the query (`?join=ABCD`).
+pub fn push_page_link() {
+    if let Some(location) = web_sys::window().map(|w| w.location())
+        && location.search().is_ok_and(|q| q.len() > 1)
+        && let Ok(href) = location.href()
+    {
+        super::links::push(href);
+    }
+}
+
+/// Calls a function the page defines (`gtag`) with `args`; one it doesn't define, or that throws,
+/// is no error of the game's.
+pub fn page_call(function: &str, args: &[serde_json::Value]) {
+    use wasm_bindgen::JsCast;
+    let Ok(f) = js_sys::Reflect::get(&js_sys::global(), &function.into()) else { return };
+    let Ok(f) = f.dyn_into::<js_sys::Function>() else { return };
+    let args = serde_json::Value::from(args.to_vec()).to_string();
+    if let Ok(list) = js_sys::JSON::parse(&args)
+        && let Ok(list) = list.dyn_into::<js_sys::Array>()
+        && f.apply(&js_sys::global(), &list).is_err()
+    {
+        log::warn!("page_call: {function} threw");
+    }
 }
 
 /// Shows a fatal error over the page and logs it.

@@ -90,8 +90,9 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
                 .with_context(|| format!("copying the Quest splash {}", from.display()))?;
         }
     }
-    if google_sign_in(ctx) {
-        dex(ctx, &sdk, &stage)?;
+    let java = java_sources(ctx);
+    if !java.is_empty() {
+        dex(ctx, &sdk, &stage, &java)?;
     }
     let apk = package(ctx, &sdk, &stage)?;
     Ok(ExportReport { target: ctx.target, artifact: apk, notes })
@@ -316,16 +317,36 @@ fn google_sign_in(ctx: &Ctx) -> bool {
     ctx.target == Target::Android && ctx.cfg.sign_in.iter().any(|p| p == "google")
 }
 
-/// Compiles [`VELAY_AUTH_JAVA`] against the newest platform's `android.jar` and dexes it to
+/// The activity of a game that links open (`dev.velay.VelayActivity`), in place of the system's.
+pub const VELAY_ACTIVITY_JAVA: &str = include_str!("VelayActivity.java");
+
+/// The Java this export needs, by class name: none for a game that uses none of it, which is then
+/// built without a JDK.
+pub fn java_sources(ctx: &Ctx) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    if google_sign_in(ctx) {
+        out.push(("VelayAuth", VELAY_AUTH_JAVA));
+    }
+    if !ctx.cfg.links.is_empty() {
+        out.push(("VelayActivity", VELAY_ACTIVITY_JAVA));
+    }
+    out
+}
+
+/// Compiles `java` (classes of `dev.velay`) against the newest platform's `android.jar` and dexes it to
 /// `stage/classes.dex`. Needs a JDK (`javac`).
-pub fn dex(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<()> {
+pub fn dex(ctx: &Ctx, sdk: &Path, stage: &Path, java: &[(&str, &str)]) -> Result<()> {
     let tools = newest_child(&sdk.join("build-tools")).context("no Android build-tools")?;
     let platform = newest_child(&sdk.join("platforms")).context("no Android platform")?;
     let android_jar = platform.join("android.jar");
     let work = ctx.work.join("java");
     util::remove(&work)?;
-    let src = work.join("dev/velay/VelayAuth.java");
-    util::write(&src, VELAY_AUTH_JAVA)?;
+    let mut sources = Vec::new();
+    for (name, code) in java {
+        let src = work.join(format!("dev/velay/{name}.java"));
+        util::write(&src, code)?;
+        sources.push(src);
+    }
     let classes = work.join("classes");
     std::fs::create_dir_all(&classes)?;
     util::run(
@@ -334,20 +355,68 @@ pub fn dex(ctx: &Ctx, sdk: &Path, stage: &Path) -> Result<()> {
             .arg(&android_jar)
             .arg("-d")
             .arg(&classes)
-            .arg(&src),
+            .args(&sources),
         mins(2),
     )
-    .context("Google sign-in needs a JDK (javac) to build its Java half")?;
+    .context("Google sign-in and export.links need a JDK (javac) to build their Java half")?;
+    let compiled = class_files(&classes)?;
     util::run(
         Command::new(tools.join("d8"))
             .arg("--lib")
             .arg(&android_jar)
             .args(["--min-api", &ctx.cfg.min_os.android_api.to_string(), "--output"])
             .arg(stage)
-            .arg(classes.join("dev/velay/VelayAuth.class")),
+            .args(&compiled),
         mins(2),
     )?;
     Ok(())
+}
+
+/// Every class under `dir`, in a fixed order (a source file may make several).
+fn class_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(d) = open.pop() {
+        for entry in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
+            let path = entry?.path();
+            if path.is_dir() {
+                open.push(path);
+            } else if path.extension().is_some_and(|e| e == "class") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The activity's `<intent-filter>` for each of `export.links`: a verified app link, so a tap goes
+/// straight to the game once the site's `assetlinks.json` names it.
+fn link_filters(links: &[String]) -> String {
+    let mut out = String::new();
+    for link in links {
+        let Some((scheme, rest)) = link.split_once("://") else { continue };
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        out.push_str(&format!(
+            r#"            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="{scheme}" android:host="{host}" android:pathPrefix="/{path}" />
+            </intent-filter>
+"#,
+            scheme = xml_escape(scheme),
+            host = xml_escape(host),
+            path = xml_escape(path),
+        ));
+    }
+    out
+}
+
+/// Whether the game uses the network: it says so, or something it turned on does.
+fn online(ctx: &Ctx, quest: bool) -> bool {
+    let c = &ctx.cfg;
+    c.network || c.play_billing || !c.links.is_empty() || !c.sign_in.is_empty() || (quest && c.meta_app_id.is_some())
 }
 
 /// aapt2 (manifest + icon + assets) → zip in the native libs → zipalign → apksigner.
@@ -546,7 +615,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
         android:appCategory="game"
         android:isGame="true">
 {xr_app}        <activity
-            android:name="android.app.NativeActivity"
+            android:name="{activity}"
             android:exported="true"
             android:launchMode="singleTask"
 {recents}            android:screenOrientation="{orientation}"
@@ -558,14 +627,16 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
 {xr_intent}            </intent-filter>
-        </activity>
+{links}        </activity>
     </application>
 </manifest>
 "#,
-        dev_net = dev_permission(ctx.opts.dev || (quest && c.meta_app_id.is_some())),
+        dev_net = dev_permission(ctx.opts.dev || online(ctx, quest)),
         // A headset's recent apps would show a 2D thumbnail of an immersive game.
         recents = if quest { "            android:excludeFromRecents=\"true\"\n" } else { "" },
-        has_code = google_sign_in(ctx),
+        has_code = !java_sources(ctx).is_empty(),
+        activity = if c.links.is_empty() { "android.app.NativeActivity" } else { "dev.velay.VelayActivity" },
+        links = link_filters(&c.links),
         id = xml_escape(&c.app_id),
         build = c.build,
         version = xml_escape(&c.version),
@@ -607,6 +678,27 @@ mod loader_tests {
     fn google_sign_in_turns_on_the_apks_code() {
         assert!(manifest(&ctx(&[]), false).contains(r#"android:hasCode="false""#));
         assert!(manifest(&ctx(&["google"]), false).contains(r#"android:hasCode="true""#));
+    }
+
+    #[test]
+    fn links_open_the_game_and_bring_its_own_activity() {
+        let plain = manifest(&ctx(&[]), false);
+        assert!(plain.contains("android.app.NativeActivity") && !plain.contains("BROWSABLE"));
+        assert!(!plain.contains("INTERNET"), "a game that asks for nothing gets nothing");
+        let mut c = ctx(&[]);
+        c.cfg.links = vec!["https://example.com/join/".into()];
+        let m = manifest(&c, false);
+        assert!(m.contains(r#"android:name="dev.velay.VelayActivity""#) && m.contains(r#"hasCode="true""#));
+        assert!(m.contains(r#"android:scheme="https" android:host="example.com" android:pathPrefix="/join/""#));
+        assert!(m.contains(r#"android:autoVerify="true""#) && m.contains("INTERNET"));
+    }
+
+    #[test]
+    fn a_release_build_asks_for_the_network_when_the_game_uses_it() {
+        let mut c = ctx(&[]);
+        c.cfg.network = true;
+        assert!(manifest(&c, false).contains("android.permission.INTERNET"));
+        assert!(manifest(&ctx(&["google"]), false).contains("android.permission.INTERNET"));
     }
 
     #[test]
@@ -656,7 +748,7 @@ mod loader_tests {
     /// The Java half compiles against the real `android.jar` and dexes (when a JDK and the
     /// Android SDK are installed).
     #[test]
-    fn the_google_sign_in_class_compiles_and_dexes() {
+    fn the_java_half_compiles_and_dexes() {
         let Some(sdk) = sdk_dir() else {
             eprintln!("no Android SDK: skipping");
             return;
@@ -665,10 +757,11 @@ mod loader_tests {
             eprintln!("no JDK: skipping");
             return;
         }
-        let c = ctx(&["google"]);
+        let mut c = ctx(&["google"]);
+        c.cfg.links = vec!["https://example.com/join/".into()];
         let stage = c.out.join("apk");
         std::fs::create_dir_all(&stage).unwrap();
-        dex(&c, &sdk, &stage).unwrap();
+        dex(&c, &sdk, &stage, &java_sources(&c)).unwrap();
         let dex = std::fs::read(stage.join("classes.dex")).unwrap();
         assert!(dex.starts_with(b"dex\n"), "a dex file");
         assert!(dex.windows(10).any(|w| w == b"VelayAuth;"), "with dev.velay.VelayAuth in it");

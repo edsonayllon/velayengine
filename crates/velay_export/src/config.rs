@@ -140,11 +140,29 @@ pub struct ExportConfig {
     pub min_os: MinOs,
     /// Sign-in (`velay_core::Auth`): `apple` (Sign in with Apple) and `game_center` on Apple
     /// devices (each adds its entitlement, so the App ID needs the capability); `google` on
-    /// Android 14+ (needs `google_client_id`).
+    /// Android 14+ (needs `google_client_id`); both `apple` (needs `apple_services_id`) and
+    /// `google` in a browser.
     pub sign_in: Vec<String>,
-    /// The game server's OAuth web client id, for Google sign-in on Android (the ID token is
-    /// issued for it, so the server can verify it).
+    /// The game server's OAuth web client id, for Google sign-in on Android and the web (the ID
+    /// token is issued for it, so the server can verify it).
     pub google_client_id: Option<String>,
+    /// The Services ID registered with Apple for the game's site, for Sign in with Apple on the
+    /// web. The page's own address has to be one of its return URLs.
+    pub apple_services_id: Option<String>,
+    /// Web addresses that open the game (`https://example.com/join/`), each a prefix: someone who
+    /// has the game and taps one gets the game, which hears of it as an `open_link` event. On
+    /// Apple devices this adds the Associated Domains entitlement, on Android an app link; the
+    /// site has to name the app for either (`apple-app-site-association`, `assetlinks.json`).
+    pub links: Vec<String>,
+    /// Whether an Android build asks for the network. A game that signs in, sells or takes links
+    /// does without this; one that only has a server of its own says so here. (Everywhere else an
+    /// app may use the network without asking.)
+    pub network: bool,
+    /// Sell through Google Play on Android (`Store`): ships Google's Play Billing library.
+    pub play_billing: bool,
+    /// An HTML file, relative to the project, whose text goes into the web page's `<head>` (the
+    /// site's own scripts, its preview card).
+    pub web_head: Option<String>,
     /// The Android API level an Android or Quest build targets (`targetSdkVersion`). Unset, the
     /// newest platform installed in the SDK. A store build pins it: raising it changes how
     /// Android treats the app, which an update should do on purpose.
@@ -251,6 +269,11 @@ impl Default for ExportConfig {
             min_os: MinOs::default(),
             sign_in: Vec::new(),
             google_client_id: None,
+            apple_services_id: None,
+            links: Vec::new(),
+            network: false,
+            play_billing: false,
+            web_head: None,
             android_target_api: None,
             quest: QuestConfig::default(),
         }

@@ -41,6 +41,24 @@ pub fn test_store(world: &mut World) {
                     s.pending.retain(|p| p.transaction != t);
                     s.status = format!("finished {t}");
                 }
+                // As Steam: the player answers an order the game's server opened.
+                StoreRequest::Order { product, order } => {
+                    let yes = !s.test_cancel.contains(&product);
+                    let result = if yes { "purchased" } else { "cancelled" };
+                    s.status = format!("{result} {product}");
+                    let mut data =
+                        json!({"product": product, "result": result, "store": "steam", "transaction": order});
+                    if yes {
+                        data["receipt"] = json!(order);
+                        s.pending.push(velay_core::StorePending {
+                            transaction: order.clone(),
+                            product,
+                            receipt: order,
+                            store: "steam".into(),
+                        });
+                    }
+                    events.push(("purchase", data));
+                }
                 StoreRequest::Purchase(id) => {
                     let result = if !s.products.iter().any(|p| p.id == id) {
                         "failed"

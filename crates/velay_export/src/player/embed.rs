@@ -525,11 +525,14 @@ pub fn haptic_requests(ev: &velay_sim::Events, since: u64, now: u64, buttons: bo
                     taps.push(serde_json::json!({"type": "open_url", "url": url}));
                 }
             }
-            "copy_text" | "share" => match velay_core::HostRequest::from_event(&e.kind, &e.data) {
+            "copy_text" | "share" | "invite" => match velay_core::HostRequest::from_event(&e.kind, &e.data) {
                 Some(velay_core::HostRequest::CopyText(text)) => {
                     taps.push(serde_json::json!({"type": "copy_text", "text": text}));
                 }
-                Some(velay_core::HostRequest::Share { text, url }) => {
+                // An invite goes by the system's share sheet, where the player's friends are.
+                Some(
+                    velay_core::HostRequest::Share { text, url } | velay_core::HostRequest::Invite { text, url, .. },
+                ) => {
                     taps.push(serde_json::json!({"type": "share", "text": text, "url": url}));
                 }
                 _ => {}

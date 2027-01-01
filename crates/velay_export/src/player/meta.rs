@@ -6,9 +6,12 @@
 //! and a game without `export.meta_app_id` never loads it. Requests are matched to replies by
 //! their request id, so no message-type constants are hard-coded.
 
+use super::auth::{AuthHost, AuthResult};
 use super::store::{StoreHost, StoreResult};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use velay_core::{StoreProduct, StoreRequest};
 
 type Request = u64;
@@ -57,6 +60,98 @@ struct Api {
     viewer_purchases_cache: Option<unsafe extern "C" fn() -> Request>,
     /// The signed-in player's app-scoped id (`ovrID`, 0 while unknown; optional, as above).
     logged_in_user_id: Option<unsafe extern "C" fn() -> u64>,
+    /// Proof of who is playing, for the game's server (all three, or no sign-in).
+    proof: Option<ProofApi>,
+    /// Inviting friends to this copy of the game (all, or none).
+    invites: Option<InviteApi>,
+    /// What an accepted invite launched the game with (both, or none).
+    launch: Option<LaunchApi>,
+}
+
+struct ProofApi {
+    ask: unsafe extern "C" fn() -> Request,
+    get: unsafe extern "C" fn(Handle) -> Handle,
+    nonce: unsafe extern "C" fn(Handle) -> *const c_char,
+}
+
+struct InviteApi {
+    create: unsafe extern "C" fn() -> Handle,
+    destroy: unsafe extern "C" fn(Handle),
+    set_destination: unsafe extern "C" fn(Handle, *const c_char),
+    set_lobby: unsafe extern "C" fn(Handle, *const c_char),
+    set_message: unsafe extern "C" fn(Handle, *const c_char),
+    set_joinable: unsafe extern "C" fn(Handle, bool),
+    set: unsafe extern "C" fn(Handle) -> Request,
+    options_create: unsafe extern "C" fn() -> Handle,
+    options_destroy: unsafe extern "C" fn(Handle),
+    panel: unsafe extern "C" fn(Handle) -> Request,
+}
+
+struct LaunchApi {
+    details: unsafe extern "C" fn() -> Handle,
+    message: unsafe extern "C" fn(Handle) -> *const c_char,
+}
+
+/// What is asked of the running [`MetaStore`] from elsewhere: every answer of the SDK's comes out
+/// of one queue, which only the store reads.
+enum Ask {
+    Proof,
+    Invite { connect: CString, destination: CString },
+}
+
+/// Empty until a store runs; then what it has been asked.
+static ASKS: Mutex<Option<Vec<Ask>>> = Mutex::new(None);
+/// Whether the running store can invite.
+static CAN_INVITE: AtomicBool = AtomicBool::new(false);
+/// Sign-ins answered since [`MetaAuth`] last looked.
+static SIGNED_IN: Mutex<Vec<AuthResult>> = Mutex::new(Vec::new());
+
+fn ask(what: Ask) -> bool {
+    let mut asks = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    asks.as_mut().map(|a| a.push(what)).is_some()
+}
+
+fn signed_in(result: Result<serde_json::Value, String>) {
+    let (ok, credential, error) = match result {
+        Ok(c) => (true, c, String::new()),
+        Err(e) => (false, serde_json::Value::Null, e),
+    };
+    SIGNED_IN.lock().unwrap_or_else(|e| e.into_inner()).push(AuthResult {
+        provider: "meta".into(),
+        ok,
+        credential,
+        error,
+    });
+}
+
+/// Opens the headset's invite panel; a friend who accepts gets `connect` as an `open_link` event.
+/// `destination` is the API name of a destination set up in the store's dashboard. False when
+/// there is no Platform SDK to do it, and the caller shares a link instead.
+pub fn invite(connect: &str, destination: &str) -> bool {
+    let (Ok(connect), Ok(destination)) = (CString::new(connect), CString::new(destination)) else { return false };
+    CAN_INVITE.load(Ordering::Acquire) && ask(Ask::Invite { connect, destination })
+}
+
+/// Sign-in on a Quest (`velay_core::Auth`, provider `meta`): the player's app-scoped id and a
+/// one-time nonce, which the game's server checks with Meta (`user_nonce_validate`).
+pub struct MetaAuth {
+    offered: bool,
+}
+
+impl AuthHost for MetaAuth {
+    fn providers(&self) -> Vec<String> {
+        if self.offered { vec!["meta".into()] } else { Vec::new() }
+    }
+
+    fn sign_in(&mut self, provider: &str) {
+        if provider != "meta" || !self.offered || !ask(Ask::Proof) {
+            signed_in(Err(format!("{provider} sign-in isn't available on this headset")));
+        }
+    }
+
+    fn poll(&mut self) -> Vec<AuthResult> {
+        std::mem::take(&mut *SIGNED_IN.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 impl Api {
@@ -100,7 +195,34 @@ impl Api {
                 (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, _>(p) })
             }};
         }
+        // A set of functions that are only of use together.
+        macro_rules! all {
+            ($t:ident { $($f:ident: $n:literal),* $(,)? }) => {
+                (|| Some($t { $($f: opt!($n)?),* }))()
+            };
+        }
         Ok(Api {
+            proof: all!(ProofApi {
+                ask: "ovr_User_GetUserProof",
+                get: "ovr_Message_GetUserProof",
+                nonce: "ovr_UserProof_GetNonce",
+            }),
+            invites: all!(InviteApi {
+                create: "ovr_GroupPresenceOptions_Create",
+                destroy: "ovr_GroupPresenceOptions_Destroy",
+                set_destination: "ovr_GroupPresenceOptions_SetDestinationApiName",
+                set_lobby: "ovr_GroupPresenceOptions_SetLobbySessionId",
+                set_message: "ovr_GroupPresenceOptions_SetDeeplinkMessageOverride",
+                set_joinable: "ovr_GroupPresenceOptions_SetIsJoinable",
+                set: "ovr_GroupPresence_Set",
+                options_create: "ovr_InviteOptions_Create",
+                options_destroy: "ovr_InviteOptions_Destroy",
+                panel: "ovr_GroupPresence_LaunchInvitePanel",
+            }),
+            launch: all!(LaunchApi {
+                details: "ovr_ApplicationLifecycle_GetLaunchDetails",
+                message: "ovr_LaunchDetails_GetDeeplinkMessage",
+            }),
             get_purchase: opt!("ovr_Message_GetPurchase"),
             purchase_str_id: opt!("ovr_Purchase_GetPurchaseStrID"),
             consume: opt!("ovr_IAP_ConsumePurchase"),
@@ -145,6 +267,10 @@ enum Pending {
     },
     Checkout(String),
     Achievement(String),
+    Proof,
+    /// The player's presence is set to what the invite leads to; the panel opens once it is.
+    Presence,
+    InvitePanel,
 }
 
 /// The Meta Platform SDK as a store.
@@ -157,6 +283,8 @@ pub struct MetaStore {
     started: web_time::Instant,
     /// The player's app-scoped id ([`StoreHost::user`]), read once the entitlement check passes.
     user: String,
+    /// The launch's own link has been read.
+    launch_read: bool,
 }
 
 /// The Platform SDK's error code for a network error: it says nothing about the entitlement.
@@ -426,10 +554,66 @@ impl MetaStore {
             reads: PurchaseReads::default(),
             started: web_time::Instant::now(),
             user: String::new(),
+            launch_read: false,
         };
+        *ASKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+        CAN_INVITE.store(s.api.invites.is_some(), Ordering::Release);
         s.ask_entitlement();
         s.read_purchases(false);
         Ok(s)
+    }
+
+    /// Sign-in with this headset's account, for the session.
+    pub fn auth(&self) -> MetaAuth {
+        MetaAuth { offered: self.api.proof.is_some() && self.api.logged_in_user_id.is_some() }
+    }
+
+    /// Does what [`MetaAuth`] and [`invite`] asked since the last poll.
+    fn answer_asks(&mut self) {
+        let asks = match &mut *ASKS.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(a) => std::mem::take(a),
+            None => return,
+        };
+        for a in asks {
+            match (a, &self.api.proof, &self.api.invites) {
+                (Ask::Proof, Some(proof), _) => {
+                    // SAFETY: the SDK is initialised.
+                    let r = unsafe { (proof.ask)() };
+                    self.pending.insert(r, Pending::Proof);
+                }
+                (Ask::Invite { connect, destination }, _, Some(i)) => {
+                    // SAFETY: the SDK is initialised; the strings outlive the calls, which copy them,
+                    // and the options are destroyed once sent.
+                    let r = unsafe {
+                        let o = (i.create)();
+                        if !destination.is_empty() {
+                            (i.set_destination)(o, destination.as_ptr());
+                        }
+                        (i.set_lobby)(o, connect.as_ptr());
+                        (i.set_message)(o, connect.as_ptr());
+                        (i.set_joinable)(o, true);
+                        let r = (i.set)(o);
+                        (i.destroy)(o);
+                        r
+                    };
+                    self.pending.insert(r, Pending::Presence);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Opens the panel of friends to invite.
+    fn open_invites(&mut self) {
+        let Some(i) = &self.api.invites else { return };
+        // SAFETY: the SDK is initialised; the options are destroyed once sent.
+        let r = unsafe {
+            let o = (i.options_create)();
+            let r = (i.panel)(o);
+            (i.options_destroy)(o);
+            r
+        };
+        self.pending.insert(r, Pending::InvitePanel);
     }
 
     /// Asks the store what the player owns.
@@ -492,6 +676,17 @@ impl MetaStore {
         if let Pending::Purchases { restored, cached } = *kind {
             return self.purchases(msg, restored, cached);
         }
+        if *kind == Pending::Presence {
+            // SAFETY: as below. A presence the SDK refused (an unknown destination) still has
+            // friends to invite, but nowhere to bring them.
+            let api = &self.api;
+            let error = unsafe { (api.is_error)(msg).then(|| text((api.error_message)((api.get_error)(msg)))) };
+            match error {
+                Some(e) => log::warn!("Meta invite: {e}"),
+                None => self.open_invites(),
+            }
+            return None;
+        }
         let now = self.now();
         let api = &self.api;
         // SAFETY: `msg` is a live message from ovr_PopMessage, freed by the caller afterwards.
@@ -504,6 +699,23 @@ impl MetaStore {
                         false => 0,
                     };
                     return self.check.answer(now, error.map(|e| (code, e)));
+                }
+                Pending::Proof => {
+                    signed_in(match (error, &api.proof, api.logged_in_user_id.map_or(0, |id| id())) {
+                        (None, Some(proof), user) if user != 0 => {
+                            let nonce = text((proof.nonce)((proof.get)(msg)));
+                            Ok(serde_json::json!({"nonce": nonce, "user": user.to_string()}))
+                        }
+                        (Some(e), _, _) => Err(e),
+                        _ => Err("Meta didn't say who is playing".into()),
+                    });
+                    return None;
+                }
+                Pending::InvitePanel => {
+                    if let Some(e) = error {
+                        log::warn!("Meta invite panel: {e}");
+                    }
+                    return None;
                 }
                 Pending::Achievement(id) => {
                     let id = id.clone();
@@ -554,7 +766,7 @@ impl MetaStore {
                         .collect();
                     StoreResult::Products { products }
                 }
-                Pending::Purchases { .. } => unreachable!("read by `purchases` above"),
+                Pending::Purchases { .. } | Pending::Presence => unreachable!("answered above"),
             })
         }
     }
@@ -585,6 +797,8 @@ impl StoreHost for MetaStore {
                     let r = (self.api.products_by_sku)(ptrs.as_ptr(), ptrs.len() as c_int);
                     self.pending.insert(r, Pending::Products);
                 }
+                // Steam's alone.
+                StoreRequest::Order { .. } => {}
             }
         }
     }
@@ -608,6 +822,19 @@ impl StoreHost for MetaStore {
     fn poll(&mut self) -> Vec<StoreResult> {
         let mut out = Vec::new();
         let now = self.now();
+        self.answer_asks();
+        // The invite this launch came from, once the SDK has had time to start.
+        if !self.launch_read && self.check.settled_entitled() {
+            self.launch_read = true;
+            if let Some(l) = &self.api.launch {
+                // SAFETY: the SDK is initialised; the details belong to it and the text is copied.
+                let message = unsafe {
+                    let d = (l.details)();
+                    if d.is_null() { String::new() } else { text((l.message)(d)) }
+                };
+                super::links::push(message);
+            }
+        }
         let (report, again) = self.check.tick(now);
         out.extend(report);
         if again {
@@ -700,6 +927,16 @@ mod tests {
         assert_eq!(state(c.answer(32.0, Some((1, "not entitled".into())))), "refused");
         assert!(!c.settled_entitled());
         assert_eq!(c.tick(100.0), (None, false));
+    }
+
+    #[test]
+    fn without_a_running_store_a_sign_in_says_so_and_an_invite_is_left_to_the_caller() {
+        assert!(!invite("join:ABCD", "table"));
+        let mut a = MetaAuth { offered: false };
+        assert!(a.providers().is_empty());
+        a.sign_in("meta");
+        let r = a.poll().pop().unwrap();
+        assert!(!r.ok && r.error.contains("isn't available"), "{}", r.error);
     }
 
     #[test]

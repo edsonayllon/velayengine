@@ -79,6 +79,7 @@ web-sys = { version = "0.3", features = [
     "Element",
     "HtmlElement",
     "HtmlCanvasElement",
+    "Location",
     "Node",
     "Request",
     "RequestInit",

@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use velay_core::{CloudSave, EntityId, Op, Store, StoreProduct, StoreRequest, World};
 
 /// What a platform store reports back.
@@ -35,7 +36,7 @@ pub enum StoreResult {
         transaction: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<String>,
-        /// Which store answered (`app_store`, `meta`).
+        /// Which store answered (`app_store`, `meta`, `google_play`, `steam`).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         store: String,
     },
@@ -74,7 +75,8 @@ pub trait StoreHost {
     fn submit(&mut self, request: &StoreRequest, products: &[String]);
     /// What came back since the last call.
     fn poll(&mut self) -> Vec<StoreResult>;
-    /// Whose store this is ([`Store::platform`]): `meta`, `app_store`, or empty.
+    /// Whose store this is ([`Store::platform`]): `meta`, `app_store`,
+    /// `google_play`, `steam`, or empty.
     fn platform(&self) -> &'static str {
         ""
     }
@@ -97,6 +99,19 @@ pub trait StoreHost {
     fn cloud_pull(&mut self) -> Option<BTreeMap<String, Value>> {
         None
     }
+}
+
+static PROVIDED: Mutex<Option<Box<dyn StoreHost + Send>>> = Mutex::new(None);
+
+/// Hands a store to the next session, for one set up before there is a session (Steam's in
+/// `main`, Google Play's as the activity starts).
+pub fn provide(host: Box<dyn StoreHost + Send>) {
+    *PROVIDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+}
+
+/// The store [`provide`]d, if any (a session takes it once).
+pub(crate) fn take() -> Option<Box<dyn StoreHost>> {
+    PROVIDED.lock().unwrap_or_else(|e| e.into_inner()).take().map(|h| h as Box<dyn StoreHost>)
 }
 
 /// A store whose other end is host code (Swift on Apple). The host takes requests as JSON with
@@ -131,7 +146,7 @@ impl ChannelHost {
     }
 
     /// One result (or a JSON array of them) from the host; `{type: "cloud", values}` delivers
-    /// remote cloud save values. Malformed JSON is logged and ignored.
+    /// remote cloud save values, `{type: "link", url}` a link the player came by. Malformed JSON is logged and ignored.
     pub fn push_json(&mut self, json: &str) {
         let v: Value = match serde_json::from_str(json) {
             Ok(v) => v,
@@ -163,6 +178,10 @@ impl ChannelHost {
                 });
                 continue;
             }
+            if item["type"] == "link" {
+                super::links::push(item["url"].as_str().unwrap_or_default());
+                continue;
+            }
             if item["type"] == "cloud" {
                 if let Ok(values) = serde_json::from_value(item["values"].clone()) {
                     self.cloud_in = Some(values);
@@ -179,12 +198,15 @@ impl ChannelHost {
 
 impl StoreHost for ChannelHost {
     fn submit(&mut self, request: &StoreRequest, products: &[String]) {
-        self.out.push(match request {
+        let request = match request {
             StoreRequest::Purchase(id) => json!({"type": "purchase", "product": id}),
             StoreRequest::Restore => json!({"type": "restore", "ids": products}),
             StoreRequest::Products => json!({"type": "products", "ids": products}),
             StoreRequest::Finish(t) => json!({"type": "finish", "transaction": t}),
-        });
+            // Steam's alone: no store in host code has orders.
+            StoreRequest::Order { .. } => return,
+        };
+        self.out.push(request);
     }
     fn poll(&mut self) -> Vec<StoreResult> {
         std::mem::take(&mut self.results)

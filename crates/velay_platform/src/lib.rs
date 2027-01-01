@@ -22,6 +22,8 @@ pub mod account;
 pub mod agent;
 pub mod ext;
 pub mod handoff;
+#[cfg(target_os = "android")]
+pub mod java;
 pub mod keys;
 pub mod ledger;
 pub mod license;

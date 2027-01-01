@@ -20,6 +20,11 @@ sys-locale = { version = "0.3", features = ["js"] }
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 arboard = { version = "3", default-features = false }
 
+# Android's browser, clipboard and share sheet are Java's (`java`).
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+ndk-context = "0.1"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 js-sys = "0.3"

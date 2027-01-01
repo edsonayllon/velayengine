@@ -139,6 +139,13 @@ impl XrHand {
 /// - `copy_text {text}`: puts the text on the player's clipboard.
 /// - `share {text, url}`: offers a message to the system's share sheet (a phone's, a browser's);
 ///   a desktop has none, so the message goes on the clipboard. Either part may be left out.
+/// - `invite {text, url, connect, destination}`: asks the player's friends to join them. Where the
+///   platform has invites of its own (Steam's overlay, a Quest's invite panel) it opens those, and a
+///   friend who accepts gets `connect` (the `url` when left out) as an `open_link` event; anywhere
+///   else it is a `share` of `text` and `url`. `destination` is the place in the game the invite
+///   leads to, as the Quest store's dashboard names it.
+/// - `page_call {function, args}`: on the web, calls a function the page itself defines
+///   (`gtag`), if it defines one; nothing anywhere else.
 /// - `fullscreen {on}`: fills the screen, or returns to a window. [`HostState::fullscreen`]
 ///   follows on a later tick.
 /// - `rumble {strength, seconds}`: buzzes the gamepad in use (`strength` 0...1). Nothing
@@ -146,6 +153,11 @@ impl XrHand {
 /// - `quit {}`: the game ends itself (a store refused this copy, a Quit button). A headset ends
 ///   the session and the app; the play window and a phone, where a game doesn't close itself,
 ///   carry on.
+///
+/// A host also emits one event of its own: `open_link {url}`, when the player came by a link (an
+/// invite, a web address under `export.links`), at the start or while the game runs. `url` is the
+/// whole address, or what the inviting game gave as `connect`. Anyone can write a link, so a game
+/// takes from it only what it checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct HostState {
@@ -244,6 +256,11 @@ pub enum HostRequest {
     /// `share {text, url}`; a part left out is empty. A `url` that isn't a web address
     /// ([`is_web_url`]) asks for nothing.
     Share { text: String, url: String },
+    /// `invite {text, url, connect, destination}`; `connect` is the `url` when left out, and a
+    /// `url` that isn't a web address ([`is_web_url`]) asks for nothing.
+    Invite { text: String, url: String, connect: String, destination: String },
+    /// `page_call {function, args}`: `function` is a plain name (letters, digits, `_`, `$`).
+    PageCall { function: String, args: Vec<serde_json::Value> },
     /// `fullscreen {on}`.
     Fullscreen(bool),
     /// `rumble {strength, seconds, hand}`: `strength` 0...1 (1 when left out), for `seconds` (a
@@ -260,14 +277,33 @@ impl HostRequest {
     pub fn from_event(kind: &str, data: &serde_json::Value) -> Option<HostRequest> {
         match kind {
             "open_url" => Some(HostRequest::OpenUrl(data["url"].as_str()?.to_string())),
-            "copy_text" => {
-                Some(HostRequest::CopyText(data["text"].as_str().filter(|t| !t.is_empty())?.to_string()))
-            }
+            "copy_text" => Some(HostRequest::CopyText(data["text"].as_str().filter(|t| !t.is_empty())?.to_string())),
             "share" => {
                 let part = |k: &str| data[k].as_str().unwrap_or_default().to_string();
                 let (text, url) = (part("text"), part("url"));
                 let sound = url.is_empty() || is_web_url(&url);
                 (sound && !(text.is_empty() && url.is_empty())).then_some(HostRequest::Share { text, url })
+            }
+            "invite" => {
+                let part = |k: &str| data[k].as_str().unwrap_or_default().to_string();
+                let (text, url) = (part("text"), part("url"));
+                let connect = Some(part("connect")).filter(|c| !c.is_empty()).unwrap_or_else(|| url.clone());
+                let sound = url.is_empty() || is_web_url(&url);
+                (sound && !connect.is_empty()).then(|| HostRequest::Invite {
+                    text,
+                    url,
+                    connect,
+                    destination: part("destination"),
+                })
+            }
+            "page_call" => {
+                let function = data["function"].as_str().unwrap_or_default();
+                let plain =
+                    !function.is_empty() && function.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+                plain.then(|| HostRequest::PageCall {
+                    function: function.to_string(),
+                    args: data["args"].as_array().cloned().unwrap_or_default(),
+                })
             }
             "fullscreen" => Some(HostRequest::Fullscreen(data["on"].as_bool()?)),
             "rumble" => Some(HostRequest::Rumble {
@@ -716,5 +752,30 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_value(&input).unwrap()["host"]["utc_offset_minutes"], -300);
+    }
+
+    #[test]
+    fn an_invite_carries_what_a_friend_arrives_with() {
+        let read = |d: serde_json::Value| HostRequest::from_event("invite", &d);
+        let url = "https://example.com/join/A";
+        let Some(HostRequest::Invite { connect, .. }) = read(serde_json::json!({"url": url})) else { panic!() };
+        assert_eq!(connect, url, "the address itself when nothing else is given");
+        let Some(HostRequest::Invite { connect, destination, .. }) =
+            read(serde_json::json!({"url": url, "connect": "+join A", "destination": "table"}))
+        else {
+            panic!()
+        };
+        assert_eq!((connect.as_str(), destination.as_str()), ("+join A", "table"));
+        assert_eq!(read(serde_json::json!({"url": "file:///etc/passwd"})), None);
+        assert_eq!(read(serde_json::json!({"text": "hi"})), None, "nowhere to bring a friend");
+    }
+
+    #[test]
+    fn a_page_call_names_one_plain_function() {
+        let read = |f: &str| HostRequest::from_event("page_call", &serde_json::json!({"function": f, "args": [1]}));
+        assert!(read("gtag").is_some());
+        for bad in ["", "a.b", "alert(1)", "a b"] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
     }
 }

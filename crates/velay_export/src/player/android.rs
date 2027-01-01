@@ -1,6 +1,7 @@
 //! Android: the project ships as APK assets (`assets/project/...`), which aren't files. On
 //! first launch of each build they're copied to the app's internal storage so the rest of the
-//! player (and audio, which streams from paths) works the same as on desktop.
+//! player (and audio, which streams from paths) works the same as on desktop. Links the activity
+//! was opened with are read here too.
 
 use super::AndroidApp;
 use crate::bundle::{MANIFEST, PROJECT_DIR};
@@ -8,6 +9,10 @@ use anyhow::{Context, Result};
 use std::ffi::CString;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use velay_platform::java;
+use web_time::Instant;
 
 fn read_asset(app: &AndroidApp, path: &str) -> Result<Vec<u8>> {
     let c = CString::new(path)?;
@@ -15,6 +20,44 @@ fn read_asset(app: &AndroidApp, path: &str) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     asset.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+/// The running activity, as [`watch_links`] was given it (a global reference, kept as a number).
+static ACTIVITY: AtomicUsize = AtomicUsize::new(0);
+
+/// Hands the game every link its activity is opened with from now on (`export.links`), the one it
+/// was launched with first.
+pub fn watch_links(app: &AndroidApp) {
+    ACTIVITY.store(app.activity_as_ptr() as usize, Ordering::Release);
+}
+
+/// Looks, at most twice a second, whether the activity was opened with a link, and queues it. A
+/// link tapped while the game runs arrives as the activity's new intent (`VelayActivity`).
+pub fn poll_links() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let activity = ACTIVITY.load(Ordering::Acquire) as jni_sys::jobject;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if activity.is_null() || last.is_some_and(|t| t.elapsed().as_millis() < 500) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let read = java::with(|j| {
+        let intent = j.call(activity, "getIntent", "()Landroid/content/Intent;", &[])?;
+        if intent.is_null() {
+            return Ok(String::new());
+        }
+        let link = j.text(j.call(intent, "getDataString", "()Ljava/lang/String;", &[])?);
+        if !link.is_empty() {
+            // Taken: the same intent is there again after the next look.
+            let none = [jni_sys::jvalue { l: std::ptr::null_mut() }];
+            j.call(intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &none)?;
+        }
+        Ok(link)
+    });
+    match read {
+        Ok(link) => super::links::push(link),
+        Err(e) => log::warn!("the link the game was opened with couldn't be read: {e}"),
+    }
 }
 
 /// Copies `assets/project/**` (listed in its manifest) to internal storage; returns the folder.

@@ -110,3 +110,24 @@ fn the_test_provider_signs_in() {
     assert!(a.requests.is_empty());
     assert_eq!(a.status, "signed_in apple");
 }
+
+/// A Steam purchase is the game's server's order, which the player answers: yes leaves it waiting
+/// for the server, no leaves nothing.
+#[test]
+fn an_order_is_answered_as_steam_answers_it() {
+    let mut w = World::new();
+    let e = w.spawn();
+    w.set_json(
+        e,
+        "Store",
+        json!({"test": true, "test_cancel": ["big"], "products": [{"id": "small", "kind": "consumable"}],
+               "requests": [{"order": {"product": "small", "order": "17"}}, {"order": {"product": "big", "order": "18"}}]}),
+    )
+    .unwrap();
+    velay_sim::store::test_store(&mut w);
+    let s = w.get::<Store>(e).unwrap();
+    assert_eq!(s.pending.len(), 1);
+    assert_eq!((s.pending[0].receipt.as_str(), s.pending[0].store.as_str()), ("17", "steam"));
+    let results: Vec<_> = velay_sim::drain_events(&mut w).into_iter().map(|e| e.data["result"].clone()).collect();
+    assert_eq!(results, ["purchased", "cancelled"]);
+}

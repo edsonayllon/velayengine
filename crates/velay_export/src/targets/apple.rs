@@ -121,6 +121,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
         tablet_orientation: c.tablet_orientation.unwrap_or(c.orientation),
         team_id: c.team_id.as_deref(),
         sign_in: c.sign_in.clone(),
+        links: c.links.clone(),
         cloud_save: c.cloud_save,
         storekit: None,
         max_fps: c.max_fps,
@@ -164,12 +165,12 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
             c.status_bar,
         ),
     )?;
-    match xcode::entitlements(&c.sign_in, c.cloud_save) {
+    match xcode::entitlements(&c.sign_in, c.cloud_save, &c.links) {
         Some(e) => util::write_if_changed(&out.join("Host/App.entitlements"), &e)?,
         None => util::remove(&out.join("Host/App.entitlements"))?,
     }
     if spec.mac_catalyst {
-        let mac = xcode::mac_entitlements(&c.sign_in, c.cloud_save, ctx.opts.dev);
+        let mac = xcode::mac_entitlements(&c.sign_in, c.cloud_save, &c.links, ctx.opts.dev);
         util::write_if_changed(&out.join("Host/Mac.entitlements"), &mac)?;
     } else {
         util::remove(&out.join("Host/Mac.entitlements"))?;

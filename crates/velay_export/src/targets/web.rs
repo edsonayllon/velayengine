@@ -22,7 +22,7 @@ pub fn build(ctx: &Ctx) -> Result<ExportReport> {
     util::remove(&ctx.out)?;
     bundle::stage_project(&ctx.project, &ctx.out.join(PROJECT_DIR))?;
     bundle::write_icon(&ctx.project, &ctx.cfg, 192, &ctx.out.join("icon.png"))?;
-    util::write(&ctx.out.join("index.html"), index_html(ctx))?;
+    util::write(&ctx.out.join("index.html"), index_html(ctx)?)?;
     let notes = vec![format!(
         "Serve the folder over HTTP (file:// can't fetch), e.g. `python3 -m http.server -d {} 8080`, \
          and open it in a browser with WebGPU (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows).",
@@ -65,9 +65,16 @@ fn check_wasm_bindgen(ctx: &Ctx) -> Result<String> {
     Ok("wasm-bindgen".into())
 }
 
-fn index_html(ctx: &Ctx) -> String {
+fn index_html(ctx: &Ctx) -> Result<String> {
+    let head = match &ctx.cfg.web_head {
+        Some(rel) => {
+            let from = ctx.project.join(rel);
+            std::fs::read_to_string(&from).with_context(|| format!("reading export.web_head ({})", from.display()))?
+        }
+        None => String::new(),
+    };
     let title = xml_escape(&ctx.cfg.display_name);
-    format!(
+    Ok(format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
@@ -82,7 +89,7 @@ fn index_html(ctx: &Ctx) -> String {
     font: 15px/1.5 system-ui, sans-serif; color: #ddd; padding: 0 16px; }}
   .velay-error {{ color: #ff8a80; white-space: pre-wrap; }}
 </style>
-</head>
+{head}</head>
 <body>
 <div id="status">Loading {title}…</div>
 <script type="module">
@@ -109,5 +116,5 @@ fn index_html(ctx: &Ctx) -> String {
 </body>
 </html>
 "#
-    )
+    ))
 }

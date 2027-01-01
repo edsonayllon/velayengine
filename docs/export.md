@@ -76,7 +76,38 @@ renders N frames offscreen and exits 0 (no window).
 | `ray_tracing` | `false` | iOS, visionOS, Android, Quest: lets the game trace rays (`Environment.ray_tracing`) on a device that can. Off, it draws there with shadow maps, as on a device that can't. On, the driver keeps over 100 MB for it whether or not a ray is cast (measured on an iPhone 17 Pro). Desktop builds trace whenever a world asks. |
 | `game` | stock game | game crate to build in |
 | `steam_app_id` | none (480 in scripts) | Steam |
+| `meta_app_id` | none | Quest: the Horizon Store app id, which turns on Meta's Platform SDK |
+| `sign_in` | none | providers for `Auth`: `apple`, `game_center`, `google` (see "Sign-in, stores and links") |
+| `google_client_id` | none | the game server's OAuth web client id, for Google on Android and the web |
+| `apple_services_id` | none | the site's Services ID, for Apple on the web |
+| `links` | none | web addresses (prefixes) that open the game: Associated Domains on Apple, app links on Android |
+| `network` | `false` | Android: ask for the network. Implied by `sign_in`, `links`, `play_billing` and a Quest build's `meta_app_id` |
+| `web_head` | none | an HTML file whose text goes into the web page's `<head>` |
 | `min_os` | macOS 11, iOS 15, visionOS 1, Android API 29 | deployment targets |
+
+### Sign-in, stores and links
+
+The game sees one shape everywhere; the host does the platform's part.
+
+| | Sign-in (`Auth`) | Purchases (`Store.platform`) | `invite` | `share` |
+|---|---|---|---|---|
+| Apple | `apple`, `game_center` | `app_store` | share sheet | share sheet |
+| Android | `google` | | share sheet | share sheet |
+| Quest | `meta` | `meta` | the headset's invite panel | share sheet |
+| Steam | `steam` | `steam` | the overlay's friends list | clipboard |
+| Web | `apple`, `google` | none | the browser's share sheet | the browser's share sheet |
+
+- **A Steam purchase starts at the game's server**, which opens the order with Steam's
+  `ISteamMicroTxn/InitTxn` (it needs the publisher key, which no game may hold). The game then
+  appends `{"order": {"product", "order"}}` to `Store.requests`, Steam asks the player, and the
+  answer is the usual `purchase` event with the order as its `receipt`, for the server to finalize.
+- **Invites.** `invite {text, url, connect, destination}` opens the platform's own list of friends
+  and falls back to sharing. A friend who accepts gets `connect` in an `open_link {url}` event;
+  so does anyone who opens the game by one of `export.links`, and on the web by an address with a
+  query. Treat it as anyone's words: take out of it only what the game checks.
+- On a Quest, `destination` is the API name of a destination set up in the store's dashboard.
+- `page_call {function, args}` calls a function the web page defines (from `web_head`); it does
+  nothing on any other platform.
 
 ### Input
 
@@ -213,7 +244,8 @@ A release also writes `dist/<android|quest>/symbols/libvelay_game.so`, the same 
 tables; the APK's copy has only function names. Upload it with the build so the store's crash reports
 name lines (the Horizon Store: `ovr-platform-util upload-quest-build --debug-symbols-dir`). The two share
 a build ID, so symbols only fit the build they came from.
-The APK is a NativeActivity (`android:hasCode="false"`); the project ships as APK assets and is
+The APK is a NativeActivity (`android:hasCode="false"`, unless `sign_in` has `google` or there are
+`links`, which need a little Java and so a JDK); the project ships as APK assets and is
 copied to internal storage on first launch of each build.
 
 ### Meta Quest
@@ -266,15 +298,15 @@ sysroot (not set up; building on Linux or in the `export` workflow is simpler).
 ### Steam
 `velay export steam` builds the **host** desktop app with the `steam` feature (steamworks-rs):
 Steam initialises from `export.steam_app_id` (the game runs on without Steam), callbacks are
-pumped on a thread, and `player::steam::Steam` exposes `overlay_enabled`, `open_overlay` and
-`unlock(achievement)`. Output:
+pumped on a thread, an `achievement {id}` event unlocks the achievement of that API name, pages
+open in the overlay, and sign-in, purchases and invites work as in "Sign-in, stores and links".
+The sign-in ticket is a web API ticket for the identity `nakama`. Output:
 ```
 dist/steam/content/<Name>.app (or <Name>/)   exe, project/, libsteam_api, steam_appid.txt
 dist/steam/scripts/app_build_<app>.vdf, depot_build_<app+1>.vdf
 ```
 Upload with `steamcmd +login <builder> +run_app_build dist/steam/scripts/app_build_<app>.vdf
-+quit`. Build each OS depot on that OS. Hooking achievements to game events is left to game
-code (`Steam::unlock`).
++quit`. Build each OS depot on that OS.
 
 ## CI
 

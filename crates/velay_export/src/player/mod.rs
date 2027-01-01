@@ -24,12 +24,14 @@ pub mod embed;
 #[cfg(target_os = "android")]
 pub mod google;
 mod input;
+pub mod links;
 pub mod look;
 #[cfg(target_vendor = "apple")]
 pub mod metal_eye;
 #[cfg(any(target_os = "ios", target_os = "visionos"))]
 mod metal_queue;
 pub mod pace;
+mod requests;
 #[cfg(not(target_os = "visionos"))]
 pub mod shell;
 pub mod store;
@@ -40,6 +42,8 @@ pub mod meta;
 pub mod steam;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+mod web_auth;
 
 pub use input::{InputState, Key, TouchPhase};
 #[cfg(target_os = "android")]
@@ -184,7 +188,7 @@ impl Session {
             thermal: None,
             #[cfg(feature = "dev")]
             dev,
-            store: None,
+            store: store::take().map(|host| (StoreHostKind::Direct(host), store::Services::default())),
             net: Default::default(),
             save: velay_net::SaveFile::for_game(game.name),
             auth: auth::take(),
@@ -384,11 +388,21 @@ impl Session {
         for (kind, e, data) in events {
             velay_sim::emit_next(&mut self.world, kind, e, data);
         }
+        #[cfg(target_os = "android")]
+        android::poll_links();
+        for url in links::take() {
+            velay_sim::emit_next(&mut self.world, "open_link", None, serde_json::json!({"url": url}));
+        }
     }
 
     /// Connects the platform's store and cloud save.
     pub fn set_store(&mut self, host: StoreHostKind) {
         self.store = Some((host, store::Services::default()));
+    }
+
+    /// Connects the platform's sign-in, where it isn't the store channel's.
+    pub fn set_auth(&mut self, host: Box<dyn auth::AuthHost + Send>) {
+        self.auth = Some(host);
     }
 
     /// The host-driven store channel, when the platform's store lives in host code.
@@ -623,6 +637,10 @@ fn main_native(game: Game) -> Result<()> {
     #[cfg(feature = "steam")]
     if let Some(s) = &_steam {
         auth::provide(Box::new(s.auth()));
+        store::provide(Box::new(s.store()));
+    }
+    if let Some(link) = links::from_args(&args) {
+        links::push(link);
     }
     velay_sim::enable_audio_output(Some(dir.clone()));
     #[cfg(not(target_os = "visionos"))]
@@ -778,15 +796,22 @@ fn play_android(game: Game, app: AndroidApp, #[cfg(feature = "xr")] closing: Clo
     if let Some(files) = app.internal_data_path() {
         velay_net::set_data_dir(files);
     }
-    // Google sign-in, when the export turned it on (the Java half is in the APK then).
     if let Some(cfg) = std::fs::read_to_string(dir.join("velay.json"))
         .ok()
         .and_then(|c| crate::ExportConfig::from_project_json(&c).ok())
-        && cfg.sign_in.iter().any(|p| p == "google")
     {
-        match cfg.google_client_id {
-            Some(id) => auth::provide(Box::new(google::GoogleAuth::new(app.vm_as_ptr(), app.activity_as_ptr(), id))),
-            None => log::warn!("export.sign_in has google but export.google_client_id is unset"),
+        if !cfg.links.is_empty() {
+            android::watch_links(&app);
+        }
+        // Google's sign-in, when the export turned it on (its Java half is in the APK then). A
+        // headset has none of Google's services.
+        if cfg!(not(feature = "xr")) && cfg.sign_in.iter().any(|p| p == "google") {
+            match cfg.google_client_id {
+                Some(id) => {
+                    auth::provide(Box::new(google::GoogleAuth::new(app.vm_as_ptr(), app.activity_as_ptr(), id)))
+                }
+                None => log::warn!("export.sign_in has google but export.google_client_id is unset"),
+            }
         }
     }
     // A player is heard on every path, the headset's too: without this the XR player's worlds
@@ -849,7 +874,7 @@ pub fn xr_main(
                 .filter_map(|e| velay_core::HostRequest::from_event(&e.kind, &e.data))
                 .collect();
             out.reverse();
-            out
+            out.into_iter().filter_map(requests::answer).collect()
         }
         fn world(&self) -> &World {
             &self.session.world
@@ -877,7 +902,10 @@ pub fn xr_main(
     {
         // SAFETY: the VM and activity pointers come from the running NativeActivity.
         match unsafe { meta::MetaStore::init(&id, app.vm_as_ptr(), app.activity_as_ptr()) } {
-            Ok(m) => app_state.session.set_store(StoreHostKind::Direct(Box::new(m))),
+            Ok(m) => {
+                app_state.session.set_auth(Box::new(m.auth()));
+                app_state.session.set_store(StoreHostKind::Direct(Box::new(m)));
+            }
             Err(e) => {
                 log::error!("Meta Platform SDK: {e}");
                 app_state.session.set_store(StoreHostKind::Direct(Box::new(meta::NoMetaStore::default())));
