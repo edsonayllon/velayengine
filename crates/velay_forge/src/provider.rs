@@ -219,10 +219,13 @@ impl Keys {
             "marble" => stored("marble").or_else(|| stored("worldlabs")).or_else(|| stored(env)),
             // Our workers usually share one key, so the object worker's serves for the world worker too.
             // The local demo's key is a Hugging Face token, which no worker elsewhere should see.
-            "world" => own()
-                .or_else(|| var("VELAY_TRELLIS_KEY"))
-                .or_else(|| stored("trellis"))
-                .filter(|k| !k.starts_with("hf_")),
+            "world" => {
+                let ours = |k: &String| !k.starts_with("hf_");
+                own()
+                    .filter(ours)
+                    .or_else(|| var("VELAY_TRELLIS_KEY").filter(ours))
+                    .or_else(|| stored("trellis").filter(ours))
+            }
             // A worker on this machine is usually the Hugging Face demo's, which passes the key on
             // as the token: so the token goes first, and a rented worker's stored key isn't sent
             // to Hugging Face. A worker elsewhere is never sent the person's token.
@@ -1307,6 +1310,9 @@ pub mod mock {
         assert_eq!(find(json!({"trellis": "t", "world": "w"})).as_deref(), Some("w"));
         assert_eq!(find(json!({"huggingface": "hf"})), None);
         assert_eq!(find(json!({"trellis": "hf_abc"})), None, "the person's token goes to no worker of ours");
+        let token = |name: &str| (name == "VELAY_TRELLIS_KEY").then(|| "hf_abc".to_string());
+        let found = Keys::find("world", "VELAY_WORLD_KEY", token, &json!({"trellis": "t"}), false);
+        assert_eq!(found.as_deref(), Some("t"), "a token in one place doesn't hide the key in another");
     }
 
     #[test]
