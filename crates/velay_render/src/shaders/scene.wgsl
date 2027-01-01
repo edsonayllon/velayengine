@@ -91,7 +91,8 @@ struct Frame {
     cloud_drift: vec4f,
     cloud_shade: vec4f, // x how high clouds are, y how dark their shade, z how closed the sky, w lightning
     // x the weather's clock, y how many pools there are, z where the ground under things that blend into it is
-    // found (`land::Settled`): the first of the matrices of `joints` that tell each instance's (0 = none)
+    // found (`land::Settled`): the first of the matrices of `joints` that tell each instance's (0 = none),
+    // w likewise the figures that shade what is near them (limbs.rs)
     rainfall: vec4f,
     // Water: where its middle is and how deep it goes (0 = to the bottom), its x axis on the ground and
     // half its size

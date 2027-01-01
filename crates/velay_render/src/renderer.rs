@@ -4208,7 +4208,7 @@ impl Renderer {
         let traced = self.over.is_some();
         let glancing =
             env.screen_reflections > 0.0 && !traced && self.debug == DebugView::Lit && self.splats.is_empty();
-        let skin_reach = env.skin_scatter.min(crate::skin::MOST);
+        let skin_reach = if env.skin_scatter > 0.0 { env.skin_scatter.min(crate::skin::MOST) } else { 0.0 };
         let skins: Vec<bool> = if skin_reach > 0.0 && !traced && self.debug == DebugView::Lit && !passthrough {
             let s = &self.scratch;
             let any = |b: &Bucket| b.items.iter().any(|&i| s.instances[i as usize].figure[0] > 0.0);
@@ -4636,6 +4636,7 @@ impl Renderer {
                 put(k, &v);
             }
             put(k, &(if glancing { env.screen_reflections } else { 0.0 }));
+            put(k, &((glancing && env.scattered_reflections) as u8));
             put(k, &(if skinny { skin_reach } else { 0.0 }));
             // (With their clocks in it: water is still only while the world is.)
             if let Some(water) = self.water.as_ref().filter(|_| wet) {
@@ -5421,7 +5422,7 @@ impl Renderer {
         // place of.)
         if glancing
             && !reuse
-            && let (Some(glance), Some(covers)) = (&self.glance, &self.glance_covers)
+            && let (Some(glance), Some(covers)) = (&mut self.glance, &self.glance_covers)
         {
             let at = crate::glance::GlanceView {
                 view_proj,
@@ -5431,9 +5432,12 @@ impl Renderer {
                 far: view.far,
                 p11: view.proj_matrix(aspect).y_axis.y,
                 strength: env.screen_reflections.clamp(0.0, 1.0),
+                scattered: env
+                    .scattered_reflections
+                    .then(|| self.motion.as_ref().filter(|_| asked.keep.is_some()).map_or(0, |m| m.count())),
             };
             let hdr = (&targets.hdr_texture, &targets.hdr_resolve);
-            glance.run(&gpu.queue, &mut enc, hdr, &at, &self.timer, |pass| {
+            glance.run(device, &gpu.queue, &mut enc, hdr, &at, &self.timer, |pass| {
                 pass.set_bind_group(0, self.frame_bg.as_ref().unwrap(), &[]);
                 let (mut bound, mut maps) = (None, u32::MAX);
                 for (k, d) in s.pass_draws[0].iter().enumerate() {

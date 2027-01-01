@@ -4,6 +4,9 @@
 //! shader's `gather` variant, so normal maps, puddles, varnish and the rest count as they do in the
 //! picture); then a ray is followed across the picture's depth from each. Where it finds nothing,
 //! the reflection stays what it was: a baked room's ([`crate::MirrorCube`]) or the sky's.
+//!
+//! With `Environment::scattered_reflections` each pixel's ray goes a way of its own, as the surface's roughness has
+//! it, over a pyramid of the picture's nearest depths, and another pass gathers what the rays around a pixel found.
 
 use crate::timing::GpuTimer;
 use bytemuck::{Pod, Zeroable};
@@ -22,6 +25,7 @@ struct GlanceUniform {
     inv_view_proj: [[f32; 4]; 4],
     eye: [f32; 4],
     lens: [f32; 4],
+    more: [f32; 4],
 }
 
 /// This frame's camera, for [`Glance::run`].
@@ -35,6 +39,162 @@ pub(crate) struct GlanceView {
     /// The projection's y scale.
     pub p11: f32,
     pub strength: f32,
+    /// Each pixel looks a way of its own, another one each frame: this is the frame's number. `None`: all look
+    /// straight where they mirror.
+    pub scattered: Option<u32>,
+}
+
+/// The passes of `scattered_reflections`.
+struct Scattered {
+    layout: wgpu::BindGroupLayout,
+    nearest_first: wgpu::RenderPipeline,
+    nearest: wgpu::RenderPipeline,
+    look: wgpu::RenderPipeline,
+    gather: wgpu::RenderPipeline,
+    sized: Option<ScatteredSized>,
+}
+
+/// Their images.
+struct ScatteredSized {
+    /// The nearest depths, each level of half as many squares as the last.
+    nearest: Vec<wgpu::TextureView>,
+    /// What each pixel's ray found, and the way it went.
+    found: [wgpu::TextureView; 2],
+    /// What makes each level but the first reads; then what the rays read, and what gathers them.
+    groups: Vec<wgpu::BindGroup>,
+}
+
+/// What is added to the picture is the change: less than nothing where the thing met is darker than the sky.
+fn change(hdr: wgpu::TextureFormat) -> Target {
+    let one = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+    Target {
+        format: hdr,
+        blend: Some(wgpu::BlendState { color: one, alpha: one }),
+        write_mask: wgpu::ColorWrites::COLOR,
+    }
+}
+
+/// Depths to compare: a colour format, for the levels to be drawn.
+const NEAREST: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+
+impl Scattered {
+    fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule, first: &wgpu::BindGroupLayout, onto: Target) -> Self {
+        let entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scattered reflections"),
+            entries: &[entry(0), entry(1)],
+        });
+        let both = [Some(first), Some(&layout)];
+        let found = onto.format;
+        Scattered {
+            nearest_first: pipeline(device, shader, &both[..1], "fs_nearest_first", &[Some(NEAREST.into())]),
+            nearest: pipeline(device, shader, &both, "fs_nearest", &[Some(NEAREST.into())]),
+            look: pipeline(device, shader, &both, "fs_scattered", &[Some(found.into()), Some(found.into())]),
+            gather: pipeline(device, shader, &both, "fs_gathered", &[Some(onto)]),
+            layout,
+            sized: None,
+        }
+    }
+
+    fn targets(&self, device: &wgpu::Device, size: (u32, u32), hdr: wgpu::TextureFormat) -> ScatteredSized {
+        let image = |format, levels| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("scattered reflections"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        // (Down to a square of 64 pixels: larger ones are seldom empty.)
+        let levels = 7.min(32 - size.0.min(size.1).leading_zeros());
+        let pyramid = image(NEAREST, levels);
+        let nearest: Vec<_> = (0..levels)
+            .map(|l| {
+                pyramid.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: l,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let found = [(); 2].map(|_| image(hdr, 1).create_view(&Default::default()));
+        let whole = pyramid.create_view(&Default::default());
+        let group = |a, b| {
+            let view = |binding, v| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) };
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scattered reflections"),
+                layout: &self.layout,
+                entries: &[view(0, a), view(1, b)],
+            })
+        };
+        // (The first ones have no use for a second, and are given the first twice.)
+        let mut groups: Vec<_> = nearest[..nearest.len() - 1].iter().map(|l| group(l, l)).collect();
+        groups.extend([group(&whole, &whole), group(&found[0], &found[1])]);
+        ScatteredSized { nearest, found, groups }
+    }
+}
+
+type Target = wgpu::ColorTargetState;
+
+fn onto(view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+    })
+}
+
+fn pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    groups: &[Option<&wgpu::BindGroupLayout>],
+    fs: &str,
+    targets: &[Option<Target>],
+) -> wgpu::RenderPipeline {
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(fs),
+        bind_group_layouts: groups,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fs),
+            targets,
+            compilation_options: Default::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 struct Sized {
@@ -53,6 +213,8 @@ pub(crate) struct Glance {
     layout: wgpu::BindGroupLayout,
     half: wgpu::RenderPipeline,
     glance: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    scattered: Option<Scattered>,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     hdr: wgpu::TextureFormat,
@@ -100,48 +262,11 @@ impl Glance {
                 entry(6, float),
             ],
         });
-        let pipeline = |layout: &wgpu::BindGroupLayout, fs: &str, target: wgpu::ColorTargetState| {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(fs),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fs),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs),
-                    targets: &[Some(target)],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let one = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        };
-        // What is added is the change: less than nothing where the thing met is darker than the sky.
-        let change = wgpu::ColorTargetState {
-            format: hdr,
-            blend: Some(wgpu::BlendState { color: one, alpha: one }),
-            write_mask: wgpu::ColorWrites::COLOR,
-        };
         Glance {
-            half: pipeline(&half_layout, "fs_half", hdr.into()),
-            glance: pipeline(&layout, "fs_glance", change),
+            half: pipeline(device, &shader, &[Some(&half_layout)], "fs_half", &[Some(hdr.into())]),
+            glance: pipeline(device, &shader, &[Some(&layout)], "fs_glance", &[Some(change(hdr))]),
+            shader,
+            scattered: None,
             half_layout,
             layout,
             uniform: device.create_buffer(&wgpu::BufferDescriptor {
@@ -222,6 +347,9 @@ impl Glance {
                 view(6, &gathered[2]),
             ],
         });
+        if let Some(scattered) = &mut self.scattered {
+            scattered.sized = None;
+        }
         self.sized = Some(Sized { size, gathered, depth, picture, levels, halves, group });
     }
 
@@ -229,7 +357,8 @@ impl Glance {
     /// the scene shader's `gather` variant.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         enc: &mut wgpu::CommandEncoder,
         hdr: (&wgpu::Texture, &wgpu::TextureView),
@@ -238,21 +367,24 @@ impl Glance {
         draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) {
         let Some(s) = &self.sized else { return };
+        if v.scattered.is_some() {
+            let scattered = self
+                .scattered
+                .get_or_insert_with(|| Scattered::new(device, &self.shader, &self.layout, change(self.hdr)));
+            if scattered.sized.is_none() {
+                scattered.sized = Some(scattered.targets(device, s.size, self.hdr));
+            }
+        } else {
+            self.scattered = None;
+        }
         let u = GlanceUniform {
             view_proj: v.view_proj.to_cols_array_2d(),
             inv_view_proj: v.view_proj.inverse().to_cols_array_2d(),
             eye: v.eye.extend(if v.ortho { 1.0 } else { 0.0 }).into(),
             lens: [v.near, v.far, v.strength, v.p11 * s.size.1 as f32 * 0.5],
+            more: [(v.scattered.unwrap_or(0) % 64) as f32, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
-        let onto = |view, load| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-            })
-        };
         let empty = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -274,22 +406,34 @@ impl Glance {
             s.picture.as_image_copy(),
             wgpu::Extent3d { width: s.size.0, height: s.size.1, depth_or_array_layers: 1 },
         );
-        let mut flat = |view, load, pipeline, group| {
+        let mut flat = |views: &[&wgpu::TextureView], load, pipeline, groups: &[&wgpu::BindGroup]| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("screen reflections"),
-                color_attachments: &[onto(view, load)],
+                color_attachments: &views.iter().map(|view| onto(view, load)).collect::<Vec<_>>(),
                 depth_stencil_attachment: None,
                 timestamp_writes: timer.pass("screen reflections"),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
+            for (i, group) in groups.iter().enumerate() {
+                pass.set_bind_group(i as u32, *group, &[]);
+            }
             pass.draw(0..3, 0..1);
         };
         for (level, group) in s.levels[1..].iter().zip(&s.halves) {
-            flat(level, empty, &self.half, group);
+            flat(&[level], empty, &self.half, &[group]);
         }
-        flat(hdr.1, wgpu::LoadOp::Load, &self.glance, &s.group);
+        let Some((way, to)) = self.scattered.as_ref().and_then(|w| Some((w, w.sized.as_ref()?))) else {
+            flat(&[hdr.1], wgpu::LoadOp::Load, &self.glance, &[&s.group]);
+            return;
+        };
+        let [making @ .., look, gather] = &to.groups[..] else { return };
+        flat(&[&to.nearest[0]], empty, &way.nearest_first, &[&s.group]);
+        for (level, group) in to.nearest[1..].iter().zip(making) {
+            flat(&[level], empty, &way.nearest, &[&s.group, group]);
+        }
+        flat(&to.found.each_ref(), empty, &way.look, &[&s.group, look]);
+        flat(&[hdr.1], wgpu::LoadOp::Load, &way.gather, &[&s.group, gather]);
     }
 }

@@ -1221,6 +1221,13 @@ pub struct Environment {
     /// splats, and a mesh with a [`Reflection`] of its own.
     #[serde(skip_serializing_if = "is_nothing")]
     pub screen_reflections: f32,
+    /// Those reflections as a surface really gathers them (off by default): each pixel looks a way of its own,
+    /// drawn from all the ways a surface as rough as it is mirrors, and neighbours share what they find. Rough floors
+    /// (up to 0.9, where the plain ones end at 0.6) show what stands on them drawn out and sharp where it touches,
+    /// and rays miss nothing thin and go as far as the picture does. A fine grain is left on rough surfaces, which
+    /// `temporal` smooths away. Costs more than the plain ones. No effect without `screen_reflections`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scattered_reflections: bool,
     /// How far light travels under skin before it comes out again, in metres: a person's is about 0.012. 0 (the
     /// default) is off. The light on everything whose material says it is skin (`extras.subsurface` in a model file,
     /// which the humanoids made here have) is spread by this much, red the farthest: shadows end in red, and pores and
@@ -1799,6 +1806,7 @@ impl Default for Environment {
             atmosphere: None,
             hdri: None,
             screen_reflections: 0.0,
+            scattered_reflections: false,
             skin_scatter: 0.0,
             temporal: None,
             motion_blur: 0.0,
