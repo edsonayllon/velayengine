@@ -48,7 +48,8 @@ struct PostUniform {
     keep_alpha: f32,
     /// 1: smooth the scene's edges here (`Environment::edge_filter`, a one-sample frame).
     edge_filter: f32,
-    _pad: f32,
+    /// How much the picture is sharpened, having been drawn smaller and scaled up first (0: it wasn't).
+    grown: f32,
     /// Grade: white-balance gains (rgb) and saturation (w).
     wb: [f32; 4],
     /// Lift (rgb) and the warm-darks amount (w).
@@ -79,6 +80,9 @@ pub(crate) struct PostParams {
     pub over: bool,
     /// Smooth the scene's edges in the composite (a frame drawn with one sample a pixel).
     pub edge_filter: bool,
+    /// The size to scale the scene up to along its edges before the rest, and how much to sharpen it then, 0 to 1
+    /// (`Environment::sharp_scale`).
+    pub grow: Option<((u32, u32), f32)>,
     /// The film and lens, for a frame that asks for any.
     pub film: Option<(velay_core::Film, crate::film::FilmClock)>,
 }
@@ -100,6 +104,15 @@ fn white_balance(temperature: f32, tint: f32) -> [f32; 3] {
     let g = [1.0 + 0.14 * t, 1.0 - 0.1 * m, 1.0 - 0.18 * t];
     let lum = 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2];
     g.map(|c| c / lum)
+}
+
+/// The scene scaled up to the target's size, and the groups of a composite that reads it in the scene's place: with
+/// the glow from its first level, and from its second where there is one.
+struct Grown {
+    size: (u32, u32),
+    picture: wgpu::TextureView,
+    composite: wgpu::BindGroup,
+    composite_quarter: Option<wgpu::BindGroup>,
 }
 
 struct Sized {
@@ -135,6 +148,7 @@ pub(crate) struct PostFx {
     uniform: wgpu::Buffer,
     pipelines: FxHashMap<(&'static str, wgpu::TextureFormat, Mix), wgpu::RenderPipeline>,
     sized: Option<Sized>,
+    grown: Option<Grown>,
     /// Made when a world first asks for a film ([`velay_core::Film`]).
     pub film: Option<FilmPasses>,
 }
@@ -214,6 +228,7 @@ impl PostFx {
             uniform,
             pipelines: FxHashMap::default(),
             sized: None,
+            grown: None,
             film: None,
         }
     }
@@ -265,7 +280,7 @@ impl PostFx {
                         compilation_options: Default::default(),
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: crate::kept::store(device).as_ref(),
                 })
             })
             .clone()
@@ -316,6 +331,7 @@ impl PostFx {
         has_bloom: bool,
         has_paint: bool,
     ) {
+        self.grown = None;
         let (bw, bh) = if has_bloom { ((w / 2).max(1), (h / 2).max(1)) } else { (1, 1) };
         let levels = (32 - bw.min(bh).max(1).leading_zeros()).saturating_sub(3).clamp(1, MAX_BLOOM_LEVELS);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -382,6 +398,35 @@ impl PostFx {
         });
     }
 
+    /// The target of a scene scaled up to `size`, made when a frame first asks for it, or let go of.
+    fn ensure_grown(&mut self, device: &wgpu::Device, size: Option<(u32, u32)>) {
+        if self.grown.as_ref().map(|g| g.size) == size {
+            return;
+        }
+        let (Some(size), Some(s)) = (size, &self.sized) else {
+            self.grown = None;
+            return;
+        };
+        let picture = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("scaled up"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: WORK_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        self.grown = Some(Grown {
+            size,
+            composite: self.reading(device, &picture, &s.bloom_mips[0]),
+            composite_quarter: (s.levels > 1).then(|| self.reading(device, &picture, &s.bloom_mips[1])),
+            picture,
+        });
+    }
+
     /// Records the post chain from the HDR image into `target`.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
@@ -395,6 +440,10 @@ impl PostFx {
         timer: &crate::timing::GpuTimer,
         root: Option<&std::path::Path>,
     ) {
+        // (A painting has its own size and strokes, and a debug channel is shown as it is.)
+        let small = self.sized.as_ref().map_or((1, 1), |s| s.size);
+        let grows = p.grow.filter(|(to, _)| *to != small && !p.raw && p.painterly <= 0.0);
+        self.ensure_grown(device, grows.map(|g| g.0));
         let film = p.film.as_ref().map(|(film, clock)| {
             self.ensure_film(device, queue);
             let size = self.sized.as_ref().map_or((1, 1), |s| s.size);
@@ -442,7 +491,7 @@ impl PostFx {
             raw: if p.raw { 1.0 } else { 0.0 },
             keep_alpha: if p.passthrough { 1.0 } else { 0.0 },
             edge_filter: if p.edge_filter && !p.raw { 1.0 } else { 0.0 },
-            _pad: 0.0,
+            grown: grows.map_or(0.0, |(_, sharp)| sharp.max(1e-3)),
             wb: {
                 let w = white_balance(p.grade.temperature, p.grade.tint);
                 [w[0], w[1], w[2], p.grade.saturation.max(0.0)]
@@ -575,9 +624,15 @@ impl PostFx {
         } else {
             let over = p.over && p.passthrough;
             let composite = self.pipeline(device, composite, format, if over { Mix::Over } else { Mix::Replace });
+            let grow = self.grown.is_some().then(|| self.pipeline(device, "fs_grow", WORK_FORMAT, Mix::Replace));
             let s = self.sized.as_ref().unwrap();
+            let (mut first, mut second) = (&s.composite, &s.composite_quarter);
+            if let (Some(grow), Some(g)) = (&grow, &self.grown) {
+                fullscreen(enc, &g.picture, grow, &s.down[0], None, false, "upscale");
+                (first, second) = (&g.composite, &g.composite_quarter);
+            }
             let film_bg = film.as_ref().and(self.film.as_ref()).and_then(|f| f.fx.full.as_ref());
-            let glow = if skip == 1 { s.composite_quarter.as_ref().unwrap_or(&s.composite) } else { &s.composite };
+            let glow = if skip == 1 { second.as_ref().unwrap_or(first) } else { first };
             fullscreen(enc, target, &composite, glow, film_bg, over, "tonemap");
         }
     }

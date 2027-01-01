@@ -1136,6 +1136,12 @@ pub struct Environment {
     /// the pixels and is hard to tell from 1 on a phone held at arm's length.
     #[serde(skip_serializing_if = "is_one")]
     pub render_scale: f32,
+    /// With `render_scale` below 1 (or `frame_ms`), scales the scene up along its edges instead of across them, so
+    /// that they stay thin and whole, then sharpens it by this much: 0.5 is a good start, 0 to 1. Nearer to
+    /// the full-size picture than plain scaling by about a tenth, for two more passes over it. With `temporal`, which builds
+    /// the picture up over frames instead, it does nothing. None (default): scaled up plainly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharp_scale: Option<f32>,
     /// The time a frame may take on the GPU, in milliseconds (13 leaves some to spare at 60 a second). When
     /// frames take longer the scene is drawn smaller, step by step down to half of `render_scale`, and larger
     /// again once there is time. 0 (default) leaves the size alone. Captures and headsets are always drawn at
@@ -1821,6 +1827,7 @@ impl Default for Environment {
             passthrough: false,
             ray_tracing: RayTracing::default(),
             render_scale: 1.0,
+            sharp_scale: None,
             frame_ms: 0.0,
             soft_shadows: true,
             lamp_shadows: 4,

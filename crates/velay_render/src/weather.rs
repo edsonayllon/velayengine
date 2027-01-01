@@ -343,7 +343,7 @@ impl WeatherPass {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         // Its light, over what is left of the picture's; the picture's alpha stays.

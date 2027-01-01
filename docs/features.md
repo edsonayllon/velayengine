@@ -6,10 +6,10 @@ each. "New" came with the film, sky, light, surface, motion, water and weather w
 | | Means | Items |
 |---|---|---|
 | Yes | It was here already | 101 |
-| **New** | Just added | 201 |
-| Partly | Some of it works; the note says what doesn't | 12 |
+| **New** | Just added | 206 |
+| Partly | Some of it works; the note says what doesn't | 8 |
 | By hand | A way of working, not a feature; the note names what helps | 12 |
-| Not yet | Not built | 16 |
+| Not yet | Not built | 15 |
 | Not from the cloud | Needs a vendor's SDK and hardware to build and check | 3 |
 
 Everything new is off until it is set: a game that names none of it draws the same picture as before. (But for
@@ -188,9 +188,9 @@ model files with colours at their vertices, which show them now, as the format s
 | GPU-Driven Rendering | Partly | With `hide_covered` the GPU makes the camera's list of draws; the CPU still gathers what there is and drops what is outside the view |
 | Indirect Draw | **New** | With `hide_covered`, the camera's draws |
 | Instancing | Yes | Same mesh and maps, one draw |
-| Hierarchical Instanced Meshes | Partly | Instanced, and culled one by one |
+| Hierarchical Instanced Meshes | **New** | Instanced; a `Scatter` with a `reach` or `DrawDistance` is passed over by whole plots, the rest culled one by one |
 | Impostors | **New** | `impostor.bake {entity}` takes the pictures, makes the cards and spawns the stand-in; lit and shadowed as the thing is |
-| Octahedral Impostors | Partly | `impostor.bake {around, above}` spreads its pictures round in rows instead, and blends from one to the next |
+| Octahedral Impostors | **New** | `impostor.bake {grid}`, and `below` for a whole sphere; else in rows, for what is seen from the side |
 | Billboards | **New** | `Billboard` turns any mesh to the camera; particles always do |
 | Mesh Simplification | Yes |  |
 | Bevel / Chamfer Edges | Yes | Forge: `round_box` and smooth joins |
@@ -311,7 +311,7 @@ model files with colours at their vertices, which show them now, as the format s
 | TAA (Temporal Anti-Aliasing) | **New** | `Environment.temporal` |
 | TSR (Temporal Super Resolution) | **New** | Velay's own: `temporal` with a `render_scale` below 1 |
 | DLSS | Not from the cloud | NVIDIA's SDK and an RTX card to test on |
-| FSR | Not yet | `temporal` with `render_scale` does its job |
+| FSR | **New** | `Environment.sharp_scale` with `render_scale`: FSR 1's two steps, scaling up along edges and sharpening, in the engine's own shader; for later ones' frames laid over each other, `temporal` |
 | XeSS | Not from the cloud | Intel's SDK, on Windows |
 | MSAA | Yes |  |
 | FXAA | Yes | A filter of its kind |
@@ -450,8 +450,8 @@ model files with colours at their vertices, which show them now, as the format s
 | GPU Profiling | Yes | Each stage of a frame is timed |
 | Draw Call Batching | Yes |  |
 | Async Compute | Not yet | wgpu has one queue |
-| Shader Caching | Partly | Variants are kept for the run, not on disk |
-| PSO Precaching | Partly | Compiled several at a time, when first needed |
+| Shader Caching | **New** | Games keep what the driver compiled beside their save, `velay play` under `.velay/hot/`: on Linux, Windows with Vulkan, and Android; Apple's and Direct3D's drivers do by themselves |
+| PSO Precaching | **New** | The scene's pipelines a game drew with are listed, and made on threads of their own at its next start; an export takes along the list from `velay play`, for a player's first start |
 | Variable Rate Shading | Not yet |  |
 | Overdraw Reduction | Yes |  |
 | Memory Streaming | **New** | Levels out of reach are taken out; `Environment.texture_memory_mb` and `model_memory_mb` bound what pictures and models take, and what isn't seen goes first |

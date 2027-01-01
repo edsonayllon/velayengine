@@ -201,7 +201,9 @@ fn builtin_json() -> Value {
                 "from": {"type": "number", "description": "Metres from which the stand-in is shown (default: where a texel of it is a pixel of a 1080p screen, about 9 times the thing's size)"},
                 "size": {"type": "integer", "description": "Pixels a picture is wide and high (default 128; 256 to have it take over at half the distance)"},
                 "around": {"type": "integer", "description": "Pictures round it (default 12)"},
-                "above": {"type": "integer", "description": "Heights it is taken from, level upward (default 4: level, 11, 32 and 58 degrees; 1 for what is only seen from the ground)"}
+                "above": {"type": "integer", "description": "Heights it is taken from, level upward (default 4: level, 11, 32 and 58 degrees; 1 for what is only seen from the ground)"},
+                "grid": {"type": "integer", "description": "Instead of around and above: this many pictures each way in a square, spread evenly over every way it can be seen from, straight above too (8 makes 64; for what a high camera goes over). An octahedral impostor"},
+                "below": {"type": "boolean", "description": "With grid: from underneath as well, for what flies"}
             }))}
         },
         {

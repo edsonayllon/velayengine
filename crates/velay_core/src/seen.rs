@@ -191,6 +191,18 @@ pub struct Impostor {
     /// From how many heights, from level with it up to not quite overhead, closest together at the bottom:
     /// 4 are at 0, 11, 32 and 58 degrees.
     pub above: u32,
+    /// With this many pictures each way in a square (up to 32), they are spread evenly over all ways it can be seen
+    /// from instead (an octahedron laid flat), and `around` and `above` don't count. For what is seen from high up
+    /// as often as from the side: 8 makes 64 pictures about 18 degrees apart. 0 (default): in rows.
+    #[serde(skip_serializing_if = "is_none")]
+    pub grid: u32,
+    /// With `grid`: from below as well, for what flies.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub below: bool,
+}
+
+fn is_none(n: &u32) -> bool {
+    *n == 0
 }
 impl Component for Impostor {
     const NAME: &'static str = "Impostor";
@@ -198,7 +210,7 @@ impl Component for Impostor {
 
 impl Default for Impostor {
     fn default() -> Self {
-        Impostor { around: 12, above: 4 }
+        Impostor { around: 12, above: 4, grid: 0, below: false }
     }
 }
 
@@ -216,8 +228,47 @@ impl Impostor {
     /// How many pictures that makes. The mesh has twice as many parts: a card to look at for each, in the
     /// order of [`Impostor::direction`], then as many that only cast its shadow.
     pub fn count(&self) -> usize {
-        let of = |n: u32| n.clamp(1, Self::MOST) as usize;
-        of(self.around) * of(self.above)
+        let (columns, rows) = self.sheet();
+        columns as usize * rows as usize
+    }
+
+    /// How many pictures lie side by side, and in how many rows.
+    pub fn sheet(&self) -> (u32, u32) {
+        match self.grid {
+            0 => (self.around.clamp(1, Self::MOST), self.above.clamp(1, Self::MOST)),
+            n => (n.clamp(2, Self::MOST), n.clamp(2, Self::MOST)),
+        }
+    }
+
+    /// The way to picture `x`, `y` of a grid, from a half sphere or a whole one pressed flat into a square.
+    fn unfolded(&self, x: u32, y: u32) -> Vec3 {
+        let last = (self.sheet().0 - 1) as f32;
+        let (u, v) = (x as f32 / last * 2.0 - 1.0, y as f32 / last * 2.0 - 1.0);
+        let way = if self.below {
+            let up = 1.0 - u.abs() - v.abs();
+            let under = (-up).max(0.0);
+            Vec3::new(u - under.copysign(u), up, v - under.copysign(v))
+        } else {
+            let (x, z) = ((u + v) * 0.5, (u - v) * 0.5);
+            Vec3::new(x, 1.0 - x.abs() - z.abs(), z)
+        };
+        // (Straight from above a picture has no top: a hair off it does.)
+        let level = if way.x.abs().max(way.z.abs()) < 1e-3 { Vec3::new(0.0, way.y, 0.01) } else { way };
+        level.normalize()
+    }
+
+    /// Where a way lies in that square, in pictures from its first corner.
+    fn folded(&self, to: Vec3) -> (f32, f32) {
+        let to = if self.below { to } else { Vec3::new(to.x, to.y.max(0.0), to.z) };
+        let p = to / (to.x.abs() + to.y.abs() + to.z.abs()).max(1e-9);
+        let (u, v) = if self.below {
+            let under = |a: f32, b: f32| if p.y < 0.0 { (1.0 - b.abs()).copysign(a) } else { a };
+            (under(p.x, p.z), under(p.z, p.x))
+        } else {
+            (p.x + p.z, p.x - p.z)
+        };
+        let last = (self.sheet().0 - 1) as f32;
+        ((u * 0.5 + 0.5) * last, (v * 0.5 + 0.5) * last)
     }
 
     /// How high the `k`th row looks from, in radians.
@@ -228,7 +279,10 @@ impl Impostor {
 
     /// The way from the thing to where picture `i` was taken from, in the thing's own space.
     pub fn direction(&self, i: usize) -> Vec3 {
-        let around = self.around.clamp(1, Self::MOST) as usize;
+        let around = self.sheet().0 as usize;
+        if self.grid > 0 {
+            return self.unfolded((i % around) as u32, (i / around) as u32);
+        }
         // (Rays are cast at the card too, which must come out the same on every machine.)
         let (high, turn) =
             (self.elevation((i / around) as u32), std::f32::consts::TAU * (i % around) as f32 / around as f32);
@@ -266,17 +320,23 @@ impl Impostor {
         (Card { index: a, shown: first }, Some(Card { index: b, shown: second }))
     }
 
-    /// The pictures round `to`, in the rows under and over it to its left and right, and how far off each is,
-    /// in radians.
+    /// The pictures round `to`, in the rows under and over it to its left and right (or at the corners of its square
+    /// of the grid), and how far off each is, in radians.
     fn round(&self, to: Vec3) -> impl Iterator<Item = (usize, f32)> + '_ {
         let to = to.normalize_or(Vec3::Z);
-        let (around, above) = (self.around.clamp(1, Self::MOST), self.above.clamp(1, Self::MOST));
-        let high = to.y.clamp(0.0, 1.0);
-        let high = exact::atan2(high, (1.0 - high * high).sqrt());
-        let up = exact::powf(high / std::f32::consts::FRAC_PI_2, 1.0 / 1.5);
-        let row = ((up * above as f32 + 1e-4) as u32).min(above - 1);
-        let column = (exact::atan2(to.x, to.z) / std::f32::consts::TAU).rem_euclid(1.0) * around as f32;
-        let column = (column as u32).min(around - 1);
+        let (around, above) = self.sheet();
+        let (row, column) = if self.grid > 0 {
+            let (x, y) = self.folded(to);
+            ((y as u32).min(around - 2), (x as u32).min(around - 2))
+        } else {
+            let high = to.y.clamp(0.0, 1.0);
+            let high = exact::atan2(high, (1.0 - high * high).sqrt());
+            let up = exact::powf(high / std::f32::consts::FRAC_PI_2, 1.0 / 1.5);
+            let row = ((up * above as f32 + 1e-4) as u32).min(above - 1);
+            let column = (exact::atan2(to.x, to.z) / std::f32::consts::TAU).rem_euclid(1.0) * around as f32;
+            let column = (column as u32).min(around - 1);
+            (row, column)
+        };
         [(row, column), (row, column + 1), (row + 1, column), (row + 1, column + 1)]
             .into_iter()
             .filter(move |(r, _)| *r < above)
@@ -315,6 +375,34 @@ mod tests {
         assert_eq!(DrawDistance::default().at(1e6), Shown::Whole, "no end unless one is given");
         let sudden = DrawDistance { to: 10.0, fade: 0.0, ..Default::default() };
         assert_eq!((sudden.at(9.99), sudden.at(10.0)), (Shown::Whole, Shown::No));
+    }
+
+    #[test]
+    fn a_grid_of_pictures_is_spread_evenly() {
+        // (Furthest from any in the middle of each side of the octahedron, which flat is the most stretched.)
+        for (below, apart) in [(false, 0.35), (true, 0.45)] {
+            let i = Impostor { grid: 8, below, ..Default::default() };
+            assert_eq!(i.count(), 64);
+            let mut seed = 3u32;
+            let mut any = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+            };
+            for _ in 0..2000 {
+                let mut to = Vec3::new(any(), any(), any()).normalize_or(Vec3::Y);
+                to.y = if below { to.y } else { to.y.abs() };
+                let best = (0..64).map(|k| i.direction(k).angle_between(to)).fold(f32::MAX, f32::min);
+                let found = i.direction(i.nearest(to)).angle_between(to);
+                assert!(best < apart && found < best + 0.06, "{to}: {found}, and there is one at {best}");
+            }
+            for k in 0..64 {
+                let way = i.direction(k);
+                assert!(i.direction(i.nearest(way)).distance(way) < 1e-3, "{k}");
+            }
+        }
+        // Each number of pictures has one straight above, or four about it.
+        let odd = Impostor { grid: 7, ..Default::default() };
+        assert!(odd.direction(odd.nearest(Vec3::Y)).y > 0.999);
     }
 
     #[test]

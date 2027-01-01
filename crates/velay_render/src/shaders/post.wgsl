@@ -19,7 +19,7 @@ struct Post {
     raw: f32,             // 1: the scene wrote display values (a debug channel); pass them through
     keep_alpha: f32,      // 1: passthrough; the final image keeps the scene's alpha
     edge_filter: f32,     // 1: smooth the scene's edges here (a frame drawn with one sample)
-    pad2: f32,
+    grown: f32,           // >0: tex_a was scaled up by fs_grow; how much to sharpen it
     wb: vec4f,            // grade: white-balance gains (rgb), saturation (w)
     lift: vec4f,          // grade: lift (rgb), warm darks amount (w)
     inv_gamma: vec4f,     // grade: 1 / gamma (rgb)
@@ -234,6 +234,100 @@ fn smoothed(uv: vec2f) -> vec3f {
     return select(b, a, lb < lo || lb > hi);
 }
 
+// ----- scaling up -----
+
+// A scene drawn smaller than the picture, scaled up along its edges instead of across them, and then sharpened no
+// further than its neighbours allow (after AMD's FidelityFX Super Resolution 1, by Timothy Lottes). Both go by what
+// is seen: colours are squeezed below 1 first, as tone mapping will.
+
+fn squeezed(c: vec3f) -> vec3f {
+    let e = max(c, vec3f(0.0)) * post.exposure;
+    return e / (1.0 + max(e.r, max(e.g, e.b)));
+}
+
+fn released(c: vec3f) -> vec3f {
+    return c / (max(1.0 - max(c.r, max(c.g, c.b)), 1e-4) * max(post.exposure, 1e-6));
+}
+
+// Which way the colour changes fastest about one of the four pixels round the place, and how much of an edge that
+// is: `up`, `left`, `mid`, `right`, `down` are its and its neighbours' brightness. xy the way, z how clear an edge.
+fn edge_about(up: f32, left: f32, mid: f32, right: f32, down: f32) -> vec3f {
+    let way = vec2f(right - left, down - up);
+    let most = max(max(abs(vec2f(right, down) - mid), abs(mid - vec2f(left, up))), vec2f(1e-6));
+    let clear = clamp(abs(way) / most, vec2f(0.0), vec2f(1.0));
+    return vec3f(way, dot(clear, clear));
+}
+
+@fragment
+fn fs_grow(i: Out) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(tex_a));
+    let at = i.uv * size - 0.5;
+    let base = floor(at);
+    let f = at - base;
+    //     0  1
+    //  2  3  4  5
+    //  6  7  8  9
+    //    10 11
+    var places = array<vec2f, 12>(
+        vec2f(0.0, -1.0), vec2f(1.0, -1.0),
+        vec2f(-1.0, 0.0), vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(2.0, 0.0),
+        vec2f(-1.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 1.0), vec2f(2.0, 1.0),
+        vec2f(0.0, 2.0), vec2f(1.0, 2.0),
+    );
+    var c: array<vec3f, 12>;
+    var l: array<f32, 12>;
+    for (var k = 0; k < 12; k++) {
+        let q = clamp(vec2i(base + places[k]), vec2i(0), vec2i(size) - 1);
+        c[k] = squeezed(textureLoad(tex_a, q, 0).rgb);
+        l[k] = luma(c[k]);
+    }
+    let edge = edge_about(l[0], l[2], l[3], l[4], l[7]) * ((1.0 - f.x) * (1.0 - f.y))
+        + edge_about(l[1], l[3], l[4], l[5], l[8]) * (f.x * (1.0 - f.y))
+        + edge_about(l[3], l[6], l[7], l[8], l[10]) * ((1.0 - f.x) * f.y)
+        + edge_about(l[4], l[7], l[8], l[9], l[11]) * (f.x * f.y);
+    var way = vec2f(1.0, 0.0);
+    if (dot(edge.xy, edge.xy) > 1e-9) {
+        way = normalize(edge.xy);
+    }
+    // A kernel drawn out along the edge, the more the clearer it is, with a deeper dip beside it.
+    let clear = edge.z * edge.z * 0.25;
+    let diagonal = 1.0 / max(abs(way.x), abs(way.y));
+    let scale = vec2f(1.0 + (diagonal - 1.0) * clear, 1.0 - 0.5 * clear);
+    let dip = 0.5 - 0.29 * clear;
+    var sum = vec3f(0.0);
+    var all = 0.0;
+    for (var k = 0; k < 12; k++) {
+        let o = places[k] - f;
+        let v = vec2f(dot(o, way), dot(o, vec2f(-way.y, way.x))) * scale;
+        let d2 = min(dot(v, v), 1.0 / dip);
+        let a = dip * d2 - 1.0;
+        let b = 0.4 * d2 - 1.0;
+        let w = (1.5625 * b * b - 0.5625) * (a * a);
+        sum += c[k] * w;
+        all += w;
+    }
+    // Never past the four pixels round it, so nothing rings.
+    let lo = min(min(c[3], c[4]), min(c[7], c[8]));
+    let hi = max(max(c[3], c[4]), max(c[7], c[8]));
+    return vec4f(released(clamp(sum / all, lo, hi)), textureSampleLevel(tex_a, samp, i.uv, 0.0).a);
+}
+
+// The scaled-up scene at `uv`, sharpened by as much as its four neighbours leave room for.
+fn sharpened(uv: vec2f) -> vec3f {
+    let px = 1.0 / vec2f(textureDimensions(tex_a));
+    let mid = squeezed(textureSampleLevel(tex_a, samp, uv, 0.0).rgb);
+    let a = squeezed(textureSampleLevel(tex_a, samp, uv + vec2f(0.0, -px.y), 0.0).rgb);
+    let b = squeezed(textureSampleLevel(tex_a, samp, uv + vec2f(-px.x, 0.0), 0.0).rgb);
+    let c = squeezed(textureSampleLevel(tex_a, samp, uv + vec2f(px.x, 0.0), 0.0).rgb);
+    let d = squeezed(textureSampleLevel(tex_a, samp, uv + vec2f(0.0, px.y), 0.0).rgb);
+    let lo = min(min(a, b), min(c, d));
+    let hi = max(max(a, b), max(c, d));
+    // The share of its neighbours' mean that can be taken away before a channel goes below 0 or over 1.
+    let room = min(lo / max(4.0 * hi, vec3f(1e-5)), (1.0 - hi) / max(4.0 - 4.0 * lo, vec3f(1e-5)));
+    let takes = clamp(min(room.r, min(room.g, room.b)), 0.0, 0.1875) * post.grown;
+    return released(max((mid - takes * (a + b + c + d)) / (1.0 - 4.0 * takes), vec3f(0.0)));
+}
+
 // HDR + bloom → tone mapped. In direct mode this is the final image; otherwise it writes
 // perceptual (sRGB-encoded) color for the painterly passes, which compare colors as the eye does.
 @fragment
@@ -241,6 +335,8 @@ fn fs_composite(i: Out) -> @location(0) vec4f {
     var hdr: vec3f;
     if (post.edge_filter > 0.5 && post.source_taps <= 0.0) {
         hdr = smoothed(i.uv);
+    } else if (post.grown > 0.0) {
+        hdr = sharpened(i.uv);
     } else {
         hdr = textureSampleLevel(tex_a, samp, i.uv, 0.0).rgb;
     }

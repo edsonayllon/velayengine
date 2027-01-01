@@ -262,6 +262,9 @@ fn scene_at(uv: vec2f) -> vec3f {
     if (post.edge_filter > 0.5 && post.source_taps <= 0.0) {
         return smoothed(uv);
     }
+    if (post.grown > 0.0) {
+        return sharpened(uv);
+    }
     return seen_at(uv);
 }
 

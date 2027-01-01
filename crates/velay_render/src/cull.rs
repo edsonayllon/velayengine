@@ -229,7 +229,7 @@ impl CullPass {
                 module,
                 entry_point: Some(name),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let depth = include_str!("shaders/cull_depth.wgsl");

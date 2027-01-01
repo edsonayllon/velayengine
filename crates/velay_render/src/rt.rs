@@ -170,7 +170,7 @@ impl TracePass {
                     compilation_options: Default::default(),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::kept::store(device).as_ref(),
             })
         };
         let trace_pipeline = pipeline("trace", &trace_layout, "fs_trace");
