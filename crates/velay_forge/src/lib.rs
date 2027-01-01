@@ -144,7 +144,8 @@ impl Forge {
         let wanted = params.get("provider").and_then(Value::as_str);
         let candidates: Vec<usize> = (0..self.providers.len())
             .filter(|&i| {
-                self.providers[i].kinds().contains(&kind) && wanted.is_none_or(|w| self.providers[i].name() == w)
+                let p = &self.providers[i];
+                p.kinds().contains(&kind) && wanted.map_or(p.ready(), |w| p.name() == w)
             })
             .collect();
         if candidates.is_empty() {
@@ -685,6 +686,27 @@ mod tests {
             "{err}"
         );
         assert_eq!(http.calls(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A key that serves for every worker of ours doesn't send pictures to a worker that isn't deployed.
+    #[test]
+    fn pictures_come_from_our_worker_once_it_has_an_address() {
+        use provider::mock::MockHttp;
+        let root = temp_project("image_worker");
+        let mut log = OpLog::new(World::new());
+        let (mut f, http) = mock_forge(&[("image", "k"), ("google", "g")]);
+        http.on("POST", "http://worker/v1/text_to_image", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
+        http.on("POST", ":generateContent", vec![MockHttp::json(500, json!({}))]);
+        let params = json!({"name": "lamp", "kind": "text_to_image", "prompt": "a brass lamp"});
+        for (base, picked) in [("", "generateContent"), ("http://worker", "http://worker/")] {
+            f.providers = vec![
+                Box::new(provider::ImageWorker { base: base.into() }),
+                Box::new(provider::Google { base: "http://google".into() }),
+            ];
+            let _ = f.call(ExtContext { project_root: Some(&root), trunk: &mut log }, "forge.generate", params.clone());
+            assert!(http.log.lock().unwrap().last().unwrap().1.contains(picked));
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
