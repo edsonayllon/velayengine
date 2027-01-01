@@ -4,7 +4,7 @@
 use crate::events::emit;
 use crate::util::{sorted, world_pose};
 use serde_json::json;
-use velay_core::{Environment, Parent, Time, Transform, Weather, World};
+use velay_core::{Environment, Parent, Time, Transform, Weather, World, exact};
 
 /// Metres sound goes in a second.
 const SOUND: f32 = 340.0;
@@ -46,7 +46,7 @@ pub fn weather(world: &mut World) {
         w.lying = if snow > 0.0 { (w.lying + snow * pace).min(1.0) } else { (w.lying - rain * pace * 0.25).max(0.0) };
 
         // A flash flickers out in about a third of a second.
-        w.flash *= (-dt * 9.0).exp();
+        w.flash *= exact::exp(-dt * 9.0);
         if w.flash < 0.01 {
             w.flash = 0.0;
         }
@@ -59,7 +59,8 @@ pub fn weather(world: &mut World) {
         let roll = Rolls(w.clock.to_bits() ^ e.0);
         if w.now.lightning > 0.0 && roll.at(0) < w.now.lightning / 60.0 * dt {
             let distance = STRIKES.0 + (STRIKES.1 - STRIKES.0) * roll.at(1);
-            let (z, x) = (roll.at(2) * std::f32::consts::TAU).sin_cos();
+            let way = roll.at(2) * std::f32::consts::TAU;
+            let (x, z) = (exact::cos(way), exact::sin(way));
             let from = {
                 let (transforms, parents) = (world.view::<Transform>(), world.view::<Parent>());
                 let at = world_pose(&transforms, &parents, e).translation;

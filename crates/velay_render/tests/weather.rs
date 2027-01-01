@@ -268,3 +268,67 @@ fn a_mirror_shows_the_weathers_sky() {
     let (blue, grey) = (shot(0.0), shot(1.0));
     assert!(blue[2] - blue[0] > 40.0 && grey[2] - grey[0] < 20.0, "{blue:?} and {grey:?}");
 }
+
+/// Light past what a half float holds is infinity once stored. Bent by hot air, and with clouds and fog
+/// over it, it must come out as light, and stay in its place.
+#[test]
+fn a_blazing_light_far_off_spoils_nothing() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = Renderer::new(&gpu);
+    let weather = json!({"now": {"clouds": 1, "fog": 0.2, "heat": 1}, "clock": 3, "cloud_base": 200});
+    // (With no bloom, and no light from it, the rest of the picture has nothing to do with it.)
+    let mut shot = |glow: f32| {
+        let lamp = json!([{"op": "spawn", "components": {"Transform": {"translation": [-20, 3, -100]},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": [20, 6, 2]}, "material": {"base_color": [0, 0, 0, 1], "emissive": [glow, glow, glow]}}}}]);
+        r.capture(&gpu, &yard(weather.clone(), json!({}), lamp), &view(), W, H).unwrap()
+    };
+    let (lit, dark) = (shot(1e6), shot(0.0));
+    lit.save(out_dir().join("weather_blazing.png")).unwrap();
+    let on = at(&lit, on_screen([-20.0, 3.0, -99.0]));
+    assert!(on.iter().all(|c| *c > 250.0), "it shines through: {on:?}");
+    assert_eq!(at(&lit, (W - 30, 90)), at(&dark, (W - 30, 90)));
+    assert!(lit.pixels().all(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 0), "no holes");
+}
+
+/// Baked light takes its share of a lightning flash from the sky, not from the lamps in it.
+#[test]
+fn lightning_at_night_doesnt_blaze_in_a_lamplit_room() {
+    let Some(gpu) = gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("velay_weather_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wall = |at: [f32; 3], size: [f32; 3]| {
+        json!({"op": "spawn", "components": {"Transform": {"translation": at},
+            "MeshRenderer": {"mesh": {"shape": "cube", "size": size}, "material": {"base_color": [0.6, 0.6, 0.6, 1], "roughness": 1}}}})
+    };
+    let ops = json!([
+        {"op": "spawn", "components": {"Environment": {"sky_zenith": [0.002, 0.002, 0.004], "sky_horizon": [0.002, 0.002, 0.004], "ground": [0.001, 0.001, 0.001], "ambient_intensity": 1, "bloom": 0}}},
+        {"op": "spawn", "components": {"Transform": {"translation": [0, 2.4, 0]}, "Light": {"kind": "point", "intensity": 2, "range": 12}}},
+        {"op": "spawn", "name": "light", "components": {"Transform": {"translation": [0, 1.5, 0]}, "LightProbes": {"size": [5.96, 2.96, 5.96], "spacing": 1}}},
+        {"op": "spawn", "name": "weather", "components": {"Weather": {"now": {"clouds": 1}}}},
+        wall([0.0, -0.1, 0.0], [6.0, 0.2, 6.0]), wall([0.0, 3.1, 0.0], [6.0, 0.2, 6.0]),
+        wall([-3.1, 1.5, 0.0], [0.2, 3.0, 6.0]), wall([3.1, 1.5, 0.0], [0.2, 3.0, 6.0]),
+        wall([0.0, 1.5, -3.1], [6.0, 3.0, 0.2]), wall([0.0, 1.5, 3.1], [6.0, 3.0, 0.2]),
+    ]);
+    let mut w = World::new();
+    apply_batch(&mut w, &serde_json::from_value::<Vec<Op>>(ops).unwrap()).unwrap();
+    let e = w.find("light").unwrap();
+    let mut p = w.get::<velay_core::LightProbes>(e).unwrap();
+    let grid =
+        velay_render::bake_probes(&w, None, &p, Vec3::new(0.0, 1.5, 0.0), Default::default(), &|_| false).unwrap();
+    std::fs::write(dir.join("room.probes"), grid.to_bytes()).unwrap();
+    p.asset = "room.probes".into();
+    w.insert(e, p);
+    let mut r = Renderer::new(&gpu);
+    r.set_asset_root(dir);
+    let v = View::look_at(Vec3::new(0.0, 1.5, 2.8), Vec3::new(0.0, 1.0, -3.0), 60.0);
+    let mut shot = |flash: f32| {
+        let weather = w.find("weather").unwrap();
+        w.set_json(weather, "Weather", json!({"now": {"clouds": 1}, "flash": flash, "strike": [0, -900]})).unwrap();
+        r.capture(&gpu, &w, &v, W, H).unwrap()
+    };
+    let (before, flash) = (shot(0.0), shot(1.0));
+    flash.save(out_dir().join("weather_night_room.png")).unwrap();
+    let (a, b) = (mean(&before, 0..H), mean(&flash, 0..H));
+    assert!(a[1] > 30.0, "the lamp lights it: {a:?}");
+    assert!((b[1] - a[1]).abs() < 25.0, "and the sky hardly does: {a:?} then {b:?}");
+}

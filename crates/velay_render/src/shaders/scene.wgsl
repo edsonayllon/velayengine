@@ -180,6 +180,9 @@ fn vs_skinned(v: VsIn, s: SkinIn, @builtin(instance_index) ii: u32, @builtin(ver
 }
 
 // <if weather>
+// What a flash of lightning adds to the sky's light.
+const LIGHTNING = vec3f(0.6, 0.7, 0.95);
+
 // The sun left on `p` by the clouds over it.
 fn cloud_sun(p: vec3f) -> f32 {
     let up = frame.cloud_shade.x - p.y;
@@ -196,7 +199,7 @@ fn clouded(c: vec3f) -> vec3f {
     let luma = vec3f(0.2126, 0.7152, 0.0722);
     let grey = dot(c, luma) * 0.85 + dot(frame.sun_color.rgb, luma) * max(-frame.sun_dir.y, 0.0) * frame.sun_dir.w * 0.08;
     return mix(c, vec3f(0.96, 0.99, 1.04) * grey * (1.0 - 0.35 * frame.weather.z), frame.cloud_shade.z)
-        + vec3f(0.6, 0.7, 0.95) * frame.cloud_shade.w;
+        + LIGHTNING * frame.cloud_shade.w;
 }
 
 // How much of what falls from the sky reaches `p`: none under a roof.
@@ -1131,7 +1134,13 @@ fn finish(c: vec4f) -> vec4f {
     return vec4f(clamp(tone_neutral(c.rgb * frame.sky_horizon.w), vec3f(0.0), vec3f(1.0)), c.a);
     // </if direct>
     // <unless direct>
+    // <if weather>
+    // (As in fs_sky: clouds and hot air are laid over it.)
+    return vec4f(min(c.rgb, vec3f(6e4)), c.a);
+    // </if weather>
+    // <unless weather>
     return c;
+    // </unless weather>
     // </unless direct>
 }
 
@@ -1672,9 +1681,14 @@ fn fs_main(i: VsOut) -> Gathered {
     // <if probes>
     var baked = probe_light(i.world_pos, n);
     // <if weather>
-    // (Baked under a clear sky: as much less, or more, as the sky's own light has become.)
+    // (Baked under a clear sky: as much less, or more, as the sky's own light has become.
+    // Lightning comes in by as much as the sky does, and not where lamps outshine it.)
     let bright = vec3f(0.2126, 0.7152, 0.0722);
-    baked = vec4f(baked.rgb * dot(hemi, bright) / max(dot(clear_hemi, bright), 1e-4), baked.w);
+    let was = max(dot(clear_hemi, bright), 1e-4);
+    let flash = LIGHTNING * frame.cloud_shade.w;
+    var let_in = dot(baked.rgb, bright) / was;
+    let_in = min(let_in, 1.0) * smoothstep(3.0, 1.5, let_in);
+    baked = vec4f(baked.rgb * max(dot(hemi - flash, bright), 0.0) / was + flash * let_in, baked.w);
     // </if weather>
     if (baked.w > 0.0) {
         diffuse_amb = mix(diffuse_amb, baked.rgb * own_share, baked.w);
@@ -1902,6 +1916,10 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4f {
         let eye = frame.camera_pos.xyz;
         c = mix(frame.fog_color.rgb, c, exp(-frame.ground.w * fog_to(eye + dir * 1e4)) * smoothstep(-0.02, 0.01, dir.y));
     }
+    // <if weather>
+    // (Past what a half float holds is infinity, which the clouds laid over it would make no number.)
+    c = min(c, vec3f(6e4));
+    // </if weather>
     return vec4f(c, 1.0);
 }
 

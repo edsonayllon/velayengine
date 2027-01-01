@@ -33,7 +33,6 @@ struct Sky {
 @group(0) @binding(4) var puffs: texture_3d<f32>;
 @group(0) @binding(5) var roofs: texture_depth_2d_array;
 @group(0) @binding(6) var picture: texture_2d<f32>; // the walked clouds, or the lit scene
-@group(0) @binding(7) var edge_sampler: sampler;
 
 const STEPS: u32 = 44u;
 const PI: f32 = 3.14159265;
@@ -192,7 +191,7 @@ fn fs_march(i: Out) -> @location(0) vec4f {
     }
     // Lost in the air a long way off.
     let seen = exp(-max(enter - 9000.0, 0.0) / 12000.0);
-    return vec4f(light * seen, mix(1.0, left, seen));
+    return vec4f(min(light * seen, vec3f(6e4)), mix(1.0, left, seen));
 }
 
 // The bolt itself: a jagged line from the clouds to the ground.
@@ -352,6 +351,22 @@ fn fs_drop(i: Drop) -> @location(0) vec4f {
 
 // ----- hot air -----
 
+// The picture at `uv`, smoothed by hand: the brightest lights are past what a half float holds, and
+// infinity times a sampler's share of nothing is no number.
+fn smooth_picture(uv: vec2f) -> vec3f {
+    let size = vec2i(textureDimensions(picture));
+    let p = uv * vec2f(size) - 0.5;
+    let f = fract(p);
+    var sum = vec3f(0.0);
+    for (var k = 0; k < 4; k++) {
+        let o = vec2i(k & 1, k >> 1u);
+        let share = select(1.0 - f, f, o == vec2i(1));
+        let c = textureLoad(picture, clamp(vec2i(floor(p)) + o, vec2i(0), size - vec2i(1)), 0).rgb;
+        sum += clamp(c, vec3f(0.0), vec3f(6e4)) * (share.x * share.y);
+    }
+    return sum;
+}
+
 @fragment
 fn fs_shimmer(i: Out) -> @location(0) vec4f {
     let to = reach(i.uv);
@@ -367,5 +382,5 @@ fn fs_shimmer(i: Out) -> @location(0) vec4f {
     // Nothing nearer is pulled into it.
     let there = reach(uv);
     let from_uv = select(uv, i.uv, there.w > 0.5 && length(there.xyz) < far * 0.6);
-    return vec4f(textureSampleLevel(picture, edge_sampler, from_uv, 0.0).rgb, 1.0);
+    return vec4f(smooth_picture(from_uv), 1.0);
 }

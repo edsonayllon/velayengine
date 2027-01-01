@@ -2562,6 +2562,11 @@ impl Renderer {
             let shown = self.debug == DebugView::Lit && !view.is_ortho() && !passthrough && !splats;
             all.values().first().filter(|_| shown).and_then(|w| crate::weather::Now::of(w, &mut env))
         };
+        if world.view::<velay_core::Weather>().is_empty()
+            && let Some(pass) = &mut self.weather
+        {
+            pass.rest();
+        }
         let film = (!env.film.is_plain() && self.debug == DebugView::Lit).then_some(&env.film);
         // Frames compared with the ones before them: not two eyes', nor over what isn't the scene's.
         let asked = if self.debug == DebugView::Lit && !passthrough && !self.headset {

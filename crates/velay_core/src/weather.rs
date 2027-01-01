@@ -163,7 +163,8 @@ impl Weather {
     pub fn wind(&self, wind: &crate::Wind) -> [f32; 2] {
         // A light breeze is some 3 m/s.
         let speed = 3.0 * wind.strength.max(0.0) * wind.speed.max(0.0) * (1.0 + self.now.gusts.max(0.0));
-        let (z, x) = wind.heading_deg.to_radians().sin_cos();
+        let way = wind.heading_deg.to_radians();
+        let (x, z) = (crate::exact::cos(way), crate::exact::sin(way));
         [x * speed, z * speed]
     }
 }

@@ -231,7 +231,6 @@ pub(crate) struct WeatherPass {
     puffs: wgpu::TextureView,
     /// Bound where a pass has no picture to read (it may be drawing into it).
     blank: wgpu::TextureView,
-    sampler: wgpu::Sampler,
     sized: Option<Sized>,
 }
 
@@ -275,7 +274,6 @@ impl WeatherPass {
                 entry(4, f, texture(smooth, D::D3, false)),
                 entry(5, vf, texture(T::Depth, D::D2Array, false)),
                 entry(6, f, texture(smooth, D::D2, false)),
-                entry(7, f, sampler),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -336,18 +334,17 @@ impl WeatherPass {
             }),
             puffs: puffs(device, queue),
             blank: picture(device, hdr, (1, 1), wgpu::TextureUsages::TEXTURE_BINDING).1,
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("weather"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
             sized: None,
         }
     }
 
     pub fn multisampled(&self) -> bool {
         self.multisampled
+    }
+
+    /// Lets go of its pictures of the frame: the world has no weather any more.
+    pub fn rest(&mut self) {
+        self.sized = None;
     }
 
     /// Takes in this frame's weather. Before any of the passes.
@@ -358,6 +355,9 @@ impl WeatherPass {
             self.sized = Some(Sized { size: v.size, air: picture(device, self.hdr, half, usage).1, copy: None });
         }
         let (w, c) = (&now.w, &now.w.now);
+        if let Some(s) = self.sized.as_mut().filter(|_| c.heat <= 0.0) {
+            s.copy = None;
+        }
         let sun = Vec3::from_slice(&v.sun_color) * v.sun_dir[3];
         let up = -v.sun_dir[1];
         let (clouds, drift) = now.map();
@@ -425,7 +425,6 @@ impl WeatherPass {
                 view(4, &self.puffs),
                 view(5, i.roofs),
                 view(6, picture),
-                sampler(7, &self.sampler),
             ],
         })
     }
