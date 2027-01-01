@@ -92,6 +92,9 @@ Vehicle {player or throttle, turn, brake, or along (a Road) and pace; wheels:[{a
 Smoke {size, fire:0..2, color, thickness, rise, swirl, cools, fades, wind, sources:[{at, radius, smoke, heat, push, flicker}], on} (gas that rises, curls and parts round colliders: a camp fire is {\"fire\":1} beside a flickering Light, steam is white and fades fast; a few at a time), \
 Liquid {size, fill, detail, pours:[{at, radius, push}], walls, thick:0 water..1 honey} (drops that pour, splash and settle in a box, drawn with the entity's MeshRenderer material, for water clear glass that bends 1.33; a lake is a WaterBody), \
 Breakable {strength, pieces, inside} (goes to pieces when hit), Impact {above, particles, sound, shake, hold} (what a hit looks and sounds like; emits impact events), \
+NavAgent {target (an entity) or goal:[x,y,z], speed} (finds its way round walls and others, nothing to bake; look with ai_map {from, to}), NavArea {size, cost, blocked}, NavLink {to}, \
+Senses {notices:[player], sight, fov_deg, hearing} (sees and hears; emits spotted, lost, heard), \
+Brain {tree:{selector:[{sequence:[sees, {move_to:{within:1.2, speed:4.5}}]}, {patrol:{points:[[x,y,z],..]}}]}} (a behavior tree: enemies that patrol, chase, search and strike; world_schema lists the nodes), \
 PhysicsSettings, Trigger (emits enter/exit events), CharacterController (WASD/move_x,move_y + jump), \
 FollowCamera {target, distance, height, look_ahead (seconds), dead_zone:[across,up] (m)}, Tween {translation, rotation, scale, seconds, ease, event}, Squash {amount, kick} (squash and stretch; on the drawn child of the body that moves), Spin, Bob, Follow, LookAt, Waypoints, Timer, Lifetime, \
 AudioSource {asset or synth (a sound made from numbers: {wave, hz, to_hz, seconds, noise, lowpass, notes:[semitones], ..}, no file needed), volume, looping, spatial, \

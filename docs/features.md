@@ -351,6 +351,19 @@ model files with colours at their vertices, which show them now, as the format s
 | Secondary Motion | **New** | `BoneSprings` for tails, ears and braids; `Sway` and `Squash` |
 | Retargeting | **New** | `Animator {clips}` plays another file's clips; bones are matched by name |
 
+## Enemies & Character AI
+
+(Not counted in the table at the top. [ai.md](ai.md) tells how to use them.)
+
+| Technique | Support | How |
+|---|---|---|
+| Navigation Mesh | **New** | Made by itself from what is solid and stays put, for each size of walker; `ai.map` draws it |
+| Pathfinding | **New** | `NavAgent {target or goal}`; `NavArea` marks ground to avoid, `NavLink` a leap |
+| Crowds | **New** | Agents step round one another |
+| Sight and Hearing | **New** | `Senses {notices}`; walls hide, and `Awareness` remembers where it last saw someone |
+| Behavior Trees | **New** | `Brain {tree}`, in JSON, with `like` to share one among a squad |
+| Swimming and Flying Paths | Not yet | Paths are over ground |
+
 ## VFX & Physics
 
 | Technique | Support | How |
