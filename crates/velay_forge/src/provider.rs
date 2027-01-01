@@ -198,12 +198,19 @@ impl Keys {
         {
             return Some(k);
         }
+        Self::from_file(provider, env).or_else(|| {
+            // Without a worker key, the TRELLIS worker in front of the Hugging Face demo takes that token.
+            (provider == "trellis").then(|| std::env::var("HF_TOKEN").ok().filter(|k| !k.is_empty())).flatten()
+        })
+    }
+
+    fn from_file(provider: &str, env: &str) -> Option<String> {
         let text = std::fs::read_to_string(Self::file()?).ok()?;
         let v: Value = serde_json::from_str(&text).ok()?;
         // The platform writes `{"version": 1, "keys": {"meshy": "..."}}`; a flat map also works.
         let keys = v.get("keys").filter(|k| k.is_object()).unwrap_or(&v);
-        // The platform calls World Labs "worldlabs"; the forge's adapter is "marble".
-        // The platform calls World Labs "worldlabs"; the TRELLIS worker uses the Hugging Face token.
+        // The platform calls World Labs "worldlabs"; the forge's adapter is "marble". The TRELLIS
+        // worker's own key is "trellis"; without one, it is sent the Hugging Face token.
         let alias = match provider {
             "marble" => "worldlabs",
             "trellis" => "huggingface",
@@ -846,8 +853,9 @@ impl Provider for Google {
 /// model runs: `POST /v1/image_to_3d {image_base64, ext, resolution, seed}` -> `{job_id}`,
 /// `GET /v1/jobs/{id}` -> `{status: pending|done|failed, progress, error}`, and
 /// `GET /v1/jobs/{id}/model.glb`. `workers/trellis/worker.py` implements it today by calling
-/// Microsoft's TRELLIS.2 demo with your Hugging Face token (the `trellis` key falls back to
-/// `huggingface`); a worker on our own GPU will implement the same calls.
+/// Microsoft's TRELLIS.2 demo with your Hugging Face token, or by running the model on a GPU we
+/// rent (`workers/trellis/modal_app.py`). The key is the worker's own (`VELAY_TRELLIS_KEY`, or
+/// `trellis` in `keys.json`), falling back to the Hugging Face token.
 pub struct Trellis {
     pub base: String,
 }
@@ -864,7 +872,7 @@ impl Provider for Trellis {
         "trellis"
     }
     fn key_env(&self) -> &'static str {
-        "HF_TOKEN"
+        "VELAY_TRELLIS_KEY"
     }
     fn kinds(&self) -> &'static [Kind] {
         &[Kind::ImageToMesh]
@@ -907,12 +915,19 @@ impl Provider for Trellis {
         check(&res, "TRELLIS worker")?;
         let v = res.json()?;
         Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
-            "done" => JobState::Done(vec![OutFile {
-                ext: "glb".into(),
-                suffix: String::new(),
-                url: Some(format!("{}/v1/jobs/{job}/model.glb", self.base)),
-                bytes: None,
-            }]),
+            "done" => {
+                // Downloaded here because the worker guards the file with its key, and the forge
+                // downloads a `url` without one (the other providers' links are already signed).
+                let url = format!("{}/v1/jobs/{job}/model.glb", self.base);
+                let glb = http.request("GET", &url, &bearer(key), None)?;
+                check(&glb, "TRELLIS worker")?;
+                JobState::Done(vec![OutFile {
+                    ext: "glb".into(),
+                    suffix: String::new(),
+                    url: Some(url),
+                    bytes: Some(glb.body),
+                }])
+            }
             "failed" => JobState::Failed(v.get("error").and_then(Value::as_str).unwrap_or("failed").to_string()),
             _ => JobState::Pending { progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32 },
         })
@@ -959,12 +974,15 @@ pub mod mock {
     type Route = (String, String, Vec<Response>);
     /// (method, URL, JSON body) of each request made.
     type Sent = (String, String, Option<Value>);
+    /// The `Authorization` header of each request made, in the same order.
+    type Auth = Option<String>;
 
     /// Canned responses by URL substring, recording every request.
     #[derive(Clone, Default)]
     pub struct MockHttp {
         pub routes: Arc<Mutex<Vec<Route>>>,
         pub log: Arc<Mutex<Vec<Sent>>>,
+        pub auth: Arc<Mutex<Vec<Auth>>>,
     }
 
     impl MockHttp {
@@ -987,9 +1005,11 @@ pub mod mock {
             &self,
             method: &str,
             url: &str,
-            _headers: &[(String, String)],
+            headers: &[(String, String)],
             body: Option<&Value>,
         ) -> Result<Response> {
+            let auth = headers.iter().find(|(k, _)| k == "Authorization").map(|(_, v)| v.clone());
+            self.auth.lock().unwrap().push(auth);
             self.log.lock().unwrap().push((method.into(), url.into(), body.cloned()));
             let mut routes = self.routes.lock().unwrap();
             for (m, part, responses) in routes.iter_mut() {
@@ -1068,6 +1088,7 @@ pub mod mock {
     #[test]
     fn trellis_worker_contract() {
         let http = MockHttp::default();
+        http.on("GET", "/v1/jobs/j1/model.glb", vec![MockHttp::bytes("model/gltf-binary", b"glTF")]);
         http.on("POST", "/v1/image_to_3d", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
         http.on(
             "GET",
@@ -1084,6 +1105,9 @@ pub mod mock {
         assert_eq!(t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap(), JobState::Pending { progress: 0.4 });
         let JobState::Done(files) = t.poll(&http, "hf", Kind::ImageToMesh, "j1").unwrap() else { panic!("not done") };
         assert_eq!(files[0].url.as_deref(), Some("http://worker/v1/jobs/j1/model.glb"));
+        assert_eq!(files[0].bytes.as_deref(), Some(&b"glTF"[..]));
+        // The worker refuses any call without its key, the download included.
+        assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer hf")));
         let log = http.log.lock().unwrap();
         assert_eq!(log[0].2.as_ref().unwrap()["image_base64"], "AQID");
         drop(log);
