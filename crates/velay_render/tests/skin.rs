@@ -67,8 +67,8 @@ fn a_shadow_on_skin_ends_in_red() {
         let mut gone = [0i32; 3];
         for (x, y, p) in on.enumerate_pixels() {
             let q = off.get_pixel(x, y);
-            for c in 0..3 {
-                gone[c] = gone[c].max(p.0[c] as i32 - q.0[c] as i32);
+            for (c, most) in gone.iter_mut().enumerate() {
+                *most = (*most).max(p.0[c] as i32 - q.0[c] as i32);
             }
             let far = (x as i32 - W as i32 / 2).abs() > 75;
             assert!(!far || p == q, "{x} {y} is no skin");
