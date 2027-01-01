@@ -19,6 +19,8 @@ use std::sync::Arc;
 pub enum Provider {
     /// World Labs Marble: Gaussian-splat worlds with a collider.
     Worldlabs,
+    /// Our own world generator (`workers/world`): words or a picture to a splat world.
+    World,
     /// Meshy: text/image to 3D, texturing, rigging.
     Meshy,
     /// Tripo: text/image to 3D.
@@ -41,8 +43,9 @@ pub enum Provider {
 
 impl Provider {
     /// Every provider, in a stable order.
-    pub const ALL: [Provider; 10] = [
+    pub const ALL: [Provider; 11] = [
         Provider::Worldlabs,
+        Provider::World,
         Provider::Meshy,
         Provider::Tripo,
         Provider::Rodin,
@@ -58,6 +61,7 @@ impl Provider {
     pub fn id(self) -> &'static str {
         match self {
             Provider::Worldlabs => "worldlabs",
+            Provider::World => "world",
             Provider::Meshy => "meshy",
             Provider::Tripo => "tripo",
             Provider::Rodin => "rodin",
@@ -74,6 +78,7 @@ impl Provider {
     pub fn env_var(self) -> &'static str {
         match self {
             Provider::Worldlabs => "WORLDLABS_API_KEY",
+            Provider::World => "VELAY_WORLD_KEY",
             Provider::Meshy => "MESHY_API_KEY",
             Provider::Tripo => "TRIPO_API_KEY",
             Provider::Rodin => "RODIN_API_KEY",
@@ -90,6 +95,7 @@ impl Provider {
     pub fn signup_url(self) -> &'static str {
         match self {
             Provider::Worldlabs => "https://platform.worldlabs.ai",
+            Provider::World => "https://github.com/edsonayllon/velayengine/blob/main/workers/world/modal_app.py",
             Provider::Meshy => "https://www.meshy.ai/api",
             Provider::Tripo => "https://platform.tripo3d.ai",
             Provider::Rodin => "https://hyper3d.ai/api",

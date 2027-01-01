@@ -217,6 +217,15 @@ impl Keys {
         var(env).or_else(|| match provider {
             // The platform calls World Labs "worldlabs"; the forge's adapter is "marble".
             "marble" => stored("marble").or_else(|| stored("worldlabs")).or_else(|| stored(env)),
+            // Our workers usually share one key, so the object worker's serves for the world worker too.
+            // The local demo's key is a Hugging Face token, which no worker elsewhere should see.
+            "world" => {
+                let ours = |k: &String| !k.starts_with("hf_");
+                own()
+                    .filter(ours)
+                    .or_else(|| var("VELAY_TRELLIS_KEY").filter(ours))
+                    .or_else(|| stored("trellis").filter(ours))
+            }
             // A worker on this machine is usually the Hugging Face demo's, which passes the key on
             // as the token: so the token goes first, and a rented worker's stored key isn't sent
             // to Hugging Face. A worker elsewhere is never sent the person's token.
@@ -232,6 +241,11 @@ impl Keys {
             _ => own(),
         })
     }
+}
+
+/// The world worker's address: `VELAY_WORLD_URL`, or empty when there is none.
+fn world_base() -> String {
+    std::env::var("VELAY_WORLD_URL").unwrap_or_default()
 }
 
 /// The TRELLIS worker's address: `VELAY_TRELLIS_URL`, or the local demo worker.
@@ -882,6 +896,107 @@ impl Provider for Google {
     }
 }
 
+/// Our own world generator (open models, `workers/world`) on a rented GPU: words or a picture ->
+/// a Gaussian-splat world with a collider, in the same files as Marble's.
+///
+/// `POST /v1/worlds {prompt, image_base64?, ...}` -> `{job_id}`, `GET /v1/jobs/{id}` -> `{status:
+/// pending|done|failed, progress, error, files}`, and `GET /v1/jobs/{id}/{file}`. The world comes
+/// ready to place: Y up, metres, the ground at y = 0 under its origin.
+pub struct World {
+    pub base: String,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        World { base: world_base().trim_end_matches('/').to_string() }
+    }
+}
+
+impl Provider for World {
+    fn name(&self) -> &'static str {
+        "world"
+    }
+    fn key_env(&self) -> &'static str {
+        "VELAY_WORLD_KEY"
+    }
+    fn kinds(&self) -> &'static [Kind] {
+        &[Kind::TextToWorld]
+    }
+    fn ready(&self) -> bool {
+        !self.base.is_empty()
+    }
+    fn submit(
+        &self,
+        http: &dyn Http,
+        key: &str,
+        _kind: Kind,
+        req: &GenRequest,
+    ) -> Result<Result<String, Vec<OutFile>>> {
+        use base64::Engine as _;
+        if self.base.is_empty() {
+            bail!(
+                "no world worker: deploy workers/world/modal_app.py and set VELAY_WORLD_URL to the address it prints"
+            );
+        }
+        if req.images.len() > 1 {
+            bail!("the world worker takes one image per world, got {}", req.images.len());
+        }
+        let mut body = json!({"prompt": req.prompt});
+        match (req.images.first(), &req.image_url) {
+            (Some(image), _) => {
+                body["image_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(&image.bytes));
+            }
+            (None, Some(_)) => bail!("the world worker takes a local image_path, not an image_url"),
+            (None, None) => {}
+        }
+        let body = with_options(body, &req.options);
+        let res = http
+            .request("POST", &format!("{}/v1/worlds", self.base), &bearer(key), Some(&body))
+            .with_context(|| format!("no world worker at {} (VELAY_WORLD_URL)", self.base))?;
+        check(&res, "the world worker")?;
+        let v = res.json()?;
+        let id = v.get("job_id").and_then(Value::as_str).context("the world worker returned no job_id")?;
+        Ok(Ok(id.to_string()))
+    }
+    fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
+        let at = format!("{}/v1/jobs/{job}", self.base);
+        let res = http.request("GET", &at, &bearer(key), None)?;
+        if res.status == 404 {
+            return Ok(JobState::Failed("the world worker no longer has this world (it keeps them a week)".into()));
+        }
+        check(&res, "the world worker")?;
+        let v = res.json()?;
+        match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
+            "done" => {}
+            "failed" => {
+                return Ok(JobState::Failed(v.get("error").and_then(Value::as_str).unwrap_or("failed").to_string()));
+            }
+            _ => {
+                let progress = v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                return Ok(JobState::Pending { progress });
+            }
+        }
+        // The full splats come first in the worker's list, which makes them the main file.
+        let names = v.get("files").and_then(Value::as_array).context("the finished world lists no files")?;
+        let mut files = Vec::new();
+        for name in names.iter().filter_map(Value::as_str) {
+            let Some((suffix, ext)) = name.strip_prefix("world").and_then(|n| n.rsplit_once('.')) else {
+                bail!("the world worker returned a file the engine doesn't know: {name:?}");
+            };
+            // Names become paths in the project, so they stay plain.
+            if !format!("{suffix}{ext}").chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("the world worker returned a file with a bad name: {name:?}");
+            }
+            // Downloaded here because the worker guards its files with the key.
+            let file = http.request("GET", &format!("{at}/{name}"), &bearer(key), None)?;
+            check(&file, "the world worker")?;
+            // No url: it would be saved with the asset, and the worker's address is private.
+            files.push(OutFile { ext: ext.into(), suffix: suffix.into(), url: None, bytes: Some(file.body) });
+        }
+        Ok(JobState::Done(files))
+    }
+}
+
 /// TRELLIS.2 (Microsoft, open weights) through a Velay GPU worker: image -> textured mesh.
 ///
 /// The worker speaks a small contract Velay owns, so the engine never depends on where the
@@ -1063,6 +1178,7 @@ pub fn builtin() -> Vec<Box<dyn Provider>> {
         Box::new(Meshy::default()),
         Box::new(Tripo::default()),
         Box::new(Marble::default()),
+        Box::new(World::default()),
         Box::new(ElevenLabs::default()),
         // Before Google: once the worker is set up, its pictures cost less than an API's.
         Box::new(ImageWorker::default()),
@@ -1241,6 +1357,64 @@ pub mod mock {
         {
             assert!(!is_loopback(url), "{url}");
         }
+    }
+
+    #[test]
+    fn world_worker_contract() {
+        let http = MockHttp::default();
+        http.on("GET", "/v1/jobs/j1/", vec![MockHttp::bytes("application/octet-stream", b"file")]);
+        http.on("POST", "/v1/worlds", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);
+        http.on(
+            "GET",
+            "/v1/jobs/j1",
+            vec![
+                MockHttp::json(200, json!({"status": "pending", "progress": 0.4})),
+                MockHttp::json(
+                    200,
+                    json!({"status": "done", "files": ["world.spz", "world_100k.spz", "world_meta.json", "world_collider.glb"]}),
+                ),
+                MockHttp::json(200, json!({"status": "done", "files": ["world/../../x.sh"]})),
+                MockHttp::json(200, json!({"status": "failed", "error": "out of memory"})),
+                MockHttp::json(404, json!({"error": "no such job"})),
+            ],
+        );
+        let w = World { base: "http://worker".into() };
+        let kind = Kind::TextToWorld;
+        let req = GenRequest {
+            prompt: "a walled garden".into(),
+            images: vec![ImageInput { ext: "png".into(), bytes: vec![1, 2, 3] }],
+            options: json!({"seed": 7}),
+            ..Default::default()
+        };
+        assert_eq!(w.submit(&http, "k", kind, &req).unwrap().unwrap(), "j1");
+        assert_eq!(
+            http.log.lock().unwrap()[0].2.as_ref().unwrap(),
+            &json!({"prompt": "a walled garden", "image_base64": "AQID", "seed": 7})
+        );
+        assert_eq!(w.poll(&http, "k", kind, "j1").unwrap(), JobState::Pending { progress: 0.4 });
+        let JobState::Done(files) = w.poll(&http, "k", kind, "j1").unwrap() else { panic!("not done") };
+        let names: Vec<String> = files.iter().map(|f| format!("{}.{}", f.suffix, f.ext)).collect();
+        assert_eq!(names, [".spz", "_100k.spz", "_meta.json", "_collider.glb"]);
+        assert!(files.iter().all(|f| f.bytes.as_deref() == Some(&b"file"[..])));
+        assert!(files.iter().all(|f| f.url.is_none()), "the worker's address stays out of the project");
+        assert!(w.poll(&http, "k", kind, "j1").unwrap_err().to_string().contains("bad name"));
+        assert_eq!(w.poll(&http, "k", kind, "j1").unwrap(), JobState::Failed("out of memory".into()));
+        let JobState::Failed(gone) = w.poll(&http, "k", kind, "j1").unwrap() else { panic!("not failed") };
+        assert!(gone.contains("a week"), "{gone}");
+        assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer k")));
+
+        let nowhere = World { base: String::new() };
+        assert!(!nowhere.ready() && w.ready());
+        assert!(nowhere.submit(&http, "k", kind, &req).unwrap_err().to_string().contains("VELAY_WORLD_URL"));
+        // One key usually guards both of our workers; the world's own comes first.
+        let find = |file: Value| Keys::find("world", "VELAY_WORLD_KEY", |_| None, &file, false);
+        assert_eq!(find(json!({"trellis": "t"})).as_deref(), Some("t"));
+        assert_eq!(find(json!({"trellis": "t", "world": "w"})).as_deref(), Some("w"));
+        assert_eq!(find(json!({"huggingface": "hf"})), None);
+        assert_eq!(find(json!({"trellis": "hf_abc"})), None, "the person's token goes to no worker of ours");
+        let token = |name: &str| (name == "VELAY_TRELLIS_KEY").then(|| "hf_abc".to_string());
+        let found = Keys::find("world", "VELAY_WORLD_KEY", token, &json!({"trellis": "t"}), false);
+        assert_eq!(found.as_deref(), Some("t"), "a token in one place doesn't hide the key in another");
     }
 
     #[test]
