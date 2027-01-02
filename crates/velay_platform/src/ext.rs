@@ -4,7 +4,7 @@
 //! ever returns a raw key; key reports carry only the masked form.
 
 use crate::account::{CloudAccount, LocalAccount};
-use crate::keys::{KeyStore, Provider};
+use crate::keys::{KeyStore, Provider, WORKERS};
 use crate::ledger::{PriceTable, dollars};
 use crate::license::License;
 use anyhow::{Context, Result, bail};
@@ -66,6 +66,13 @@ struct RemoveKey {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SetWorker {
+    worker: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct History {
     #[serde(default = "default_limit")]
     limit: usize,
@@ -92,7 +99,10 @@ impl Extension for Platform {
                 "Which generation providers have an API key (bring-your-own-key, free), where each \
                  key comes from (env var or ~/.velay/keys.json) and the key masked like sk-…abcd. \
                  Raw keys are never returned. Returns {keys: [{provider, env_var, source, masked, \
-                 signup_url}], keys_file}.",
+                 signup_url}], keys_file, workers: [{worker, env_var, source}]}. uses_key_of names the \
+                 provider whose key is sent when one has none of its own. workers are the person's own \
+                 GPU generators: source null means this machine hasn't been given the address, not \
+                 that the worker is down. One that is asleep wakes on the next request.",
                 empty.clone(),
             ),
             ToolDef::new(
@@ -118,6 +128,23 @@ impl Extension for Platform {
                     "type": "object",
                     "properties": {"provider": {"type": "string", "enum": provider_enum()}},
                     "required": ["provider"],
+                    "additionalProperties": false
+                }),
+            ),
+            ToolDef::new(
+                "platform.set_worker",
+                "Saves the address of one of the person's own GPU workers (world, trellis or image) in \
+                 ~/.velay/workers.json, so every Velay on this machine finds it, whichever shell \
+                 started it. Only call with an address the user gave you: the worker's key is sent \
+                 there. An empty url forgets it. Returns {worker, set, shadowed_by_env}. The address \
+                 is private: keep it out of projects and repositories.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "worker": {"type": "string", "enum": WORKERS.map(|w| w.id())},
+                        "url": {"type": "string", "description": "https://...modal.run, or empty to forget it"}
+                    },
+                    "required": ["worker", "url"],
                     "additionalProperties": false
                 }),
             ),
@@ -155,7 +182,17 @@ impl Extension for Platform {
         match method {
             "platform.keys_status" => {
                 let _: NoParams = parse(method, params)?;
-                Ok(json!({"keys": self.keys.status()?, "keys_file": self.keys.path()}))
+                Ok(json!({"keys": self.keys.status()?, "keys_file": self.keys.path(), "workers": self.keys.workers()?}))
+            }
+            "platform.set_worker" => {
+                let p: SetWorker = parse(method, params)?;
+                let worker = Provider::parse(&p.worker)?;
+                self.keys.set_worker(worker, &p.url)?;
+                Ok(json!({
+                    "worker": worker,
+                    "set": !p.url.trim().is_empty(),
+                    "shadowed_by_env": self.keys.env_url_var(worker),
+                }))
             }
             "platform.set_key" => {
                 let p: SetKey = parse(method, params)?;
@@ -237,7 +274,7 @@ mod tests {
         let home = crate::test_home("ext");
         let account = Arc::new(LocalAccount::open(&home));
         let mut p = Platform::with_parts(home.clone(), KeyStore::with_env(&home, |_| None), account.clone());
-        assert_eq!(p.tools().len(), 6);
+        assert_eq!(p.tools().len(), 7);
 
         let r = call(&mut p, None, "platform.set_key", json!({"provider": "meshy", "key": "msy_SECRETSECRET9876"}))
             .unwrap();
@@ -246,6 +283,13 @@ mod tests {
         let text = s.to_string();
         assert!(!text.contains("SECRET"), "{text}");
         assert_eq!(s["keys"].as_array().unwrap().iter().find(|k| k["provider"] == "meshy").unwrap()["source"], "file");
+        let url = "https://private.modal.run";
+        let r = call(&mut p, None, "platform.set_worker", json!({"worker": "image", "url": url})).unwrap();
+        assert_eq!((&r["worker"], &r["set"]), (&json!("image"), &json!(true)));
+        let s = call(&mut p, None, "platform.keys_status", json!({})).unwrap();
+        let image = s["workers"].as_array().unwrap().iter().find(|w| w["worker"] == "image").unwrap();
+        assert_eq!(image["source"], "file");
+        assert!(!s.to_string().contains("private.modal.run"), "{s}");
         let r = call(&mut p, None, "platform.remove_key", json!({"provider": "meshy"})).unwrap();
         assert_eq!(r["removed"], true);
 

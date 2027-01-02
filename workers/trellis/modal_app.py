@@ -8,7 +8,7 @@
 
 Then give the engine the URL and the key:
 
-    export VELAY_TRELLIS_URL=https://...modal.run
+    velay call platform.set_worker '{"worker":"trellis","url":"https://...modal.run"}'
     velay call platform.set_key '{"provider":"trellis","key":"..."}'
 
 `trellis2_api.json` beside this file is the graph the worker runs: ComfyUI's
