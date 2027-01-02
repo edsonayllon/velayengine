@@ -44,7 +44,10 @@ fn stream_assets(base: &str) {
         wasm_bindgen_futures::spawn_local(async move {
             match fetch_bytes(&url).await {
                 Some(bytes) => velay_assets::put(path, bytes),
-                None => log::warn!("{url} couldn't be fetched"),
+                None => {
+                    log::warn!("{url} couldn't be fetched");
+                    velay_assets::lost(path);
+                }
             }
         });
     });

@@ -141,7 +141,7 @@ pub fn build_from_bytes(p: &RigParams, bytes: &[u8], base: Option<&Path>) -> Res
         Value::Number(n) => n.as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32,
         other => bail!("sex must be 0..1, \"male\" or \"female\", got {other}"),
     };
-    let src = load_source(bytes, base)?;
+    let src = load_source(bytes, base, p.maps)?;
     let source_triangles = src.mesh.triangle_count();
 
     // Forge frame, scale and footing.
@@ -238,7 +238,7 @@ pub fn build_from_bytes(p: &RigParams, bytes: &[u8], base: Option<&Path>) -> Res
     let base_map = (!textures.is_empty()).then_some(0);
     let side = p.texture_size.clamp(256, 8192);
     let mut keep = |map: Option<image::RgbImage>, side: u32| -> Result<Option<usize>> {
-        let Some(map) = map.filter(|_| p.maps) else { return Ok(None) };
+        let Some(map) = map else { return Ok(None) };
         let mut png = Vec::new();
         fit_size(map, side).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
         textures.push(png);
@@ -692,7 +692,7 @@ pub(crate) fn bounds(mesh: &MeshData) -> (Vec3, Vec3) {
 
 /// Every triangle of the default scene, node transforms applied, merged into one mesh, plus the
 /// one base-color texture they share.
-pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>) -> Result<Source> {
+pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>, maps: bool) -> Result<Source> {
     let bytes = velay_assets::normalize_gltf(bytes);
     let gltf::Gltf { document: doc, mut blob } = gltf::Gltf::from_slice(&bytes).context("the source is not glTF")?;
     let mut buffers = Vec::new();
@@ -762,7 +762,7 @@ pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>) -> Result<Source> {
                     None => {
                         let decoded = decode(img.clone(), "texture")?;
                         // The maps that lie over the same surface: how rough and metallic it is, and its fine relief.
-                        if let Some(mr) = pbr.metallic_roughness_texture() {
+                        if let Some(mr) = pbr.metallic_roughness_texture().filter(|_| maps) {
                             let mut map = decode(mr.texture().source(), "metallic-roughness map")?;
                             let shade = prim.material().occlusion_texture().map(|o| o.texture().source().index());
                             let (rough, metal) = (pbr.roughness_factor(), pbr.metallic_factor());
@@ -776,8 +776,10 @@ pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>) -> Result<Source> {
                             }
                             orm = Some(map);
                         }
-                        if let Some(n) = prim.material().normal_texture() {
-                            normal = Some(decode(n.texture().source(), "normal map")?);
+                        if let Some(n) = prim.material().normal_texture().filter(|_| maps) {
+                            let mut map = decode(n.texture().source(), "normal map")?;
+                            strengthen(&mut map, n.scale());
+                            normal = Some(map);
                         }
                         texture = Some((img.index(), decoded));
                     }
@@ -792,6 +794,17 @@ pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>) -> Result<Source> {
         vertex_normals(&mut mesh);
     }
     Ok(Source { mesh, texture: texture.map(|t| t.1), orm, normal, color })
+}
+
+/// Writes a normal map's strength into the map itself.
+fn strengthen(map: &mut image::RgbImage, scale: f32) {
+    if scale == 1.0 {
+        return;
+    }
+    for px in map.pixels_mut() {
+        let n = Vec3::from_array(px.0.map(|c| c as f32 / 127.5 - 1.0)) * Vec3::new(scale, scale, 1.0);
+        px.0 = n.normalize_or(Vec3::Z).to_array().map(|c| ((c + 1.0) * 127.5).round() as u8);
+    }
 }
 
 fn read_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>> {
@@ -1003,6 +1016,25 @@ mod tests {
         assert_eq!(image::load_from_memory(&a.textures[2]).unwrap().width(), 512);
         let plain = ask(false);
         assert_eq!((plain.textures.len(), plain.materials[0].metallic), (1, 0.0));
+        // A map nobody asked for isn't even read: a broken one stops nothing.
+        made.textures[2] = b"not a picture".to_vec();
+        let glb = crate::glb::write_glb(&made).unwrap();
+        assert!(load_source(&glb, None, false).is_ok());
+        let told = load_source(&glb, None, true).err().unwrap();
+        assert!(told.to_string().contains("normal map"), "{told}");
+    }
+
+    #[test]
+    fn a_normal_maps_strength_goes_into_it() {
+        let mut map = image::RgbImage::from_pixel(1, 1, image::Rgb([218, 128, 218]));
+        strengthen(&mut map, 1.0);
+        assert_eq!(map.get_pixel(0, 0).0, [218, 128, 218]);
+        // Leaning 45 degrees; at no strength it is flat, and twice as strong it leans about 63.
+        let mut twice = map.clone();
+        strengthen(&mut twice, 2.0);
+        assert!((twice.get_pixel(0, 0).0[0] as i32 - 242).abs() <= 1, "{:?}", twice.get_pixel(0, 0));
+        strengthen(&mut map, 0.0);
+        assert_eq!(map.get_pixel(0, 0).0, [128, 128, 255]);
     }
 
     /// A forge humanoid, written out and fed back in as if a generator had made it: the rig must
