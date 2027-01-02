@@ -507,7 +507,12 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
                 r#"        <meta-data android:name="com.oculus.supportedDevices" android:value="{devices}" />
         <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0" />
         <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
-{splash}"#,
+{trade}{splash}"#,
+                trade = if q.gpu_over_cpu {
+                    "        <meta-data android:name=\"com.oculus.trade_cpu_for_gpu_amount\" android:value=\"1\" />\n"
+                } else {
+                    ""
+                },
                 devices = xml_escape(&q.devices.join("|")),
                 splash = if q.splash.is_some() {
                     r#"        <meta-data android:name="com.oculus.ossplash" android:value="true" />
@@ -629,7 +634,12 @@ mod loader_tests {
         );
         assert!(quest.contains(r#"android:authorities="org.khronos.openxr.runtime_broker;"#));
         assert!(quest.contains(r#"PASSTHROUGH" android:required="false""#), "optional unless the game says");
-        assert!(!quest.contains("BOUNDARYLESS") && !quest.contains("ossplash") && !quest.contains("INTERNET"));
+        assert!(
+            !quest.contains("BOUNDARYLESS")
+                && !quest.contains("ossplash")
+                && !quest.contains("trade_cpu")
+                && !quest.contains("INTERNET")
+        );
     }
 
     #[test]
@@ -641,6 +651,7 @@ mod loader_tests {
             boundaryless: true,
             splash: Some("splash.png".into()),
             refresh_hz: Some(120.0),
+            gpu_over_cpu: true,
             headset_camera: true,
         };
         c.cfg.meta_app_id = Some("123".into());
@@ -649,6 +660,7 @@ mod loader_tests {
         assert!(m.contains(r#"com.oculus.supportedDevices" android:value="quest3|quest3s""#));
         assert!(m.contains(r#"PASSTHROUGH" android:required="true""#));
         assert!(m.contains(r#"BOUNDARYLESS_APP" android:required="true""#));
+        assert!(m.contains(r#"com.oculus.trade_cpu_for_gpu_amount" android:value="1""#));
         assert!(m.contains(r#"com.oculus.ossplash.background" android:value="passthrough-contextual""#));
         assert!(m.contains("android.permission.INTERNET"), "the Platform SDK talks to the store");
     }

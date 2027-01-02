@@ -145,8 +145,12 @@ impl Controllers {
             };
             let dir = w.orientation * Vec3::NEG_Z;
             let stick = self.hands[hand].stick;
-            let scroll =
-                if stick.length() > SCROLL_DEAD { stick * STICK_SCROLL * self.frame_seconds } else { Vec2::ZERO };
+            // Pulled down, a list goes on down: a stick's y is up, a scroll's (as a wheel's) down.
+            let scroll = if stick.length() > SCROLL_DEAD {
+                Vec2::new(stick.x, -stick.y) * STICK_SCROLL * self.frame_seconds
+            } else {
+                Vec2::ZERO
+            };
             input.pointers.push(Pointer {
                 id: HAND_POINTER[hand],
                 kind: PointerKind::XrAim,
@@ -312,10 +316,10 @@ mod tests {
     fn a_thumbstick_scrolls_under_its_beam() {
         let rig = Rig { origin: Vec3::ZERO, yaw: 0.0 };
         let aim = Pose { position: Vec3::new(0.2, 1.2, -0.3), orientation: glam::Quat::IDENTITY };
-        let pushed = HandState { stick: Vec2::new(0.0, 1.0), ..Default::default() };
+        let pulled = HandState { stick: Vec2::new(0.0, -1.0), ..Default::default() };
         let c = Controllers {
             aim: [None, Some(aim)],
-            hands: [HandState::default(), pushed],
+            hands: [HandState::default(), pulled],
             frame_seconds: 0.01,
             ..Default::default()
         };
