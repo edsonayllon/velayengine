@@ -54,6 +54,8 @@ fn stream_assets(base: &str) {
 /// the project's files from there as they're needed.
 pub async fn fetch_bundle(base: &str) -> Result<Bundle> {
     stream_assets(base);
+    // (Its files are named from the project's folder, as every other kind's are here.)
+    velay_sim::enable_audio_output(None);
     // The export's list of files, so games can list folders (there's no disk to read).
     if let Ok(Some(text)) = fetch_text(&format!("{base}{}", crate::bundle::MANIFEST)).await
         && let Ok(m) = serde_json::from_str::<serde_json::Value>(&text)

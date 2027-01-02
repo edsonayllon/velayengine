@@ -4,6 +4,8 @@
 
 mod around;
 mod effects;
+#[cfg(any(target_arch = "wasm32", test))]
+mod piecemeal;
 mod scene;
 mod synth;
 
@@ -346,14 +348,15 @@ fn key_of(s: &AudioSource) -> String {
 /// sound's first play decoded it on the game's thread, about 3 ms a file on an iPhone 17 Pro and
 /// far more for a long one (the music, a garden's bed, a finishing phrase), each a dropped
 /// frame at 120 a second (2026-12-21). A sound then starts on the tick after its file is ready,
-/// a few milliseconds late the first time only. The web has no threads here: it loads at once.
+/// a few milliseconds late the first time only. The web has no threads here: there the work is done
+/// a little at a time ([`piecemeal`]).
 struct Loader {
     #[cfg(not(target_arch = "wasm32"))]
     jobs: std::sync::mpsc::Sender<(u64, Job)>,
     #[cfg(not(target_arch = "wasm32"))]
     done: std::sync::mpsc::Receiver<(u64, Result<Loaded, String>)>,
     #[cfg(target_arch = "wasm32")]
-    done: Vec<(u64, Result<Loaded, String>)>,
+    pieces: piecemeal::Pieces,
     next: u64,
 }
 
@@ -377,7 +380,7 @@ impl Loader {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Loader { done: Vec::new(), next: 0 }
+            Loader { pieces: Default::default(), next: 0 }
         }
     }
 
@@ -390,7 +393,7 @@ impl Loader {
             log::warn!("audio: the loading thread is gone");
         }
         #[cfg(target_arch = "wasm32")]
-        self.done.push((id, load(job)));
+        self.pieces.ask(id, job);
         id
     }
 
@@ -402,7 +405,7 @@ impl Loader {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            std::mem::take(&mut self.done)
+            self.pieces.work(std::time::Duration::from_millis(3))
         }
     }
 }
@@ -413,7 +416,7 @@ fn load(job: Job) -> Result<Loaded, String> {
         Job::File(path, true) => StreamingSoundData::from_file(path).map(Loaded::Streamed).map_err(|e| e.to_string()),
         Job::File(path, _stream) => load_sound(&path).map(Loaded::Whole),
         Job::Around(path) => {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let bytes = velay_assets::read(&path).map_err(|e| e.to_string())?;
             Bed::read(&bytes).map(|b| Loaded::Around(Arc::new(b)))
         }
         Job::Synth(s, looping) => {
@@ -895,6 +898,14 @@ fn take_finished<B: Backend>(st: &mut AudioState<B>) {
         let key = st.decoding.remove(&job);
         match (result, key) {
             (Ok(Loaded::Whole(d)), Some(key)) => {
+                // A browser can't stream: a piece of music is decoded whole, some 20 MB a minute,
+                // and a page on a phone is closed if it holds too much. So one is kept at a time.
+                // (What still plays keeps its own.)
+                #[cfg(target_arch = "wasm32")]
+                if long(&d) {
+                    let waiting = &st.waiting;
+                    st.cache.retain(|k, d| !long(d) || waiting.iter().any(|w| w.key == *k));
+                }
                 st.cache.insert(key, d);
                 forget(st);
             }
@@ -916,6 +927,12 @@ fn take_finished<B: Backend>(st: &mut AudioState<B>) {
             }
         }
     }
+}
+
+/// Whether a sound is long enough to be music rather than an effect.
+#[cfg(target_arch = "wasm32")]
+fn long(d: &StaticSoundData) -> bool {
+    d.frames.len() > d.sample_rate as usize * 20
 }
 
 /// Lets go of the made sounds asked for longest ago once there are two minutes of them: a game may
@@ -1339,17 +1356,10 @@ where
     Ok(Device { manager, listener, room, reverb, dials, clock })
 }
 
-/// Decodes a sound file. The web has no file system (kira has no `from_file` there), so sounds
-/// don't load in browser builds yet.
+/// Decodes a sound file whole. (In a browser, [`piecemeal`] does it instead.)
 fn load_sound(path: &std::path::Path) -> Result<StaticSoundData, String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        StaticSoundData::from_file(path).map_err(|e| e.to_string())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Err(format!("{}: sound files are not loaded on the web yet", path.display()))
-    }
+    let bytes = velay_assets::read(path).map_err(|e| e.to_string())?;
+    StaticSoundData::from_cursor(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

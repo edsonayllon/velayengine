@@ -21,3 +21,13 @@ log.workspace = true
 # whose float order differs). Required by the World::hash() contract.
 rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
 kira = "0.12"
+
+# Already built for kira, which can only decode a file whole: a browser has no thread for that, so
+# there files are decoded a little every tick (`audio/piecemeal.rs`).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+symphonia = { version = "0.6", default-features = false }
+web-time = "1"
+
+[dev-dependencies]
+symphonia = { version = "0.6", default-features = false }
+web-time = "1"

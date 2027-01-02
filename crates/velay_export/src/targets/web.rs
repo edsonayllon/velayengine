@@ -85,6 +85,21 @@ fn index_html(ctx: &Ctx) -> String {
 </head>
 <body>
 <div id="status">Loading {title}…</div>
+<script>
+  // A browser keeps a page silent until it is pressed, so the first press wakes the game's sound
+  // (and any later one, after a phone call took it away).
+  if (window.AudioContext) {{
+    const made = [], Plain = window.AudioContext;
+    window.AudioContext = class extends Plain {{
+      constructor(...given) {{ super(...given); made.push(this); }}
+    }};
+    const wake = () => made.forEach((c) => {{
+      if (c.state !== "running" && c.state !== "closed") c.resume().catch(() => {{}});
+    }});
+    for (const e of ["pointerdown", "pointerup", "touchend", "click", "keydown"])
+      addEventListener(e, wake, {{ capture: true, passive: true }});
+  }}
+</script>
 <script type="module">
   const status = document.getElementById("status");
   if (!navigator.gpu) {{

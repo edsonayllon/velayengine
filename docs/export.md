@@ -108,7 +108,9 @@ crate version in `Cargo.lock` (the export prints the exact `cargo install` line;
 `cargo install wasm-bindgen-cli --version 0.2.130 --locked`). Optional: `wasm-opt` (binaryen)
 for `--release`. Output: `index.html`, `velay_game.js`, `velay_game_bg.wasm`, `project/`.
 Serve over HTTP (`python3 -m http.server -d dist/web`) and open in a WebGPU browser. Sound
-files are not loaded on the web yet (no file system; needs fetch-based loading in `velay_sim`).
+files are fetched when first played and decoded a little every tick; `velay_assets::read` at the
+start fetches one ahead of time. A browser keeps a page silent until it is pressed: the exported
+page wakes the sound on the first press, and a page of your own needs the same script.
 
 **Games with their own code.** A project whose Rust lives where hot reload looks for it
 (`<project>/game`, exporting `pub const GAME`) is exported with that code without an
