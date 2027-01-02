@@ -53,7 +53,7 @@ impl Decoding {
         heard.copy_to_vec_interleaved(&mut self.packet);
         match channels {
             1 => self.frames.extend(self.packet.iter().map(|s| Frame::from_mono(*s))),
-            2 => self.frames.extend(self.packet.chunks_exact(2).map(|s| Frame::new(s[0], s[1]))),
+            2 => self.frames.extend(self.packet.as_chunks::<2>().0.iter().map(|s| Frame::new(s[0], s[1]))),
             n => return Err(format!("it has {n} channels; one or two can be played")),
         }
         Ok(true)
