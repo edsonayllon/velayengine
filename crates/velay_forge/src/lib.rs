@@ -715,7 +715,7 @@ mod tests {
         let params = json!({"name": "lamp", "kind": "text_to_image", "prompt": "a brass lamp"});
         for (base, picked) in [("", "generateContent"), ("http://worker", "http://worker/")] {
             f.providers = vec![
-                Box::new(provider::ImageWorker { base: base.into() }),
+                Box::new(provider::ImageWorker { base: Some(base.into()) }),
                 Box::new(provider::Google { base: "http://google".into() }),
             ];
             let _ = f.call(ExtContext { project_root: Some(&root), trunk: &mut log }, "forge.generate", params.clone());
@@ -730,7 +730,7 @@ mod tests {
         let root = temp_project("references");
         let mut log = OpLog::new(World::new());
         let (mut f, http) = mock_forge(&[("image", "k")]);
-        f.providers = vec![Box::new(provider::ImageWorker { base: "http://worker".into() })];
+        f.providers = vec![Box::new(provider::ImageWorker { base: Some("http://worker".into()) })];
         http.on("GET", "/image.png", vec![MockHttp::bytes("image/png", b"png")]);
         http.on("GET", "/v1/jobs/j1", vec![MockHttp::json(200, json!({"status": "done"}))]);
         http.on("POST", "/v1/text_to_image", vec![MockHttp::json(200, json!({"job_id": "j1"}))]);

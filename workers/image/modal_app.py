@@ -7,7 +7,7 @@
 
 Then give the engine the URL and the key:
 
-    export VELAY_IMAGE_URL=https://...modal.run
+    velay call platform.set_worker '{"worker":"image","url":"https://...modal.run"}'
     velay call platform.set_key '{"provider":"image","key":"..."}'
 
 The key can be left out when the object worker (`workers/trellis`) uses the same secret: the

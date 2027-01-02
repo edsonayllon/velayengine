@@ -35,6 +35,8 @@ pub enum Provider {
     Fal,
     /// Stability AI: image and texture generation.
     Stability,
+    /// Google Gemini (Nano Banana): words, and reference pictures, to a picture.
+    Google,
     /// TRELLIS.2 on our own worker (`workers/trellis`): image to 3D.
     Trellis,
     /// Our own image generator (`workers/image`): words to a picture.
@@ -43,7 +45,7 @@ pub enum Provider {
 
 impl Provider {
     /// Every provider, in a stable order.
-    pub const ALL: [Provider; 11] = [
+    pub const ALL: [Provider; 12] = [
         Provider::Worldlabs,
         Provider::World,
         Provider::Meshy,
@@ -53,6 +55,7 @@ impl Provider {
         Provider::Openai,
         Provider::Fal,
         Provider::Stability,
+        Provider::Google,
         Provider::Trellis,
         Provider::Image,
     ];
@@ -69,6 +72,7 @@ impl Provider {
             Provider::Openai => "openai",
             Provider::Fal => "fal",
             Provider::Stability => "stability",
+            Provider::Google => "google",
             Provider::Trellis => "trellis",
             Provider::Image => "image",
         }
@@ -86,6 +90,7 @@ impl Provider {
             Provider::Openai => "OPENAI_API_KEY",
             Provider::Fal => "FAL_KEY",
             Provider::Stability => "STABILITY_API_KEY",
+            Provider::Google => "GEMINI_API_KEY",
             Provider::Trellis => "VELAY_TRELLIS_KEY",
             Provider::Image => "VELAY_IMAGE_KEY",
         }
@@ -103,6 +108,7 @@ impl Provider {
             Provider::Openai => "https://platform.openai.com/api-keys",
             Provider::Fal => "https://fal.ai/dashboard/keys",
             Provider::Stability => "https://platform.stability.ai/account/keys",
+            Provider::Google => "https://aistudio.google.com/apikey",
             Provider::Trellis => "https://github.com/edsonayllon/velayengine/blob/main/workers/trellis/modal_app.py",
             Provider::Image => "https://github.com/edsonayllon/velayengine/blob/main/workers/image/modal_app.py",
         }
@@ -187,6 +193,9 @@ pub struct KeyStatus {
     /// Set when both the env var and keys.json have a key: the env var is the one used.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shadowed_file_key: bool,
+    /// The provider whose key is sent instead when this one has none: our workers usually share one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uses_key_of: Option<Provider>,
     pub signup_url: &'static str,
 }
 
@@ -253,6 +262,11 @@ impl KeyStore {
     /// Every provider's status, masked.
     pub fn status(&self) -> Result<Vec<KeyStatus>> {
         let file = self.read_file()?;
+        // As the forge picks it: the local demo's key is a Hugging Face token, which no worker of ours gets.
+        let shared = [self.env_key(Provider::Trellis), file.keys.get("trellis").map(|k| Secret(k.clone()))]
+            .into_iter()
+            .flatten()
+            .any(|k| !k.0.is_empty() && !k.0.starts_with("hf_"));
         Ok(Provider::ALL
             .into_iter()
             .map(|p| {
@@ -263,12 +277,14 @@ impl KeyStore {
                     (None, Some(k)) => (Some(KeySource::File), Some(k.masked())),
                     (None, None) => (None, None),
                 };
+                let borrows = source.is_none() && shared && matches!(p, Provider::World | Provider::Image);
                 KeyStatus {
                     provider: p,
                     env_var: p.env_var(),
                     source,
                     masked,
                     shadowed_file_key: env.is_some() && file_key.is_some(),
+                    uses_key_of: borrows.then_some(Provider::Trellis),
                     signup_url: p.signup_url(),
                 }
             })
@@ -312,6 +328,102 @@ impl KeyStore {
         make_private_dir(&self.home)?;
         crate::write_private(&self.path(), &serde_json::to_string_pretty(file)?, 0o600)
     }
+}
+
+/// Where one of our own workers' addresses was found. The address is never shown: anyone who has it
+/// can wake the GPU, and agents write into repositories that may be public.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkerStatus {
+    pub worker: Provider,
+    pub env_var: String,
+    /// `env`, `file`, or `null` when there is no address.
+    pub source: Option<KeySource>,
+}
+
+/// The providers that run on a GPU the person rents, so each has an address of its own.
+pub const WORKERS: [Provider; 3] = [Provider::World, Provider::Trellis, Provider::Image];
+
+/// The env var holding a worker's address.
+fn url_var(p: Provider) -> String {
+    format!("VELAY_{}_URL", p.id().to_uppercase())
+}
+
+impl KeyStore {
+    /// `<home>/workers.json`: `{"image": "https://..."}`. Beside keys.json rather than in it, so an
+    /// older Velay that rewrites the keys keeps the addresses.
+    pub fn workers_path(&self) -> PathBuf {
+        self.home.join("workers.json")
+    }
+
+    fn read_workers(&self) -> Result<BTreeMap<String, String>> {
+        let path = self.workers_path();
+        match std::fs::read_to_string(&path) {
+            Ok(t) => serde_json::from_str(&t).map_err(|e| {
+                anyhow::anyhow!("{} is not valid JSON (line {}); fix or delete it", path.display(), e.line())
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// The env var `p`'s address comes from, when it is set: it wins over the saved one.
+    pub fn env_url_var(&self, p: Provider) -> Option<String> {
+        let var = url_var(p);
+        (self.env)(&var).is_some_and(|u| !u.trim().is_empty()).then_some(var)
+    }
+
+    /// Each worker of ours, and where its address comes from.
+    pub fn workers(&self) -> Result<Vec<WorkerStatus>> {
+        let saved = self.read_workers()?;
+        Ok(WORKERS
+            .into_iter()
+            .map(|worker| WorkerStatus {
+                worker,
+                env_var: url_var(worker),
+                source: if self.env_url_var(worker).is_some() {
+                    Some(KeySource::Env)
+                } else {
+                    saved.get(worker.id()).filter(|u| !u.trim().is_empty()).map(|_| KeySource::File)
+                },
+            })
+            .collect())
+    }
+
+    /// Saves a worker's address in workers.json (mode 0600), or forgets it when `url` is empty.
+    pub fn set_worker(&self, p: Provider, url: &str) -> Result<()> {
+        if !WORKERS.contains(&p) {
+            bail!("{p} isn't a worker of ours; the workers are world, trellis and image");
+        }
+        let url = url.trim().trim_end_matches('/');
+        let mut saved = self.read_workers()?;
+        if url.is_empty() {
+            saved.remove(p.id());
+        } else {
+            check_worker_url(url)?;
+            saved.insert(p.id().to_string(), url.to_string());
+        }
+        make_private_dir(&self.home)?;
+        crate::write_private(&self.workers_path(), &serde_json::to_string_pretty(&saved)?, 0o600)
+    }
+}
+
+/// The worker's key goes to this address, so it must be https unless it is this machine.
+fn check_worker_url(url: &str) -> Result<()> {
+    let plain = url.chars().all(|c| c.is_ascii_graphic()) && !url.contains(['@', '?', '#', '\\']);
+    let host = |rest: &str| rest.split('/').next().unwrap_or("").to_string();
+    let ok = match url.split_once("://") {
+        Some(("https", rest)) => !host(rest).is_empty(),
+        Some(("http", rest)) => {
+            let host = host(rest);
+            let name = host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(&*host, |(n, _)| n);
+            matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+        }
+        _ => false,
+    };
+    if !plain || !ok {
+        bail!("a worker's address looks like https://...modal.run (http only for this machine)");
+    }
+    Ok(())
 }
 
 /// Creates the Velay home with mode 0700 if it doesn't exist yet.
@@ -403,8 +515,49 @@ mod tests {
     }
 
     #[test]
+    fn worker_addresses_are_saved_and_checked() {
+        let s = store("workers", &[("VELAY_WORLD_URL", "https://world")]);
+        let from = |s: &KeyStore, p| s.workers().unwrap().into_iter().find(|w| w.worker == p).unwrap().source;
+        assert_eq!(from(&s, Provider::Image), None);
+        assert_eq!(from(&s, Provider::World), Some(KeySource::Env));
+        s.set_worker(Provider::Image, " https://me--image.modal.run/ ").unwrap();
+        s.set_worker(Provider::Trellis, "http://localhost:8765").unwrap();
+        assert_eq!(from(&s, Provider::Image), Some(KeySource::File));
+        let text = std::fs::read_to_string(s.workers_path()).unwrap();
+        assert!(text.contains("\"https://me--image.modal.run\""), "{text}");
+        for bad in [
+            "http://me.modal.run",
+            "http://localhost.evil.com",
+            "http://localhost@evil.com",
+            "me.modal.run",
+            "https://",
+        ] {
+            assert!(s.set_worker(Provider::Image, bad).is_err(), "{bad}");
+        }
+        assert!(s.set_worker(Provider::Meshy, "https://x").is_err());
+        s.set_worker(Provider::Image, "").unwrap();
+        assert_eq!(from(&s, Provider::Image), None);
+        assert_eq!(from(&s, Provider::Trellis), Some(KeySource::File), "the others stay");
+    }
+
+    #[test]
+    fn status_says_when_the_object_workers_key_serves() {
+        let s = store("shared", &[]);
+        let image =
+            |s: &KeyStore| s.status().unwrap().into_iter().find(|k| k.provider == Provider::Image).unwrap().uses_key_of;
+        assert_eq!(image(&s), None);
+        s.set(Provider::Trellis, "hf_0123456789").unwrap();
+        assert_eq!(image(&s), None, "a Hugging Face token is never lent");
+        s.set(Provider::Trellis, "worker-0123456789").unwrap();
+        assert_eq!(image(&s), Some(Provider::Trellis));
+        s.set(Provider::Image, "image-0123456789").unwrap();
+        assert_eq!(image(&s), None);
+    }
+
+    #[test]
     fn parse_errors_list_providers() {
         assert_eq!(Provider::parse("Meshy").unwrap(), Provider::Meshy);
+        assert_eq!(Provider::parse("google").unwrap().env_var(), "GEMINI_API_KEY");
         assert_eq!(Provider::parse("trellis").unwrap().env_var(), "VELAY_TRELLIS_KEY");
         let e = Provider::parse("nope").unwrap_err().to_string();
         assert!(e.contains("worldlabs") && e.contains("elevenlabs"), "{e}");

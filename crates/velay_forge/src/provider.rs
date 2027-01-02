@@ -164,6 +164,14 @@ impl Meter for FreeMeter {
     fn record(&self, _: &str, _: Kind, _: &str) {}
 }
 
+/// A file in the Velay home: `$VELAY_HOME`, else `~/.velay`. The platform crate writes them.
+fn home_file(name: &str) -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("VELAY_HOME").filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(h).join(name));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".velay").join(name))
+}
+
 /// Where API keys come from: explicit overrides, then environment variables, then
 /// `keys.json` in the Velay home (see [`Keys::get`]), as written by `platform.set_key`.
 #[derive(Clone, Debug, Default)]
@@ -178,14 +186,6 @@ impl Keys {
         Keys { overrides: BTreeMap::new(), system: true }
     }
 
-    /// `$VELAY_HOME/keys.json`, else `~/.velay/keys.json` — the file `platform.set_key` writes.
-    fn file() -> Option<PathBuf> {
-        if let Some(h) = std::env::var_os("VELAY_HOME").filter(|h| !h.is_empty()) {
-            return Some(PathBuf::from(h).join("keys.json"));
-        }
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".velay").join("keys.json"))
-    }
-
     pub fn get(&self, provider: &str, env: &str) -> Option<String> {
         if let Some(k) = self.overrides.get(provider) {
             return Some(k.clone());
@@ -193,7 +193,7 @@ impl Keys {
         if !self.system {
             return None;
         }
-        let file = Self::file()
+        let file = home_file("keys.json")
             .and_then(|f| std::fs::read_to_string(f).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
@@ -243,19 +243,38 @@ impl Keys {
     }
 }
 
-/// The world worker's address: `VELAY_WORLD_URL`, or empty when there is none.
-fn world_base() -> String {
-    std::env::var("VELAY_WORLD_URL").unwrap_or_default()
+/// The address of one of our workers (`world`, `trellis` or `image`): its `VELAY_<WORKER>_URL`, else
+/// the one `platform.set_worker` saved in `workers.json`, else empty. The file serves a hub or a
+/// server whose shell never had the variable. Read on every use, so a running engine sees a change.
+fn worker_url(worker: &str) -> String {
+    // Unit tests never depend on what this machine has saved.
+    let file = if cfg!(test) { None } else { home_file("workers.json") };
+    let saved = file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    find_worker_url(worker, |name| std::env::var(name).ok(), &saved)
 }
 
-/// The TRELLIS worker's address: `VELAY_TRELLIS_URL`, or the local demo worker.
+fn find_worker_url(worker: &str, vars: impl Fn(&str) -> Option<String>, saved: &Value) -> String {
+    let url = vars(&format!("VELAY_{}_URL", worker.to_uppercase())).filter(|u| !u.trim().is_empty());
+    let url = url.or_else(|| saved.get(worker).and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+    url.trim().trim_end_matches('/').to_string()
+}
+
+/// The TRELLIS worker's address, or the local demo worker when none is set.
 fn trellis_base() -> String {
-    std::env::var("VELAY_TRELLIS_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".into())
+    Some(worker_url("trellis")).filter(|u| !u.is_empty()).unwrap_or_else(|| "http://127.0.0.1:8765".into())
 }
 
-/// The image worker's address: `VELAY_IMAGE_URL`, or empty when there is none.
-fn image_base() -> String {
-    std::env::var("VELAY_IMAGE_URL").unwrap_or_default()
+/// What to say when a worker has no address. It may well be deployed, so that comes first.
+fn no_address(worker: &str) -> String {
+    format!(
+        "the {worker} worker's address isn't set here (the worker itself may be fine): call platform_set_worker \
+         {{worker: \"{worker}\", url}} with the address the person gives you, or set VELAY_{}_URL. If it was never \
+         deployed, workers/{worker}/modal_app.py does that and prints the address",
+        worker.to_uppercase()
+    )
 }
 
 /// Whether a URL's host is this machine.
@@ -902,13 +921,15 @@ impl Provider for Google {
 /// `POST /v1/worlds {prompt, image_base64?, ...}` -> `{job_id}`, `GET /v1/jobs/{id}` -> `{status:
 /// pending|done|failed, progress, error, files}`, and `GET /v1/jobs/{id}/{file}`. The world comes
 /// ready to place: Y up, metres, the ground at y = 0 under its origin.
+#[derive(Default)]
 pub struct World {
-    pub base: String,
+    /// A fixed address, or `None` for the one this machine is set up with.
+    pub base: Option<String>,
 }
 
-impl Default for World {
-    fn default() -> Self {
-        World { base: world_base().trim_end_matches('/').to_string() }
+impl World {
+    fn base(&self) -> String {
+        self.base.clone().unwrap_or_else(|| worker_url("world"))
     }
 }
 
@@ -923,7 +944,7 @@ impl Provider for World {
         &[Kind::TextToWorld]
     }
     fn ready(&self) -> bool {
-        !self.base.is_empty()
+        !self.base().is_empty()
     }
     fn submit(
         &self,
@@ -933,10 +954,8 @@ impl Provider for World {
         req: &GenRequest,
     ) -> Result<Result<String, Vec<OutFile>>> {
         use base64::Engine as _;
-        if self.base.is_empty() {
-            bail!(
-                "no world worker: deploy workers/world/modal_app.py and set VELAY_WORLD_URL to the address it prints"
-            );
+        if self.base().is_empty() {
+            bail!(no_address("world"));
         }
         if req.images.len() > 1 {
             bail!("the world worker takes one image per world, got {}", req.images.len());
@@ -950,16 +969,16 @@ impl Provider for World {
             (None, None) => {}
         }
         let body = with_options(body, &req.options);
-        let res = http
-            .request("POST", &format!("{}/v1/worlds", self.base), &bearer(key), Some(&body))
-            .with_context(|| format!("no world worker at {} (VELAY_WORLD_URL)", self.base))?;
+        let res = http.request("POST", &format!("{}/v1/worlds", self.base()), &bearer(key), Some(&body)).with_context(
+            || format!("no world worker at {} (from VELAY_WORLD_URL or platform_set_worker)", self.base()),
+        )?;
         check(&res, "the world worker")?;
         let v = res.json()?;
         let id = v.get("job_id").and_then(Value::as_str).context("the world worker returned no job_id")?;
         Ok(Ok(id.to_string()))
     }
     fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
-        let at = format!("{}/v1/jobs/{job}", self.base);
+        let at = format!("{}/v1/jobs/{job}", self.base());
         let res = http.request("GET", &at, &bearer(key), None)?;
         if res.status == 404 {
             return Ok(JobState::Failed("the world worker no longer has this world (it keeps them a week)".into()));
@@ -1006,13 +1025,15 @@ impl Provider for World {
 /// Microsoft's TRELLIS.2 demo with your Hugging Face token, or by running the model on a GPU we
 /// rent (`workers/trellis/modal_app.py`). The key is the worker's own (`VELAY_TRELLIS_KEY`, or
 /// `trellis` in `keys.json`); a worker on this machine is sent the Hugging Face token first.
+#[derive(Default)]
 pub struct Trellis {
-    pub base: String,
+    /// A fixed address, or `None` for the one this machine is set up with.
+    pub base: Option<String>,
 }
 
-impl Default for Trellis {
-    fn default() -> Self {
-        Trellis { base: trellis_base().trim_end_matches('/').to_string() }
+impl Trellis {
+    fn base(&self) -> String {
+        self.base.clone().unwrap_or_else(trellis_base)
     }
 }
 
@@ -1047,11 +1068,11 @@ impl Provider for Trellis {
             &req.options,
         );
         let res = http
-            .request("POST", &format!("{}/v1/image_to_3d", self.base), &bearer(key), Some(&body))
+            .request("POST", &format!("{}/v1/image_to_3d", self.base()), &bearer(key), Some(&body))
             .with_context(|| {
                 format!(
-                    "no TRELLIS worker at {}: start one with `python3 workers/trellis/worker.py` (or set VELAY_TRELLIS_URL)",
-                    self.base
+                    "no TRELLIS worker at {}: start one with `python3 workers/trellis/worker.py` (or give a deployed one's address with platform_set_worker or VELAY_TRELLIS_URL)",
+                    self.base()
                 )
             })?;
         check(&res, "TRELLIS worker")?;
@@ -1060,14 +1081,14 @@ impl Provider for Trellis {
         Ok(Ok(id.to_string()))
     }
     fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
-        let res = http.request("GET", &format!("{}/v1/jobs/{job}", self.base), &bearer(key), None)?;
+        let res = http.request("GET", &format!("{}/v1/jobs/{job}", self.base()), &bearer(key), None)?;
         check(&res, "TRELLIS worker")?;
         let v = res.json()?;
         Ok(match v.get("status").and_then(Value::as_str).unwrap_or("pending") {
             "done" => {
                 // Downloaded here because the worker guards the file with its key, and the forge
                 // downloads a `url` without one (the other providers' links are already signed).
-                let url = format!("{}/v1/jobs/{job}/model.glb", self.base);
+                let url = format!("{}/v1/jobs/{job}/model.glb", self.base());
                 let glb = http.request("GET", &url, &bearer(key), None)?;
                 check(&glb, "TRELLIS worker")?;
                 JobState::Done(vec![OutFile {
@@ -1089,13 +1110,15 @@ impl Provider for Trellis {
 /// `POST /v1/text_to_image {prompt, aspect_ratio, seed, reference_images?}` -> `{job_id}`,
 /// `GET /v1/jobs/{id}` -> `{status: pending|done|failed, progress, error}`, and
 /// `GET /v1/jobs/{id}/image.png`.
+#[derive(Default)]
 pub struct ImageWorker {
-    pub base: String,
+    /// A fixed address, or `None` for the one this machine is set up with.
+    pub base: Option<String>,
 }
 
-impl Default for ImageWorker {
-    fn default() -> Self {
-        ImageWorker { base: image_base().trim_end_matches('/').to_string() }
+impl ImageWorker {
+    fn base(&self) -> String {
+        self.base.clone().unwrap_or_else(|| worker_url("image"))
     }
 }
 
@@ -1110,7 +1133,7 @@ impl Provider for ImageWorker {
         &[Kind::TextToImage]
     }
     fn ready(&self) -> bool {
-        !self.base.is_empty()
+        !self.base().is_empty()
     }
     fn submit(
         &self,
@@ -1119,10 +1142,8 @@ impl Provider for ImageWorker {
         _kind: Kind,
         req: &GenRequest,
     ) -> Result<Result<String, Vec<OutFile>>> {
-        if self.base.is_empty() {
-            bail!(
-                "no image worker: deploy workers/image/modal_app.py and set VELAY_IMAGE_URL to the address it prints"
-            );
+        if self.base().is_empty() {
+            bail!(no_address("image"));
         }
         if req.prompt.trim().is_empty() {
             bail!("the image worker needs a \"prompt\"");
@@ -1137,15 +1158,17 @@ impl Provider for ImageWorker {
         }
         let body = with_options(json!({"prompt": req.prompt, "aspect_ratio": "3:4", "seed": 0}), &req.options);
         let res = http
-            .request("POST", &format!("{}/v1/text_to_image", self.base), &bearer(key), Some(&body))
-            .with_context(|| format!("no image worker at {} (VELAY_IMAGE_URL)", self.base))?;
+            .request("POST", &format!("{}/v1/text_to_image", self.base()), &bearer(key), Some(&body))
+            .with_context(|| {
+                format!("no image worker at {} (from VELAY_IMAGE_URL or platform_set_worker)", self.base())
+            })?;
         check(&res, "the image worker")?;
         let v = res.json()?;
         let id = v.get("job_id").and_then(Value::as_str).context("the image worker returned no job_id")?;
         Ok(Ok(id.to_string()))
     }
     fn poll(&self, http: &dyn Http, key: &str, _kind: Kind, job: &str) -> Result<JobState> {
-        let at = format!("{}/v1/jobs/{job}", self.base);
+        let at = format!("{}/v1/jobs/{job}", self.base());
         let res = http.request("GET", &at, &bearer(key), None)?;
         if res.status == 404 {
             // Jobs live in the worker's memory, and it stops when idle: asking again can't help.
@@ -1378,7 +1401,7 @@ pub mod mock {
                 MockHttp::json(404, json!({"error": "no such job"})),
             ],
         );
-        let w = World { base: "http://worker".into() };
+        let w = World { base: Some("http://worker".into()) };
         let kind = Kind::TextToWorld;
         let req = GenRequest {
             prompt: "a walled garden".into(),
@@ -1403,7 +1426,7 @@ pub mod mock {
         assert!(gone.contains("a week"), "{gone}");
         assert!(http.auth.lock().unwrap().iter().all(|a| a.as_deref() == Some("Bearer k")));
 
-        let nowhere = World { base: String::new() };
+        let nowhere = World { base: Some(String::new()) };
         assert!(!nowhere.ready() && w.ready());
         assert!(nowhere.submit(&http, "k", kind, &req).unwrap_err().to_string().contains("VELAY_WORLD_URL"));
         // One key usually guards both of our workers; the world's own comes first.
@@ -1430,7 +1453,7 @@ pub mod mock {
                 MockHttp::json(200, json!({"status": "done"})),
             ],
         );
-        let t = Trellis { base: "http://worker".into() };
+        let t = Trellis { base: Some("http://worker".into()) };
         let req =
             GenRequest { images: vec![ImageInput { ext: "png".into(), bytes: vec![1, 2, 3] }], ..Default::default() };
         assert_eq!(t.submit(&http, "hf", Kind::ImageToMesh, &req).unwrap().unwrap(), "j1");
@@ -1462,7 +1485,7 @@ pub mod mock {
                 MockHttp::json(404, json!({"error": "no job j1"})),
             ],
         );
-        let w = ImageWorker { base: "http://worker".into() };
+        let w = ImageWorker { base: Some("http://worker".into()) };
         let kind = Kind::TextToImage;
         let refs = json!([{"mime_type": "image/png", "data": "QQ=="}]);
         let req = GenRequest {
@@ -1489,7 +1512,7 @@ pub mod mock {
         assert!(w.submit(&http, "k", kind, &picture).unwrap_err().to_string().contains("reference_images"));
         let gemini = GenRequest { options: json!({"model": "gemini-3.1-flash-image"}), ..req.clone() };
         assert!(w.submit(&http, "k", kind, &gemini).unwrap_err().to_string().contains("google"));
-        let nowhere = ImageWorker { base: String::new() };
+        let nowhere = ImageWorker { base: Some(String::new()) };
         assert!(!nowhere.ready() && w.ready());
         assert!(nowhere.submit(&http, "k", kind, &req).unwrap_err().to_string().contains("VELAY_IMAGE_URL"));
         assert_eq!(http.calls(), calls);
@@ -1531,6 +1554,19 @@ pub mod mock {
         drop(log);
         let five = GenRequest { images: vec![image; 5], ..Default::default() };
         assert!(m.submit(&http, "k", Kind::ImageToMesh, &five).unwrap_err().to_string().contains("at most 4"));
+    }
+
+    #[test]
+    fn a_workers_address_comes_from_its_variable_then_the_saved_file() {
+        let saved = json!({"image": "https://saved/"});
+        let find = |var: Option<&str>, worker: &str| {
+            let vars = |n: &str| (n == "VELAY_IMAGE_URL").then(|| var.map(str::to_string)).flatten();
+            find_worker_url(worker, vars, &saved)
+        };
+        assert_eq!(find(None, "image"), "https://saved");
+        assert_eq!(find(Some(""), "image"), "https://saved", "an empty variable is no address");
+        assert_eq!(find(Some("https://env/"), "image"), "https://env");
+        assert_eq!(find(Some("https://env"), "world"), "");
     }
 
     #[test]

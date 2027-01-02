@@ -8,7 +8,7 @@
 
 Then give the engine the URL and the key:
 
-    export VELAY_WORLD_URL=https://...modal.run
+    velay call platform.set_worker '{"worker":"world","url":"https://...modal.run"}'
     velay call platform.set_key '{"provider":"world","key":"..."}'
 
 Requests reach a small CPU container (`api.py`) that checks the key and hands the work to the GPU,
