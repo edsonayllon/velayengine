@@ -186,6 +186,11 @@ pub struct QuestConfig {
     /// fastest it offers up to this is used. None: 90. Faster is smoother and leaves each
     /// frame less time; measure the game on the slowest headset in `devices` before raising it.
     pub refresh_hz: Option<f32>,
+    /// Trades a level of the processor's speed for one of the graphics chip's
+    /// (`com.oculus.trade_cpu_for_gpu_amount`; Quest 3 and 3S only, others ignore it): for a game
+    /// whose frames wait on the GPU and leave the CPU time to spare. On Quest 3 it raises the
+    /// most the GPU may run at from 545 to 599 MHz, outside passthrough.
+    pub gpu_over_cpu: bool,
     /// The game reads the headset's passthrough cameras (`Environment::room_blur`): the manifest
     /// asks for `horizonos.permission.HEADSET_CAMERA` (and `android.permission.CAMERA`), which
     /// the player grants the first time the game wants them. Quest 3 and 3S only; the store's
@@ -201,6 +206,7 @@ impl Default for QuestConfig {
             boundaryless: false,
             splash: None,
             refresh_hz: None,
+            gpu_over_cpu: false,
             headset_camera: false,
         }
     }

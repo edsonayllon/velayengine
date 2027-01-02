@@ -236,8 +236,10 @@ To check on device: `adb logcat -s velay_export velay_xr RustStdoutStderr`.
 The manifest's store-facing choices are the game's, under `"export": {"quest": {...}}`:
 `devices` (`com.oculus.supportedDevices`, default `quest2`, `questpro`, `quest3`, `quest3s`),
 `passthrough_required` (a mixed-reality game), `boundaryless` (no guardian to draw first) and
-`splash` (a PNG Horizon OS shows over passthrough while the game loads). Every Quest build is
-focus-aware (the system menu opens over the game, which gets `HostState::unfocused` and no hands
+`splash` (a PNG Horizon OS shows over passthrough while the game loads). `refresh_hz` is the display
+rate to ask for, and `gpu_over_cpu` trades a level of the processor's speed for one of the GPU's on
+Quest 3 and 3S, for a game whose frames wait on the GPU. Every Quest build is focus-aware
+(the system menu opens over the game, which gets `HostState::unfocused` and no hands
 until it closes), backed up and kept out of the recent apps. `android_target_api` pins
 `targetSdkVersion`; unset, it is the newest platform installed.
 
