@@ -85,8 +85,9 @@ import AuthenticationServices
 import GameKit
 import AVFoundation
 
-/// A dev build keeps the screen awake: it is there to be measured and inspected from a desk,
-/// and a device that locks itself closes the game and the engine server with it.
+/// Whether the screen stays on (`export.keep_awake`). A dev build always keeps it: it is there to
+/// be measured and inspected from a desk, and a device that locks itself closes the game and the
+/// engine server with it.
 let velayKeepAwake = false
 /// The most frames a second the game asks the screen for (`export.max_fps` in velay.json).
 let velayMaxFps = 60
@@ -775,6 +776,108 @@ final class VelayAppleSignIn: NSObject, ASAuthorizationControllerDelegate, ASAut
     }
 }
 
+/// Typing in the game's text fields. The game draws them itself, so the system has nothing to open
+/// its keyboard for: this puts a field of the system's own in a bar over the keyboard, and hands
+/// what is typed to the game as it is typed (`text_edit` results).
+@MainActor
+final class VelayTyping: NSObject, UITextFieldDelegate {
+    private let tell: ([String: Any]) -> Void
+    private let id: NSNumber
+    private let bar = UIView()
+    private let text = UITextField()
+    /// What had the keys before, and has them back after: the game's view.
+    private weak var before: UIResponder?
+    private var over = false
+
+    init?(_ field: [String: Any], tell: @escaping ([String: Any]) -> Void) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let id = field["id"] as? NSNumber,
+              let window = scenes.flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) else { return nil }
+        self.id = id
+        self.tell = tell
+        super.init()
+        before = velayFirstResponder(window)
+        text.text = field["value"] as? String
+        text.placeholder = field["hint"] as? String
+        text.autocorrectionType = .no
+        text.spellCheckingType = .no
+        switch field["caps"] as? String {
+        case "characters": text.autocapitalizationType = .allCharacters
+        case "words": text.autocapitalizationType = .words
+        case "sentences": text.autocapitalizationType = .sentences
+        default: text.autocapitalizationType = .none
+        }
+        text.returnKeyType = field["enter"] as? String == "go" ? .go : .done
+        text.borderStyle = .roundedRect
+        text.font = UIFont.preferredFont(forTextStyle: .body)
+        text.delegate = self
+        text.addTarget(self, action: #selector(typed), for: .editingChanged)
+        bar.backgroundColor = .secondarySystemBackground
+        window.addSubview(bar)
+        bar.addSubview(text)
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        text.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: window.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: window.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: window.keyboardLayoutGuide.topAnchor),
+            text.leadingAnchor.constraint(equalTo: bar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            text.trailingAnchor.constraint(equalTo: bar.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            text.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
+            text.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
+            text.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
+        ])
+        text.becomeFirstResponder()
+    }
+
+    /// Shows what the game keeps, where that isn't what was typed.
+    func show(_ value: String) {
+        let caret = text.selectedTextRange.map { text.offset(from: text.beginningOfDocument, to: $0.end) }
+        text.text = value
+        if let caret, let at = text.position(from: text.beginningOfDocument, offset: min(caret, value.utf16.count)) {
+            text.selectedTextRange = text.textRange(from: at, to: at)
+        }
+    }
+
+    /// Puts the keyboard away. The game has let go of the field, unless `step` says the player did.
+    func close(_ step: String? = nil) {
+        guard !over else { return }
+        over = true
+        if let step { said(step) }
+        text.resignFirstResponder()
+        bar.removeFromSuperview()
+        before?.becomeFirstResponder()
+    }
+
+    private func said(_ step: String) {
+        tell(["type": "text_edit", "id": id, "step": step, "value": text.text ?? ""])
+    }
+
+    @objc private func typed() {
+        if !over { said("typed") }
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        close("submit")
+        return false
+    }
+
+    /// The keyboard's own key for putting it away, on an iPad.
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        close("leave")
+    }
+}
+
+/// What has the keys, in `view` or under it.
+@MainActor
+func velayFirstResponder(_ view: UIView) -> UIResponder? {
+    if view.isFirstResponder { return view }
+    for v in view.subviews {
+        if let found = velayFirstResponder(v) { return found }
+    }
+    return nil
+}
+
 /// The sign-in providers this build offers (`velay.json` `export.sign_in`; set by `velay export`).
 let velaySignIn: [String] = []
 
@@ -797,6 +900,8 @@ final class VelayServices {
     private var buying: [String: Date] = [:]
     /// The Sign in with Apple request in flight.
     private var appleSignIn: VelayAppleSignIn?
+    /// The system's field, while one of the game's is typed in.
+    private var typing: VelayTyping?
 
     init() {
         // What this device signs in with (`velay_core::Auth.providers`).
@@ -922,6 +1027,13 @@ final class VelayServices {
             sheet.popoverPresentationController?.sourceView = top.view
             sheet.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY - 80, width: 1, height: 1)
             top.present(sheet, animated: true)
+        case "text_field":
+            typing?.close()
+            typing = (r["field"] as? [String: Any]).flatMap { field in
+                VelayTyping(field) { [weak self] said in self?.results.append(said) }
+            }
+        case "text_show":
+            typing?.show(r["value"] as? String ?? "")
         case "announce":
             if let text = r["text"] as? String {
                 // Behind what VoiceOver is saying (the button just pressed), not over it.
@@ -1530,12 +1642,12 @@ let velayAutoImmersive = ProcessInfo.processInfo.environment["VELAY_AUTO_IMMERSI
 "#;
 
 /// The Swift host for a platform: iOS's UIKit app, or visionOS's SwiftUI app with the immersive
-/// space; both with the same StoreKit and iCloud services. A `dev` build's iOS host keeps the
-/// screen awake.
+/// space; both with the same StoreKit and iCloud services. The iOS host keeps the screen on when
+/// `awake` (`export.keep_awake`, and every dev build).
 pub fn app_swift(
     platform: Platform,
     sign_in: &[String],
-    dev: bool,
+    awake: bool,
     max_fps: u32,
     (phone, large): (Orientation, Orientation),
 ) -> String {
@@ -1554,7 +1666,7 @@ pub fn app_swift(
     let list: Vec<String> = sign_in.iter().map(|p| format!("{p:?}")).collect();
     swift
         .replace("let velaySignIn: [String] = []", &format!("let velaySignIn: [String] = [{}]", list.join(", ")))
-        .replace("let velayKeepAwake = false", &format!("let velayKeepAwake = {dev}"))
+        .replace("let velayKeepAwake = false", &format!("let velayKeepAwake = {awake}"))
         .replace("let velayMaxFps = 60", &format!("let velayMaxFps = {}", max_fps.clamp(60, 120)))
         .replace(
             "let velayOrientations: UIInterfaceOrientationMask = .landscape",

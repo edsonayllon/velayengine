@@ -158,7 +158,7 @@ pub fn xcode(ctx: &Ctx) -> Result<ExportReport> {
             xcode::app_swift(
                 platform,
                 &c.sign_in,
-                ctx.opts.dev,
+                ctx.opts.dev || c.keep_awake,
                 c.max_fps,
                 (spec.orientation, spec.tablet_orientation),
             ),

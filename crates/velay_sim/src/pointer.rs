@@ -1010,6 +1010,31 @@ pub fn ui_text_fields(world: &mut World) {
             }
         }
     }
+    // The system's own keyboard: each edit is the field's whole text.
+    for edit in &input.text_edits {
+        let Some(mut f) = world.get::<UiTextField>(edit.field) else { continue };
+        let before = f.value.clone();
+        f.value = f.filtered(&edit.value);
+        if f.max_len > 0 {
+            f.value = f.value.chars().take(f.max_len as usize).collect();
+        }
+        if f.value != before {
+            events.push(("ui_text", edit.field, json!({"value": f.value})));
+        }
+        if edit.step == velay_core::TextStep::Submit {
+            events.push(("ui_submit", edit.field, json!({"action": f.submit_action, "value": f.value})));
+        }
+        f.focused = matches!(edit.step, velay_core::TextStep::Focus | velay_core::TextStep::Typed);
+        if f.focused {
+            for &other in fields.iter().filter(|o| **o != edit.field) {
+                if let Some(mut o) = world.get::<UiTextField>(other).filter(|o| o.focused) {
+                    o.focused = false;
+                    world.insert(other, o);
+                }
+            }
+        }
+        world.insert(edit.field, f);
+    }
     for &e in &fields {
         let Some(mut f) = world.get::<UiTextField>(e) else { continue };
         if f.focused {

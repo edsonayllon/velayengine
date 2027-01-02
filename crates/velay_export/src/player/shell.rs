@@ -39,6 +39,9 @@ struct Running {
     size: (u32, u32),
     /// The "Made with Velay" card and when it started, while it is showing (free plan).
     splash: Option<(velay_platform::splash::Splash, Option<Instant>)>,
+    /// The computer's screen, kept on for a game that asks.
+    #[cfg(not(target_arch = "wasm32"))]
+    _awake: Option<velay_platform::awake::Awake>,
 }
 
 struct App {
@@ -63,6 +66,14 @@ struct App {
     look_drag: Option<(f32, f32)>,
     /// The game asked to end (`quit`).
     quit: bool,
+    /// The phone has put the game away, its window gone with it: nothing runs.
+    away: bool,
+    /// The phone's keyboard, and what its camera covers.
+    #[cfg(target_os = "android")]
+    keyboard: Option<super::keyboard::Keyboard>,
+    /// The page's fields over the game's, where the keyboard is on the screen.
+    #[cfg(target_arch = "wasm32")]
+    keys: super::web_keys::Keys,
     /// Whether the game is at rest (nothing pressed or moved, nothing on screen moving), the
     /// frames a second it is shown at while it is, and when the last frame was drawn: at rest
     /// the loop waits between frames instead of drawing at the screen's rate.
@@ -89,6 +100,11 @@ impl App {
             fingers: Fingers::default(),
             look_drag: None,
             quit: false,
+            away: false,
+            #[cfg(target_os = "android")]
+            keyboard: None,
+            #[cfg(target_arch = "wasm32")]
+            keys: Default::default(),
             rest: RestWatch::default(),
             rest_hz: None,
             clock: Instant::now(),
@@ -165,6 +181,9 @@ impl App {
 
     fn frame(&mut self) {
         let Some(window) = self.window.clone() else { return };
+        if self.away {
+            return;
+        }
         let mut running = self.running.borrow_mut();
         let Some(r) = running.as_mut() else { return };
         let size = window.inner_size();
@@ -189,8 +208,40 @@ impl App {
         self.input.host.fullscreen = window.fullscreen().is_some();
         let shows = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
         self.input.set_max_fps(shows.map_or(0.0, |mhz| mhz as f32 / 1000.0));
+        for e in super::typing::take() {
+            self.rest.input(self.clock.elapsed().as_secs_f64());
+            self.rest_hz = None;
+            #[cfg(target_os = "android")]
+            if let Some(k) = &mut self.keyboard {
+                k.heard(&e);
+            }
+            self.input.text_edit(e);
+        }
+        #[cfg(target_os = "android")]
+        if let Some(m) = self.keyboard.as_mut().and_then(|k| k.margins()) {
+            self.input.host.safe_area = m;
+        }
+        // In the hand, where a point is the same size on every screen (never a desktop browser).
+        #[cfg(target_os = "android")]
+        let held = true;
+        #[cfg(target_arch = "wasm32")]
+        let held = self.keys.wanted();
+        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+        if held {
+            let scale = (window.scale_factor() as f32).max(0.1);
+            self.input.host.screen_points = [size.0, size.1].map(|v| (v as f32 / scale).round() as u32);
+        }
         let input = &mut self.input;
         r.session.advance_with(|| input.next_tick());
+        // The system's field follows the game's once the game has heard all that was typed.
+        #[cfg(target_os = "android")]
+        if let Some(k) = self.keyboard.as_mut().filter(|_| !self.input.typing()) {
+            k.follow(super::typing::focused(&r.session.world));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.keys.wanted() && !self.input.typing() {
+            self.keys.place(super::typing::shown(&mut r.session.world, [size.0 as f32, size.1 as f32]));
+        }
         // What the game asked of its host on the ticks just run. This shell answers
         // `fullscreen`; opening a page and buzzing a pad are each platform's own to add.
         let tick = r.session.world.resource::<velay_core::Time>().map_or(0, |t| t.tick);
@@ -274,7 +325,18 @@ async fn start(game: Game, source: Source, window: Arc<Window>) -> Result<Runnin
     }
     window.set_title(&bundle.name);
     let session = Session::new(game, &bundle)?;
-    Ok(Running { screen, session, size, splash: splash_for(&bundle) })
+    #[cfg(target_arch = "wasm32")]
+    if bundle.keep_awake {
+        super::web_keys::keep_awake();
+    }
+    Ok(Running {
+        screen,
+        session,
+        size,
+        splash: splash_for(&bundle),
+        #[cfg(not(target_arch = "wasm32"))]
+        _awake: bundle.keep_awake.then(|| velay_platform::awake::Awake::hold(&bundle.name)),
+    })
 }
 
 impl ApplicationHandler for App {
@@ -292,6 +354,11 @@ impl ApplicationHandler for App {
             match r.screen.gpu.instance.create_surface(window.clone()) {
                 Ok(s) => r.screen.set_surface(Some(s)),
                 Err(e) => log::error!("could not recreate the surface: {e}"),
+            }
+            if std::mem::take(&mut self.away) {
+                self.input.host.backgrounded = false;
+                r.session.come_back();
+                window.request_redraw();
             }
             return;
         }
@@ -314,6 +381,20 @@ impl ApplicationHandler for App {
                 match fut.await {
                     Ok(r) => {
                         *running.borrow_mut() = Some(r);
+                        // A page in another tab gets no frames: its music would play on alone.
+                        let quiet = running.clone();
+                        super::web_keys::on_hidden(move |hidden| {
+                            if let Ok(mut r) = quiet.try_borrow_mut()
+                                && let Some(r) = r.as_mut()
+                            {
+                                if hidden {
+                                    r.session.flush_save()
+                                } else {
+                                    r.session.reset_clock()
+                                }
+                                velay_sim::pause_audio(&mut r.session.world, hidden);
+                            }
+                        });
                         window.request_redraw();
                     }
                     Err(e) => super::web::show_error(&format!("{e:#}")),
@@ -325,6 +406,10 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _el: &ActiveEventLoop) {
         if let Some(r) = self.running.borrow_mut().as_mut() {
             r.screen.set_surface(None);
+            self.away = true;
+            self.input.release_keys();
+            self.input.host.backgrounded = true;
+            r.session.leave(self.input.next_tick());
         }
     }
 
@@ -508,8 +593,10 @@ pub fn run_native(game: Game, dir: PathBuf) -> Result<()> {
 #[cfg(target_os = "android")]
 pub fn run_android(game: Game, dir: PathBuf, android: super::AndroidApp) -> Result<()> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    let keyboard = super::keyboard::Keyboard::start(android.activity_as_ptr());
     let el = EventLoop::builder().with_android_app(android).build()?;
     let mut app = App::new(game, Source::Dir(dir));
+    app.keyboard = Some(keyboard);
     el.run_app(&mut app)?;
     match app.error.borrow_mut().take() {
         Some(e) => Err(e),
@@ -523,7 +610,11 @@ pub fn run_android(game: Game, dir: PathBuf, android: super::AndroidApp) -> Resu
 pub fn run_web(game: Game) {
     use winit::platform::web::EventLoopExtWebSys;
     match EventLoop::new() {
-        Ok(el) => el.spawn_app(App::new(game, Source::Http("project/".into()))),
+        Ok(el) => {
+            let mut app = App::new(game, Source::Http("project/".into()));
+            app.keys = super::web_keys::Keys::start();
+            el.spawn_app(app);
+        }
         Err(e) => super::web::show_error(&format!("could not start: {e}")),
     }
 }

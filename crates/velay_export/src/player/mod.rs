@@ -24,6 +24,8 @@ pub mod embed;
 #[cfg(target_os = "android")]
 pub mod google;
 mod input;
+#[cfg(all(target_os = "android", not(feature = "xr")))]
+mod keyboard;
 pub mod links;
 pub mod look;
 #[cfg(target_vendor = "apple")]
@@ -37,6 +39,7 @@ mod requests;
 #[cfg(not(target_os = "visionos"))]
 pub mod shell;
 pub mod store;
+pub mod typing;
 // The Meta Platform SDK: used on Quest; compiled (and its loader tested) on every Unix.
 #[cfg(unix)]
 pub mod meta;
@@ -46,6 +49,8 @@ pub mod steam;
 mod web;
 #[cfg(target_arch = "wasm32")]
 mod web_auth;
+#[cfg(target_arch = "wasm32")]
+mod web_keys;
 
 pub use input::{InputState, Key, TouchPhase};
 #[cfg(target_os = "android")]
@@ -71,6 +76,8 @@ pub struct Bundle {
     pub root: Option<PathBuf>,
     /// The headset display rate the project asks for (`export.quest.refresh_hz`).
     pub refresh_hz: Option<f32>,
+    /// Keep the screen on while it plays (`export.keep_awake`).
+    pub keep_awake: bool,
 }
 
 impl Bundle {
@@ -81,11 +88,12 @@ impl Bundle {
         let name = cfg.get("export").and_then(|e| e.get("display_name")).or_else(|| cfg.get("name"));
         let name = name.and_then(|n| n.as_str()).unwrap_or("Velay").to_string();
         let refresh_hz = cfg.pointer("/export/quest/refresh_hz").and_then(|v| v.as_f64()).map(|v| v as f32);
+        let keep_awake = cfg.pointer("/export/keep_awake").and_then(|v| v.as_bool()).unwrap_or(false);
         let world = match world_json {
             Some(text) => serde_json::from_str(text).context("world.json is not a valid world")?,
             None => World::new().snapshot(),
         };
-        Ok(Bundle { name, world, root, refresh_hz })
+        Ok(Bundle { name, world, root, refresh_hz, keep_awake })
     }
 
     /// Loads a project folder (`velay.json`, `world.json`, `assets/`).
@@ -286,6 +294,21 @@ impl Session {
     pub fn reset_clock(&mut self) {
         self.t0 = Instant::now();
         self.accum = 0.0;
+    }
+
+    /// The game leaves the foreground: it gets one last tick that says so, its saves are written
+    /// at once (nothing promises it will run again) and it falls silent.
+    pub fn leave(&mut self, input: Input) {
+        self.step(input);
+        self.flush_save();
+        self.flush_cloud();
+        velay_sim::pause_audio(&mut self.world, true);
+    }
+
+    /// The game is back. Its clock starts afresh, so the time away isn't played through in a rush.
+    pub fn come_back(&mut self) {
+        self.reset_clock();
+        velay_sim::pause_audio(&mut self.world, false);
     }
 
     /// Writes the game's local save now, if it has changed (it is otherwise written at the start
@@ -803,6 +826,11 @@ fn play_android(game: Game, app: AndroidApp, #[cfg(feature = "xr")] closing: Clo
         .ok()
         .and_then(|c| crate::ExportConfig::from_project_json(&c).ok())
     {
+        // The window's own flag: the phone may sleep again as soon as the game is left.
+        if cfg.keep_awake {
+            use winit::platform::android::activity::WindowManagerFlags as Flags;
+            app.set_window_flags(Flags::KEEP_SCREEN_ON, Flags::empty());
+        }
         if !cfg.links.is_empty() {
             android::watch_links();
         }

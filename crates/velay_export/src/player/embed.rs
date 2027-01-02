@@ -66,6 +66,8 @@ pub struct Embedded {
     /// When the player last touched the screen (or a pointer moved), and since when the frames
     /// have been settled ([`velay_render::FrameStats::settled`]): together they decide rest.
     rest: RestWatch,
+    /// The system's own text field, kept the same as the game's.
+    mirror: super::typing::Mirror,
 }
 
 impl Embedded {
@@ -115,13 +117,25 @@ impl Embedded {
             clock: web_time::Instant::now(),
             last_frame: None,
             rest: RestWatch::default(),
+            mirror: Default::default(),
         })
     }
 
     /// Advances by wall-clock time and draws.
     pub fn frame(&mut self) {
+        for e in super::typing::take() {
+            self.woken();
+            self.mirror.heard(&e);
+            self.input.text_edit(e);
+        }
         let input = &mut self.input;
         self.session.advance_with(|| input.next_tick());
+        if !self.input.typing()
+            && let Some(f) = self.mirror.follow(super::typing::focused(&self.session.world))
+            && let Some(c) = self.session.store_channel()
+        {
+            c.push_host(f.json());
+        }
         // A dev build's stand-in for a hand on the screen, for measuring play at the rate a finger
         // gets (`tools/soak.py --held`): while the world holds an entity named `dev_touch`, the
         // player counts as touching, so rest waits and the fast rate holds as under a finger.
@@ -221,8 +235,7 @@ impl Embedded {
         }
         self.input.host.backgrounded = !active;
         if active {
-            self.session.reset_clock();
-            velay_sim::pause_audio(&mut self.session.world, false);
+            self.session.come_back();
             self.woken();
             let now = self.clock.elapsed().as_secs_f64();
             self.last_frame = None;
@@ -232,10 +245,7 @@ impl Embedded {
             // Keys let go while away are never heard of.
             self.input.release_keys();
             let input = self.input.next_tick();
-            self.session.step(input);
-            self.session.flush_save();
-            self.session.flush_cloud();
-            velay_sim::pause_audio(&mut self.session.world, true);
+            self.session.leave(input);
         }
     }
 

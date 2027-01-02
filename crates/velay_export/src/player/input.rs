@@ -74,6 +74,8 @@ struct Touch {
 /// Accumulates device state between frames and produces the frame's [`Input`].
 #[derive(Debug, Default)]
 pub struct InputState {
+    /// Typing in the system's own field since the last tick.
+    edits: Vec<velay_core::TextEdit>,
     keys: BTreeSet<Key>,
     /// Keys pressed since the last tick. A press and its release can both arrive between two
     /// ticks (a quick tap, a synthetic key press); this holds the press until one tick has seen
@@ -162,6 +164,16 @@ impl InputState {
         self.typed.push_str(text);
     }
 
+    /// The player did something in the system's own text field (`super::typing`).
+    pub fn text_edit(&mut self, edit: velay_core::TextEdit) {
+        self.edits.push(edit);
+    }
+
+    /// Whether the next tick has typing to hear.
+    pub fn typing(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
     /// Lets go of every key (the window lost focus, so their releases will never arrive).
     pub fn release_keys(&mut self) {
         self.keys.clear();
@@ -236,6 +248,7 @@ impl InputState {
         input.pointers = self.pointers.next_tick();
         input.screen = [self.screen.0, self.screen.1];
         input.text = std::mem::take(&mut self.typed);
+        input.text_edits = std::mem::take(&mut self.edits);
         input.host = self.host;
         input
     }

@@ -181,6 +181,14 @@ impl ChannelHost {
                 });
                 continue;
             }
+            if item["type"] == "text_edit" {
+                let text = |k: &str| item[k].as_str().unwrap_or_default();
+                let id = item["id"].as_u64().unwrap_or_default();
+                if let Some(e) = super::typing::edit(id, text("step"), text("value")) {
+                    super::typing::push(e);
+                }
+                continue;
+            }
             if item["type"] == "link" {
                 super::links::push(item["url"].as_str().unwrap_or_default());
                 continue;

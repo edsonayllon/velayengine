@@ -317,6 +317,9 @@ pub(super) fn sha256(file: &Path) -> Result<String> {
 /// turns it on.
 pub const VELAY_AUTH_JAVA: &str = include_str!("VelayAuth.java");
 
+/// A phone's activity (`dev.velay.VelayPhone`): the whole screen, the keyboard, the camera's cutout.
+pub const VELAY_PHONE_JAVA: &str = include_str!("VelayPhone.java");
+
 /// Whether this export signs in with Google (`export.sign_in` has `google`).
 pub(super) fn google_sign_in(ctx: &Ctx) -> bool {
     ctx.target == Target::Android && ctx.cfg.sign_in.iter().any(|p| p == "google")
@@ -338,8 +341,12 @@ pub fn java_sources(ctx: &Ctx) -> Vec<(&'static str, &'static str)> {
     if google_sign_in(ctx) {
         out.push(("VelayAuth", VELAY_AUTH_JAVA));
     }
-    if !ctx.cfg.links.is_empty() {
+    let phone = ctx.target == Target::Android;
+    if phone || !ctx.cfg.links.is_empty() {
         out.push(("VelayActivity", VELAY_ACTIVITY_JAVA));
+    }
+    if phone {
+        out.push(("VelayPhone", VELAY_PHONE_JAVA));
     }
     if play::signs_in_old_phones(ctx) {
         out.push(("VelaySignIn", VELAY_SIGN_IN_JAVA));
@@ -699,7 +706,7 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
             android:launchMode="singleTask"
 {recents}            android:screenOrientation="{orientation}"
             android:resizeableActivity="false"
-            android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+            android:configChanges="colorMode|density|fontScale|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|orientation|screenLayout|screenSize|smallestScreenSize|touchscreen|uiMode"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
             <meta-data android:name="android.app.lib_name" android:value="velay_game" />
             <intent-filter>
@@ -715,7 +722,11 @@ pub fn manifest(ctx: &Ctx, quest: bool) -> String {
         // A headset's recent apps would show a 2D thumbnail of an immersive game.
         recents = if quest { "            android:excludeFromRecents=\"true\"\n" } else { "" },
         has_code = !java_sources(ctx).is_empty(),
-        activity = if c.links.is_empty() { "android.app.NativeActivity" } else { "dev.velay.VelayActivity" },
+        activity = match (quest, c.links.is_empty()) {
+            (false, _) => "dev.velay.VelayPhone",
+            (true, false) => "dev.velay.VelayActivity",
+            (true, true) => "android.app.NativeActivity",
+        },
         links = link_filters(&c.links),
         id = xml_escape(&c.app_id),
         build = c.build,
@@ -756,19 +767,23 @@ mod loader_tests {
 
     #[test]
     fn google_sign_in_turns_on_the_apks_code() {
-        assert!(manifest(&ctx(&[]), false).contains(r#"android:hasCode="false""#));
+        let mut quest = ctx(&[]);
+        quest.target = Target::Quest;
+        assert!(manifest(&quest, true).contains(r#"android:hasCode="false""#));
         assert!(manifest(&ctx(&["google"]), false).contains(r#"android:hasCode="true""#));
     }
 
     #[test]
     fn links_open_the_game_and_bring_its_own_activity() {
         let plain = manifest(&ctx(&[]), false);
-        assert!(plain.contains("android.app.NativeActivity") && !plain.contains("BROWSABLE"));
+        assert!(plain.contains(r#"android:name="dev.velay.VelayPhone""#) && !plain.contains("BROWSABLE"));
         assert!(!plain.contains("INTERNET"), "a game that asks for nothing gets nothing");
         let mut c = ctx(&[]);
         c.cfg.links = vec!["https://example.com/join/".into()];
         let m = manifest(&c, false);
-        assert!(m.contains(r#"android:name="dev.velay.VelayActivity""#) && m.contains(r#"hasCode="true""#));
+        assert!(m.contains(r#"hasCode="true""#));
+        c.target = Target::Quest;
+        assert!(manifest(&c, true).contains(r#"android:name="dev.velay.VelayActivity""#));
         assert!(m.contains(r#"android:scheme="https" android:host="example.com" android:pathPrefix="/join/""#));
         assert!(m.contains(r#"android:autoVerify="true""#) && m.contains("INTERNET"));
     }

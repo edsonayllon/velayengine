@@ -72,6 +72,7 @@ renders N frames offscreen and exits 0 (no window).
 | `storekit` | none | Apple: a `.storekit` file in the project, set on the Xcode scheme so purchases can be tried without App Store Connect |
 | `mac_catalyst` | `false` | Apple: the `ios` Xcode project also makes a Mac app for the Mac App Store (Mac Catalyst), see below |
 | `max_fps` | `60` | iOS: `120` draws at 120 frames a second on a 120 Hz screen (ProMotion) and ticks the game that often there, so `Time::dt` is 1/120 on those devices and 1/60 on the rest: the game's code must take its steps from `Time`, never a constant. The rate is held only while the device holds it. When frames start to come late (a warm phone slows its GPU by up to half) the game is ticked and shown at a steady 60, and 120 is tried again after 30 seconds, then 60, then 120, up to ten minutes (a try that fails is about two seconds of uneven frames). Low Power Mode and a hot device are held at 60 without trying. The fast rate is for what moves under the player's hand: two seconds after the last touch the game is shown at 60 while anything moves by itself (a view turning, an animation), and lower once only water or particles move (24 on a 120 Hz screen, 30 on 60) or nothing does (10; a clock ticking on the screen, half a second or more between changes, counts as nothing); a touch brings the fast rate back at once, and no try at 120 is made while untouched. A dev build's `perf.stats` shows where it stands (`pace`), and launching with `VELAY_PIN_FPS=1` holds 120 for measuring |
+| `keep_awake` | `false` | Keep the screen on while the game is open and seen, for a game that is watched or played with few touches: Android, iOS, macOS, Windows, Linux (through systemd) and a browser that can (a page may need one touch first). A dev build on iOS always does |
 | `status_bar` | `hidden` | iOS: the clock and battery along the top of the screen: `hidden`, or shown over the game in `dark` marks (a light ground) or `light` ones. The strip it takes is in `Input.host.safe_area`. |
 | `ray_tracing` | `false` | iOS, visionOS, Android, Quest: lets the game trace rays (`Environment.ray_tracing`) on a device that can. Off, it draws there with shadow maps, as on a device that can't. On, the driver keeps over 100 MB for it whether or not a ray is cast (measured on an iPhone 17 Pro). Desktop builds trace whenever a world asks. |
 | `game` | stock game | game crate to build in |
@@ -123,9 +124,23 @@ The same `Input` on every device: keyboard (WASD/arrows, Space jump, E interact,
 Enter confirm, R restart, Esc quit unless the game uses it, as Android's Back does), touch (left half is a virtual stick, right half
 jumps), Quest Touch controllers (left stick moves, A jumps, trigger interacts, grip runs, B
 confirms).
-
 Those are the defaults: a game with a `Controls` component lets its players choose their own
 ([controls.md](controls.md)).
+
+A `UiTextField` opens the on-screen keyboard where there is one. The game still draws the field;
+the system's own stands over it unseen (a browser on a touch screen) or in a bar above the keyboard
+(Android, iOS), and what is typed comes in as `Input::text_edits`, each the field's whole text, so
+corrections, pasting and a moved caret work. `filter` also picks the keyboard's capitals, `max_len`
+its limit, and a `submit_action` makes its Return say Go. The game needs no code for it.
+
+An Android phone's activity (`VelayPhone`) fills the screen, bars hidden until swiped in, and puts
+what the camera covers in `HostState::safe_area`. Leaving the game gives it one last tick with
+`HostState::backgrounded`, writes its save and silences it, as on iOS.
+
+A page whose root `UiPanel` has `safe_area: true` still covers the whole screen, and lays what stands
+on it out clear of the camera, the corners and the home indicator. `HostState::screen_points` gives
+the screen's size in points on iOS, on Android and in a browser on a touch screen: set
+`UiSettings::ui_height` from it to keep the UI one size to the eye on a phone.
 
 ## Per target
 

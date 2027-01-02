@@ -2034,6 +2034,12 @@ pub struct UiPanel {
     /// (paper behind a board, a painted sky behind a model), and the world's own sky isn't drawn.
     pub z: i32,
     pub visible: bool,
+    /// Keeps what is inside the panel clear of what the device has in the way, a camera island,
+    /// rounded corners, the home indicator ([`crate::HostState::safe_area`]), while the panel
+    /// itself still reaches the screen's edges: for the panel a whole page stands on. Its
+    /// children are placed in what is left, so their anchors and fills need no change.
+    #[serde(skip_serializing_if = "is_false")]
+    pub safe_area: bool,
     /// A watercolor wash over the fill, 0..1 (0 = flat): pigment pooling at the edge, soft
     /// blotches, paper grain and a brushed outline, drawn on the GPU.
     #[serde(skip_serializing_if = "is_zero")]
@@ -2210,6 +2216,7 @@ impl Default for UiPanel {
             opacity: 1.0,
             z: 0,
             visible: true,
+            safe_area: false,
             wash: 0.0,
             orb: 0.0,
             orb_time: 0.0,

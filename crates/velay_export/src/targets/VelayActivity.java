@@ -6,7 +6,7 @@ package dev.velay;
 import android.app.NativeActivity;
 import android.content.Intent;
 
-public final class VelayActivity extends NativeActivity {
+public class VelayActivity extends NativeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);

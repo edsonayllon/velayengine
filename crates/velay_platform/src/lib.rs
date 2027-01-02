@@ -20,6 +20,8 @@
 
 pub mod account;
 pub mod agent;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod awake;
 pub mod ext;
 pub mod handoff;
 #[cfg(target_os = "android")]

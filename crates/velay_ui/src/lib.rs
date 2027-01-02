@@ -739,6 +739,19 @@ impl Projector {
 }
 
 /// Screen UI (`root: None`, everything not inside a world-space panel) or one panel's UI.
+/// The part of a `w` × `h` screen nothing of the device is in the way of, or `None` for all of it.
+fn safe_rect(world: &World, w: f32, h: f32) -> Option<[f32; 4]> {
+    let input = world.resource::<velay_core::Input>()?;
+    let m = input.host.safe_area;
+    if m == [0; 4] || input.screen[0] <= 0.0 || input.screen[1] <= 0.0 {
+        return None;
+    }
+    // A picture of the game may be another size than the screen it plays on.
+    let (x, y) = (w / input.screen[0], h / input.screen[1]);
+    let [top, right, bottom, left] = [m[0] as f32 * y, m[1] as f32 * x, m[2] as f32 * y, m[3] as f32 * x];
+    (left + right < w && top + bottom < h).then_some([left, top, w - left - right, h - top - bottom])
+}
+
 fn layout_tree(
     world: &World,
     root: Option<EntityId>,
@@ -848,7 +861,15 @@ fn layout_tree(
         visible: bool,
         clip: Option<[f32; 4]>,
     }
+    // What the device leaves clear of the screen (`UiPanel::safe_area`); all of a world panel is.
+    let safe = root.is_none().then(|| safe_rect(world, w, h)).flatten();
     let own = |e: EntityId, container: [f32; 4]| -> ([f32; 4], f32, bool) {
+        let container = match safe {
+            Some(s) if ui_parent(e).and_then(|p| panels.get(p)).is_some_and(|p| p.safe_area) => {
+                intersect(container, s).unwrap_or(container)
+            }
+            _ => container,
+        };
         let px2 = |v: [f32; 2]| [v[0] * unit, v[1] * unit];
         // In a stack, the container's top is below the siblings before it.
         let container = match stacked.get(&e) {
@@ -2028,6 +2049,32 @@ mod tests {
             tree.iter().map(|a| (a.role, a.label.as_str())).collect::<Vec<_>>(),
             [("text", "Restore"), ("button", "Play")]
         );
+    }
+
+    #[test]
+    fn a_page_keeps_clear_of_what_the_device_has_in_the_way() {
+        let mut w = World::new();
+        let page = w.spawn();
+        w.insert(page, UiPanel { size: [0.0, 0.0], safe_area: true, ..Default::default() });
+        let put = |w: &mut World, anchor, offset, size| {
+            let e = w.spawn();
+            w.insert(e, UiPanel { anchor, offset, size, ..Default::default() });
+            w.insert(e, Parent { entity: page });
+            e
+        };
+        let bar = put(&mut w, UiAnchor::TopLeft, [10.0, 5.0], [0.0, 40.0]);
+        let corner = put(&mut w, UiAnchor::BottomRight, [0.0, 0.0], [50.0, 50.0]);
+        let mut input = velay_core::Input { screen: [1440.0, 720.0], ..Default::default() };
+        input.host.safe_area = [0, 60, 20, 100];
+        let rects = |w: &World, k: f32| {
+            let l = layout_world(w, &mut Fonts::default(), 1440.0 * k, 720.0 * k, &mut |_| None);
+            [page, bar, corner].map(|e| l.get(e).unwrap().rect)
+        };
+        let whole = [0.0, 0.0, 1440.0, 720.0];
+        assert_eq!(rects(&w, 1.0), [whole, [10.0, 5.0, 1440.0, 40.0], [1390.0, 670.0, 50.0, 50.0]]);
+        w.insert_resource(input);
+        assert_eq!(rects(&w, 1.0), [whole, [110.0, 5.0, 1280.0, 40.0], [1330.0, 650.0, 50.0, 50.0]]);
+        assert_eq!(rects(&w, 2.0)[2], [2660.0, 1300.0, 100.0, 100.0], "a picture twice the size");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::entity::EntityId;
 use crate::schedule::Schedule;
 use crate::world::World;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,10 @@ pub struct Input {
     /// `UiTextField` takes it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// What the player did this tick in a text field the system edits itself: an on-screen
+    /// keyboard corrects words and moves its caret, so each says what the whole text is now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub text_edits: Vec<TextEdit>,
     /// What the host says about itself this tick (full screen, the local time zone).
     #[serde(skip_serializing_if = "HostState::is_unset")]
     pub host: HostState,
@@ -56,6 +61,33 @@ pub struct Input {
     /// aim ray and select, and `held`/`axes` the standard actions). Empty outside XR.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub xr_hands: Vec<XrHand>,
+}
+
+/// What the player did in a `UiTextField` with the system's own on-screen keyboard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TextEdit {
+    /// The field.
+    pub field: EntityId,
+    /// Its whole text now. The field's own filter and length still hold.
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub step: TextStep,
+}
+
+/// A step of typing in a field ([`TextEdit`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStep {
+    /// The player went to the field.
+    Focus,
+    /// Its text changed.
+    #[default]
+    Typed,
+    /// Return: the text is sent (`ui_submit`) and the field let go of.
+    Submit,
+    /// The keyboard was put away.
+    Leave,
 }
 
 /// A pose in world space: a position and a rotation.

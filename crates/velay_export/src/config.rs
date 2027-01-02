@@ -160,6 +160,9 @@ pub struct ExportConfig {
     pub network: bool,
     /// Sell through Google Play on Android (`Store`): ships Google's Play Billing library.
     pub play_billing: bool,
+    /// Keep the screen on while the game is played (phones, computers, browsers): for a game that
+    /// is watched, or played with few touches.
+    pub keep_awake: bool,
     /// Files and folders under `assets/` that stay out of every export: sources, and art the game
     /// keeps but doesn't show.
     pub leave_out: Vec<String>,
@@ -264,6 +267,7 @@ impl Default for ExportConfig {
             storekit: None,
             mac_catalyst: false,
             max_fps: 60,
+            keep_awake: false,
             status_bar: StatusBar::default(),
             ray_tracing: false,
             game: None,
