@@ -407,7 +407,7 @@ Example: {\"name\":\"hero\",\"height\":1.8,\"sex\":\"male\",\"build\":0.55,\"mus
 standing with arms away from the body) into a game character -> assets/forge/<name>.glb: scaled to height and turned to the forge's \
 conventions, decimated to triangle_budget, the standard 21-bone skeleton fitted to the body (arms measured and re-posed to the \
 forge A-pose so every clip plays right), skinned, with all standard clips (idle, walk, run, kneel, ...), and the generator's \
-painted-in light divided out of the texture so only the game's light falls on it. No face blend shapes. The result's extras \
+painted-in light divided out of the texture so only the game's light falls on it. The roughness, metalness and normal maps come along. The result's extras \
 report the measured arm angles and the light removed. Example: {\"name\":\"hero\",\"source\":\"assets/forge/hero_meshy.glb\",\"height\":1.82}",
             json!({
                 "type": "object",
@@ -421,6 +421,8 @@ report the measured arm angles and the light removed. Example: {\"name\":\"hero\
                     "triangle_budget": {"type": "integer", "default": 40000},
                     "delight": {"type": "number", "default": 1.0, "description": "How much of the generator's painted light to remove, 0..1."},
                     "texture_size": {"type": "integer", "default": 2048, "description": "Largest texture side in pixels."},
+                    "maps": {"type": "boolean", "default": true, "description": "Keep the source's roughness, metalness and normal maps, so armour shines and fine relief shows."},
+                    "face_morphs": {"type": "boolean", "default": true, "description": "Blend shapes for the face (blink, smile, speak); false makes a smaller file."},
                     "rest_pose": {"type": "string", "enum": ["idle", "a_pose"], "default": "idle"},
                     "motion": {"type": "object", "description": "Same as forge.humanoid motion (walk_speed, run_speed, arm_swing, fps, clips)."},
                     "spawn": spawn_schema(),

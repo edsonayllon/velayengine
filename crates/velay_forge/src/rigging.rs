@@ -71,6 +71,9 @@ pub struct RigParams {
     /// look_down), placed by finding the nose.
     #[serde(default = "d_true")]
     pub face_morphs: bool,
+    /// Keep the source's metallic-roughness map (at half `texture_size`) and normal map.
+    #[serde(default = "d_true")]
+    pub maps: bool,
 }
 
 fn d_true() -> bool {
@@ -103,6 +106,9 @@ fn d_idle() -> String {
 pub(crate) struct Source {
     pub(crate) mesh: MeshData,
     pub(crate) texture: Option<image::RgbImage>,
+    /// Occlusion, roughness and metalness in red, green and blue, over the same surface.
+    pub(crate) orm: Option<image::RgbImage>,
+    pub(crate) normal: Option<image::RgbImage>,
     pub(crate) color: [f32; 4],
 }
 
@@ -226,6 +232,20 @@ pub fn build_from_bytes(p: &RigParams, bytes: &[u8], base: Option<&Path>) -> Res
         None => (None, None),
     };
 
+    // The maps beside it go along as they are: turning the figure and its arms leaves them true,
+    // for they are written relative to the surface.
+    let mut textures: Vec<Vec<u8>> = texture.into_iter().collect();
+    let base_map = (!textures.is_empty()).then_some(0);
+    let side = p.texture_size.clamp(256, 8192);
+    let mut keep = |map: Option<image::RgbImage>, side: u32| -> Result<Option<usize>> {
+        let Some(map) = map.filter(|_| p.maps) else { return Ok(None) };
+        let mut png = Vec::new();
+        fit_size(map, side).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        textures.push(png);
+        Ok(Some(textures.len() - 1))
+    };
+    let (orm_texture, normal_texture) = (keep(src.orm, side / 2)?, keep(src.normal, side)?);
+
     let skel = rig.skeleton();
     let clips = crate::motion::standard_clips(&rig, &skel, &p.motion);
     let mut skel = skel;
@@ -249,10 +269,12 @@ pub fn build_from_bytes(p: &RigParams, bytes: &[u8], base: Option<&Path>) -> Res
     let output_triangles = mesh.triangle_count();
     let material = PbrMaterial {
         name: "body".into(),
-        base_color: if texture.is_some() { [1.0, 1.0, 1.0, src.color[3]] } else { src.color },
-        metallic: 0.0,
-        roughness: 0.75,
-        texture: texture.as_ref().map(|_| 0),
+        base_color: if base_map.is_some() { [1.0, 1.0, 1.0, src.color[3]] } else { src.color },
+        metallic: if orm_texture.is_some() { 1.0 } else { 0.0 },
+        roughness: if orm_texture.is_some() { 1.0 } else { 0.75 },
+        texture: base_map,
+        orm_texture,
+        normal_texture,
         // Skin and cloth share one material here; a little scattering keeps skin warm in shade.
         subsurface: 0.35,
         ..Default::default()
@@ -261,7 +283,7 @@ pub fn build_from_bytes(p: &RigParams, bytes: &[u8], base: Option<&Path>) -> Res
         name: p.name.clone(),
         parts: vec![Part { name: "body".into(), mesh, material: 0, morphs }],
         materials: vec![material],
-        textures: texture.into_iter().collect(),
+        textures,
         skeleton: Some(skel),
         clips,
         extras: json!({
@@ -682,6 +704,18 @@ pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>) -> Result<Source> {
     }
     let mut mesh = MeshData::default();
     let mut texture: Option<(usize, image::RgbImage)> = None;
+    let (mut orm, mut normal) = (None, None);
+    let decode = |img: gltf::Image<'_>, what: &str| -> Result<image::RgbImage> {
+        let data = match img.source() {
+            gltf::image::Source::View { view, .. } => buffers
+                .get(view.buffer().index())
+                .and_then(|b| b.get(view.offset()..view.offset() + view.length()))
+                .ok_or_else(|| anyhow!("texture data out of range"))?
+                .to_vec(),
+            gltf::image::Source::Uri { uri, .. } => read_uri(uri, base)?,
+        };
+        Ok(image::load_from_memory(&data).with_context(|| format!("the source's {what} can't be decoded"))?.to_rgb8())
+    };
     let mut color = [0.8, 0.8, 0.8, 1.0];
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).context("the source has no scene")?;
     let mut stack: Vec<(gltf::Node<'_>, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
@@ -726,16 +760,25 @@ pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>) -> Result<Source> {
                         "the source has several base-color textures; forge.rig takes one (Meshy and TRELLIS.2 write one)"
                     ),
                     None => {
-                        let data = match img.source() {
-                            gltf::image::Source::View { view, .. } => buffers
-                                .get(view.buffer().index())
-                                .and_then(|b| b.get(view.offset()..view.offset() + view.length()))
-                                .ok_or_else(|| anyhow!("texture data out of range"))?
-                                .to_vec(),
-                            gltf::image::Source::Uri { uri, .. } => read_uri(uri, base)?,
-                        };
-                        let decoded =
-                            image::load_from_memory(&data).context("the source texture can't be decoded")?.to_rgb8();
+                        let decoded = decode(img.clone(), "texture")?;
+                        // The maps that lie over the same surface: how rough and metallic it is, and its fine relief.
+                        if let Some(mr) = pbr.metallic_roughness_texture() {
+                            let mut map = decode(mr.texture().source(), "metallic-roughness map")?;
+                            let shade = prim.material().occlusion_texture().map(|o| o.texture().source().index());
+                            let (rough, metal) = (pbr.roughness_factor(), pbr.metallic_factor());
+                            for px in map.pixels_mut() {
+                                // Red is occlusion only if the source says so.
+                                if shade != Some(mr.texture().source().index()) {
+                                    px[0] = 255;
+                                }
+                                px[1] = (px[1] as f32 * rough) as u8;
+                                px[2] = (px[2] as f32 * metal) as u8;
+                            }
+                            orm = Some(map);
+                        }
+                        if let Some(n) = prim.material().normal_texture() {
+                            normal = Some(decode(n.texture().source(), "normal map")?);
+                        }
                         texture = Some((img.index(), decoded));
                     }
                 }
@@ -748,7 +791,7 @@ pub(crate) fn load_source(bytes: &[u8], base: Option<&Path>) -> Result<Source> {
     if mesh.normals.contains(&[0.0, 0.0, 0.0]) {
         vertex_normals(&mut mesh);
     }
-    Ok(Source { mesh, texture: texture.map(|t| t.1), color })
+    Ok(Source { mesh, texture: texture.map(|t| t.1), orm, normal, color })
 }
 
 fn read_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>> {
@@ -919,6 +962,47 @@ mod tests {
 
     fn params(v: Value) -> RigParams {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// Armour stays metal: what the generator painted beside the colour comes along, at its size.
+    #[test]
+    fn the_maps_beside_the_colour_come_along() {
+        let hp: HumanoidParams = serde_json::from_value(json!({
+            "name": "probe", "height": 1.8, "detail": "low", "triangle_budget": 6000, "textures": false,
+            "hair": {"style": "none"}
+        }))
+        .unwrap();
+        let mut made = crate::humanoid::build(&hp, None).unwrap();
+        let png = |c: [u8; 3]| {
+            let mut out = Vec::new();
+            image::RgbImage::from_pixel(1024, 1024, image::Rgb(c))
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        made.textures = vec![png([200, 160, 60]), png([255, 80, 240]), png([128, 128, 255])];
+        for part in &mut made.parts {
+            part.mesh.uvs = part.mesh.positions.iter().map(|p| [p[0] * 0.4 + 0.5, p[1] * 0.4]).collect();
+            part.mesh.tangents.clear();
+        }
+        for m in &mut made.materials {
+            (m.texture, m.orm_texture, m.normal_texture) = (Some(0), Some(1), Some(2));
+            (m.metallic, m.roughness) = (1.0, 0.5);
+        }
+        let glb = crate::glb::write_glb(&made).unwrap();
+        let ask = |maps: bool| {
+            let p = params(json!({"name": "r", "source": "x.glb", "facing": "-z", "triangle_budget": 4000,
+                                  "texture_size": 512, "face_morphs": false, "maps": maps}));
+            build_from_bytes(&p, &glb, None).unwrap()
+        };
+        let a = ask(true);
+        let m = &a.materials[0];
+        assert_eq!((m.texture, m.orm_texture, m.normal_texture, m.metallic), (Some(0), Some(1), Some(2), 1.0));
+        let orm = image::load_from_memory(&a.textures[1]).unwrap().to_rgb8();
+        assert_eq!((orm.width(), orm.get_pixel(9, 9).0), (256, [255, 40, 240]), "roughness takes in its factor");
+        assert_eq!(image::load_from_memory(&a.textures[2]).unwrap().width(), 512);
+        let plain = ask(false);
+        assert_eq!((plain.textures.len(), plain.materials[0].metallic), (1, 0.0));
     }
 
     /// A forge humanoid, written out and fed back in as if a generator had made it: the rig must
