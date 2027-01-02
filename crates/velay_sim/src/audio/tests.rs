@@ -536,3 +536,31 @@ fn made_sounds_are_not_kept_for_ever() {
     assert!((5..=7).contains(&s.st.cache.len()), "{}", s.st.cache.len());
     assert_eq!(s.st.cache.len(), s.st.made.len());
 }
+
+#[test]
+fn a_file_decoded_a_little_at_a_time_is_the_whole_file() {
+    use super::piecemeal::Pieces;
+    let tone = |n: usize| (0..n).map(|i| [(i as f32 * 0.05).sin() * 0.5, 0.25]).collect::<Vec<_>>();
+    let long = wav("piecemeal_long", &tone(RATE as usize * 4));
+    let short = wav("piecemeal_short", &tone(900));
+    let mut p = Pieces::default();
+    p.ask(1, Job::File(long.clone().into(), false));
+    p.ask(2, Job::File(short.into(), false));
+    p.ask(3, Job::File("/nowhere/to/be/heard.wav".into(), false));
+    let (mut order, mut turns) = (Vec::new(), 0);
+    while order.len() < 3 {
+        for (id, r) in p.work(std::time::Duration::ZERO) {
+            if id == 1 {
+                let Ok(Loaded::Whole(d)) = &r else { panic!("the long one is a sound") };
+                let whole = load_sound(std::path::Path::new(&long)).unwrap();
+                assert_eq!((d.sample_rate, &d.frames), (whole.sample_rate, &whole.frames));
+            }
+            order.push((id, r.is_ok()));
+        }
+        turns += 1;
+        assert!(turns < 10_000, "it never ends");
+    }
+    // What isn't there is told at once, and the short one doesn't wait for the long one.
+    assert_eq!(order, [(3, false), (2, true), (1, true)]);
+    assert!(turns > 10, "the long file took {turns} turns: it was decoded at one go");
+}

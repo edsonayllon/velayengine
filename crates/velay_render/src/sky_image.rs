@@ -268,6 +268,28 @@ impl Panorama {
     }
 }
 
+/// The picture made smaller, each texel the mean of those it stands for. (`image`'s own thumbnail
+/// rounds as whole numbers do, by adding a half: a black night sky lit everything grey.)
+fn smaller(img: &image::Rgb32FImage, w: u32, h: u32) -> image::Rgb32FImage {
+    let (from_w, from_h) = img.dimensions();
+    if (w, h) == (from_w, from_h) {
+        return img.clone();
+    }
+    let span = |i: u32, n: u32, of: u32| {
+        let a = (i as u64 * of as u64 / n as u64) as u32;
+        let b = ((i as u64 + 1) * of as u64 / n as u64) as u32;
+        a..b.max(a + 1).min(of)
+    };
+    image::Rgb32FImage::from_fn(w, h, |x, y| {
+        let (across, down) = (span(x, w, from_w), span(y, h, from_h));
+        let n = (across.len() * down.len()) as f32;
+        let sum = down
+            .flat_map(|y| across.clone().map(move |x| (x, y)))
+            .fold(Vec3::ZERO, |sum, (x, y)| sum + Vec3::from_array(img.get_pixel(x, y).0));
+        image::Rgb((sum / n).to_array())
+    })
+}
+
 /// Reads a panorama (`name` is what the world calls it): the picture for the backdrop, linear, and
 /// the smaller one to light by.
 fn read_hdri(path: &Path, name: &str) -> Result<(image::Rgb32FImage, Panorama)> {
@@ -281,13 +303,13 @@ fn read_hdri(path: &Path, name: &str) -> Result<(image::Rgb32FImage, Panorama)> 
         .into_rgb32f();
     if img.width() > MAX_WIDTH {
         let height = (img.height() as u64 * MAX_WIDTH as u64 / img.width() as u64) as u32;
-        img = image::imageops::thumbnail(&img, MAX_WIDTH, height.max(1));
+        img = smaller(&img, MAX_WIDTH, height.max(1));
     }
     for p in img.pixels_mut() {
         p.0 = p.0.map(|c| if c.is_finite() { c.clamp(0.0, BRIGHTEST) } else { 0.0 });
     }
     let (w, hh) = (LIGHT_SIZE.0.min(img.width() as usize), LIGHT_SIZE.1.min(img.height() as usize));
-    let small = image::imageops::thumbnail(&img, w as u32, hh as u32);
+    let small = smaller(&img, w as u32, hh as u32);
     let texels = small.pixels().map(|p| Vec3::from_array(p.0)).collect();
     Ok((img, Panorama { w, h: hh, texels }))
 }
@@ -581,6 +603,17 @@ mod tests {
         assert!((lit(&above, Vec3::Y).x - 1.0).abs() < 0.07);
         assert!((lit(&above, Vec3::X).x - 0.5).abs() < 0.07);
         assert!(lit(&above, Vec3::NEG_Y).x.abs() < 0.07);
+    }
+
+    #[test]
+    fn a_panorama_made_smaller_keeps_its_light_and_its_dark() {
+        // A lamp of 8 in one texel of a black sky.
+        let img = image::Rgb32FImage::from_fn(8, 4, |x, y| image::Rgb([if (x, y) == (2, 1) { 8.0 } else { 0.0 }; 3]));
+        let small = smaller(&img, 4, 2);
+        assert_eq!(small.get_pixel(1, 0).0, [2.0; 3]);
+        assert_eq!(small.pixels().filter(|p| p.0 == [0.0; 3]).count(), 7);
+        // Sizes that don't divide still use every texel.
+        assert!(smaller(&img, 3, 3).pixels().any(|p| p.0[0] > 1.0));
     }
 
     #[test]

@@ -135,6 +135,8 @@ fn method_revision(method: &str) -> &'static str {
     match method {
         // 2: softer brow, nose and lips, shoulders that slope, open armholes, ragged beards.
         "forge.humanoid" => "2",
+        // 2: the source's roughness, metal and relief come along.
+        "forge.rig" => "2",
         _ => "",
     }
 }

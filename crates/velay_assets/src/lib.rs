@@ -39,6 +39,8 @@ struct Files {
     stored: HashMap<PathBuf, Stored>,
     /// Asked of the fetcher already (each path once).
     asked: std::collections::HashSet<PathBuf>,
+    /// What the fetcher couldn't get.
+    lost: std::collections::HashSet<PathBuf>,
     fetcher: Option<Fetcher>,
     puts: u64,
 }
@@ -54,19 +56,28 @@ pub fn put(path: impl Into<PathBuf>, bytes: Vec<u8>) {
     let mut f = files().lock().unwrap_or_else(|e| e.into_inner());
     f.puts += 1;
     let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(f.puts);
-    f.stored.insert(path.into(), Stored { bytes: Arc::new(bytes), stamp });
+    let path = path.into();
+    f.lost.remove(&path);
+    f.stored.insert(path, Stored { bytes: Arc::new(bytes), stamp });
 }
 
-/// Sets what a miss asks for the file (the web player fetches it over HTTP and [`put`]s it).
+/// Says that the file asked of the fetcher isn't coming: [`read`] then answers `NotFound`, and
+/// what waited for it goes on without. ([`put`] still brings it.)
+pub fn lost(path: impl Into<PathBuf>) {
+    files().lock().unwrap_or_else(|e| e.into_inner()).lost.insert(path.into());
+}
+
+/// Sets what a miss asks for the file (the web player fetches it over HTTP and [`put`]s it, or
+/// says it is [`lost`]).
 /// Each path is asked once.
 pub fn set_fetcher(fetch: impl Fn(&Path) + Send + Sync + 'static) {
     files().lock().unwrap_or_else(|e| e.into_inner()).fetcher = Some(Box::new(fetch));
 }
 
-/// Asks the fetcher for `path` once; true when there is a fetcher (the file may still come).
+/// Asks the fetcher for `path` once; true while the file may still come.
 fn ask(path: &Path) -> bool {
     let mut f = files().lock().unwrap_or_else(|e| e.into_inner());
-    if f.fetcher.is_none() {
+    if f.fetcher.is_none() || f.lost.contains(path) {
         return false;
     }
     if f.asked.insert(path.to_path_buf())

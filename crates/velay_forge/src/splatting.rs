@@ -70,7 +70,7 @@ pub fn bake_bytes(p: &SplatParams, bytes: &[u8], base: Option<&Path>) -> Result<
     if !(100..=5_000_000).contains(&p.count) {
         bail!("count must be 100..5000000, got {}", p.count);
     }
-    let src = load_source(bytes, base)?;
+    let src = load_source(bytes, base, false)?;
     let mut mesh = src.mesh;
     if flip {
         for v in mesh.positions.iter_mut().chain(mesh.normals.iter_mut()) {
